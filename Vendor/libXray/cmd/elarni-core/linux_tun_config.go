@@ -185,21 +185,7 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 	if json.Unmarshal(validated, &config) != nil {
 		return nil, errors.New("invalid_vpn_config")
 	}
-	hasPolicy := false
-	if rawPolicy, _, exists, dup := share.FoldedField(config, "elarnipolicy"); dup {
-		return nil, errors.New("invalid_vpn_config")
-	} else if exists && rawPolicy != nil {
-		hasPolicy = true
-		if pm, _ := rawPolicy.(map[string]any); pm != nil {
-			if btVal, _, hasBT, btDup := share.FoldedField(pm, "blocktag"); btDup {
-				return nil, errors.New("invalid_vpn_config")
-			} else if hasBT && btVal != nil {
-				if bt, ok := btVal.(string); !ok || isReservedLinuxDNSTag(bt) {
-					return nil, errors.New("invalid_vpn_config")
-				}
-			}
-		}
-	}
+	_, hasPolicy := config["elarniPolicy"]
 	outbounds := config["outbounds"].([]any)
 	for i, entry := range outbounds {
 		outbound := entry.(map[string]any)

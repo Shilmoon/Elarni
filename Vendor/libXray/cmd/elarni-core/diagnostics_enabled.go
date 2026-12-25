@@ -19,17 +19,10 @@ var diagnosticBuild = "0"
 const diagnosticsBuild = true
 
 func diagnosticsBuildDirectory(elevated bool) string {
-	var directory string
-	if !elevated {
-		directory = os.Getenv("ELARNI_DIAGNOSTICS_DIR")
+	if directory := os.Getenv("ELARNI_DIAGNOSTICS_DIR"); directory != "" && !elevated {
+		return directory
 	}
-	if directory == "" {
-		cache, err := os.UserCacheDir()
-		if err == nil {
-			directory = filepath.Join(cache, "Elarni", "Diagnostics")
-		}
-	}
-	return directory
+	return userRecordingDirectory()
 }
 
 func diagnosticsMain() (bool, int) {

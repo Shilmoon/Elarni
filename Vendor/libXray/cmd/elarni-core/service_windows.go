@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -748,9 +747,7 @@ func setVPNService(payload json.RawMessage) (any, error) {
 	var request struct {
 		Enabled bool `json:"enabled"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil {
+	if decodeStrictJSON(payload, &request) != nil {
 		return nil, errors.New("invalid_vpn_request")
 	}
 	account, err := currentAccount()

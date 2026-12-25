@@ -215,6 +215,22 @@ func TestCheckUpdateAnswersWithoutSelfReplacingInstall(t *testing.T) {
 	}
 }
 
+type updateReply struct {
+	Success bool           `json:"success"`
+	Error   string         `json:"error"`
+	Data    map[string]any `json:"data"`
+	text    string
+}
+
+func dispatched(t *testing.T, request string) updateReply {
+	t.Helper()
+	reply := updateReply{text: dispatch(request).text}
+	if err := json.Unmarshal([]byte(reply.text), &reply); err != nil {
+		t.Fatalf("decode %s: %v", reply.text, err)
+	}
+	return reply
+}
+
 func TestDownloadUpdateTurnsPermanentRefusalsIntoSuccessReply(t *testing.T) {
 	savedMode, savedDir, savedDownload := updateMode, updateCacheDir, downloadUpdate
 	t.Cleanup(func() {
@@ -236,16 +252,8 @@ func TestDownloadUpdateTurnsPermanentRefusalsIntoSuccessReply(t *testing.T) {
 		downloadUpdate = func(context.Context, update.Request, string) (any, error) {
 			return nil, errors.New(code)
 		}
-		reply := dispatch(`{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
-		var parsed struct {
-			Success bool              `json:"success"`
-			Error   string            `json:"error"`
-			Data    map[string]string `json:"data"`
-		}
-		if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil {
-			t.Fatalf("%s: decode %s: %v", code, reply.text, err)
-		}
-		if !parsed.Success || parsed.Error != "" || parsed.Data["refused"] != code {
+		reply := dispatched(t, `{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
+		if !reply.Success || reply.Error != "" || reply.Data["refused"] != code {
 			t.Errorf("%s: got %s, want success with refused=%q", code, reply.text, code)
 		}
 	}
@@ -254,15 +262,8 @@ func TestDownloadUpdateTurnsPermanentRefusalsIntoSuccessReply(t *testing.T) {
 		downloadUpdate = func(context.Context, update.Request, string) (any, error) {
 			return nil, errors.New(code)
 		}
-		reply := dispatch(`{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
-		var parsed struct {
-			Success bool   `json:"success"`
-			Error   string `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil {
-			t.Fatalf("%s: decode %s: %v", code, reply.text, err)
-		}
-		if parsed.Success || parsed.Error != code {
+		reply := dispatched(t, `{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
+		if reply.Success || reply.Error != code {
 			t.Errorf("%s: got %s, want error %q", code, reply.text, code)
 		}
 	}
@@ -270,15 +271,8 @@ func TestDownloadUpdateTurnsPermanentRefusalsIntoSuccessReply(t *testing.T) {
 	downloadUpdate = func(context.Context, update.Request, string) (any, error) {
 		return map[string]any{"version": "0.8.0", "name": "Elarni-0.8.0-1-windows-x64.msi"}, nil
 	}
-	reply := dispatch(`{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
-	var parsed struct {
-		Success bool           `json:"success"`
-		Data    map[string]any `json:"data"`
-	}
-	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil {
-		t.Fatalf("success decode %s: %v", reply.text, err)
-	}
-	if !parsed.Success || parsed.Data["version"] != "0.8.0" || parsed.Data["silent"] != true {
+	reply := dispatched(t, `{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
+	if !reply.Success || reply.Data["version"] != "0.8.0" || reply.Data["silent"] != true {
 		t.Fatalf("unexpected success reply: %s", reply.text)
 	}
 }
@@ -350,13 +344,9 @@ func TestDiscardUpdateRemovesStagedPackageAndFailedMarker(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reply := dispatch(`{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
-	var parsed struct {
-		Success bool   `json:"success"`
-		Error   string `json:"error"`
-	}
-	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil || !parsed.Success {
-		t.Fatalf("discardUpdate reply: %s (%v)", reply.text, err)
+	reply := dispatched(t, `{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
+	if !reply.Success {
+		t.Fatalf("discardUpdate reply: %s", reply.text)
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 		t.Fatalf("directory not emptied: entries=%v err=%v", entries, err)
@@ -389,13 +379,9 @@ func TestDiscardUpdateReportsDeletionFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	updateCacheDir = func() (string, error) { return notADir, nil }
-	reply := dispatch(`{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
-	var parsed struct {
-		Success bool   `json:"success"`
-		Error   string `json:"error"`
-	}
-	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil || parsed.Success || parsed.Error != "update_failed" {
-		t.Fatalf("non-directory discardUpdate: %s (%v)", reply.text, err)
+	reply := dispatched(t, `{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
+	if reply.Success || reply.Error != "update_failed" {
+		t.Fatalf("non-directory discardUpdate: %s", reply.text)
 	}
 
 	// An undeletable staged package fails discardUpdate instead of reporting success.
@@ -420,13 +406,9 @@ func TestDiscardUpdateReportsDeletionFailure(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
 	}
 	updateCacheDir = func() (string, error) { return locked, nil }
-	reply = dispatch(`{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
-	parsed = struct {
-		Success bool   `json:"success"`
-		Error   string `json:"error"`
-	}{}
-	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil || parsed.Success || parsed.Error != "update_failed" {
-		t.Fatalf("locked dir discardUpdate: %s (%v)", reply.text, err)
+	reply = dispatched(t, `{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
+	if reply.Success || reply.Error != "update_failed" {
+		t.Fatalf("locked dir discardUpdate: %s", reply.text)
 	}
 	if _, err := os.Stat(stagedFile); err != nil {
 		t.Fatalf("expected locked file to remain: %v", err)

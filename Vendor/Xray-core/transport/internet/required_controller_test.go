@@ -18,9 +18,9 @@ func TestRequiredControllerPreventsUnboundTraffic(t *testing.T) {
 		net.UDPDestination(net.ParseAddress("127.0.0.1"), 53),
 		net.UDPDestination(net.ParseAddress("::1"), 53),
 	} {
-		called := false
+		calls := 0
 		RequiredSocketController = func(network, address string, conn syscall.RawConn) error {
-			called = true
+			calls++
 			if address != destination.NetAddr() {
 				t.Errorf("controller received %s, expected peer %s", address, destination.NetAddr())
 			}
@@ -31,8 +31,8 @@ func TestRequiredControllerPreventsUnboundTraffic(t *testing.T) {
 			connection.Close()
 			t.Fatal("traffic escaped required binding")
 		}
-		if !called || !errors.Is(err, denied) {
-			t.Fatalf("required binding was ignored: %v", err)
+		if calls != 1 || !errors.Is(err, denied) {
+			t.Fatalf("required binding was asked %d times, want once: %v", calls, err)
 		}
 	}
 }

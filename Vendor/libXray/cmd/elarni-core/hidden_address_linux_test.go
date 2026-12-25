@@ -182,79 +182,34 @@ func (neighbor linuxNeighbor) watch(t *testing.T) func() []string {
 // killed worker leaves a table.
 func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 	runtime.LockOSThread()
-	namespace := func() int {
-		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-			t.Skip("a private network namespace needs root:", err)
-		}
-		fd, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { unix.Close(fd) })
-		lo, err := netlink.LinkByName("lo")
-		if err != nil || netlink.LinkSetUp(lo) != nil {
-			t.Fatal("loopback:", err)
-		}
-		return fd
-	}
-	configure := func(name string, addresses ...string) netlink.Link {
-		link, err := netlink.LinkByName(name)
-		if err != nil || netlink.LinkSetUp(link) != nil {
-			t.Fatal(name, err)
-		}
-		for _, address := range addresses {
-			parsed, err := netlink.ParseAddr(address)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if parsed.IP.To4() == nil {
-				parsed.Flags = unix.IFA_F_NODAD
-			}
-			if err := netlink.AddrAdd(link, parsed); err != nil {
-				t.Fatal(name, address, err)
-			}
-		}
-		return link
-	}
-	other, host := namespace(), namespace()
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	other := newNetworkNamespace(t)
+	linkUp(t, "lo")
+	host := newNetworkNamespace(t)
+	linkUp(t, "lo")
+	network := testNetwork(t)
 	// The network's interface has a name as the tunnel's.
 	attrs := netlink.NewLinkAttrs()
 	attrs.Name = "rv0"
 	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: "peer0", PeerNamespace: netlink.NsFd(other)}); err != nil {
 		t.Fatal(err)
 	}
-	wan := configure("rv0", "203.0.113.2/24", "2001:db8:5::2/64")
+	wan := linkUp(t, "rv0", "203.0.113.2/24", "2001:db8:5::2/64")
 	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: wan.Attrs().Index, Gw: net.ParseIP("203.0.113.1")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Setns(other, unix.CLONE_NEWNET); err != nil {
-		t.Fatal(err)
-	}
-	peer := configure("peer0", "203.0.113.1/24", "2001:db8:5::1/64")
+	enterNetworkNamespace(t, other)
+	peer := linkUp(t, "peer0", "203.0.113.1/24", "2001:db8:5::1/64")
 	for target, via := range map[string]string{share.TunGateway4: "203.0.113.2", share.TunGateway6: "2001:db8:5::2"} {
 		_, destination, _ := net.ParseCIDR(target)
 		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: peer.Attrs().Index, Dst: destination, Gw: net.ParseIP(via)}); err != nil {
 			t.Fatal(target, err)
 		}
 	}
-	if err := unix.Setns(host, unix.CLONE_NEWNET); err != nil {
-		t.Fatal(err)
-	}
+	enterNetworkNamespace(t, host)
 	neighbor := linuxNeighbor{namespace: other, link: "peer0", source: netip.MustParseAddr("203.0.113.1")}
 
 	// The ways it asks are answered by a computer that has the addresses and hides nothing.
-	attrs = netlink.NewLinkAttrs()
-	attrs.Name = "plain0"
-	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-		t.Fatal(err)
-	}
-	plain := configure("plain0", share.TunGateway4, share.TunGateway6)
+	plain := dummyLink(t, "plain0", share.TunGateway4, share.TunGateway6)
 	answers := neighbor.watch(t)()
 	for _, way := range []string{"ARP", "TCP " + netip.MustParsePrefix(share.TunGateway4).Addr().String(), "TCP " + netip.MustParsePrefix(share.TunGateway6).Addr().String()} {
 		if !strings.Contains(strings.Join(answers, ","), way) {
@@ -381,12 +336,7 @@ func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 		t.Fatal("a killed worker's tables went by themselves, so this test shows nothing")
 	}
 	// A device with the dead tunnel's name and addresses, and one of its own.
-	attrs = netlink.NewLinkAttrs()
-	attrs.Name = network.Name
-	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-		t.Fatal(err)
-	}
-	named := configure(network.Name, share.TunGateway4, share.TunGateway6, "192.0.2.77/32")
+	named := dummyLink(t, network.Name, share.TunGateway4, share.TunGateway6, "192.0.2.77/32")
 	// The next supervisor takes this process's record for a dead one's: it is no supervisor.
 	reapLinuxNetworks(records, linuxNetwork.cleanup)
 	left, err := netlink.AddrList(named, netlink.FAMILY_ALL)

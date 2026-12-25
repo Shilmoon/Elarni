@@ -703,7 +703,7 @@ func clearVPNGuard(payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, errors.New("native_unavailable")
 	}
-	helper, err := linuxHelper(executable)
+	helper, _, err := installedLinuxHelper(executable)
 	if err != nil {
 		return nil, err
 	}
