@@ -2718,6 +2718,76 @@ void main() {
       'cacheKey': 'chk-1',
     };
 
+    testWidgets('a word finds the custom rule that has it in its name', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1300, 1600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      blockedBy = null;
+      final explainControl = NativeTunnelControl(
+        invoke: (method, args) async => switch (method) {
+          'routePlan' => liveDomain('routePlan', args ?? const {}),
+          'routingOverview' => samplePolicyOverview(),
+          'routingCheck' => samplePolicyCheck(),
+          _ => throw MissingPluginException(method),
+        },
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: RoutingOverview(
+                explain: RoutingExplainClient(explainControl),
+                checkSettle: Duration.zero,
+                settings: _vpn,
+                desktopCore: true,
+                profiles: [policyProfile],
+                assignedId: policyProfile.id,
+                subscriptionName: 'My provider',
+                servers: servers,
+                enabled: true,
+                connected: true,
+                policyGroups: const [mediaGroup, autoGroup],
+                policyRevision: 45,
+                livePolicyGroups: freshLive(),
+                onEditNetworkRoutes: () {},
+                onEditApps: () {},
+                onEditProfile: (_, {section = 0}) {},
+                onAssign: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // The rule is on the page, by its list's name.
+      expect(find.byKey(const ValueKey('routing-policy-rule:r1')), findsOneWidget);
+      expect(find.textContaining('YouTube'), findsWidgets);
+      await tester.enterText(find.byKey(const Key('routing-check')), 'youtube');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('routing-check-box')),
+          matching: find.textContaining('Matching rule in step 3:'),
+        ),
+        findsOneWidget,
+      );
+      // The other rule steps back, as for a site.
+      double opacity(String id) => tester
+          .widget<AnimatedOpacity>(
+            find.ancestor(
+              of: find.byKey(ValueKey('routing-policy-rule:$id')),
+              matching: find.byType(AnimatedOpacity),
+            ).first,
+          )
+          .opacity;
+      expect(opacity('r1'), 1);
+      expect(opacity('r2'), lessThan(1));
+      await tester.enterText(find.byKey(const Key('routing-check')), 'absent');
+      await tester.pumpAndSettle();
+      expect(find.text('No rule has “absent” in its name.'), findsOneWidget);
+    });
+
     testWidgets('policy overview, check a site, overlaps, DNS, and live manual/check controls work without reconnect', (tester) async {
       final seenExplainPayloads = <Map<String, Object?>>[];
       final selectCalls = <Map<String, Object?>>[];

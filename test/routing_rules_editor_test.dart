@@ -478,6 +478,215 @@ void main() {
     expect(editor.result['BlockSites'], isEmpty);
   });
 
+  testWidgets('Undo after adding two list links only goes back', (
+    tester,
+  ) async {
+    await _open(tester);
+    final add = find.byKey(const ValueKey('routing-add:proxy'));
+    await tester.enterText(add, 'https://a.example/a.txt https://b.example/b.txt');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-add-button:proxy')));
+    await tester.pumpAndSettle();
+    final undo = find.byKey(const Key('routing-undo-action'));
+    int lists() => find.textContaining('· downloaded list').evaluate().length;
+    final shown = <int>[lists()];
+    while (tester.any(undo) &&
+        tester.widget<TextButton>(undo).onPressed != null &&
+        shown.length < 6) {
+      await tester.tap(undo);
+      await tester.pumpAndSettle();
+      shown.add(lists());
+    }
+    // Each step takes something back; none adds a list again.
+    expect(shown, anyOf(equals([2, 0]), equals([2, 1, 0])));
+  });
+
+  testWidgets('Undo takes back a Fake DNS change alone', (tester) async {
+    await _open(tester);
+    final rule = find.byKey(const ValueKey('routing-chip:tiktok.com'));
+    await tester.enterText(
+      find.byKey(const ValueKey('routing-add:proxy')),
+      'tiktok.com',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-add-button:proxy')));
+    await tester.pumpAndSettle();
+    expect(rule, findsOneWidget);
+
+    await tester.tap(_tab('DNS'));
+    await tester.pumpAndSettle();
+    final fake = find.byKey(const Key('routing-fake-dns'));
+    await tester.ensureVisible(fake);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ElarniSwitch>(fake).value, isFalse);
+    await tester.tap(fake);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ElarniSwitch>(fake).value, isTrue);
+
+    await tester.tap(find.byKey(const Key('routing-undo-action')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ElarniSwitch>(fake).value, isFalse);
+    await tester.tap(_tab('Rules'));
+    await tester.pumpAndSettle();
+    expect(
+      rule,
+      findsOneWidget,
+      reason: 'one Undo took back the rule too',
+    );
+  });
+
+  testWidgets('Undo takes back each DNS, Advanced and typed change alone', (
+    tester,
+  ) async {
+    await _open(tester);
+    Object? profile() => jsonDecode(
+      tester
+          .widget<RuleCheckPanel>(find.byKey(const Key('routing-check-panel')))
+          .profileJson,
+    );
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tapKey(String key) => tap(find.byKey(ValueKey(key)));
+    Future<void> type(String key, List<String> texts) async {
+      for (final text in texts) {
+        await tester.enterText(find.byKey(ValueKey(key)), text);
+        await tester.pumpAndSettle();
+      }
+    }
+
+    final steps = <(String, Future<void> Function())>[
+      ('text of a group', () async {
+        await tapKey('routing-text:direct');
+        await type('routing-field:DirectSites', ['a.example', 'a.example.org']);
+      }),
+      ('resolver type', () async {
+        await tap(_tab('DNS'));
+        await tapKey('routing-dns-type:0:DoH');
+      }),
+      (
+        'resolver link',
+        () => type('routing-dns-url:0', ['https://a', 'https://a.example/q']),
+      ),
+      ('resolver order', () => tapKey('routing-dns-down:0')),
+      ('resolver removed', () => tapKey('routing-dns-remove:0')),
+      ('System DNS', () async {
+        await tap(find.byKey(const Key('routing-dns-add-lookup')));
+        await tap(find.byKey(const Key('routing-dns-add-system')));
+      }),
+      ('System DNS name', () async {
+        await type('routing-field:dns-system-add', ['corp.example']);
+        await tapKey('routing-dns-system-add');
+      }),
+      ('host', () => tapKey('routing-host-add')),
+      ('host name', () => type('routing-host:0', ['nas', 'nas.example'])),
+      ('host address', () => type('routing-host-address:0', ['192.0.2.9'])),
+      ('Fake DNS', () => tapKey('routing-fake-dns')),
+      ('strategy', () async {
+        await tap(_tab('Advanced'));
+        await tapKey('routing-strategy:IPOnDemand');
+      }),
+      ('list size', () => tap(find.text(l10n.reduceRoutingDataSize))),
+      ('name', () => type('routing-field:Name', ['Fix', 'Fixed'])),
+      (
+        'list file',
+        () => type('routing-field:Geositeurl', ['https://geo.example/a.dat']),
+      ),
+    ];
+    final before = <Object?>[];
+    for (final (name, change) in steps) {
+      before.add(profile());
+      await change();
+      expect(profile(), isNot(before.last), reason: name);
+    }
+    final after = profile();
+    final undo = find.byKey(const Key('routing-undo-action'));
+    for (final (index, (name, _)) in steps.indexed.toList().reversed) {
+      await tester.tap(undo);
+      await tester.pumpAndSettle();
+      expect(profile(), before[index], reason: name);
+    }
+    expect(tester.widget<TextButton>(undo).onPressed, isNull);
+    for (final _ in steps) {
+      await tester.tap(find.byKey(const Key('routing-redo-action')));
+      await tester.pumpAndSettle();
+    }
+    expect(profile(), after);
+  });
+
+  testWidgets('Undo keeps a DNS change made just before the last one', (
+    tester,
+  ) async {
+    await _open(
+      tester, null, const Size(1300, 1100), null, null,
+      const Duration(milliseconds: 150),
+    );
+    await tester.tap(_tab('DNS'));
+    await tester.pumpAndSettle();
+    final fake = find.byKey(const Key('routing-fake-dns'));
+    await tester.ensureVisible(fake);
+    await tester.pumpAndSettle();
+    await tester.tap(fake);
+    // Before the profile has the switch in it.
+    await tester.pump(const Duration(milliseconds: 10));
+    await tester.tap(find.byKey(const Key('routing-host-add')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('routing-host:0')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('routing-undo-action')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('routing-host:0')), findsNothing);
+    expect(tester.widget<ElarniSwitch>(fake).value, isTrue);
+  });
+
+  testWidgets('links added up to the list limit are one undo step', (
+    tester,
+  ) async {
+    await _open(tester, {
+      ..._profile(),
+      'ManagedSources': [
+        for (var i = 0; i < 124; i++)
+          {
+            'id': 'm$i',
+            'url': 'https://lists.example/$i.txt',
+            'destination': 'block',
+            'matchMode': 'subdomains',
+          },
+      ],
+    });
+    await tester.enterText(
+      find.byKey(const ValueKey('routing-add:proxy')),
+      'https://a.example/a.txt https://b.example/b.txt',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-add-button:proxy')));
+    await tester.pumpAndSettle();
+    final added = find.textContaining('a.example · ');
+    expect(added, findsOneWidget);
+    expect(find.text(l10n.routingListLimit), findsOneWidget);
+    await tester.tap(find.byKey(const Key('routing-undo-action')));
+    await tester.pumpAndSettle();
+    expect(added, findsNothing);
+  });
+
+  test('validIpTarget takes the networks Rust takes', () {
+    for (final (target, valid) in [
+      ('10.0.0.0/8', true),
+      ('10.0.0.0/+8', false),
+      ('10.0.0.0/33', false),
+      ('::ffff:192.0.2.0/32', true),
+      ('::ffff:192.0.2.0/120', false),
+      ('2001:db8::/120', true),
+      ('1:2:3:4:5:6:7::8', false),
+      ('ext:custom.dat:cn', true),
+    ]) {
+      expect(validIpTarget(target), valid, reason: target);
+    }
+  });
+
   testWidgets('a typed rule is explained, then added where it belongs', (
     tester,
   ) async {
@@ -1872,6 +2081,188 @@ void main() {
       },
     );
 
+    testWidgets('a custom rule files an ext: list as sites and refuses a bad network', (
+      tester,
+    ) async {
+      PolicyRule? saved;
+      Future<void> open(PolicyRule? initial) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () async => saved = await showCustomRuleDialog(
+                    context,
+                    initial: initial,
+                    servers: sampleServers,
+                    groups: const [],
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> save() async {
+        await tester.tap(find.byKey(const Key('policy-custom-rule-save')));
+        await tester.pumpAndSettle();
+      }
+
+      final matchers = find.byKey(const Key('policy-custom-rule-matchers'));
+      await open(null);
+      for (final bad in [
+        '10.0.0.0/+8',
+        '::ffff:192.0.2.0/120',
+        'EXT-IP:custom.dat:cn',
+      ]) {
+        await tester.enterText(matchers, bad);
+        await save();
+        expect(saved, isNull, reason: bad);
+        expect(find.text(l10n.policyCustomRuleNeedsMatcher), findsOneWidget);
+      }
+      await tester.enterText(
+        matchers,
+        'ext:Custom.dat:work ext-ip:custom.dat:cn geoip:us',
+      );
+      await save();
+      expect(saved!.domains, ['ext:Custom.dat:work']);
+      expect(saved!.ips, ['ext-ip:custom.dat:cn', 'geoip:us']);
+
+      // A rule that has the list among its networks keeps it there.
+      await open(
+        const PolicyRule(
+          kind: 'custom',
+          id: 'r-ext',
+          domains: ['ext:custom.dat:work'],
+          ips: ['ext:custom.dat:cn'],
+          target: PolicyTarget.block,
+        ),
+      );
+      await save();
+      expect(saved!.domains, ['ext:custom.dat:work']);
+      expect(saved!.ips, ['ext:custom.dat:cn']);
+    });
+
+    testWidgets(
+      'with a policy, a new custom rule goes above the downloaded lists, which have no arrows of their own',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1200, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        RoutingPolicy? savedPolicy;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: RoutingEditor(
+                json: jsonEncode({
+                  ..._profile(),
+                  'ManagedSources': [
+                    {
+                      'id': 'src-1',
+                      'url': 'https://lists.example/media.txt',
+                      'destination': 'proxy',
+                      'matchMode': 'subdomains',
+                    },
+                  ],
+                }),
+                initialPolicy: const RoutingPolicy(
+                  version: 1,
+                  rules: [
+                    PolicyRule(kind: 'builtin', action: 'block'),
+                    PolicyRule(kind: 'builtin', action: 'direct'),
+                    PolicyRule(
+                      kind: 'managed',
+                      sourceId: 'src-1',
+                      target: PolicyTarget.proxy,
+                    ),
+                    PolicyRule(kind: 'builtin', action: 'proxy'),
+                  ],
+                ),
+                explain: RoutingExplainClient(StandaloneFakeRoutingExplain()),
+                overviewSettle: Duration.zero,
+                policyEnabled: true,
+                servers: sampleServers,
+                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
+                  savedPolicy = policy;
+                  return true;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(_tab('Advanced'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('routing-source-remove:0')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('routing-source-up:0')), findsNothing);
+        expect(find.byKey(const ValueKey('routing-source-down:0')), findsNothing);
+        await tester.tap(_tab('Rules'));
+        await tester.pumpAndSettle();
+        final add = find.byKey(const Key('routing-add-custom-rule'));
+        await tester.ensureVisible(add);
+        await tester.tap(add);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('policy-custom-rule-matchers')),
+          'video.example',
+        );
+        await tester.tap(find.byKey(const Key('policy-custom-rule-save')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(
+          [for (final rule in savedPolicy!.rules) rule.action ?? rule.kind],
+          ['block', 'direct', 'custom', 'managed', 'proxy'],
+        );
+      },
+    );
+
+    for (final pattern in [r'regexp:^\S+\.example$', r'regexp:^a{1,3}\.com$'])
+      testWidgets('a custom rule keeps $pattern as typed', (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1200, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        RoutingPolicy? savedPolicy;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: RoutingEditor(
+                json: jsonEncode(_profile()),
+                explain: RoutingExplainClient(StandaloneFakeRoutingExplain()),
+                overviewSettle: Duration.zero,
+                policyEnabled: true,
+                servers: sampleServers,
+                policyGroups: const [healthyGroup],
+                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
+                  savedPolicy = policy;
+                  return true;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('routing-add-custom-rule')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('policy-custom-rule-matchers')),
+          pattern,
+        );
+        await tester.tap(find.byKey(const Key('policy-custom-rule-save')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(
+          savedPolicy!.rules.singleWhere((r) => r.kind == 'custom').domains,
+          [pattern],
+        );
+      });
+
     testWidgets(
       'custom rules normalize domain/geosite and IP/CIDR/geoip matchers and unified keyboard reorder keeps RouteOrder synced',
       (tester) async {
@@ -1970,6 +2361,59 @@ void main() {
         expect(decoded['RouteOrder'], 'direct-block-proxy');
       },
     );
+
+    testWidgets('a rule in both fields keeps its network half when moved to a server', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const rule = 'ext:custom.dat:cn';
+      RoutingPolicy? savedPolicy;
+      Map<String, Object?>? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RoutingEditor(
+              json: jsonEncode({
+                ..._profile(),
+                'DirectSites': [rule],
+                'DirectIp': [rule],
+              }),
+              explain: RoutingExplainClient(StandaloneFakeRoutingExplain()),
+              overviewSettle: Duration.zero,
+              policyEnabled: true,
+              servers: sampleServers,
+              onSaveWithPolicy: (json, policy, {required policyOnly}) async {
+                saved = jsonDecode(json) as Map<String, Object?>;
+                savedPolicy = policy;
+                return true;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final chip = find.byKey(const ValueKey('routing-chip:$rule'));
+      await tester.ensureVisible(chip);
+      await tester.pumpAndSettle();
+      await tester.tap(chip);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Server'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('policy-server-option:sub-1:n1')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      final custom = savedPolicy!.rules.where((r) => r.kind == 'custom');
+      expect([for (final r in custom) ...r.domains], [rule]);
+      expect(
+        [for (final r in custom) ...r.ips],
+        [rule],
+        reason: 'DirectIp now holds ${saved!['DirectIp']}',
+      );
+    });
 
     testWidgets(
       'narrow 360px window renders custom rules, managed rules, and groups in Russian without overflow',

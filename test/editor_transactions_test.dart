@@ -952,6 +952,35 @@ void main() {
         },
       );
 
+      testWidgets(
+        'a mistyped IPv6 route keeps the dialog open with a reason',
+        (tester) async {
+          final control = RejectableEditors()
+            ..settings = const TunnelSettings(xrayTunEnabled: true);
+          await mount(tester, control);
+          await openNetworkRoutes(tester);
+          await reveal(tester, find.text('Included routes'));
+          await tester.tap(find.text('Included routes'));
+          await tester.pumpAndSettle();
+          final field = find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(TextField),
+          );
+          Future<String?> reason(String route) async {
+            await tester.enterText(field, route);
+            await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+            await tester.pumpAndSettle();
+            return tester.widget<TextField>(field).decoration!.errorText;
+          }
+
+          // The platform refuses this one, and the dialog says so.
+          expect(await reason('1:2:3'), isNotNull);
+          expect(control.writes, 1);
+          expect(await reason('1:2:3:4:5:6:7::8'), isNotNull);
+          expect(control.writes, 2);
+        },
+      );
+
       testWidgets('two flips save in one write', (tester) async {
         final control = RejectableEditors()
           ..reject = false

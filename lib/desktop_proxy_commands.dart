@@ -1069,6 +1069,8 @@ extension _ProxyCommands on DesktopProxy {
       CatalogMap? policyMutationResult;
       final policyResolution = args['policyResolution'] is Map
           ? catalogMap(args['policyResolution'])
+          : args['approvedImpact'] == true && method != 'deletePolicyGroup'
+          ? <String, Object?>{'action': 'repair'}
           : null;
       switch (method) {
         case 'importClientProfiles':

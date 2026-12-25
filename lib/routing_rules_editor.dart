@@ -84,11 +84,16 @@ bool validIpTarget(String text) {
   }
   if (slash < 0) return true;
   final prefix = target.substring(slash + 1);
-  // Rust u8 parsing: an optional + and decimal digits.
-  final bits = RegExp(r'^\+?[0-9]+$').hasMatch(prefix)
+  final bits = RegExp(r'^[0-9]+$').hasMatch(prefix)
       ? int.tryParse(prefix)
       : null;
-  return bits != null && bits <= bytes.length * 8;
+  // Xray reads IPv4-mapped IPv6 addresses as IPv4.
+  final ipv4 =
+      bytes.length == 4 ||
+      bytes.take(10).every((byte) => byte == 0) &&
+          bytes[10] == 255 &&
+          bytes[11] == 255;
+  return bits != null && bits <= (ipv4 ? 32 : 128);
 }
 
 String _host(String url) => Uri.tryParse(url)?.host.nonEmpty ?? url;
@@ -128,6 +133,7 @@ class RuleLanes extends StatefulWidget {
     this.policy,
     this.onPolicyChanged,
     this.onBeforeEdit,
+    this.typing,
     this.servers = const [],
     this.policyGroups = const [],
     this.linkedGroupCounts = const {},
@@ -178,13 +184,16 @@ class RuleLanes extends StatefulWidget {
   final RoutingPolicy? policy;
   final ValueChanged<RoutingPolicy>? onPolicyChanged;
   final VoidCallback? onBeforeEdit;
+
+  /// The formatters of a group's text box, which see an edit before it lands.
+  final List<TextInputFormatter> Function(TextEditingController field)? typing;
   final List<PolicyServerOption> servers;
   final List<PolicyGroup> policyGroups;
   final Map<String, int> linkedGroupCounts;
   final Future<PolicyGroup?> Function()? onCreateGroup;
   final Future<void> Function(PolicyGroup group)? onEditGroup;
   final Future<void> Function(PolicyGroup group)? onDeleteGroup;
-  final void Function(RuleAction from, String rule, RuleField field, PolicyTarget target)? onMoveRuleToTarget;
+  final void Function(RuleAction from, String rule, PolicyTarget target)? onMoveRuleToTarget;
   final void Function(ManagedRow row, PolicyTarget target)? onManagedTargetChanged;
   final VoidCallback? onOpenRepair;
 
@@ -477,12 +486,18 @@ class _RuleLanesState extends State<RuleLanes> {
       );
       return;
     }
-    final nextRules = existing == null
-        ? [...current.rules, edited]
-        : [
-            for (final r in current.rules)
-              if (r.kind == 'custom' && r.id == existing.id) edited else r,
-          ];
+    final List<PolicyRule> nextRules;
+    if (existing == null) {
+      // Below a downloaded list, the list could take the rule's sites first.
+      final list = current.rules.indexWhere((r) => r.kind == 'managed');
+      nextRules = [...current.rules]
+        ..insert(list < 0 ? current.rules.length : list, edited);
+    } else {
+      nextRules = [
+        for (final r in current.rules)
+          if (r.kind == 'custom' && r.id == existing.id) edited else r,
+      ];
+    }
     widget.onPolicyChanged?.call(
       RoutingPolicy(version: current.version, rules: nextRules),
     );
@@ -1272,6 +1287,9 @@ class _RuleLanesState extends State<RuleLanes> {
                       'routing-field:${_key(action, network: network)}',
                     ),
                     controller: widget.fields[_key(action, network: network)],
+                    inputFormatters: widget.typing?.call(
+                      widget.fields[_key(action, network: network)]!,
+                    ),
                     minLines: 2,
                     maxLines: 8,
                     decoration: InputDecoration(
@@ -1508,7 +1526,6 @@ class _RuleLanesState extends State<RuleLanes> {
                             widget.onMoveRuleToTarget!(
                               action,
                               rule,
-                              field,
                               target,
                             );
                           }
@@ -1537,7 +1554,6 @@ class _RuleLanesState extends State<RuleLanes> {
                             widget.onMoveRuleToTarget!(
                               action,
                               rule,
-                              field,
                               picked,
                             );
                           }
@@ -2935,8 +2951,7 @@ class _CustomRuleDialogState extends State<_CustomRuleDialog> {
 
   ({List<String> domains, List<String> ips})? _parseMatchers() {
     final tokens = _matchers.text
-        .split(RegExp(r'[\s,]+'))
-        .map((t) => t.trim())
+        .split(RegExp(r'\s+'))
         .where((t) => t.isNotEmpty)
         .toList();
     if (tokens.isEmpty) return null;
@@ -2947,14 +2962,33 @@ class _CustomRuleDialogState extends State<_CustomRuleDialog> {
           _controls.hasMatch(token)) {
         return null;
       }
-      if (validIpTarget(token)) {
+      // A pattern and a file name keep their case.
+      final kept = RegExp(
+        r'^!*(regexp|ext|ext-domain|ext-site):',
+        caseSensitive: false,
+      ).firstMatch(token);
+      if (kept == null && validIpTarget(token)) {
         if (!ips.contains(token)) ips.add(token);
-      } else if (RegExp(r'^!?geoip:', caseSensitive: false).hasMatch(token) ||
-          RegExp(r'^[0-9.:/!]+$').hasMatch(token)) {
+      } else if (kept == null &&
+          (RegExp(
+                r'^!*(geoip|ext-ip):',
+                caseSensitive: false,
+              ).hasMatch(token) ||
+              RegExp(r'^[0-9.:!]+$').hasMatch(token) ||
+              token.contains('/'))) {
         // Malformed IP/CIDR or uppercase GEOIP prefix.
         return null;
+      } else if (widget.initial?.ips.contains(token) ?? false) {
+        // An ext: list can name networks too, as this rule had it.
+        if (!ips.contains(token)) ips.add(token);
+        if (widget.initial!.domains.contains(token) &&
+            !domains.contains(token)) {
+          domains.add(token);
+        }
       } else {
-        final normalized = token.toLowerCase();
+        final end = kept?.end ?? token.length;
+        final normalized =
+            token.substring(0, end).toLowerCase() + token.substring(end);
         if (!domains.contains(normalized)) domains.add(normalized);
       }
     }
