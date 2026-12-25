@@ -67,8 +67,12 @@ async fn a_connection_past_the_handshake_limit_waits_for_its_turn() {
 async fn a_finished_handshake_frees_its_place() {
     let (_server, proxy) = serve().await; // takes no request
     let mut open = Vec::new();
-    for command in [UDP_ASSOCIATE, TCP_CONNECT] {
-        for _ in 0..=HANDSHAKE_LIMIT {
+    // Twenty requests fit the queue to the core, so that many more leave every place taken by one that waits.
+    for (command, count) in [
+        (UDP_ASSOCIATE, HANDSHAKE_LIMIT + 1),
+        (TCP_CONNECT, HANDSHAKE_LIMIT + 21),
+    ] {
+        for _ in 0..count {
             let request =
                 tokio::time::timeout(Duration::from_secs(5), socks_request(proxy, command));
             open.push(request.await.expect("no reply").unwrap());
