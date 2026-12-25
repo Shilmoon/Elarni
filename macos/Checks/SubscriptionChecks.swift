@@ -1012,30 +1012,41 @@ struct SubscriptionChecks {
       try expect(routes.missingManagedSources(subscriptionID: "managed").isEmpty, "a profile that is off has missing lists")
     }
     try await checkAsync("a refresh of a list runs after another list of the profile, once, unless a Stop came meanwhile") {
+      let list = AssetFixtureServer.Reply.ok(Data("example.org\n".utf8))
       for stops in [false, true] {
+        let server = try AssetFixtureServer { _, _ in list }
+        defer { server.stop() }
         let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-together-\(stops)"))
-        try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
+        routes.publishManaged = { try routes.publish($0) }
+        let sources = ["a", "b"].map { #"{"id":"\#($0)","url":"http://127.0.0.1:\#(server.port)/\#($0)","destination":"direct","matchMode":"exact"}"# }
+        try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ManagedSources":[\#(sources.joined(separator: ","))]}"#,
           subscriptionID: "managed")
-        var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
-        var profiles = checkpoint["profiles"] as! [[String: Any]]
-        let profileID = profiles[0]["id"] as! String
-        // An address on this computer needs the user's approval, so each download ends without a request.
-        profiles[0]["managedSources"] = try ["a", "b"].map { id -> [String: Any] in
-          ["source": ["id": id, "url": "https://127.0.0.1:1/\(id).txt", "destination": "direct", "matchMode": "exact"],
-           "domains": [String](), "schedule": try persisted(clockNow) { _ in }]
+        let profileID = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
+        for id in ["a", "b"] {
+          do { try await routes.refreshManaged(id: profileID, sourceID: id) }
+          catch let asked as RoutingApprovalRequirement {
+            try routes.approveResource(id: profileID, url: asked.url, chain: asked.need.candidateChain)
+          }
         }
-        checkpoint["profiles"] = profiles
-        try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+        let lock = NSLock(), answer = DispatchSemaphore(value: 0)
+        var requests: [String] = []
+        server.setHandler { path, _ in
+          lock.withLock { requests.append(path) }
+          return path == "/a" ? .gate(onRequest: {}, wait: answer, reply: list) : list
+        }
         let refreshes = ["a", "a", "b", "b"].map { id in
           Task { @MainActor in try await routes.refreshManaged(id: profileID, sourceID: id) }
         }
-        // Lets each refresh start: the first downloads, the others wait for it.
-        for _ in refreshes { await Task.yield() }
+        // The first download gets no answer until the others had the time to start their own.
+        for _ in 0..<200 where lock.withLock({ requests.isEmpty }) { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let first = lock.withLock { requests }
         if stops { routes.cancelManagedRefreshes() }
+        for _ in refreshes { answer.signal() }
         for refresh in refreshes { _ = await refresh.result }
-        let tried = ((routes.snapshot()["profiles"] as! [[String: Any]])[0]["managedStatus"] as! [[String: Any]])
-          .filter { $0["error"] is String }.compactMap { $0["id"] as? String }
-        try expect(tried == (stops ? [] : ["a", "b"]), "\(stops ? "after a Stop" : "together") these lists were tried: \(tried)")
+        let all = lock.withLock { requests }
+        try expect(first == ["/a"], "beside the first list these were downloaded: \(first)")
+        try expect(all == (stops ? ["/a"] : ["/a", "/b"]), "\(stops ? "after a Stop" : "together") these lists were downloaded: \(all)")
       }
     }
     // The core reads the headers (provider_reply_cases.json "userinfo, all four counters (D-9a)", "userinfo: signs, a
