@@ -182,7 +182,8 @@ void main() {
       catalogIO: (m, _) async => m == 'loadCatalog'
           ? {'revision': '1', 'catalog': {'version': 1, 'committed': catalog}} : {},
       platformIO: (_, _) async => {},
-      domainIO: (op, _) async {
+      domainIO: (op, payload) async {
+        if (op == 'prepareConfig') return {'config': payload['config']};
         if (op == 'compileProfile' || op == 'compileOutbound') {
           await Future<void>.delayed(const Duration(milliseconds: 650));
           return {'configUtf8': '{"inbounds":[],"outbounds":[{"protocol":"freedom"}]}'};

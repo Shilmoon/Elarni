@@ -748,27 +748,9 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  Future<void> _saveDesktop({
-    ThemeMode? theme,
-    String? accent,
-    String? language,
-    String? sort,
-    Set<String>? pinned,
-    bool? expiryReminders,
-    bool? favoritesFirst,
-    bool? autoUpdate,
-  }) async {
+  Future<void> _saveDesktop(Future<void> update) async {
     try {
-      await widget.desktop.update(
-        theme: theme,
-        accent: accent,
-        language: language,
-        sort: sort,
-        pinned: pinned,
-        expiryReminders: expiryReminders,
-        favoritesFirst: favoritesFirst,
-        autoUpdate: autoUpdate,
-      );
+      await update;
     } on Object {
       /* The desktop owner publishes its fixed error beside the controls. */
     }
@@ -1415,13 +1397,7 @@ extension _HomeController on _ElarniHomeState {
     if (!mounted) return;
     _recordTraffic(value);
     if (!_settings.monitoringEnabled) return;
-    if (!mapEquals(_metrics['counters'] as Map?, value['counters'] as Map?) ||
-        !mapEquals(
-          {..._metrics}..remove('counters'),
-          {...value}..remove('counters'),
-        )) {
-      _set(() => _metrics = value);
-    }
+    if (!_sameJson(_metrics, value)) _set(() => _metrics = value);
   }
 
   /// Leaving the per-app page with edits not saved asks whether to save them,
@@ -1569,16 +1545,8 @@ extension _HomeController on _ElarniHomeState {
       return;
     }
     _set(() {
-      _routingOpenEpoch++;
-      if (_routingTab == 3) _routingEditing = null;
-      if (_routingTab == 1) {
-        _perAppDraft?.resetView();
-        _perAppSubView = false;
-      }
-      _page = DesktopPage.routing;
+      _leaveRoutingFor(DesktopPage.routing);
       _routingTab = index;
-      _detailsPanel = null;
-      _routesNotice = null;
     });
     if (_routingScroll.hasClients) _routingScroll.jumpTo(0);
   }
@@ -1667,33 +1635,6 @@ extension _HomeController on _ElarniHomeState {
     ].join(' · ');
   }
 
-  /// Clears only the checkbox fields that belonged to the [sent] batch,
-  /// preserving any newer edits confirmed while that write was in flight.
-  void _clearSentRouteChecks(
-    ({bool? enforceRoutes, bool? includeAllNetworks, bool? hideVPNIcon})? sent,
-  ) {
-    final current = _routeChecks;
-    if (current == null || sent == null) return;
-    final remaining = (
-      enforceRoutes: current.enforceRoutes == sent.enforceRoutes
-          ? null
-          : current.enforceRoutes,
-      includeAllNetworks:
-          current.includeAllNetworks == sent.includeAllNetworks
-          ? null
-          : current.includeAllNetworks,
-      hideVPNIcon: current.hideVPNIcon == sent.hideVPNIcon
-          ? null
-          : current.hideVPNIcon,
-    );
-    _routeChecks =
-        remaining.enforceRoutes == null &&
-            remaining.includeAllNetworks == null &&
-            remaining.hideVPNIcon == null
-        ? null
-        : remaining;
-  }
-
   /// Saves the flipped route checkboxes, as the save bar's Save does; false
   /// when they could not be saved as flipped, and the window says why. A
   /// refused save keeps them in the bar.
@@ -1723,12 +1664,7 @@ extension _HomeController on _ElarniHomeState {
       return Future.value(false);
     }
     late final Future<bool> save;
-    save = () async {
-      final saved = await _saveSettings(next);
-      // Clear only the batch that was sent.
-      if (saved && mounted) _set(() => _clearSentRouteChecks(sent));
-      return saved;
-    }().whenComplete(() {
+    save = _saveSettings(next).whenComplete(() {
       if (identical(_routeChecksSave, save)) _routeChecksSave = null;
     });
     _routeChecksSave = save;
@@ -2624,21 +2560,16 @@ extension _HomeController on _ElarniHomeState {
     if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
       return false;
     }
+    // Within a session the core's own sequence goes before the request's.
+    final order = next.isFresh && next.session == _livePolicyLastSession
+        ? next.policySequence! - _livePolicyLastSequence!
+        : 0;
+    if (order < 0 || order == 0 && requestSeq < _livePolicyAppliedSeq) {
+      return false;
+    }
     if (next.isFresh) {
-      if (_livePolicyLastSession != null &&
-          next.session == _livePolicyLastSession) {
-        if (next.policySequence! < _livePolicyLastSequence!) return false;
-        if (next.policySequence == _livePolicyLastSequence &&
-            requestSeq < _livePolicyAppliedSeq) {
-          return false;
-        }
-      } else if (requestSeq < _livePolicyAppliedSeq) {
-        return false;
-      }
       _livePolicyLastSession = next.session;
       _livePolicyLastSequence = next.policySequence;
-    } else if (requestSeq < _livePolicyAppliedSeq) {
-      return false;
     }
     _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
     _livePolicyGroups = next;

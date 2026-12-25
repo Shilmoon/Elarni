@@ -14,6 +14,7 @@ const _policyGroupStates = {'inactive', 'checking', 'ready', 'degraded', 'blocke
 /// server URLs, labels, domains, IPs, IDs, session tokens, or internal tags
 /// can ever enter diagnostics exports or support recordings.
 Map<String, Object?> redactedPolicyDiagnostics(Map<String, Object?> raw) {
+  int? count(Object? v) => v is int && v >= 0 ? v : null;
   final state = raw['snapshotState'];
   final rawGroups = raw['groups'];
   final groups = <Map<String, Object?>>[];
@@ -28,13 +29,12 @@ Map<String, Object?> redactedPolicyDiagnostics(Map<String, Object?> raw) {
         continue;
       }
       if (groupState == 'blocked') blockedCount++;
-      int nonNeg(Object? v) => v is int && v >= 0 ? v : 0;
       final members = item['members'];
       final memberCount = item['memberCount'] is int
-          ? nonNeg(item['memberCount'])
+          ? count(item['memberCount']) ?? 0
           : (members is List ? members.length : 0);
       final availableCount = item['availableCount'] is int
-          ? nonNeg(item['availableCount'])
+          ? count(item['availableCount']) ?? 0
           : (members is List
                 ? members
                       .whereType<Map>()
@@ -52,23 +52,12 @@ Map<String, Object?> redactedPolicyDiagnostics(Map<String, Object?> raw) {
       });
     }
   }
-  final groupCount = raw['groupCount'] is int && (raw['groupCount']! as int) >= 0
-      ? raw['groupCount']! as int
-      : groups.length;
-  final blockedGroupCount =
-      raw['blockedGroupCount'] is int && (raw['blockedGroupCount']! as int) >= 0
-      ? raw['blockedGroupCount']! as int
-      : blockedCount;
-  final pendingRepairCount =
-      raw['pendingRepairCount'] is int && (raw['pendingRepairCount']! as int) >= 0
-      ? raw['pendingRepairCount']! as int
-      : 0;
   return {
     'snapshotState': _policySnapshotStates.contains(state) ? state : 'unknown',
     'diverged': raw['diverged'] == true,
-    'groupCount': groupCount,
-    'blockedGroupCount': blockedGroupCount,
-    'pendingRepairCount': pendingRepairCount,
+    'groupCount': count(raw['groupCount']) ?? groups.length,
+    'blockedGroupCount': count(raw['blockedGroupCount']) ?? blockedCount,
+    'pendingRepairCount': count(raw['pendingRepairCount']) ?? 0,
     'groups': groups,
   };
 }
@@ -142,7 +131,6 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'elevation_denied' || 'permission_denied' => 'permission_denied',
   'elevation_failed' ||
   'vpn_configuration_failed' => 'vpn_configuration_failed',
-  'listener_unavailable' => 'listener_unavailable',
   'invalidTarget' ||
   'target_dns_failed' ||
   'resolution_failed' => 'check_target_failed',
@@ -165,44 +153,15 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'rollback_failed' ||
   'node_switch_restore_failed' => 'recovery_required',
   'replacementRestored' || 'node_switch_failed_restored' => 'previous_restored',
-  'status_unavailable' => 'status_unavailable',
   'indeterminate' || 'healthFailure' => 'check_failed',
   'providerFailure' || 'native_unavailable' => 'provider_unavailable',
   'disconnect_timed_out' => 'disconnect_unconfirmed',
-  'vpn_firewall_unavailable' => 'vpn_firewall_unavailable',
-  'vpn_guard_busy' => 'vpn_guard_busy',
-  'vpn_guard_stale' => 'vpn_guard_stale',
-  'busy' => 'busy',
-  'settings_busy_connecting' => 'settings_busy_connecting',
   'storage_busy' ||
   'storage_corrupt' ||
   'storage_conflict' ||
   'storage_unavailable' => 'storage_unavailable',
-  'per_app_target_missing' => 'per_app_target_missing',
-  'per_app_target_chained' => 'per_app_target_chained',
-  'per_app_proxy_own_port' => 'per_app_proxy_own_port',
-  'assets_missing' => 'assets_missing',
-  'missing_geodata' => 'missing_geodata',
-  'invalid_route_enforcement' => 'invalid_route_enforcement',
-  'route_model_too_large' => 'route_model_too_large',
-  'policy_invalid' => 'policy_invalid',
-  'policy_reference_missing' => 'policy_reference_missing',
-  'policy_identity_changed' => 'policy_identity_changed',
-  'policy_target_chained' => 'policy_target_chained',
-  'policy_target_ambiguous' => 'policy_target_ambiguous',
-  'policy_group_cycle' => 'policy_group_cycle',
-  'policy_group_empty' => 'policy_group_empty',
-  'policy_group_in_use' => 'policy_group_in_use',
-  'policy_member_unavailable' => 'policy_member_unavailable',
-  'policy_strategy_unsupported' => 'policy_strategy_unsupported',
-  'policy_budget_exceeded' => 'policy_budget_exceeded',
-  'policy_assets_missing' => 'policy_assets_missing',
-  'policy_dns_conflict' => 'policy_dns_conflict',
-  'policy_runtime_unsupported' => 'policy_runtime_unsupported',
-  'policy_revision_conflict' => 'policy_revision_conflict',
-  'policy_session_changed' => 'policy_session_changed',
-  'routing_export_not_representable' => 'routing_export_not_representable',
   'cancelled' || 'operation_cancelled' => 'cancelled',
+  final known when supportIssueCodes.contains(known) => known,
   final wintun when wintunFailure(wintun) => wintun,
   _ => 'operation_failed',
 };

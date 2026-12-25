@@ -1109,23 +1109,14 @@ final class DesktopProxy {
   // renaming a server does not make it another one.
   static Future<Map<String, String>> _digestsOff(
     String path,
-    CatalogMap data,
-    Set<String> nodeIds, {
-    CatalogMap? portableDefaults,
-    int policyGroupImportVersion = policyGroupImportDisabled,
-    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
-  }) => Isolate.run(
+    CompileSource source,
+    Set<String> nodeIds,
+  ) => Isolate.run(
     () => _withDomain(
       path,
       (request) => {
         for (final input in _compileInputs(
-          _workerCatalog(
-            data,
-            request,
-            portableDefaults: portableDefaults,
-            policyGroupImportVersion: policyGroupImportVersion,
-            releaseCheckpoint: releaseCheckpoint,
-          ),
+          _workerCatalog(source, request),
         ))
           if (nodeIds.contains(input.node['id']))
             input.node['id']! as String: sha256
@@ -1148,22 +1139,13 @@ final class DesktopProxy {
   // _compileInputs).
   static Future<Map<String, String>> _refusedOff(
     String path,
-    CatalogMap data,
-    Set<String> nodeIds, {
-    CatalogMap? portableDefaults,
-    int policyGroupImportVersion = policyGroupImportDisabled,
-    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
-  }) => Isolate.run(
+    CompileSource source,
+    Set<String> nodeIds,
+  ) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String, String>{};
       for (final input in _compileInputs(
-        _workerCatalog(
-          data,
-          request,
-          portableDefaults: portableDefaults,
-          policyGroupImportVersion: policyGroupImportVersion,
-          releaseCheckpoint: releaseCheckpoint,
-        ),
+        _workerCatalog(source, request),
         checking: true,
       )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
@@ -1179,65 +1161,17 @@ final class DesktopProxy {
     }),
   );
 
-  static String compileWithWorker(
-    CatalogMap data,
-    DomainRequest request,
-    String nodeId, {
-    CatalogMap? portableDefaults,
-    int policyGroupImportVersion = policyGroupImportDisabled,
-    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
-  }) {
-    final catalog = _workerCatalog(
-      data,
-      request,
-      portableDefaults: portableDefaults,
-      policyGroupImportVersion: policyGroupImportVersion,
-      releaseCheckpoint: releaseCheckpoint,
-    );
-    return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
-        as String;
-  }
-
-  static Future<CatalogMap> _compileOff(
-    String path,
-    CatalogMap data,
-    String nodeId, {
-    CatalogMap? portableDefaults,
-    int policyGroupImportVersion = policyGroupImportDisabled,
-    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
-  }) => Isolate.run(
-    () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(
-        data,
-        request,
-        portableDefaults: portableDefaults,
-        policyGroupImportVersion: policyGroupImportVersion,
-        releaseCheckpoint: releaseCheckpoint,
-      );
-      return _compileWith(request, catalog, catalog.node(nodeId));
-    }),
-  );
-
   // The config of a tunnel whose core may move to [backups] by itself, and
   // under "failover" what the compiler made of them (corePlan reads it), plus
   // any compiled PolicyManifest and host-private policy slot map.
   static Future<CatalogMap> _compileTunnelOff(
     String path,
-    CatalogMap data,
+    CompileSource source,
     String nodeId,
-    List<String> backups, {
-    CatalogMap? portableDefaults,
-    int policyGroupImportVersion = policyGroupImportDisabled,
-    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
-  }) => Isolate.run(
+    List<String> backups,
+  ) => Isolate.run(
     () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(
-        data,
-        request,
-        portableDefaults: portableDefaults,
-        policyGroupImportVersion: policyGroupImportVersion,
-        releaseCheckpoint: releaseCheckpoint,
-      );
+      final catalog = _workerCatalog(source, request);
       return _compileWith(
         request,
         catalog,
@@ -1248,18 +1182,16 @@ final class DesktopProxy {
   );
 
   static DesktopCatalog _workerCatalog(
-    CatalogMap data,
-    DomainRequest request, {
-    CatalogMap? portableDefaults,
-    int policyGroupImportVersion = policyGroupImportDisabled,
-    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
-  }) => DesktopCatalog(
-    data,
+    CompileSource source,
+    DomainRequest request,
+  ) => DesktopCatalog(
+    source.data,
     (_, _) => throw StateError('Compile workers make no platform calls.'),
     request,
-    portableDefaults: portableDefaults ?? DesktopProxy.portableDefaults(request),
-    policyGroupImportVersion: policyGroupImportVersion,
-    releaseCheckpoint: releaseCheckpoint,
+    portableDefaults:
+        source.portableDefaults ?? DesktopProxy.portableDefaults(request),
+    policyGroupImportVersion: source.policyGroupImportVersion,
+    releaseCheckpoint: source.releaseCheckpoint,
   );
 
   static T _withDomain<T>(String path, T Function(DomainRequest) work) {
@@ -1990,18 +1922,10 @@ final class _PolicyRepairState {
     required this.generation,
     required this.server,
     required this.backups,
-    required this.rawConfig,
+    required this.seed,
     required this.rawManifest,
-    required this.failoverCompiled,
     required this.resolvedEndpoints,
     required this.unresolvedPaths,
-    required this.staticUnavailable,
-    required this.nonPolicyUnavailable,
-    required this.preserveFailover,
-    required this.whole,
-    required this.endpointMeta,
-    required this.endpointMappings,
-    required this.slotMap,
     required this.preparedDigest,
     required this.nextRetryAt,
   });
@@ -2012,21 +1936,23 @@ final class _PolicyRepairState {
   int generation;
   final String server;
   final List<String> backups;
-  final String rawConfig;
+  // What the start prepared. The values below that the seed has too are this
+  // state's own: a repair changes them.
+  final _PolicyRepairSeed seed;
   final CatalogMap rawManifest;
-  final Object? failoverCompiled;
   final Map<String, String> resolvedEndpoints;
   final Set<String> unresolvedPaths;
-  final Set<String> staticUnavailable;
-  final Set<String> nonPolicyUnavailable;
-  final bool preserveFailover;
-  final bool whole;
-  final Map<String, CatalogMap> endpointMeta;
-  final Map<String, Map> endpointMappings;
-  final Map<String, _PolicyGroupSlotInfo> slotMap;
   String preparedDigest;
   double nextRetryAt;
   int failures = 0;
+
+  // The wait doubles with each failure, up to five minutes.
+  void backOff(double now, Duration base) {
+    final seconds = base.inMilliseconds / 1000;
+    failures++;
+    nextRetryAt =
+        now + min(max(seconds, 300.0), seconds * (1 << min(failures, 4)));
+  }
 }
 
 final class _PendingControlReply {

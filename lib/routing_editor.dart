@@ -1556,9 +1556,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       if (mounted) {
         setState(() {
           _error = policyErrorMessage(e);
-          _staleConflict =
-              e.code == 'policy_revision_conflict' ||
-              e.code == 'revision_conflict';
+          _staleConflict = e.code == 'policy_revision_conflict';
         });
       }
     } finally {

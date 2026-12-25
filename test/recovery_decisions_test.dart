@@ -5,6 +5,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/live_domain.dart';
+import 'support/recovery_targets.dart';
 
 void main() {
   final cases = fixtureCases('recovery_decisions.json');

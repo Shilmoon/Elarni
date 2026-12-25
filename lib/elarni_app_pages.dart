@@ -2943,7 +2943,7 @@ extension _HomePages on _ElarniHomeState {
         case 'pin':
           final pins = {...widget.desktop.pinned};
           if (!pins.remove(group.id)) pins.add(group.id);
-          _saveDesktop(pinned: pins);
+          _saveDesktop(widget.desktop.update(pinned: pins));
         case 'account':
         case 'support':
           _openProviderLink(group.id, action);
@@ -3553,9 +3553,11 @@ extension _HomePages on _ElarniHomeState {
       // The menu was built from the preferences of the moment it opened.
       if (!widget.desktop.available || widget.desktop.saving) return;
       if (value == 'favoritesFirst') {
-        _saveDesktop(favoritesFirst: !widget.desktop.favoritesFirst);
+        _saveDesktop(
+          widget.desktop.update(favoritesFirst: !widget.desktop.favoritesFirst),
+        );
       } else if (value != widget.desktop.sort) {
-        _saveDesktop(sort: value);
+        _saveDesktop(widget.desktop.update(sort: value));
       }
     },
     itemBuilder: (context) => [

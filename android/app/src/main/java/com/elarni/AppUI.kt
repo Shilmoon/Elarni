@@ -2410,7 +2410,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "per_app_needs_app" -> R.string.per_app_needs_app
     "per_app_proxy_own_port" -> R.string.per_app_proxy_own_port
     "per_app_too_many" -> R.string.up_to_256_apps_can_be_listed
-    "invalid_per_app", "app_unavailable" -> R.string.select_installed_android_apps_and_a
+    "invalid_per_app" -> R.string.select_installed_android_apps_and_a
     "invalid_automation" -> R.string.check_the_automation_s_group_selected
     "inbound_credentials_required" -> R.string.save_a_proxy_username_and_password
     "invalid_backup" -> R.string.the_backup_or_password_is_invalid
@@ -2459,7 +2459,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     PolicyRouting.ERR_ASSETS_MISSING -> R.string.policy_error_assets_missing
     PolicyRouting.ERR_DNS_CONFLICT -> R.string.policy_error_dns_conflict
     PolicyRouting.ERR_RUNTIME_UNSUPPORTED -> R.string.policy_error_runtime_unsupported
-    PolicyRouting.ERR_REVISION_CONFLICT, "revision_conflict" -> R.string.policy_error_revision_conflict
+    PolicyRouting.ERR_REVISION_CONFLICT -> R.string.policy_error_revision_conflict
     PolicyRouting.ERR_SESSION_CHANGED -> R.string.policy_error_session_changed
     PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE -> R.string.policy_error_export_not_representable
     else -> null

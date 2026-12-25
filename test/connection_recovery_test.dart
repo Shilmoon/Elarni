@@ -18,6 +18,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart'
     show closeSettings, openRecovery, openTroubleshoot;
 import 'support/fake_tunnel_control.dart';
+import 'support/recovery_targets.dart';
 import 'support/subscriptions_page.dart' show serverMenu, showSubscription;
 
 Future<void> start(
@@ -576,49 +577,17 @@ void main() {
     );
   }
 
-  test('resolveRecoveryTargets follows every SPEC rule', () {
+  test('only the default targets, unchanged, count as automatic', () {
     AutomationTarget t(String url, [int s = 204, String b = '']) =>
         AutomationTarget(id: 'x', url: url, expectedStatus: s, expectedBody: b);
     const p1 = defaultRecoveryPrimaryTarget, p2 = defaultRecoverySecondTarget;
-    final custom = t('https://fixture.example/check', 200, 'ok');
     final saved2 = t('https://two.example/health', 201, 'alive');
-    final cfOwn = t('https://CP.CLOUDFLARE.COM./ping');
-    final sameHost = t('https://TWO.EXAMPLE./other');
 
     expect(recoveryTargetsAreAutomatic(const []), isTrue);
     expect(recoveryTargetsAreAutomatic(const [p1]), isTrue);
     expect(recoveryTargetsAreAutomatic(const [p1, p2]), isTrue);
     expect(recoveryTargetsAreAutomatic([t(p1.url, 200)]), isFalse);
     expect(recoveryTargetsAreAutomatic([p1, saved2]), isFalse);
-
-    void check(
-      bool own,
-      AutomationTarget? typed,
-      List<AutomationTarget> saved,
-      bool backups,
-      List<AutomationTarget> want,
-    ) {
-      final got = resolveRecoveryTargets(
-        ownAddress: own,
-        typedTarget: typed,
-        savedTargets: saved,
-        hasBackups: backups,
-      );
-      expect(_targetTuples(got), [
-        for (final (i, w) in want.indexed)
-          ('target${i + 1}', w.url, w.expectedStatus, w.expectedBody),
-      ]);
-    }
-
-    check(false, null, const [], false, [p1]);
-    check(false, null, const [], true, [p1, p2]);
-    check(true, custom, const [p1, p2], false, [custom]);
-    check(true, custom, const [], true, [custom, p2]);
-    check(true, cfOwn, const [], true, [cfOwn, p1]);
-    check(true, custom, [custom, saved2], false, [custom, saved2]);
-    check(true, custom, [custom, saved2], true, [custom, saved2]);
-    check(true, sameHost, [custom, saved2], false, [sameHost]);
-    check(true, sameHost, [custom, saved2], true, [sameHost, p2]);
   });
 
   testWidgets('fastest backup saves and reloads lowestLatency', (tester) async {

@@ -346,7 +346,7 @@ class PolicyEditingTest {
             PolicyRouting.ERR_GROUP_EMPTY, PolicyRouting.ERR_GROUP_IN_USE, PolicyRouting.ERR_MEMBER_UNAVAILABLE,
             PolicyRouting.ERR_STRATEGY_UNSUPPORTED, PolicyRouting.ERR_BUDGET_EXCEEDED, PolicyRouting.ERR_ASSETS_MISSING,
             PolicyRouting.ERR_DNS_CONFLICT, PolicyRouting.ERR_RUNTIME_UNSUPPORTED, PolicyRouting.ERR_REVISION_CONFLICT,
-            "revision_conflict", PolicyRouting.ERR_SESSION_CHANGED, PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE,
+            PolicyRouting.ERR_SESSION_CHANGED, PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE,
         )
         expectedErrorCodes.forEach { code ->
             assertNotNull("Missing errorMessageRes mapping for $code", errorMessageRes(code))

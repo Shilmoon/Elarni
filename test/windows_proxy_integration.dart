@@ -8926,16 +8926,11 @@ $bindInbounds
     expect(cases.length, greaterThanOrEqualTo(14));
     for (final entry in cases) {
       final name = entry['name']! as String;
-      final payload = catalogMap(entry['payload']);
-      final expected = catalogMap(entry['response']);
-      final actual = DesktopCatalog.perAppTargetEligibility(
-        servers: catalogMap(payload['servers']),
-        rules: catalogList(payload['rules']),
-        domain: liveDomain,
+      expect(
+        liveDomain('perAppTargetEligibility', catalogMap(entry['payload'])),
+        entry['response'],
+        reason: name,
       );
-      expect(actual.chained, expected['chained'], reason: name);
-      expect(actual.missing, expected['missing'], reason: name);
-      expect(actual.chainedServers, expected['chainedServers'], reason: name);
     }
     expect(
       () => liveDomain('perAppTargetEligibility', {

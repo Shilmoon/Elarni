@@ -628,21 +628,10 @@ extension _HomeEditors on _ElarniHomeState {
     // Pasted lists also use commas and spaces. Every platform takes CIDR
     // only, so a bare address is that one host.
     String cidr(String route) {
-      if (route.contains('/')) return route;
-      try {
-        Uri.parseIPv4Address(route);
-        return '$route/32';
-      } on FormatException {
-        // Not IPv4; perhaps IPv6.
-      }
-      try {
-        Uri.parseIPv6Address(route);
-        return '$route/128';
-      } on Object {
-        // Some malformed input such as 1:2:3:4:5:6:7::8 throws IndexError.
-        // Saving reports the invalid entry.
-        return route;
-      }
+      // Saving reports an invalid entry.
+      final ip = route.contains('/') ? null : InternetAddress.tryParse(route);
+      if (ip == null) return route;
+      return '$route/${ip.type == InternetAddressType.IPv4 ? 32 : 128}';
     }
 
     List<String> parse(String value) => value
@@ -1189,31 +1178,16 @@ extension _HomeEditors on _ElarniHomeState {
       if (mounted) _set(() => _message = policyErrorMessage(error));
       return null;
     }
-    final status = preview['status'] as String?;
-    final representable = preview['representable'] == true;
+    if (preview['representable'] != true) {
+      _set(() => _message = l10n.policyErrorExportNotRepresentable);
+      return null;
+    }
     final loss = preview['loss'] is Map
         ? Map<String, Object?>.from(preview['loss']! as Map)
         : preview;
-    if (status == 'notRepresentable' ||
-        preview['refusalCode'] == 'routing_export_not_representable' ||
-        (!representable && status != 'consentRequired')) {
-        _set(() => _message = l10n.policyErrorExportNotRepresentable);
-      return null;
-    }
-    int count(String key) => loss[key] is int ? loss[key]! as int : 0;
-    final needsConsent =
-        status == 'consentRequired' ||
-        loss['hasLoss'] == true ||
-        loss['requiresLossConsent'] == true ||
-        loss['requiresManagedSnapshotConsent'] == true ||
-        count('downgradedServerRules') > 0 ||
-        count('downgradedGroupRules') > 0 ||
-        count('downgradedUnavailableRules') > 0 ||
-        count('downgradedManagedRules') > 0 ||
-        count('snapshottedManagedSources') > 0;
     var acceptLoss = false;
     var allowManagedSnapshot = false;
-    if (needsConsent) {
+    if (loss['hasLoss'] == true) {
       if (!mounted) return null;
       final consent = await showRoutingExportConsentDialog(
         context,
@@ -1249,11 +1223,8 @@ extension _HomeEditors on _ElarniHomeState {
         ? Map<String, Object?>.from(exported['exported']! as Map)
         : exported;
     final content = payload['content'];
-    if (exported['status'] == 'notRepresentable' ||
-        exported['representable'] == false ||
-        content is! String ||
-        content.isEmpty) {
-        _set(() => _message = l10n.policyErrorExportNotRepresentable);
+    if (content is! String || content.isEmpty) {
+      _set(() => _message = l10n.policyErrorExportNotRepresentable);
       return null;
     }
     return content;
@@ -1302,37 +1273,42 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
+  /// The QR code of [text], or that it does not fit one. A failure gives
+  /// neither: the text is still there to copy or save.
+  Future<({Uint8List? png, bool tooLarge})> _qrOf(String text) async {
+    try {
+      final shared = await widget.tunnelControl.qrCode(text);
+      if (shared['png'] case final String data) {
+        return (png: base64Decode(data), tooLarge: false);
+      }
+      return (png: null, tooLarge: true);
+    } on Object {
+      return (png: null, tooLarge: false);
+    }
+  }
+
+  List<Widget> _qrContent(({Uint8List? png, bool tooLarge}) qr) => [
+    if (qr.png case final png?)
+      Image.memory(
+        png,
+        width: 384,
+        height: 384,
+        semanticLabel: l10n.connectionQrCode,
+      )
+    else if (qr.tooLarge)
+      Text(l10n.configTooLargeForQr),
+    if (qr.png != null || qr.tooLarge) const SizedBox(height: 12),
+  ];
+
   /// Shares [profile] via safe portable export across Copy, Save to file,
   /// and its QR code when the exported JSON fits one.
   Future<void> _shareRouting(RoutingProfile profile) async {
     final content = await _prepareSafeRoutingExport(profile);
     if (content == null || !mounted) return;
-    Uint8List? png;
-    var tooLarge = false;
-    try {
-      final shared = await widget.tunnelControl.qrCode(content);
-      if (shared['png'] case final String data) {
-        png = base64Decode(data);
-      } else {
-        tooLarge = true;
-      }
-    } on Object {
-      // The JSON is still there to copy or save.
-    }
+    final qr = await _qrOf(content);
     if (!mounted) return;
     await _showShared(l10n.shareRoutingProfile, content, [
-      if (png != null) ...[
-        Image.memory(
-          png,
-          width: 384,
-          height: 384,
-          semanticLabel: l10n.connectionQrCode,
-        ),
-        const SizedBox(height: 12),
-      ] else if (tooLarge) ...[
-        Text(l10n.configTooLargeForQr),
-        const SizedBox(height: 12),
-      ],
+      ..._qrContent(qr),
       Align(
         alignment: AlignmentDirectional.centerStart,
         child: Text(
@@ -1346,7 +1322,7 @@ extension _HomeEditors on _ElarniHomeState {
         key: const Key('shared-routing-json'),
         style: elarniMonoStyle.copyWith(fontSize: 12),
       ),
-    ], png: png, secret: false);
+    ], png: qr.png, secret: false);
   }
 
   /// Saves [bytes] as a file of [kind] where the user chooses. A cancelled
@@ -2192,7 +2168,6 @@ extension _HomeEditors on _ElarniHomeState {
           : (hide ? l10n.hideServersChanged : l10n.deleteServersChanged);
     }
     if (code.startsWith('policy_') ||
-        code == 'revision_conflict' ||
         code == 'routing_export_not_representable') {
       return policyErrorMessage(error);
     }
@@ -2281,63 +2256,17 @@ extension _HomeEditors on _ElarniHomeState {
     );
   }
 
-  Future<void> _deleteNode(
-    SubscriptionNode node,
-    SubscriptionGroup group,
-  ) async {
-    final ids = [node.id];
-    final title = group.isLocal
-        ? l10n.deleteServerQuestion
-        : l10n.hideServerQuestion;
-    final question = group.isLocal
-        ? l10n.deleteNamedQuestion(node.name)
-        : l10n.serverStaysHidden(node.name);
-    final actionLabel = group.isLocal ? l10n.delete : l10n.hide;
-    final impactResult = await _confirmPolicyDeleteImpact(
-      title: title,
-      question: question,
-      confirmLabel: actionLabel,
-      mutations: [
-        {
-          'kind': group.isLocal ? 'deleteServer' : 'hideServer',
-          'server': {'subscriptionId': group.id, 'nodeId': node.id},
-        },
-      ],
-      perAppNodeIds: ids,
-      excludedServers: {ServerRef(subscriptionId: group.id, nodeId: node.id)},
-    );
-    if (!mounted || impactResult?.proceed == false) return;
-    if (impactResult == null &&
-        !await _confirm(
-          title,
-          _deleteQuestion(question, _perAppRulesThrough(ids)),
-          actionLabel,
-          scrollable: true,
-        )) {
-      return;
-    }
-    if (!mounted) return;
-    if (_busy) return;
-    final deleted = await _deleteMovingApps(
-      ids,
-      () => _saveSubscription(
-        () => impactResult != null && _policyControl != null
-            ? _policyControl!.deleteNodeWithPolicy(
-                node.id,
-                expectedRevision: impactResult.expectedRevision,
-                policyResolution: impactResult.policyResolution,
-              )
-            : widget.tunnelControl.deleteNode(node.id),
-        group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
-        why: (error) => _deleteFailedWhy(error, group: group, ids: ids),
-        held: true,
-      ),
-    );
-    if (deleted && impactResult != null && mounted) {
-      await _refreshRouting();
-      await _refreshPolicyState();
-    }
-  }
+  Future<void> _deleteNode(SubscriptionNode node, SubscriptionGroup group) =>
+      _deleteServers(
+        group,
+        [node.id],
+        title: group.isLocal
+            ? l10n.deleteServerQuestion
+            : l10n.hideServerQuestion,
+        question: group.isLocal
+            ? l10n.deleteNamedQuestion(node.name)
+            : l10n.serverStaysHidden(node.name),
+      );
 
   Future<void> _deleteSelected(SubscriptionGroup group) async {
     final ids = [
@@ -2346,12 +2275,31 @@ extension _HomeEditors on _ElarniHomeState {
     ];
     if (ids.isEmpty) return;
     final count = l10n.serverCount(ids.length);
-    final title = group.isLocal
-        ? l10n.deleteCountQuestion(count)
-        : l10n.hideCountQuestion(count);
-    final question = group.isLocal
-        ? l10n.serversRemovedFrom(group.name)
-        : l10n.serversStayHidden;
+    await _deleteServers(
+      group,
+      ids,
+      title: group.isLocal
+          ? l10n.deleteCountQuestion(count)
+          : l10n.hideCountQuestion(count),
+      question: group.isLocal
+          ? l10n.serversRemovedFrom(group.name)
+          : l10n.serversStayHidden,
+      deleted: () => _set(() {
+        _selectingSubscription = null;
+        _selectedServers.clear();
+      }),
+    );
+  }
+
+  /// Deletes the servers [ids] of [group], or hides those of a subscription,
+  /// once [question] is confirmed; [deleted] runs before the routing refresh.
+  Future<void> _deleteServers(
+    SubscriptionGroup group,
+    List<String> ids, {
+    required String title,
+    required String question,
+    VoidCallback? deleted,
+  }) async {
     final actionLabel = group.isLocal ? l10n.delete : l10n.hide;
     final impactResult = await _confirmPolicyDeleteImpact(
       title: title,
@@ -2381,30 +2329,38 @@ extension _HomeEditors on _ElarniHomeState {
     }
     if (!mounted) return;
     if (_busy) return;
-    if (await _deleteMovingApps(
-          ids,
-          () => _saveSubscription(
-            () => impactResult != null && _policyControl != null
-                ? _policyControl!.deleteNodesWithPolicy(
-                    ids,
-                    expectedRevision: impactResult.expectedRevision,
-                    policyResolution: impactResult.policyResolution,
-                  )
-                : widget.tunnelControl.deleteNodes(ids),
-            group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
-            why: (error) => _deleteFailedWhy(error, group: group, ids: ids),
-            held: true,
-          ),
-        ) &&
-        mounted) {
-      _set(() {
-        _selectingSubscription = null;
-        _selectedServers.clear();
-      });
-      if (impactResult != null) {
-        await _refreshRouting();
-        await _refreshPolicyState();
-      }
+    final done = await _deleteMovingApps(
+      ids,
+      () => _saveSubscription(
+        () {
+          final control = _policyControl;
+          if (impactResult == null || control == null) {
+            return ids.length == 1
+                ? widget.tunnelControl.deleteNode(ids.single)
+                : widget.tunnelControl.deleteNodes(ids);
+          }
+          return ids.length == 1
+              ? control.deleteNodeWithPolicy(
+                  ids.single,
+                  expectedRevision: impactResult.expectedRevision,
+                  policyResolution: impactResult.policyResolution,
+                )
+              : control.deleteNodesWithPolicy(
+                  ids,
+                  expectedRevision: impactResult.expectedRevision,
+                  policyResolution: impactResult.policyResolution,
+                );
+        },
+        group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
+        why: (error) => _deleteFailedWhy(error, group: group, ids: ids),
+        held: true,
+      ),
+    );
+    if (!done || !mounted) return;
+    deleted?.call();
+    if (impactResult != null) {
+      await _refreshRouting();
+      await _refreshPolicyState();
     }
   }
 
@@ -2422,20 +2378,10 @@ extension _HomeEditors on _ElarniHomeState {
       _message = null;
     });
     final String text;
-    Uint8List? png;
-    var tooLarge = false;
+    final ({Uint8List? png, bool tooLarge}) qr;
     try {
       text = await widget.tunnelControl.shareLinks(group.id, ids);
-      try {
-        final shared = await widget.tunnelControl.qrCode(text);
-        if (shared['png'] case final String data) {
-          png = base64Decode(data);
-        } else {
-          tooLarge = true;
-        }
-      } on Object {
-        // The links are still there to copy or save.
-      }
+      qr = await _qrOf(text);
     } on Object catch (error) {
         _set(
           () => _message = switch (error) {
@@ -2455,18 +2401,7 @@ extension _HomeEditors on _ElarniHomeState {
     }
     if (!mounted) return;
     await _showShared(l10n.shareServers, text, [
-      if (png != null) ...[
-        Image.memory(
-          png,
-          width: 384,
-          height: 384,
-          semanticLabel: l10n.connectionQrCode,
-        ),
-        const SizedBox(height: 12),
-      ] else if (tooLarge) ...[
-        Text(l10n.configTooLargeForQr),
-        const SizedBox(height: 12),
-      ],
+      ..._qrContent(qr),
       Align(
         alignment: AlignmentDirectional.centerStart,
         child: SelectableText(
@@ -2477,7 +2412,7 @@ extension _HomeEditors on _ElarniHomeState {
       ),
       const SizedBox(height: 12),
       Text(l10n.anyoneCanUseDetails),
-    ], png: png);
+    ], png: qr.png);
   }
 
   Future<void> _resetDeviceID(SubscriptionGroup group) async {
@@ -2724,8 +2659,7 @@ extension _HomeEditors on _ElarniHomeState {
                         return false;
                       }
                       if (e is PlatformException &&
-                          (e.code == 'policy_revision_conflict' ||
-                              e.code == 'revision_conflict')) {
+                          e.code == 'policy_revision_conflict') {
                         conflict = true;
                         directError = policyErrorMessage(e);
                         return false;
@@ -2734,8 +2668,6 @@ extension _HomeEditors on _ElarniHomeState {
                           const {
                             'policy_invalid',
                             'policy_reference_missing',
-                            'policy_conflict',
-                            'policy_managed_source_missing',
                           }.contains(e.code)) {
                         if (!context.mounted) return false;
                         final discard = await _confirmRouting(
@@ -2758,8 +2690,7 @@ extension _HomeEditors on _ElarniHomeState {
                           return true;
                         } on Object catch (e2) {
                           if (e2 is PlatformException &&
-                              (e2.code == 'policy_revision_conflict' ||
-                                  e2.code == 'revision_conflict')) {
+                              e2.code == 'policy_revision_conflict') {
                             conflict = true;
                           }
                           directError = policyErrorMessage(e2);
@@ -2815,6 +2746,11 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
+  void _showPolicyGroups(List<PolicyGroup> groups, int revision) => _set(() {
+    _policyGroupsOverride = groups;
+    _policyRevisionOverride = revision;
+  });
+
   Future<PolicyGroup?> _createPolicyGroup() async {
     final control = _policyControl;
     if (control == null || _policyUnsupported) {
@@ -2841,22 +2777,12 @@ extension _HomeEditors on _ElarniHomeState {
               selectedMemberId: selectedMemberId,
               expectedRevision: expectedRevision,
             );
-            if (mounted) {
-              _set(() {
-                _policyGroupsOverride = reply.groups;
-                _policyRevisionOverride = reply.revision;
-              });
-            }
+            _showPolicyGroups(reply.groups, reply.revision);
             return (revision: reply.revision, group: reply.group);
           },
       onReload: () async {
         final reply = await control.policyGroups();
-        if (mounted) {
-          _set(() {
-            _policyGroupsOverride = reply.groups;
-            _policyRevisionOverride = reply.revision;
-          });
-        }
+        _showPolicyGroups(reply.groups, reply.revision);
         return (revision: reply.revision, group: null);
       },
     );
@@ -2891,10 +2817,7 @@ extension _HomeEditors on _ElarniHomeState {
       return;
     }
     if (!mounted) return;
-    _set(() {
-      _policyGroupsOverride = snapshot.groups;
-      _policyRevisionOverride = snapshot.revision;
-    });
+    _showPolicyGroups(snapshot.groups, snapshot.revision);
     if (expectedRevision != null && snapshot.revision != expectedRevision) {
       if (rethrowErrors) {
         throw PlatformException(code: 'policy_revision_conflict');
@@ -2931,22 +2854,12 @@ extension _HomeEditors on _ElarniHomeState {
               clearSelectedMember: clearSelectedMember,
               expectedRevision: expectedRevision,
             );
-            if (mounted) {
-              _set(() {
-                _policyGroupsOverride = reply.groups;
-                _policyRevisionOverride = reply.revision;
-              });
-            }
+            _showPolicyGroups(reply.groups, reply.revision);
             return (revision: reply.revision, group: reply.group);
           },
       onReload: () async {
         final reply = await control.policyGroups();
-        if (mounted) {
-          _set(() {
-            _policyGroupsOverride = reply.groups;
-            _policyRevisionOverride = reply.revision;
-          });
-        }
+        _showPolicyGroups(reply.groups, reply.revision);
         final updated = reply.groups
             .where((g) => g.id == currentGroup.id)
             .firstOrNull;
@@ -3006,12 +2919,7 @@ extension _HomeEditors on _ElarniHomeState {
             shownRevision,
         policyResolution: impactResult?.policyResolution,
       );
-      if (mounted) {
-        _set(() {
-          _policyGroupsOverride = reply.groups;
-          _policyRevisionOverride = reply.revision;
-        });
-      }
+      _showPolicyGroups(reply.groups, reply.revision);
       await _refreshRouting();
       await _refreshPolicyState();
       return true;
@@ -3059,14 +2967,9 @@ extension _HomeEditors on _ElarniHomeState {
       return {...consistent.repair, 'groups': consistent.groups};
     }
 
-    final ({
-      Map<String, Object?> repair,
-      List<PolicyGroup> groups,
-      int revision,
-    })
-    initial;
+    final Map<String, Object?> initial;
     try {
-      initial = await _readConsistentRepairSnapshot(control);
+      initial = await repairStateWithGroups();
     } on Object catch (error) {
       if (_isPolicyUnsupported(error)) {
         _markPolicyUnsupported();
@@ -3077,16 +2980,11 @@ extension _HomeEditors on _ElarniHomeState {
       return;
     }
     if (!mounted || _policyUnsupported) return;
-    _set(() {
-      _policyGroupsOverride = initial.groups;
-      _policyRevisionOverride = initial.revision;
-      _policyRepair = initial.repair;
-    });
     await showPolicyRepairDialog(
       context,
-      repairState: initial.repair,
+      repairState: initial,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
-      groups: initial.groups,
+      groups: _effectivePolicyGroups,
       profileNames: _routingProfileNames,
       onConfirmTarget: (confirmation, expectedRevision) async {
         await control.confirmRoutingTarget([
@@ -3109,35 +3007,31 @@ extension _HomeEditors on _ElarniHomeState {
         }
         final ruleId = item['ruleId'] as String?;
         final sourceId = item['sourceId'] as String?;
-        var matchedUnavailable = false;
-        final nextRules = [
-          for (final rule in current.rules)
-            if ((ruleId != null &&
-                    rule.kind == 'custom' &&
-                    rule.id == ruleId) ||
-                (sourceId != null &&
-                    rule.kind == 'managed' &&
-                    rule.sourceId == sourceId)) ...[
-              (() {
-                if (rule.target?.kind == 'unavailable') {
-                  matchedUnavailable = true;
-                }
-                return PolicyRule(
-                  kind: rule.kind,
-                  id: rule.id,
-                  action: rule.action,
-                  sourceId: rule.sourceId,
-                  domains: rule.domains,
-                  ips: rule.ips,
-                  target: replacement,
-                );
-              })(),
-            ] else
-              rule,
-        ];
-        if (!matchedUnavailable) {
+        bool named(PolicyRule rule) => switch (rule.kind) {
+          'custom' => ruleId != null && rule.id == ruleId,
+          'managed' => sourceId != null && rule.sourceId == sourceId,
+          _ => false,
+        };
+        if (!current.rules.any(
+          (rule) => named(rule) && rule.target?.kind == 'unavailable',
+        )) {
           throw PlatformException(code: 'policy_revision_conflict');
         }
+        final nextRules = [
+          for (final rule in current.rules)
+            if (named(rule))
+              PolicyRule(
+                kind: rule.kind,
+                id: rule.id,
+                action: rule.action,
+                sourceId: rule.sourceId,
+                domains: rule.domains,
+                ips: rule.ips,
+                target: replacement,
+              )
+            else
+              rule,
+        ];
         await control.updateRoutingPolicy(
           profileId,
           RoutingPolicy(version: current.version, rules: nextRules),
@@ -3227,15 +3121,7 @@ extension _HomeEditors on _ElarniHomeState {
           if (mounted) _set(() => _busy = false);
         }
       }
-      String? createdId;
-      final ok = await _runRouting(() async {
-        final value = await widget.tunnelControl.createRoutingProfile(content);
-        createdId = value.createdId;
-        return value;
-      });
-      if (!ok || createdId == null) return false;
-      if (mounted) _set(() => _viewedRoutingProfile = createdId);
-      return true;
+      return _createRouting(content);
     }
 
     // Legacy v1 edit (policy == null): preserve zero v2 migration while still
