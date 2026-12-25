@@ -224,10 +224,4 @@ private final class ProviderCleanupJoin: @unchecked Sendable {
     }
     if let ownersRemain { completion(ownersRemain) }
   }
-
-  private func withLock<T>(_ body: () throws -> T) rethrows -> T {
-    lock.lock()
-    defer { lock.unlock() }
-    return try body()
-  }
 }
