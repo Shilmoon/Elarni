@@ -5813,10 +5813,8 @@ final class _UnreadableStore extends FakeTunnelControl {
   Future<Map<String, Object?>> systemInfo() => _read(super.systemInfo);
 
   @override
-  Future<Map<String, Object?>> storageStatus() async {
-    storageStatusCalls++;
-    return {'code': code, 'resettable': code == 'storage_corrupt'};
-  }
+  Future<Map<String, Object?>> storageStatus() async =>
+      {'code': code, 'resettable': code == 'storage_corrupt'};
 
   @override
   Future<Map<String, Object?>> resetStorage() async {

@@ -115,6 +115,15 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
         (base.clone(), policy(&rules))
     };
 
+    let in_proxy = (
+        json!({"BlockSites": ["geosite:ads"], "ProxySites": ["geosite:whitelist"]}),
+        Value::Null,
+    );
+    let in_both = (
+        json!({"BlockSites": ["geosite:ads", "geosite:whitelist"], "ProxySites": ["geosite:whitelist"]}),
+        Value::Null,
+    );
+
     let mut dns_lookups_after = base.clone();
     dns_lookups_after["Name"] = json!("Away");
     dns_lookups_after["DomesticDNSDomains"] = json!([]);
@@ -422,6 +431,27 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
                 "after": {"DirectSites": ["domain:new.example", "domain:keep.example", "domain:new.example"]},
                 "changeId": "rule:add:DirectSites:domain:new.example"
             }),
+        ),
+        (
+            "undo: Remote DNS goes back with its type and address together",
+            json!({
+                "op": "undo",
+                "before": base,
+                "after": multi_after,
+                "changeId": "setting:remoteDns"
+            }),
+        ),
+        (
+            "undo: rule add leaves the same rule in another group",
+            undo_payload(&in_proxy, &in_both, "rule:add:BlockSites:geosite:whitelist"),
+        ),
+        (
+            "undo: rule remove restores a rule that another group still has",
+            undo_payload(
+                &in_both,
+                &in_proxy,
+                "rule:remove:BlockSites:geosite:whitelist",
+            ),
         ),
         (
             "undo: unknown provider key restored on undo",

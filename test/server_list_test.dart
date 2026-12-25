@@ -4,12 +4,12 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/server_locations.dart';
 import 'package:elarni/tunnel_channel.dart';
-import 'elarni_app_test.dart' show reveal, selectCategory;
+import 'elarni_app_test.dart'
+    show desktopPreferences, reveal, selectCategory;
 import 'server_browser_test.dart'
     show NoticeControl, closedGroups, countryFixture, server;
 import 'support/subscriptions_page.dart';
@@ -21,6 +21,35 @@ PingResult reply(String id, {int latency = 30, Duration age = Duration.zero}) =>
       latencyMs: latency,
       timestamp: DateTime.now().subtract(age).millisecondsSinceEpoch / 1000,
     );
+
+/// [countryFixture] with the servers of [ids] as favorites.
+SubscriptionSnapshot favoritesFixture(Set<String> ids) {
+  final fixture = countryFixture();
+  return SubscriptionSnapshot(
+    selectedNodeId: fixture.selectedNodeId,
+    subscriptions: [
+      for (final group in fixture.subscriptions)
+        SubscriptionGroup(
+          id: group.id,
+          name: group.name,
+          status: group.status,
+          nodes: [
+            for (final node in group.nodes)
+              SubscriptionNode(
+                id: node.id,
+                name: node.name,
+                protocol: node.protocol,
+                transport: node.transport,
+                security: node.security,
+                selected: node.selected,
+                favorite: ids.contains(node.id),
+                location: node.location,
+              ),
+          ],
+        ),
+    ],
+  );
+}
 
 Future<void> openServers(WidgetTester tester, String id, String name) async {
   await tester.tap(find.byKey(const Key('nav-subscriptions')));
@@ -38,7 +67,7 @@ void main() {
       final control = NoticeControl()..snapshot = countryFixture();
       control.onPing = (id) async => id == 'nl-vmess'
           ? throw StateError('Synthetic endpoint unavailable')
-          : reply(id);
+          : reply(id, latency: id == 'nl-trojan' ? 90 : 80);
       List<String> pinged() =>
           control.pingCalls.map((call) => call.nodeId).toList();
       closedGroups(tester, ['daily:NL', 'travel:NL']);
@@ -50,6 +79,13 @@ void main() {
       await tester.tap(netherlands);
       await tester.pumpAndSettle();
       expect(pinged(), ['de', 'unknown', 'nl-vless', 'nl-trojan']);
+      // The group shows its fastest server.
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('country-ping:daily:NL')))
+            .data,
+        '80 ms',
+      );
       // Reopening within five minutes repeats nothing.
       await tester.tap(netherlands);
       await tester.pumpAndSettle();
@@ -154,38 +190,6 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('a group opened during a test is tested when the test ends', (
-    tester,
-  ) async {
-    await tester.binding.setSurfaceSize(const Size(1280, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final pending = <String, Completer<PingResult>>{};
-    final control = NoticeControl()..snapshot = countryFixture();
-    control.onPing = (id) => (pending[id] = Completer<PingResult>()).future;
-    closedGroups(tester, ['daily:NL', 'travel:NL']);
-    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-    await tester.pumpAndSettle();
-    expect(pending.keys, ['de', 'unknown']);
-    await tester.tap(find.byKey(const ValueKey('country:daily:NL::all')));
-    await tester.pumpAndSettle();
-    expect(pending.keys, ['de', 'unknown']);
-    pending['de']!.complete(reply('de'));
-    pending['unknown']!.complete(reply('unknown'));
-    await tester.pumpAndSettle();
-    expect(pending.keys, ['de', 'unknown', 'nl-vless', 'nl-trojan']);
-    pending['nl-vless']!.complete(reply('nl-vless', latency: 80));
-    pending['nl-trojan']!.complete(reply('nl-trojan', latency: 90));
-    await tester.pumpAndSettle();
-    expect(
-      tester
-          .widget<Text>(find.byKey(const ValueKey('country-ping:daily:NL')))
-          .data,
-      '80 ms',
-    );
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox());
-  });
-
   testWidgets('a long list builds only the rows on screen', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1280, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -231,48 +235,10 @@ void main() {
   });
 
   testWidgets('favorites come first unless turned off', (tester) async {
-    var stored = '{}';
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'getPreferences') return stored;
-      if (call.method == 'setPreferences')
-        stored = (call.arguments as Map)['json'] as String;
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
+    final stored = desktopPreferences(tester);
     await tester.binding.setSurfaceSize(const Size(1280, 1400));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final fixture = countryFixture();
-    final daily = fixture.subscriptions.first;
-    final control = NoticeControl()
-      ..snapshot = SubscriptionSnapshot(
-        selectedNodeId: fixture.selectedNodeId,
-        subscriptions: [
-          SubscriptionGroup(
-            id: daily.id,
-            name: daily.name,
-            status: daily.status,
-            nodes: [
-              for (final node in daily.nodes)
-                SubscriptionNode(
-                  id: node.id,
-                  name: node.name,
-                  protocol: node.protocol,
-                  transport: node.transport,
-                  security: node.security,
-                  selected: node.selected,
-                  favorite: node.id == 'nl-trojan',
-                  location: node.location,
-                ),
-            ],
-          ),
-        ],
-      );
+    final control = NoticeControl()..snapshot = favoritesFixture({'nl-trojan'});
     await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
     await tester.pumpAndSettle();
     double top(String id) =>
@@ -284,7 +250,7 @@ void main() {
     await reveal(tester, find.text('Favorites first'));
     await tester.tap(find.text('Favorites first'));
     await tester.pumpAndSettle();
-    expect(jsonDecode(stored)['favoritesFirst'], isFalse);
+    expect(stored()['favoritesFirst'], isFalse);
     await tester.tap(find.byKey(const Key('nav-home')));
     await tester.pumpAndSettle();
     expect(top('nl-vless'), lessThan(top('nl-trojan')));
@@ -297,33 +263,8 @@ void main() {
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      final fixture = countryFixture();
       const favorites = {'nl-trojan', 'unknown', 'nl-vmess'};
-      final control = NoticeControl()
-        ..snapshot = SubscriptionSnapshot(
-          selectedNodeId: fixture.selectedNodeId,
-          subscriptions: [
-            for (final group in fixture.subscriptions)
-              SubscriptionGroup(
-                id: group.id,
-                name: group.name,
-                status: group.status,
-                nodes: [
-                  for (final node in group.nodes)
-                    SubscriptionNode(
-                      id: node.id,
-                      name: node.name,
-                      protocol: node.protocol,
-                      transport: node.transport,
-                      security: node.security,
-                      selected: node.selected,
-                      favorite: favorites.contains(node.id),
-                      location: node.location,
-                    ),
-                ],
-              ),
-          ],
-        );
+      final control = NoticeControl()..snapshot = favoritesFixture(favorites);
       control.onPing = (id) async => reply(id);
       closedGroups(tester, ['daily:NL', 'travel:NL']);
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
@@ -412,33 +353,8 @@ void main() {
   ) async {
     await tester.binding.setSurfaceSize(const Size(1280, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final fixture = countryFixture();
-    const favorites = {'nl-trojan', 'unknown'};
     final control = NoticeControl()
-      ..snapshot = SubscriptionSnapshot(
-        selectedNodeId: fixture.selectedNodeId,
-        subscriptions: [
-          for (final group in fixture.subscriptions)
-            SubscriptionGroup(
-              id: group.id,
-              name: group.name,
-              status: group.status,
-              nodes: [
-                for (final node in group.nodes)
-                  SubscriptionNode(
-                    id: node.id,
-                    name: node.name,
-                    protocol: node.protocol,
-                    transport: node.transport,
-                    security: node.security,
-                    selected: node.selected,
-                    favorite: favorites.contains(node.id),
-                    location: node.location,
-                  ),
-              ],
-            ),
-        ],
-      );
+      ..snapshot = favoritesFixture({'nl-trojan', 'unknown'});
     control.onPing = (id) async => reply(
       id,
       age: id == 'nl-trojan' ? const Duration(minutes: 6) : Duration.zero,
@@ -468,7 +384,7 @@ void main() {
       List<String> pinged() =>
           control.pingCalls.map((call) => call.nodeId).toList()..sort();
       final stored = closedGroups(tester, []);
-      Object? remembered() => jsonDecode(stored())['closedGroups'];
+      Object? remembered() => stored()['closedGroups'];
       Finder row(String id) => find.byKey(ValueKey('node:$id'));
       const all = ['de', 'nl-trojan', 'nl-vless', 'nl-vmess', 'unknown'];
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
@@ -587,7 +503,7 @@ void main() {
       await tester.tap(netherlands);
       await tester.pumpAndSettle();
       expect(row('nl-vless'), findsNothing);
-      expect(jsonDecode(stored())['closedGroups'], [':NL', 'travel']);
+      expect(stored()['closedGroups'], [':NL', 'travel']);
       await tester.tap(find.byKey(const ValueKey('server-filter:all')));
       await tester.pumpAndSettle();
       expect(row('nl-vless'), findsOneWidget);
@@ -644,24 +560,14 @@ void main() {
     testWidgets(
       'select unreachable skips a server whose test did not run or was cut short, with a $timeout s timeout',
       (tester) async {
-        final messenger = tester.binding.defaultBinaryMessenger;
-        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-          call,
-        ) async {
-          // Home's groups start closed, so the start tests no server and
-          // leaves Test all to the subscription's page.
-          if (call.method == 'getPreferences')
-            return jsonEncode({
-              'pingTimeout': timeout,
-              'closedGroups': ['daily', 'travel'],
-            });
-          return null;
-        });
-        addTearDown(
-          () => messenger.setMockMethodCallHandler(
-            DesktopIntegration.channel,
-            null,
-          ),
+        // Home's groups start closed, so the start tests no server and
+        // leaves Test all to the subscription's page.
+        desktopPreferences(
+          tester,
+          jsonEncode({
+            'pingTimeout': timeout,
+            'closedGroups': ['daily', 'travel'],
+          }),
         );
         await tester.binding.setSurfaceSize(const Size(1280, 1400));
         addTearDown(() => tester.binding.setSurfaceSize(null));

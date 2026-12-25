@@ -1381,84 +1381,42 @@ void main() {
     test(
       'silent startup install serializes reserveIdleUpdate before saving updateAttempted',
       () async {
-        final savedPrefs = <Map<String, Object?>>[];
-        final control = FakeTunnelControl()
-          ..checkUpdateValue = releaseReply('0.8.0')
-          ..updateStatusValue = {
-            'kind': 'msi',
-            'silent': true,
-            'ready': '0.8.0',
-          };
-        final desktop = DesktopIntegration()..updateControl = control;
-        addTearDown(desktop.dispose);
-        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-          call,
-        ) async {
-          if (call.method == 'getPreferences') {
-            return jsonEncode({'updateFeedURL': 'https://updates.example/feed'});
-          }
-          if (call.method == 'setPreferences') {
-            savedPrefs.add(
-              Map<String, Object?>.from(
-                jsonDecode((call.arguments as Map)['json'] as String) as Map,
-              ),
-            );
-          }
-          return null;
-        });
+        control.updateStatusValue = {
+          'kind': 'msi',
+          'silent': true,
+          'ready': '0.7.0',
+        };
 
         // 1. Refuse reservation: must NOT save updateAttempted or install.
         control.onReserveIdleUpdate = () async => false;
-        await desktop.load();
-        desktop.appVersion = '0.7.0';
-        await pumpEventQueue();
-        expect(control.checkedFeeds, [
-          (url: 'https://updates.example/feed', held: '0.8.0'),
-        ]);
+        await start();
+        expect(control.checkedFeeds, [(url: feedURL, held: '0.7.0')]);
         expect(control.reserveIdleUpdateCalls, 1);
         expect(control.installRelaunches, isEmpty);
         expect(
-          savedPrefs.where((p) => p['updateAttempted'] == '0.8.0'),
+          stored.where((json) => jsonDecode(json)['updateAttempted'] == '0.7.0'),
           isEmpty,
         );
 
         // 2. When idle reservation succeeds, updateAttempted is saved AFTER
         //    acquiring reservation and installUpdate runs.
-        final events = <String>[];
+        final events = <List<Object?>>[];
+        void record(String event) => events.add([
+          event,
+          saved()['updateAttempted'] == '0.7.0' ? 'stored' : 'not stored',
+          ...quits,
+        ]);
         control.onReserveIdleUpdate = () async {
-          events.add('reserve');
+          record('reserve');
           return true;
         };
-        control.onInstallUpdate = () async {
-          events.add('install');
-        };
-        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-          call,
-        ) async {
-          if (call.method == 'getPreferences') {
-            return jsonEncode({'updateFeedURL': 'https://updates.example/feed'});
-          }
-          if (call.method == 'setPreferences') {
-            final decoded = Map<String, Object?>.from(
-              jsonDecode((call.arguments as Map)['json'] as String) as Map,
-            );
-            if (decoded['updateAttempted'] == '0.8.0') {
-              events.add('store_attempted');
-            }
-            savedPrefs.add(decoded);
-          }
-          return null;
-        });
-        final desktop2 = DesktopIntegration()
-          ..updateControl = control
-          ..onQuit = ({required bool restart}) async {
-            events.add('quit:$restart');
-          };
-        addTearDown(desktop2.dispose);
-        await desktop2.load();
-        desktop2.appVersion = '0.7.0';
-        await pumpEventQueue();
-        expect(events, ['reserve', 'store_attempted', 'install', 'quit:false']);
+        control.onInstallUpdate = () async => record('install');
+        await start();
+        expect(events, [
+          ['reserve', 'not stored'],
+          ['install', 'stored'],
+        ]);
+        expect(quits, [false]);
       },
     );
 
@@ -1530,13 +1488,7 @@ void main() {
           'ready': '0.7.0',
         };
         control.onUpdateStatus = () => statusGate.future;
-        final desktop = DesktopIntegration()
-          ..updateControl = control
-          ..onQuit = quit;
-        addTearDown(desktop.dispose);
-        await desktop.load();
-        desktop.appVersion = '0.6.1';
-        await pumpEventQueue();
+        final desktop = await start();
         expect(control.updateStatusCalls, 1);
 
         control.checkUpdateError = PlatformException(code: 'fetch_failed');

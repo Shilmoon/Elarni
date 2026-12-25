@@ -10,6 +10,13 @@ import 'package:elarni/tunnel_channel.dart';
 import 'support/live_domain.dart';
 import 'support/routing_explain_fixture.dart';
 
+/// StandardMethodCodec returns nested maps as Map<Object?, Object?>.
+Object? _codecize(Object? value) => switch (value) {
+  final Map map => <Object?, Object?>{for (final e in map.entries) e.key: _codecize(e.value)},
+  final List list => [for (final item in list) _codecize(item)],
+  _ => value,
+};
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('com.elarni/tunnel');
@@ -647,16 +654,10 @@ void main() {
   test('routing explain RPCs serialize payloads and decode replies verbatim', () async {
     Map<String, Object?> responseOf(String name) =>
         explainCases.singleWhere((c) => c.name == name).response;
-    // StandardMethodCodec returns nested maps as Map<Object?, Object?>.
-    Object? codecize(Object? value) => switch (value) {
-      final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
-      final List list => [for (final item in list) codecize(item)],
-      _ => value,
-    };
     const files = GeoFilePaths(sites: '/tmp/geosite.dat', networks: '/tmp/geoip.dat');
     const wireFiles = {'sites': '/tmp/geosite.dat', 'networks': '/tmp/geoip.dat'};
 
-    reply = codecize(responseOf('overview: roscom with lists'));
+    reply = _codecize(responseOf('overview: roscom with lists'));
     final overview = await control.routingOverview(
       profile: '{"Name":"Test"}', files: files, serverCarriesUdp: false,
     );
@@ -665,7 +666,7 @@ void main() {
     expect(overview.groups.length, 3);
     expect(overview.groups[1].rules.first.plain, isTrue);
 
-    reply = codecize(responseOf('check: roscom address inside vpn hits network list'));
+    reply = _codecize(responseOf('check: roscom address inside vpn hits network list'));
     final checked = await control.routingCheck(
       profile: '{"Name":"Test"}', files: files, target: '77.88.8.8',
       routes: const NetworkRoutes(included: ['0.0.0.0/0', '::/0'], excluded: ['192.168.0.0/16'], includeAll: true),
@@ -678,30 +679,30 @@ void main() {
     expect(checked.target, const CheckTarget.address('77.88.8.8'));
     expect(checked.hit, (action: RuleAction.direct, rule: 'geoip:direct'));
 
-    reply = codecize(responseOf('check: no profile defaults to proxy'));
+    reply = _codecize(responseOf('check: no profile defaults to proxy'));
     await control.routingCheck(target: '203.0.113.9');
     expect(calls.last.arguments, {'files': const <String, Object?>{}, 'target': '203.0.113.9'});
 
-    reply = codecize(responseOf('lists: read site and network files'));
+    reply = _codecize(responseOf('lists: read site and network files'));
     final lists = await control.routingLists(files);
     expect(calls.last.method, 'routingLists');
     expect(calls.last.arguments, {'files': wireFiles});
     expect(lists.sites, isNotEmpty);
     expect(lists.networks, isNotEmpty);
 
-    reply = codecize(responseOf('entries: site list filtered by attribute'));
+    reply = _codecize(responseOf('entries: site list filtered by attribute'));
     final entries = await control.routingEntries(files, 'geosite:google@cn', limit: 10);
     expect(calls.last.method, 'routingEntries');
     expect(calls.last.arguments, {'files': wireFiles, 'rule': 'geosite:google@cn', 'limit': 10});
     expect(entries!.examples, ['google.cn', 'gstatic.cn']);
 
-    reply = codecize(responseOf('describe: ext-ip network file'));
+    reply = _codecize(responseOf('describe: ext-ip network file'));
     final meaning = await control.routingDescribe('ext-ip:custom.dat:ru', files);
     expect(calls.last.method, 'routingDescribe');
     expect(calls.last.arguments, {'rule': 'ext-ip:custom.dat:ru', 'files': wireFiles});
     expect(meaning, const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks));
 
-    reply = codecize(routingPresetsFixture);
+    reply = _codecize(routingPresetsFixture);
     final presets = await control.routingPresets();
     expect(calls.last.method, 'routingPresets');
     expect(calls.last.arguments, const <String, Object?>{});
@@ -890,16 +891,11 @@ void main() {
   });
 
   test('dnsDraft and dnsCompose serialize payloads, decode nested replies, and reject malformed responses', () async {
-    Object? codecize(Object? value) => switch (value) {
-      final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
-      final List list => [for (final item in list) codecize(item)],
-      _ => value,
-    };
     final dnsCases = fixtureCases('dns_domain_ops.json');
     Map<String, Object?> responseOf(String name) =>
         dnsCases.singleWhere((c) => c.name == name).response;
 
-    reply = codecize(responseOf('draft: legacy aliases and hosts'));
+    reply = _codecize(responseOf('draft: legacy aliases and hosts'));
     final draft = await control.dnsDraft(
       profile: {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
     );
@@ -911,7 +907,7 @@ void main() {
     expect(draft.hosts.map((h) => h.host), ['a.lan', 'z.lan']);
     expect(draft.fakeDns, isTrue);
 
-    reply = codecize(responseOf('compose: upgrade v1 with list owner fallback'));
+    reply = _codecize(responseOf('compose: upgrade v1 with list owner fallback'));
     const input = DnsComposeInput(
       original: {'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1'},
       rows: [DnsDraftRow(id: 'r0', type: 'DoU', ip: '1.1.1.1')],

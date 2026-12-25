@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import Elarni
 
-/// Replays all 39 cases of the shared Rust contract fixture `native/elarni-domain/tests/fixtures/routing_changes.json`
+/// Replays all 42 cases of the shared Rust contract fixture `native/elarni-domain/tests/fixtures/routing_changes.json`
 /// live through Swift's `RoutingDraftDomain`, `RoutingChanges`, and `RoutingDraft` with zero divergences.
 @MainActor
 final class RoutingChangesContractTests: XCTestCase {
