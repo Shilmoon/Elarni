@@ -166,8 +166,8 @@ void main() {
       .where((c) => _asMap(c['payload'])['op'] == 'matchPending')
       .toList(growable: false);
 
-  test('routing_changes.json covers all 38 cases across all four sub-operations', () {
-    expect(cases.length, 38);
+  test('routing_changes.json covers all 39 cases across all four sub-operations', () {
+    expect(cases.length, 39);
     expect(normalizeCases, isNotEmpty);
     expect(describeCases, isNotEmpty);
     expect(undoCases, isNotEmpty);

@@ -3038,6 +3038,27 @@ fn provider_strategy_is_kept_and_the_explicit_fallback_is_marked() {
             1
         );
     }
+    // Per-rule routing needs a proxy for the lookups of a strategy that resolves, however the provider spells it.
+    for strategy in ["IPIfNonMatch", "ipifnonmatch", "ipondemand"] {
+        let direct_only = json!({"outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "routing": {"domainStrategy": strategy, "rules": [ip_rule]}});
+        assert_eq!(
+            crate::profile::compile_profile_v2(
+                direct_only,
+                &crate::model::RouteModelV2::proxy_only(),
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+                None,
+            )
+            .err(),
+            Some(CompileError::PolicyDnsConflict(
+                "preliminary DNS lookup has no protected proxy outbound"
+            )),
+            "{strategy}"
+        );
+    }
     // Xray reads the key in any case; a spelling outside ASCII is refused as a whole.
     for key in ["fallback", "Fallback", "FALLBACK"] {
         let mut marked = domain_rule.clone();
