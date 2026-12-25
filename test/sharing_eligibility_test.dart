@@ -1,6 +1,4 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
@@ -8,6 +6,7 @@ import 'package:elarni/domain_ffi.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 
 Object? _canonical(Object? value) {
@@ -89,54 +88,6 @@ CatalogMap _sourceFromSummary(
   };
 }
 
-final class _FakeCore implements Process {
-  _FakeCore(String Function(Map<String, Object?>) handle) {
-    stdin = _Requests((line) {
-      final request = jsonDecode(line) as Map<String, Object?>;
-      if (!_exitCode.isCompleted) {
-        _stdoutController.add(utf8.encode('${handle(request)}\n'));
-      }
-      kill();
-    }, kill);
-  }
-
-  final _stdoutController = StreamController<List<int>>();
-  final _exitCode = Completer<int>();
-  @override
-  late final IOSink stdin;
-
-  @override
-  Future<int> get exitCode => _exitCode.future;
-  @override
-  int get pid => 1;
-  @override
-  Stream<List<int>> get stdout => _stdoutController.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exitCode.isCompleted) {
-      _exitCode.complete(0);
-      _stdoutController.close();
-    }
-    return true;
-  }
-}
-
-final class _Requests implements IOSink {
-  _Requests(this._line, this._closed);
-  final void Function(String) _line;
-  final void Function() _closed;
-  @override
-  void writeln([Object? object = '']) => _line('$object');
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async => _closed();
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
 Future<DesktopProxy> _makeProxy(
   CatalogMap committed,
   DomainRequest domainSync,
@@ -152,25 +103,25 @@ Future<DesktopProxy> _makeProxy(
       'catalog': {'version': 1, 'committed': committed},
     },
     platformIO: (_, _) async => {},
-    startProcess: (_) async => _FakeCore((request) {
+    startProcess: (_) async => FakeSessionProcess((request) {
       return switch (request['method']) {
-        'clientQR' => jsonEncode({
+        'clientQR' => {
           'success': true,
           'data': {'png': 'iVBORw0KGgo='},
-        }),
+        },
         'convertXrayJsonToShareLinks' => () {
           final json = (request['payload'] as Map)['xrayJson'] as String;
           final config = catalogMap(jsonDecode(json));
           final outbound = catalogList(config['outbounds']).single;
-          return jsonEncode({
+          return {
             'success': true,
             'data': {
               'links':
                   '${outbound['protocol']}://127.0.0.1:1080#${outbound['tag']}',
             },
-          });
+          };
         }(),
-        _ => jsonEncode({'success': false, 'error': 'unexpected_method'}),
+        _ => {'success': false, 'error': 'unexpected_method'},
       };
     }),
   );

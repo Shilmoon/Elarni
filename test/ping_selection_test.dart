@@ -33,8 +33,20 @@ void main() {
 
   group('what a failed test leaves', () {
     test('a test that never ran leaves nothing', () {
-      for (final code in ['busy', 'cancelled', 'operation_cancelled']) {
-        expect(pingFailureFor(PlatformException(code: code), now), isNull);
+      for (final code in [
+        'busy',
+        'cancelled',
+        'operation_cancelled',
+        'probe_cancelled',
+        'probe_network_changed',
+        'probe_scheduler_closed',
+        'policy_session_changed',
+      ]) {
+        expect(
+          pingFailureFor(PlatformException(code: code), now),
+          isNull,
+          reason: code,
+        );
       }
     });
 
@@ -66,6 +78,12 @@ void main() {
         'storage_unavailable',
         'storage_corrupt',
         'automation_staleContext',
+        'probe_busy',
+        'probe_rate_limited',
+        'probe_queue_timeout',
+        'policy_invalid',
+        'policy_runtime_unsupported',
+        'policy_reference_missing',
       ]) {
         expect(pingFailureFor(PlatformException(code: code), now), (
           at: now,

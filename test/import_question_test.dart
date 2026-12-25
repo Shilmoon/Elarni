@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,53 +9,8 @@ import 'package:elarni/import_question_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
-
-/// A core that answers one request and exits.
-final class _FakeCore implements Process {
-  _FakeCore(Map<String, Object?> Function(CatalogMap request) answer) {
-    stdin = _Requests((line) {
-      final reply = answer(catalogMap(jsonDecode(line)));
-      if (!_exit.isCompleted)
-        _output.add(utf8.encode('${jsonEncode(reply)}\n'));
-      kill();
-    }, kill);
-  }
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  @override
-  late final IOSink stdin;
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 1;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      _output.close();
-    }
-    return true;
-  }
-}
-
-final class _Requests implements IOSink {
-  _Requests(this._line, this._closed);
-  final void Function(String line) _line;
-  final void Function() _closed;
-  @override
-  void writeln([Object? object = '']) => _line('$object');
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async => _closed();
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
 
 /// What the dialog is given, as the domain's reply spells it.
 CatalogMap _spelled(ImportQuestion question) {
@@ -122,7 +76,7 @@ void main() {
       corePath: 'unused-core',
       domainPath: liveDomainPath,
       domainSync: liveDomain,
-      startProcess: (_) async => _FakeCore((request) {
+      startProcess: (_) async => FakeSessionProcess((request) {
         final method = request['method']! as String;
         asked.add(method);
         final payload = catalogMap(request['payload']);

@@ -11,6 +11,7 @@ import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/main.dart' show relaunchTarget;
 import 'package:elarni/update_check.dart';
 import 'elarni_app_test.dart' show openPerAppRouting, selectCategory, reveal;
+import 'support/fake_core.dart';
 import 'support/fake_tunnel_control.dart';
 
 void main() {
@@ -65,23 +66,26 @@ void main() {
     () async {
       final requests = <List<Object?>>[];
       final replies = [
-        '{"success":true,"data":{"kind":"msi","silent":true}}',
-        '{"success":true,"data":{"version":"0.8.0","url":"https://mirror.example/0.8.0","newer":true,"newerThanHeld":true}}',
-        '{"success":true,"data":{}}',
-        '{"success":true,"data":{"refused":"update_signature_invalid"}}',
-        '{"success":false,"error":"fetch_failed"}',
-        '{"success":false,"error":"elevation_denied"}',
-        '{"success":true,"data":{"exit":true}}',
+        {'success': true, 'data': {'kind': 'msi', 'silent': true}},
+        {'success': true, 'data': {'version': '0.8.0', 'url': 'https://mirror.example/0.8.0', 'newer': true, 'newerThanHeld': true}},
+        {'success': true, 'data': {}},
+        {'success': true, 'data': {'refused': 'update_signature_invalid'}},
+        {'success': false, 'error': 'fetch_failed'},
+        {'success': false, 'error': 'elevation_denied'},
+        {'success': true, 'data': {'exit': true}},
       ];
       final proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
-        startProcess: (_) async => _OneShotCore(
-          requests,
-          replies.isEmpty
-              ? '{"success":false,"error":"unexpected"}'
-              : replies.removeAt(0),
-        ),
+        startProcess: (_) async {
+          final reply = replies.isEmpty
+              ? {'success': false, 'error': 'unexpected'}
+              : replies.removeAt(0);
+          return FakeSessionProcess((request) {
+            requests.add([request['method'], request['payload']]);
+            return reply;
+          });
+        },
         catalogIO: (_, _) async =>
             throw PlatformException(code: 'storage_busy'),
         platformIO: (_, _) async => {},
@@ -1908,50 +1912,4 @@ void main() {
       },
     );
   });
-}
-
-// A core that answers one request with [reply] and exits.
-final class _OneShotCore implements Process {
-  _OneShotCore(this.requests, this.reply);
-  final List<List<Object?>> requests;
-  final String reply;
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  late final IOSink stdin = _Requests((line) {
-    final request = jsonDecode(line) as Map;
-    requests.add([request['method'], request['payload']]);
-    _output.add(utf8.encode('$reply\n'));
-    kill();
-  });
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 1;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      unawaited(_output.close());
-    }
-    return true;
-  }
-}
-
-final class _Requests implements IOSink {
-  _Requests(this._line);
-  final void Function(String) _line;
-  @override
-  void writeln([Object? object = '']) => _line('$object');
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async {}
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

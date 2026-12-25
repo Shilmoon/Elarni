@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
@@ -20,6 +19,7 @@ import 'package:elarni/main.dart'
         showWindowForQuit;
 import 'package:elarni/system_proxy.dart';
 
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 import 'support/tun_guard_fixture.dart';
 
@@ -417,7 +417,7 @@ void main() {
         ownerEnds: ownerEnds,
         domainSync: liveDomain,
         clock: clock,
-        startProcess: (_) async => _FakeQuitSessionProcess(
+        startProcess: (_) async => FakeSessionProcess(
           (request) async {
             final method = request['method'] as String;
             final payload = catalogMap(request['payload']);
@@ -438,6 +438,7 @@ void main() {
             'reloadVPN',
             'stopVPN',
           }.contains(request['method']),
+          serial: true,
           onQueuedAtClose: onQueuedAtClose,
         ),
       ).proxy;
@@ -451,111 +452,64 @@ void main() {
       );
     }
 
-    test(
-      'dispose(keepBlock: false) during in-flight runVPN awaits reply and sends stopVPN release',
-      () async {
-        final events = <String>[];
-        final runEntered = Completer<void>();
-        final releaseRun = Completer<void>();
-        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          helperExitGrace: DesktopProxy.defaultHelperExitGrace,
-          onRequest: (method, payload) async {
-            if (method == 'runVPN') {
-              events.add('runVPN');
-              runEntered.complete();
-              await releaseRun.future;
+    for (final held in ['runVPN', 'reloadVPN'])
+      test(
+        'dispose(keepBlock: false) during in-flight $held awaits reply and sends stopVPN release',
+        () async {
+          final events = <String>[];
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: DesktopProxy.defaultHelperExitGrace,
+            onRequest: (method, payload) async {
+              if (method == 'stopVPN') {
+                events.add(
+                  payload['release'] == true
+                      ? 'stopVPN release'
+                      : payload['hold'] == true
+                      ? 'stopVPN hold'
+                      : 'stopVPN',
+                );
+              } else if (const {'runVPN', 'reloadVPN', 'clearVPNGuard'}
+                  .contains(method)) {
+                events.add(method);
+              }
+              if (method == held) {
+                entered.complete();
+                await release.future;
+              }
               return {'success': true, 'data': {}};
-            }
-            if (method == 'stopVPN') {
-              events.add(
-                payload['release'] == true
-                    ? 'stopVPN release'
-                    : payload['hold'] == true
-                    ? 'stopVPN hold'
-                    : 'stopVPN',
-              );
-              return {'success': true, 'data': {}};
-            }
-            if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
-                .contains(method)) {
-              events.add(method);
-            }
-            return {'success': true, 'data': {}};
-          },
-        );
-        addTearDown(cleanup);
+            },
+          );
+          addTearDown(cleanup);
 
-        final connect = expectLater(
-          proxy.request('connect'),
-          throwsA(isA<PlatformException>()),
-        );
-        await runEntered.future;
+          final Future<Object?> command;
+          if (held == 'runVPN') {
+            command = proxy.request('connect');
+          } else {
+            await proxy.request('connect');
+            final current = await proxy.control.tunnelSettings();
+            command = proxy.control.updateTunnelSettings(
+              current.copyWith(perAppMode: 'bypass', perAppProcesses: ['app.exe']),
+            );
+          }
+          final refused = expectLater(
+            command,
+            throwsA(isA<PlatformException>()),
+          );
+          await entered.future;
 
-        final disposing = proxy.dispose(keepBlock: false);
-        await pumpEventQueue();
-        expect(events, ['runVPN'], reason: 'The helper takes one command');
-        releaseRun.complete();
+          final before = ['runVPN', if (held == 'reloadVPN') 'reloadVPN'];
+          final disposing = proxy.dispose(keepBlock: false);
+          await pumpEventQueue();
+          expect(events, before, reason: 'The helper takes one command');
+          release.complete();
 
-        await disposing;
-        await connect;
-        expect(events, ['runVPN', 'stopVPN release']);
-      },
-    );
-
-    test(
-      'dispose(keepBlock: false) during in-flight reloadVPN awaits reply and sends stopVPN release',
-      () async {
-        final events = <String>[];
-        final reloadEntered = Completer<void>();
-        final releaseReload = Completer<void>();
-        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          helperExitGrace: DesktopProxy.defaultHelperExitGrace,
-          onRequest: (method, payload) async {
-            if (method == 'reloadVPN') {
-              events.add('reloadVPN');
-              reloadEntered.complete();
-              await releaseReload.future;
-              return {'success': true, 'data': {}};
-            }
-            if (method == 'stopVPN') {
-              events.add(
-                payload['release'] == true
-                    ? 'stopVPN release'
-                    : payload['hold'] == true
-                    ? 'stopVPN hold'
-                    : 'stopVPN',
-              );
-              return {'success': true, 'data': {}};
-            }
-            if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
-                .contains(method)) {
-              events.add(method);
-            }
-            return {'success': true, 'data': {}};
-          },
-        );
-        addTearDown(cleanup);
-
-        await proxy.request('connect');
-        final current = await proxy.control.tunnelSettings();
-        final reload = expectLater(
-          proxy.control.updateTunnelSettings(
-            current.copyWith(perAppMode: 'bypass', perAppProcesses: ['app.exe']),
-          ),
-          throwsA(isA<PlatformException>()),
-        );
-        await reloadEntered.future;
-
-        final disposing = proxy.dispose(keepBlock: false);
-        await pumpEventQueue();
-        expect(events, ['runVPN', 'reloadVPN'], reason: 'The helper takes one command');
-        releaseReload.complete();
-
-        await disposing;
-        await reload;
-        expect(events, ['runVPN', 'reloadVPN', 'stopVPN release']);
-      },
-    );
+          await disposing;
+          await refused;
+          expect(events, [...before, 'stopVPN release']);
+        },
+      );
 
     // The check of the local ports is the last wait before the helper, which
     // asks for consent and sets the kill switch.
@@ -1007,45 +961,60 @@ void main() {
         },
       );
 
-    test(
-      'non-kill-switch disconnect during hung runVPN reaps immediately without waiting for helperExitGrace',
-      () async {
-        final runEntered = Completer<void>();
-        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          blockWithoutVPN: false,
-          helperExitGrace: const Duration(seconds: 5),
-          onRequest: (method, payload) async {
-            if (method == 'runVPN') {
-              runEntered.complete();
-              return Completer<Map<String, Object?>>().future;
-            }
-            return {'success': true, 'data': {}};
-          },
-        );
-        addTearDown(() async {
-          await proxy.dispose();
-          cleanup();
-        });
+    for (final (name, blocks, grace, most) in const [
+      (
+        'non-kill-switch disconnect during hung runVPN reaps immediately without waiting for helperExitGrace',
+        false,
+        Duration(seconds: 5),
+        Duration.zero,
+      ),
+      // Settle wait is grace/4 (~80ms) and reap uses only remaining grace (~240ms).
+      (
+        'blocking disconnect during hung runVPN does not wait a double helperExitGrace',
+        true,
+        Duration(milliseconds: 320),
+        Duration(milliseconds: 320),
+      ),
+    ])
+      test(
+        name,
+        () async {
+          final runEntered = Completer<void>();
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            blockWithoutVPN: blocks,
+            helperExitGrace: grace,
+            onRequest: (method, payload) async {
+              if (method == 'runVPN') {
+                runEntered.complete();
+                return Completer<Map<String, Object?>>().future;
+              }
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(() async {
+            await proxy.dispose();
+            cleanup();
+          });
 
-        final connect = expectLater(
-          proxy.request('connect'),
-          throwsA(isA<PlatformException>()),
-        );
-        await runEntered.future;
+          final connect = expectLater(
+            proxy.request('connect'),
+            throwsA(isA<PlatformException>()),
+          );
+          await runEntered.future;
 
-        final waited = _WaitedOut();
-        await waited.during(() => proxy.request('disconnect'));
-        await connect;
-        expect(waited.total, Duration.zero);
-      },
-    );
+          final waited = _WaitedOut();
+          await waited.during(() => proxy.request('disconnect'));
+          await connect;
+          expect(waited.total, lessThanOrEqualTo(most));
+        },
+      );
 
     test(
       'dispose(keepBlock: false) after helper crash does not run elevated clearVPNGuard',
       () async {
         final events = <String>[];
         var stale = false;
-        _FakeQuitSessionProcess? sessionProcess;
+        FakeSessionProcess? sessionProcess;
         final socksPort = await freeLoopbackPort();
         ServerSocket? socksServer;
         final proxy = TunGuardFixture(
@@ -1054,8 +1023,8 @@ void main() {
           blockWithoutVPN: true,
           stale: () => stale,
           startProcess: (_) async {
-            late _FakeQuitSessionProcess proc;
-            proc = _FakeQuitSessionProcess((request) async {
+            late FakeSessionProcess proc;
+            proc = FakeSessionProcess((request) async {
               final method = request['method'] as String;
               if (const {
                 'runVPN',
@@ -1131,40 +1100,6 @@ void main() {
         expect(waited.total, lessThan(const Duration(milliseconds: 270)));
       },
     );
-
-    test(
-      'blocking disconnect during hung runVPN does not wait a double helperExitGrace',
-      () async {
-        final runEntered = Completer<void>();
-        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          blockWithoutVPN: true,
-          helperExitGrace: const Duration(milliseconds: 320),
-          onRequest: (method, payload) async {
-            if (method == 'runVPN') {
-              runEntered.complete();
-              return Completer<Map<String, Object?>>().future;
-            }
-            return {'success': true, 'data': {}};
-          },
-        );
-        addTearDown(() async {
-          await proxy.dispose();
-          cleanup();
-        });
-
-        final connect = expectLater(
-          proxy.request('connect'),
-          throwsA(isA<PlatformException>()),
-        );
-        await runEntered.future;
-
-        final waited = _WaitedOut();
-        await waited.during(() => proxy.request('disconnect'));
-        await connect;
-        // Settle wait is grace/4 (~80ms) and reap uses only remaining grace (~240ms).
-        expect(waited.total, lessThanOrEqualTo(const Duration(milliseconds: 320)));
-      },
-    );
   });
 
   test(
@@ -1196,19 +1131,23 @@ void main() {
         systemProxy: session,
         helperExitGrace: const Duration(milliseconds: 50),
         domainSync: liveDomain,
-        startProcess: (_) async => _QuitFakeCore(
-          onRun: () async {
-            socksServer ??= await ServerSocket.bind(
-              InternetAddress.loopbackIPv4,
-              socksPort,
-            );
-            httpServer ??= await ServerSocket.bind(
-              InternetAddress.loopbackIPv4,
-              httpPort,
-            );
-          },
-          onKill: () => coreKilled = true,
-        ),
+        startProcess: (_) async {
+          late final FakeSessionProcess core;
+          return core = FakeSessionProcess((request) async {
+            if (request['method'] == 'runXrayFromJson') {
+              unawaited(core.exitCode.then((_) => coreKilled = true));
+              socksServer ??= await ServerSocket.bind(
+                InternetAddress.loopbackIPv4,
+                socksPort,
+              );
+              httpServer ??= await ServerSocket.bind(
+                InternetAddress.loopbackIPv4,
+                httpPort,
+              );
+            }
+            return {'success': true, 'data': {}};
+          }, keepOpen: (request) => request['method'] == 'runXrayFromJson');
+        },
       ).proxy;
 
       expect(await proxy.control.connect(), 'connected');
@@ -1247,89 +1186,6 @@ void main() {
   );
 }
 
-class _FakeQuitSessionProcess implements Process {
-  _FakeQuitSessionProcess(
-    this._handle, {
-    required this.keepOpen,
-    this.onQueuedAtClose,
-  }) {
-    final buffer = StringBuffer();
-    _stdinController.stream.listen(
-      (chunk) {
-        buffer.write(utf8.decode(chunk));
-        while (true) {
-          final text = buffer.toString();
-          final newline = text.indexOf('\n');
-          if (newline < 0) break;
-          final line = text.substring(0, newline).trim();
-          buffer
-            ..clear()
-            ..write(text.substring(newline + 1));
-          if (line.isEmpty) continue;
-          final request = jsonDecode(line) as Map<String, Object?>;
-          // Like the core: the next command waits for the one before it.
-          _queued = request;
-          _busy = _busy.then((_) {
-            if (_queued == request) _queued = null;
-            return _dispatch(request);
-          });
-        }
-      },
-      onDone: () {
-        if (_queued case final request?) onQueuedAtClose?.call(request);
-        if (!_stdoutController.isClosed) _stdoutController.close();
-        if (!_stderrController.isClosed) _stderrController.close();
-        if (!_exit.isCompleted) _exit.complete(0);
-      },
-    );
-  }
-
-  Future<void> _dispatch(Map<String, Object?> request) async {
-    final reply = await _handle(request);
-    if (_stdoutController.isClosed) return;
-    _stdoutController.add(utf8.encode('${jsonEncode(reply)}\n'));
-    if (!keepOpen(request)) {
-      await _stdoutController.close();
-      await _stderrController.close();
-      if (!_exit.isCompleted) _exit.complete(0);
-    }
-  }
-
-  final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
-  final bool Function(Map<String, Object?>) keepOpen;
-  final void Function(Map<String, Object?> request)? onQueuedAtClose;
-  Future<void> _busy = Future.value();
-  Map<String, Object?>? _queued;
-  final _stdinController = StreamController<List<int>>();
-  final _stdoutController = StreamController<List<int>>();
-  final _stderrController = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  late final IOSink _stdin = IOSink(_stdinController.sink);
-
-  @override
-  IOSink get stdin => _stdin;
-
-  @override
-  Stream<List<int>> get stdout => _stdoutController.stream;
-
-  @override
-  Stream<List<int>> get stderr => _stderrController.stream;
-
-  @override
-  Future<int> get exitCode => _exit.future;
-
-  @override
-  int get pid => 1;
-
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_stdoutController.isClosed) _stdoutController.close();
-    if (!_stderrController.isClosed) _stderrController.close();
-    if (!_exit.isCompleted) _exit.complete(0);
-    return true;
-  }
-}
-
 final class _HangingSystemProxy implements SystemProxy {
   int? pointedPort;
   bool hangNextRead = false;
@@ -1356,57 +1212,4 @@ final class _HangingSystemProxy implements SystemProxy {
   @override
   bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
       settings['port'] == port;
-}
-
-final class _QuitFakeCore implements Process {
-  _QuitFakeCore({required this.onRun, required this.onKill});
-  final Future<void> Function() onRun;
-  final void Function() onKill;
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  late final IOSink stdin = _QuitSink((line) async {
-    final request = jsonDecode(line) as Map;
-    if (request['method'] == 'runXrayFromJson') {
-      await onRun();
-      _output.add(utf8.encode('${jsonEncode({'success': true, 'data': {}})}\n'));
-      return;
-    }
-    _output.add(utf8.encode('${jsonEncode({'success': true, 'data': {}})}\n'));
-    kill();
-  });
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 1;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    onKill();
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      unawaited(_output.close());
-    }
-    return true;
-  }
-}
-
-final class _QuitSink implements IOSink {
-  _QuitSink(this._onLine);
-  final Future<void> Function(String) _onLine;
-  @override
-  void writeln([Object? object = '']) {
-    unawaited(_onLine('$object'));
-  }
-
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async {}
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

@@ -1293,24 +1293,11 @@ extension _HomePages on _ElarniHomeState {
       case ProfileAction.export:
         _saveFile('json', utf8.encode(profile.json));
       case ProfileAction.duplicate:
-        final before = {for (final other in _routing.profiles) other.id};
         if (await _runRouting(
               () => control.duplicateRoutingProfile(profile.id),
             ) &&
             mounted) {
-          // Prefer the exact copy ID returned by the backend; fall back to
-          // matching a newly added custom copy for fakes that omit it.
-          final targetId =
-              _routing.duplicatedId ??
-              _routing.profiles
-                  .where(
-                    (other) =>
-                        !before.contains(other.id) &&
-                        !other.fromSubscription &&
-                        other.name.startsWith(profile.name),
-                  )
-                  .lastOrNull
-                  ?.id;
+          final targetId = _routing.duplicatedId;
           if (targetId != null &&
               _routing.profiles.any((other) => other.id == targetId)) {
             _set(() => _viewedRoutingProfile = targetId);

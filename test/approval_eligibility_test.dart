@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,6 +6,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/subscription_domain.dart';
 
 const _fixturePath = 'native/elarni-domain/tests/fixtures/approval_eligibility.json';
@@ -54,7 +54,7 @@ void main() {
         return subscriptionDomain(op, p) ?? (op == 'serverLocation' ? {'locations': <Object?>[]} : {'endpoints': <Object?>[], 'probeLanes': <Object?>[]});
       },
       domainIO: (op, p) async => op == 'digests' ? {for (final id in (p['nodeIds'] as List).cast<String>()) id: '$id-d'} : {},
-      startProcess: (_) async => _OneShotCore((req) {
+      startProcess: (_) async => FakeSessionProcess((req) {
         final p = catalogMap(req['payload'] ?? const {});
         if (req['method'] == 'fetchSubscription') {
           final approved = List<String>.from(p['approvedChain'] as List? ?? const []);
@@ -117,31 +117,4 @@ void main() {
     await expectInvalid('sub-a', 'never-issued');
     expect(payloads.last['hasEntry'], isFalse);
   });
-}
-
-final class _OneShotCore implements Process {
-  _OneShotCore(this._handle);
-  final Map<String, Object?> Function(Map<String, Object?>) _handle;
-  final _out = StreamController<List<int>>(), _exit = Completer<int>();
-  @override late final IOSink stdin = _Sink((line) {
-    _out.add(utf8.encode('${jsonEncode(_handle(Map<String, Object?>.from(jsonDecode(line) as Map)))}\n'));
-    kill();
-  });
-  @override Stream<List<int>> get stdout => _out.stream;
-  @override Stream<List<int>> get stderr => const Stream.empty();
-  @override Future<int> get exitCode => _exit.future;
-  @override int get pid => 1;
-  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) { _exit.complete(0); unawaited(_out.close()); }
-    return true;
-  }
-}
-
-final class _Sink implements IOSink {
-  _Sink(this._line);
-  final void Function(String) _line;
-  @override void writeln([Object? object = '']) => _line('$object');
-  @override Future<void> flush() async {}
-  @override Future<void> close() async {}
-  @override dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

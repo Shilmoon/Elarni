@@ -125,51 +125,6 @@ final class _ControlledExplain implements RoutingExplain {
       _run('describe', rule, () => RuleMeaning(form: RuleMeaningForm.domain, domain: rule));
 
   @override
-  Future<RoutePlanData> routePlan({
-    required String platform,
-    required List<String> includedRoutes,
-    List<String> excludedRoutes = const [],
-    bool includeAllNetworks = false,
-    bool blockWithoutVpn = false,
-    bool hideVpnIcon = false,
-    bool keepDiscovery = false,
-    bool enforceRoutes = false,
-  }) => _run(
-    'routePlan',
-    '$platform:${includedRoutes.join(",")}',
-    () => RoutePlanData(
-      ok: true,
-      canonicalIncluded: includedRoutes,
-      canonicalExcluded: excludedRoutes,
-      hasEffectiveRoutes: true,
-      routesIpv6: false,
-      requiredRoutes: const ['198.18.0.0/15'],
-      preview: NetworkRoutes(
-        included: includedRoutes,
-        excluded: excludedRoutes,
-        includeAll: includeAllNetworks,
-      ),
-      installed: includedRoutes,
-    ),
-  );
-
-  @override
-  Future<DnsDraftData> dnsDraft({
-    required Map<String, Object?> profile,
-    List<String>? managedListIds,
-  }) => _run('dnsDraft', '${profile['Name'] ?? ''}', () => const DnsDraftData(
-    rows: [], placedRows: [], system: null, hosts: [], importedHosts: [],
-    fakeDns: false, domesticDomainsAbsent: false, implicitOwnerId: null, unsupported: false,
-  ));
-
-  @override
-  Future<DnsComposeData> dnsCompose(DnsComposeInput input) => _run(
-    'dnsCompose',
-    '${input.rows.length}',
-    () => const DnsComposeData(ok: true, issues: [], placedRows: [], set: {}, remove: []),
-  );
-
-  @override
   Future<RoutingPresetsData> routingPresets() => _run(
     'presets',
     '',
@@ -182,35 +137,8 @@ final class _ControlledExplain implements RoutingExplain {
   );
 
   @override
-  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) =>
-      _run('draftNormalize', '${profile['RouteOrder'] ?? ''}', () => RoutingDraftNormalizeData(
-        profile: Map<String, Object?>.from(profile),
-        routeOrder: const [RuleAction.block, RuleAction.proxy, RuleAction.direct],
-        proxyFallback: true,
-      ));
-
-  @override
-  Future<RoutingDraftDescribeData> routingDraftDescribe({
-    required RoutingDraftState before,
-    required RoutingDraftState after,
-  }) => _run('draftDescribe', '${before.profile['Name'] ?? ''}->${after.profile['Name'] ?? ''}', () =>
-      const RoutingDraftDescribeData(changes: []));
-
-  @override
-  Future<RoutingDraftUndoData> routingDraftUndo({
-    required RoutingDraftState before,
-    required RoutingDraftState after,
-    required String changeId,
-  }) => _run('draftUndo', changeId, () => RoutingDraftUndoData(
-        profile: Map<String, Object?>.from(before.profile),
-      ));
-
-  @override
-  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
-    required List<PendingResolverRow> previous,
-    required List<PendingResolverRow> next,
-  }) => _run('draftMatchPending', '${previous.length}->${next.length}', () =>
-      RoutingDraftMatchPendingData(matches: List<int?>.filled(next.length, null)));
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
 }
 
 void main() {

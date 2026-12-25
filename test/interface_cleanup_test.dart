@@ -793,53 +793,6 @@ void main() {
       expect(find.text('Reset to subscription version'), findsOneWidget);
     });
 
-    testWidgets('Duplicate shows the copy on the Routing page ($windows)', (
-      tester,
-    ) async {
-      final control = FakeTunnelControl()..routingSnapshot = routingFixture;
-      await mount(tester, control);
-      await openRoutingOverview(tester);
-      // The core answers with the copy added.
-      final original = routingFixture.profiles.single;
-      control.routingSnapshot = RoutingSnapshot(
-        profiles: [
-          original,
-          // A provider's profile that arrived meanwhile is not the copy.
-          RoutingProfile(
-            id: 'arrived',
-            name: 'Everyday routing',
-            source: 'subscription',
-            edited: false,
-            enabled: true,
-            geofileStatus: 'ready',
-            json: original.json,
-          ),
-          RoutingProfile(
-            id: 'copy',
-            name: 'Everyday routing copy',
-            source: 'custom',
-            edited: false,
-            enabled: true,
-            geofileStatus: 'ready',
-            json: original.json,
-          ),
-        ],
-        assignments: routingFixture.assignments,
-      );
-      await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Duplicate'));
-      await tester.pumpAndSettle();
-      expect(control.routingActions, ['duplicate:route']);
-      expect(
-        find.byKey(const ValueKey('routing-actions:copy')),
-        findsOneWidget,
-      );
-      // Shown, not given to the subscription.
-      expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    });
-
     testWidgets(
       'duplicate opens the exact duplicatedId returned by the backend ($windows)',
       (tester) async {
@@ -877,10 +830,13 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Duplicate'));
         await tester.pumpAndSettle();
+        expect(control.routingActions, ['duplicate:route']);
         expect(
           find.byKey(const ValueKey('routing-actions:exact-copy')),
           findsOneWidget,
         );
+        // Shown, not given to the subscription.
+        expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

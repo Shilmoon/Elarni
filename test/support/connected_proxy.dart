@@ -10,6 +10,7 @@ import 'package:elarni/import_question.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart' show TunnelSettings;
 
+import 'fake_core.dart';
 import 'live_domain.dart';
 
 // A controller on a fake core, connected through it, for the desktop_proxy_*_test.dart files.
@@ -188,92 +189,16 @@ List<Map<String, Object?>> xdnsResolvers(int outbound, List<String> hosts) => [
 const resolvers = ['192.0.2.53', '2001:db8::53'];
 Matcher failsWith(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
 
-class FakeSessionProcess implements Process {
-  FakeSessionProcess(this._handle, {required this.keepOpen}) {
-    final buffer = StringBuffer();
-    _stdinController.stream.listen(
-      (chunk) {
-        buffer.write(utf8.decode(chunk));
-        while (true) {
-          final text = buffer.toString();
-          final newline = text.indexOf('\n');
-          if (newline < 0) break;
-          final line = text.substring(0, newline).trim();
-          buffer
-            ..clear()
-            ..write(text.substring(newline + 1));
-          if (line.isEmpty) continue;
-          final request = jsonDecode(line) as Map<String, Object?>;
-          unawaited(_dispatch(request));
-        }
-      },
-      onDone: () => _afterListenersClosed(() {
-        if (!_stdoutController.isClosed) _stdoutController.close();
-        if (!_stderrController.isClosed) _stderrController.close();
-        if (!_exit.isCompleted) _exit.complete(0);
-      }),
-    );
-  }
-
-  // Closes the core's listeners. A real core's ports are free before its exit
-  // shows; a port freed after it fails the next start's port check.
-  Future<void> Function()? onExit;
-  Future<void>? _listenersClosed;
-
-  void _afterListenersClosed(void Function() exit) {
-    final close = onExit;
-    if (close == null) return exit();
-    unawaited((_listenersClosed ??= close()).then((_) => exit()));
-  }
-
-  Future<void> _dispatch(Map<String, Object?> request) async {
-    final reply = await _handle(request);
-    if (_stdoutController.isClosed) return;
-    _stdoutController.add(utf8.encode('${jsonEncode(reply)}\n'));
-    if (!keepOpen(request)) {
-      if (onExit case final close?) await (_listenersClosed ??= close());
-      await _stdoutController.close();
-      await _stderrController.close();
-      if (!_exit.isCompleted) _exit.complete(0);
-    }
-  }
-
-  // A line the core writes by itself, such as an event.
-  void emit(Map<String, Object?> event) {
-    if (!_stdoutController.isClosed)
-      _stdoutController.add(utf8.encode('${jsonEncode(event)}\n'));
-  }
-
-  final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
-  final bool Function(Map<String, Object?>) keepOpen;
-  final _stdinController = StreamController<List<int>>();
-  final _stdoutController = StreamController<List<int>>();
-  final _stderrController = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  late final IOSink _stdin = IOSink(_stdinController.sink);
-
-  @override
-  IOSink get stdin => _stdin;
-
-  @override
-  Stream<List<int>> get stdout => _stdoutController.stream;
-
-  @override
-  Stream<List<int>> get stderr => _stderrController.stream;
-
-  @override
-  Future<int> get exitCode => _exit.future;
-
-  @override
-  int get pid => 1;
-
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    _afterListenersClosed(() {
-      if (!_stdoutController.isClosed) _stdoutController.close();
-      if (!_stderrController.isClosed) _stderrController.close();
-      if (!_exit.isCompleted) _exit.complete(0);
+/// Turns automation on for [nodes], checked by one page, https://health.test/.
+Future<CatalogMap> configureHealthCheck(DesktopProxy proxy, String policy, List<String> nodes, {List<String>? russianEntries}) =>
+    proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': policy, 'subscriptionID': 'source', 'nodeIDs': nodes, 'russianEntryNodeIDs': ?russianEntries,
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
     });
-    return true;
+
+/// Looks every 20 ms whether [ready], at most [tries] times: 3 s by default.
+Future<void> waitUntil(FutureOr<bool> Function() ready, {int tries = 150}) async {
+  for (var i = 0; i < tries && !await ready(); i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
   }
 }
