@@ -79,6 +79,18 @@ func TestApplyUpdatePreservesVerifiedPackageOnElevationDenied(t *testing.T) {
 		t.Fatalf("failed marker was written after vpn_service_busy: %v", statErr)
 	}
 
+	// So must another installation that was running (msiexec's 1618).
+	err = applyUpdateWith(directory, readStaged, func(string) error { return errUpdateBusy })
+	if !errors.Is(err, errUpdateBusy) {
+		t.Fatalf("got %v, want errUpdateBusy", err)
+	}
+	if _, statErr := os.Stat(pkg); statErr != nil {
+		t.Fatalf("staged MSI was deleted after update_busy: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(directory, failedUpdate)); !os.IsNotExist(statErr) {
+		t.Fatalf("failed marker was written after update_busy: %v", statErr)
+	}
+
 	// Non-cancellation install failure marks the version failed and removes the package.
 	err = applyUpdateWith(directory, readStaged, func(string) error { return errors.New("update_failed") })
 	if err == nil || err.Error() != "update_failed" {

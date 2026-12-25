@@ -1237,10 +1237,12 @@ final class DesktopIntegration extends ChangeNotifier {
     if (_discardPending || generation != _feedGeneration) {
       return discardInvalidated();
     }
-    final denied =
-        failure is PlatformException && failure.code == 'elevation_denied';
-    updateStage = denied ? UpdateStage.ready : UpdateStage.failed;
-    if (!denied && updateVersion != null) _refusedUpdates.add(updateVersion!);
+    // Nothing is wrong with the release: Install stays.
+    final retry =
+        failure is PlatformException &&
+        const {'elevation_denied', 'update_busy'}.contains(failure.code);
+    updateStage = retry ? UpdateStage.ready : UpdateStage.failed;
+    if (!retry && updateVersion != null) _refusedUpdates.add(updateVersion!);
     notifyListeners();
     if (reconnectAfterUpdate) await _store(reconnectAfterUpdate: false);
   }

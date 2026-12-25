@@ -2421,6 +2421,7 @@ String desktopFailureCode(
     'update_unsupported',
     'update_unavailable',
     'update_failed',
+    'update_busy',
     'invalid_vpn_config',
     'vpn_reload_restart',
     'vpn_reload_failed',

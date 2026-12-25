@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"net"
@@ -35,8 +36,42 @@ type question struct {
 }
 
 type cachedAnswer struct {
-	reply   []byte
-	expires time.Time
+	reply           []byte
+	stored, expires time.Time
+}
+
+// at returns a copy of the reply with its TTLs lowered by its age at t, but not below 1.
+func (a cachedAnswer) at(t time.Time) []byte {
+	reply, age := slices.Clone(a.reply), uint32(max(t.Sub(a.stored), 0)/time.Second)
+	if age == 0 || len(reply) < 12 {
+		return reply
+	}
+	questions := int(binary.BigEndian.Uint16(reply[4:]))
+	records := int(binary.BigEndian.Uint16(reply[6:])) + int(binary.BigEndian.Uint16(reply[8:])) + int(binary.BigEndian.Uint16(reply[10:]))
+	offset := 12
+	for i := range questions + records {
+		for offset < len(reply) && reply[offset] != 0 && reply[offset] < 0xc0 {
+			offset += 1 + int(reply[offset])
+		}
+		if offset < len(reply) && reply[offset] >= 0xc0 {
+			offset++ // a pointer ends the name and has two bytes
+		}
+		offset++
+		if i < questions {
+			offset += 4
+			continue
+		}
+		if offset+10 > len(reply) {
+			break
+		}
+		ttl := binary.BigEndian.Uint32(reply[offset+4:])
+		// An OPT record keeps flags in this field.
+		if ttl > 0 && dnsmessage.Type(binary.BigEndian.Uint16(reply[offset:])) != dnsmessage.TypeOPT {
+			binary.BigEndian.PutUint32(reply[offset+4:], max(ttl, age+1)-age)
+		}
+		offset += 10 + int(binary.BigEndian.Uint16(reply[offset+8:]))
+	}
+	return reply
 }
 
 type timeout struct {
@@ -68,7 +103,7 @@ func (c *answerCache) lookup(q question, address string) ([]byte, bool) {
 	t := now()
 	if answer, ok := c.answers[q]; ok {
 		if t.Before(answer.expires) {
-			return slices.Clone(answer.reply), false
+			return answer.at(t), false
 		}
 		delete(c.answers, q)
 	}
@@ -92,7 +127,7 @@ func (c *answerCache) stashTCP(q question, reply []byte) {
 			return
 		}
 	}
-	c.stashed[q] = cachedAnswer{reply: slices.Clone(reply), expires: t.Add(retryWindow)}
+	c.stashed[q] = cachedAnswer{reply: slices.Clone(reply), stored: t, expires: t.Add(retryWindow)}
 }
 
 // lookupTCP returns a copy of a stashed one-shot TCP reply or a live cached answer for q.
@@ -103,12 +138,12 @@ func (c *answerCache) lookupTCP(q question) []byte {
 	if item, ok := c.stashed[q]; ok {
 		delete(c.stashed, q)
 		if t.Before(item.expires) {
-			return slices.Clone(item.reply)
+			return item.at(t)
 		}
 	}
 	if answer, ok := c.answers[q]; ok {
 		if t.Before(answer.expires) {
-			return slices.Clone(answer.reply)
+			return answer.at(t)
 		}
 		delete(c.answers, q)
 	}
@@ -142,7 +177,7 @@ func (c *answerCache) store(q question, id uint16, reply []byte) {
 			return
 		}
 	}
-	c.answers[q] = cachedAnswer{reply: slices.Clone(reply), expires: t.Add(ttl)}
+	c.answers[q] = cachedAnswer{reply: slices.Clone(reply), stored: t, expires: t.Add(ttl)}
 }
 
 func (c *answerCache) timedOut(q question, address string) {
