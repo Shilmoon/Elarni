@@ -17,6 +17,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
+import release_support  # noqa: E402
 from release_support import version  # noqa: E402
 from script_loader import load_script  # noqa: E402
 # elarni.exe imports all three and elarni_domain.dll imports vcruntime140.dll; a clean Windows has none.
@@ -151,11 +152,31 @@ class PackageReleaseChecks(unittest.TestCase):
                              'assets/branding/elarni-app-icon.png',
                              'design/url_schemes.json'):
                 self.assertTrue(required in paths, 'Missing public source: ' + required)
-            self.assertFalse(any(set(Path(path).parts) &
-                                 {'.git', '.build', '.toolchains', '.gradle', '.kotlin', 'Evidence', 'artifacts'}
-                                 for path in paths))
+            # Left out on purpose: what builds and checks write into the checkout, which a checking machine may track.
+            local_state = {'.git', '.build', '.toolchains', '.gradle', '.kotlin', 'Evidence', 'artifacts'}
+            tracked = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '-z'], text=True).split('\0')
+            self.assertEqual(paths, {path for path in tracked if path and (ROOT / path).is_file()
+                                     and not set(Path(path).parts) & local_state})
             self.assertFalse(any(path.endswith(('local.properties', '.jks', '.keystore', '.apk', '.aab', 'GeneratedPluginRegistrant.java')) for path in paths))
             self.assertEqual(paths, set(json.loads((output / 'project-source-manifest.json').read_text())))
+
+    def test_the_record_names_the_flutter_found_on_the_path(self):
+        windows = sys.platform == 'win32'
+        with tempfile.TemporaryDirectory() as temporary:
+            root, output = Path(temporary) / 'project', Path(temporary) / 'output'
+            root.mkdir()
+            output.mkdir()
+            shutil.copy(ROOT / 'pubspec.yaml', root)
+            for command in (['init', '-q'], ['add', '.'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x']):
+                subprocess.run(['git', '-C', str(root), *command], check=True)
+            flutter = Path(temporary) / ('flutter.bat' if windows else 'flutter')
+            flutter.write_text('@echo {"frameworkVersion": "9.9.9"}\n' if windows
+                               else '#!/bin/sh\necho \'{"frameworkVersion": "9.9.9"}\'\n')
+            flutter.chmod(0o755)
+            # Windows starts flutter.bat only by its full name.
+            with unittest.mock.patch('shutil.which', return_value=str(flutter)):
+                receipt = release_support.write_manifest(output, [], 'windows-x64', 'unsigned-candidate', root)
+        self.assertEqual(receipt['packagingToolchains']['flutter']['frameworkVersion'], '9.9.9')
 
     def run_package(self, bundle, output, success=True, extra=()):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/package-windows'),

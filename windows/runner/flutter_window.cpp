@@ -689,7 +689,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   // The user's close (title bar, Alt+F4, taskbar) hides the window while the tray icon can
   // bring it back, so the VPN and the app's automation keep running. The tray's Quit and
   // Flutter's own quit send WM_CLOSE, which reaches Dart's exit request as before.
-  if (message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_CLOSE && tray_added_ && !headless_) {
+  const bool user_close = message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_CLOSE;
+  if (user_close && !tray_added_) AddTray();  // The taskbar may have refused the icon only for a moment.
+  if (user_close && tray_added_ && !headless_) {
     ShowWindow(hwnd, SW_HIDE);
     if (desktop_channel_) desktop_channel_->InvokeMethod("action", std::make_unique<flutter::EncodableValue>("closedToTray"));
     return 0;
@@ -747,6 +749,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
 void FlutterWindow::AddTray() {
   if (headless_) return;
+  // Windows 10 and later also send TaskbarCreated when the main display's scale changes. The icon can still be there
+  // then, or after a call that timed out, and NIM_ADD can fail for an icon that is.
+  Shell_NotifyIconW(NIM_DELETE, &tray_);
   tray_added_ = Shell_NotifyIconW(NIM_ADD, &tray_) != FALSE;
   if (tray_added_) { tray_.uVersion = NOTIFYICON_VERSION_4; Shell_NotifyIconW(NIM_SETVERSION, &tray_); }
 }
