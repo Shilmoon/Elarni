@@ -190,6 +190,22 @@ final class ElarniRoutingEditorUITests: XCTestCase {
     app.segmentedControls["routing.editor.section"].buttons[words.advanced].tap()
     XCTAssertTrue(element("routing.editor.strategy").waitForExistence(timeout: 5))
     shot("advanced")
+    // Undo takes back one visit to a field and leaves the edits before it.
+    let name = app.textFields["routing.editor.name"], undoStep = app.buttons["routing.editor.undo"]
+    let before = bar.label
+    for _ in 0..<2 {
+      name.tap()
+      name.typeText("zz")
+      app.textFields["routing.editor.geosite"].tap()
+    }
+    let typed = try XCTUnwrap(name.value as? String)
+    XCTAssertEqual(typed.filter { $0 == "z" }.count, 4, typed)
+    undoStep.tap()
+    XCTAssertEqual((name.value as? String)?.filter { $0 == "z" }.count, 2)
+    undoStep.tap()
+    XCTAssertEqual(name.value as? String, "Path rules")
+    XCTAssertEqual(bar.label, before)
+    for _ in 0..<4 where !app.segmentedControls["routing.editor.section"].isHittable { app.swipeDown() }
     app.segmentedControls["routing.editor.section"].buttons[words.rules].tap()
 
     // Back with unsaved changes asks first; keeping them stays on the page.

@@ -160,14 +160,18 @@ struct TroubleshootingView: View {
       }
     }.navigationTitle("Troubleshooting").navigationBarTitleDisplayMode(.inline)
     .sheet(item: $diagnostics) { ShareView(item: $0) }
-    .fileExporter(isPresented: $savingRecording, document: recording, contentType: .zip, defaultFilename: "Elarni-recording") { result in
+    .fileExporter(isPresented: $savingRecording, document: recording, contentTypes: [.zip], defaultFilename: "Elarni-recording") { result in
       if case .failure(let error) = result { model.show(error) }
-      if let url = recording.url { try? FileManager.default.removeItem(at: url) }
-      recording = RecordingFile()
-    }
+      removeRecording()
+    } onCancellation: { removeRecording() }
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
       Button("Repair configuration", role: .destructive) { model.launch { try await model.repair() } }
     }
+  }
+
+  private func removeRecording() {
+    if let url = recording.url { try? FileManager.default.removeItem(at: url) }
+    recording = RecordingFile()
   }
 }
 

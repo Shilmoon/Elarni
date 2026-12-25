@@ -317,6 +317,8 @@ final class IOSAppModel {
   /// Negotiated automatic Clash group import version reported by the active iOS PacketTunnel extension
   /// (`0` until verified >= 1 from a live extension `policyCapabilities` reply; never hardcoded to 1).
   @ObservationIgnored private(set) var negotiatedExtensionGroupImportVersion: Int = 0
+  /// The live session that answered `policyCapabilities`: its answer does not change.
+  @ObservationIgnored private var capabilitiesAnswered: (epoch: UInt64, session: String?)?
 
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
   init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true,
@@ -690,6 +692,7 @@ final class IOSAppModel {
     maintenance?.cancel(); maintenance = nil
     trafficTask?.cancel(); trafficTask = nil; traffic.reset()
     guard active else {
+      refreshAllStopped = true
       store?.cancelRefreshes(); store?.routing.cancelManagedRefreshes(); probeTask?.cancel()
       commands.invalidateAutomatic()
       if !tunnelChanges.isEmpty { holdBackgroundTime() }
@@ -1028,15 +1031,20 @@ final class IOSAppModel {
 
   /// A pass over every subscription runs, from Home's button or a pull; a second one starts nothing.
   private(set) var refreshingAll = false
+  /// Cancel, Disconnect or leaving the app ended the pass, not only the download it was at.
+  @ObservationIgnored private var refreshAllStopped = false
 
   /// Pull to refresh stops at a subscription that needs approval, as on Android.
   func refreshAll() async {
     guard !refreshingAll else { return }
-    refreshingAll = true
+    refreshingAll = true; refreshAllStopped = false
     defer { refreshingAll = false }
     for source in subscriptions where !source.local {
-      _ = await perform { try await self.refresh(source.id) }
-      if approval != nil { return }
+      _ = await perform {
+        if self.refreshAllStopped { throw CancellationError() }
+        try await self.refresh(source.id)
+      }
+      if refreshAllStopped || approval != nil { return }
     }
   }
 
@@ -1390,6 +1398,7 @@ final class IOSAppModel {
   }
 
   func disconnect() async {
+    refreshAllStopped = true
     probeTask?.cancel(); store?.cancelRefreshes(); store?.routing.cancelManagedRefreshes()
     for change in tunnelChanges.values { change.cancel() }
     await perform(intent: .disconnected) {
@@ -2964,6 +2973,7 @@ final class IOSAppModel {
   func clearLivePolicySessionState() {
     livePolicy.clear()
     negotiatedExtensionGroupImportVersion = 0
+    capabilitiesAnswered = nil
     runningPolicyPlanData = nil
     acknowledgedLiveRoutingRevision = nil
     updateRepairStatus {
@@ -3029,6 +3039,7 @@ final class IOSAppModel {
 
     guard vpn.connected, hasActiveLivePolicyContext else {
       negotiatedExtensionGroupImportVersion = 0
+      capabilitiesAnswered = nil
       updateRepairStatus { $0.diverge(nil) }
       return
     }
@@ -3038,7 +3049,7 @@ final class IOSAppModel {
       negotiatedExtensionGroupImportVersion = max(0, min(1, extCap))
     } else if vpn.provider["policyCapabilities"] != nil {
       negotiatedExtensionGroupImportVersion = 0
-    } else {
+    } else if capabilitiesAnswered.map({ $0 != (livePolicy.epoch, livePolicy.snapshot?.session) }) ?? true {
       let capEpoch = livePolicy.epoch
       let expectedSession = livePolicy.snapshot?.session
       Task { @MainActor [weak self] in
@@ -3050,6 +3061,7 @@ final class IOSAppModel {
               self.hasActiveLivePolicyContext,
               self.livePolicy.epoch == capEpoch,
               self.livePolicy.snapshot?.session == expectedSession else { return }
+        if reply?["code"] as? String == "ok" { self.capabilitiesAnswered = (capEpoch, expectedSession) }
         if let reply,
            reply["code"] as? String == "ok",
            let caps = reply["capabilities"] as? [String: Any],
@@ -3610,7 +3622,7 @@ final class IOSAppModel {
   }
 
   func cancelTests() { probeTask?.cancel() }
-  func cancelOperations() { probeTask?.cancel(); store?.cancelRefreshes(); store?.routing.cancelManagedRefreshes() }
+  func cancelOperations() { refreshAllStopped = true; probeTask?.cancel(); store?.cancelRefreshes(); store?.routing.cancelManagedRefreshes() }
 
   /// What a failed test tells the user; the probes report these through shared error cases.
   private static func probeFailure(_ error: Error) -> String {
