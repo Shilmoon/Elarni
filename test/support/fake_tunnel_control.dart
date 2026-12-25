@@ -676,7 +676,6 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Map<String, Object?> installUpdateValue = const {'exit': true};
   Object? installUpdateError;
   final installRelaunches = <bool>[];
-  String? fetchProxyValue;
   bool idleUpdateReserved = false;
   int reserveIdleUpdateCalls = 0;
   int releaseIdleUpdateCalls = 0;
@@ -720,9 +719,6 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     if (installUpdateError case final Object error) throw error;
     return installUpdateValue;
   }
-
-  @override
-  Future<String?> fetchProxy() async => fetchProxyValue;
 
   @override
   Future<bool> reserveIdleUpdate() async {

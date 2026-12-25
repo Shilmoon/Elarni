@@ -81,10 +81,6 @@ extension _ProxyCommands on DesktopProxy {
     // Updates replace the app, not the catalog. The core checks each file.
     if (method == 'updateStatus') return _native('updateStatus', {});
     if (method == 'discardUpdate') return _native('discardUpdate', {});
-    if (method == 'fetchProxy') {
-      final proxy = _tunnelFetchProxy();
-      return <String, Object?>{if (proxy != null) 'proxy': proxy};
-    }
     if (method == 'reserveIdleUpdate') return _reserveIdleUpdate();
     if (method == 'releaseIdleUpdate') {
       _updateReserved = false;

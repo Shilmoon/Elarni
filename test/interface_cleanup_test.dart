@@ -776,7 +776,7 @@ void main() {
             RoutingProfile.fromMap({
               'id': 'route',
               'name': 'Everyday routing',
-              'source': 'provider',
+              'source': 'subscription',
               'edited': true,
               'enabled': true,
               'geofileStatus': 'ready',
@@ -993,30 +993,6 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
-
-    test('macOS list errors read as the profile\'s managed error', () {
-      RoutingProfile read(Object? error) => RoutingProfile.fromMap({
-        'id': 'a',
-        'name': 'A',
-        'source': 'manual',
-        'edited': false,
-        'enabled': true,
-        'geofileStatus': 'ready',
-        'json': '{}',
-        'managedStatus': [
-          {'id': 'one', 'error': null},
-          {'id': 'two', 'error': error},
-        ],
-      });
-      expect(read(null).managedError, isNull);
-      expect(read('refresh').managedErrorCode, 'fetch_failed');
-      expect(read('authorization').managedErrorCode, 'approval_required');
-      expect(read('refresh').managedError, isNotEmpty);
-      expect(read('authorization').managedStatus, [
-        (id: 'one', lastSuccessfulFetch: null, error: null),
-        (id: 'two', lastSuccessfulFetch: null, error: 'authorization'),
-      ]);
-    });
 
     testWidgets('Edit DNS from Settings goes back to Settings ($windows)', (
       tester,

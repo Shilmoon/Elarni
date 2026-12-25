@@ -13,11 +13,7 @@ import 'desktop_version.dart';
 import 'headless_transport.dart';
 import 'platform_services.dart';
 import 'tunnel_channel.dart'
-    show
-        LivePolicyGroupsSnapshot,
-        TunnelControl,
-        canonicalDesktopSubscriptionStatus,
-        recordingBuild;
+    show LivePolicyGroupsSnapshot, TunnelControl, recordingBuild;
 
 export 'bounded_process.dart' show readLinuxRouteTable;
 export 'headless_transport.dart';
@@ -552,12 +548,7 @@ final class HeadlessControl {
           {
             'id': source['id'],
             'name': source['name'],
-            'status': source['status'] is String
-                ? canonicalDesktopSubscriptionStatus(
-                    source['status']! as String,
-                    source['refreshError'],
-                  )
-                : source['status'],
+            'status': source['status'],
             'nodes': [
               for (final node in catalogList(source['nodes']))
                 {

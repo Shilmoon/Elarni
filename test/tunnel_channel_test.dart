@@ -30,23 +30,6 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-  // Legacy Windows/Linux status words still normalize into the canonical wire vocabulary.
-  test('desktop subscription states read in the interface vocabulary', () {
-    String status(String status, [String? error]) => SubscriptionGroup.fromMap({
-      'id': 'source',
-      'name': 'Provider',
-      'status': status,
-      'refreshError': error,
-    }).status;
-    expect(status('needsApproval'), 'approval_required');
-    expect(status('failed', 'fetch_failed'), 'refresh_failed');
-    expect(status('failed', 'hwid_required'), 'device_required');
-    expect(status('failed', 'hwid_limit'), 'device_limit');
-    expect(status('pending'), 'pending');
-    expect(canonicalDesktopRoutingSource('provider'), 'subscription');
-    expect(canonicalDesktopRoutingSource('local'), 'manual');
-  });
-
   // 0.3.6 stored a headless client's null as is; every snapshot then failed.
   test('a stored non-text download option leaves the snapshot readable', () {
     final group = SubscriptionGroup.fromMap({

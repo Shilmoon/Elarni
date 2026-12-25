@@ -34,32 +34,24 @@ final class ServerLocation {
     'EU': 'Европейский союз',
   };
 
-  /// Clears cached locations (for tests verifying fresh parses or overrides).
-  @visibleForTesting
-  static void clearCache() => ParsedServerLocation.clearCache();
-
   /// An ISO country code, such as the exit country a trace reports.
   static ServerLocation? fromCode(String code) => _locations[code];
 
-  /// Resolves [node]'s country from its domain-parsed snapshot metadata or the
-  /// cached domain parse for its name.
+  /// Resolves [node]'s country from its domain-parsed snapshot metadata.
   static ServerLocation? of(SubscriptionNode node) {
-    final code = (node.location ?? ParsedServerLocation.lookup(node.name))?.code;
+    final code = node.location?.code;
     return code == null ? null : _locations[code];
   }
 
-  /// Resolves [node]'s display name from its domain-parsed snapshot metadata or
-  /// the cached domain parse for its name.
+  /// Resolves [node]'s display name from its domain-parsed snapshot metadata.
   static String displayNameOf(SubscriptionNode node) {
-    final parsed = node.location ?? ParsedServerLocation.lookup(node.name);
+    final parsed = node.location;
     return parsed == null ? node.name : _formatDisplayName(node.name, parsed);
   }
 
   /// Whether [node] carries a Russian label (including a chain's entry hop).
   static bool isRussianEntry(SubscriptionNode node) =>
-      node.location?.russianEntry ??
-      ParsedServerLocation.lookup(node.name)?.russianEntry ??
-      false;
+      node.location?.russianEntry ?? false;
 
   static String _formatDisplayName(String name, ParsedServerLocation parsed) {
     if (parsed.displayName case final label?) return label;
