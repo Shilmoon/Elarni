@@ -524,6 +524,7 @@ final class RoutingExplainCache {
   }
   private(set) var overviews: [OverviewKey: RoutingOverviewState] = [:]
   private(set) var policyOverviews: [PolicyKey: PolicyOverviewState] = [:]
+  @ObservationIgnored private var policyLoads: [PolicyKey: Task<Void, Never>] = [:]
   /// Rule counts by profile text, for the picker; nil for a profile the crate refuses.
   private(set) var counts: [String: Int?] = [:]
 
@@ -546,18 +547,25 @@ final class RoutingExplainCache {
   }
 
   func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: () throws -> [String: Any]) async {
+    if let running = policyLoads[key] { return await running.value }
     if let known = policyOverviews[key], known != .failed { return }
     policyOverviews[key] = .loading
-    let state: PolicyOverviewState
-    do { state = .ready(try await RoutingExplain.policyOverview(try payload())) }
-    catch RoutingExplain.Failure.invalidRouting { state = .invalid }
-    catch RoutingExplain.Failure.unsupportedVersion { state = .unsupportedVersion }
-    catch is CancellationError { policyOverviews[key] = nil; return }
-    catch { state = .failed }
-    if policyOverviews.count > 24 { policyOverviews = policyOverviews.filter { $0.key == key || $0.value == .loading } }
-    policyOverviews[key] = state
-    if case .ready(let data) = state { counts[profileJSON] = data.ruleCount }
-    if state == .invalid { counts[profileJSON] = .some(nil) }
+    let payload = Result { try payload() }
+    // Its own task: a caller that leaves the page must not end the load for the one that comes back to it.
+    let load = Task {
+      let state: PolicyOverviewState
+      do { state = .ready(try await RoutingExplain.policyOverview(payload.get())) }
+      catch RoutingExplain.Failure.invalidRouting { state = .invalid }
+      catch RoutingExplain.Failure.unsupportedVersion { state = .unsupportedVersion }
+      catch { state = .failed }
+      if policyOverviews.count > 24 { policyOverviews = policyOverviews.filter { $0.key == key || $0.value == .loading } }
+      policyOverviews[key] = state
+      policyLoads[key] = nil
+      if case .ready(let data) = state { counts[profileJSON] = data.ruleCount }
+      if state == .invalid { counts[profileJSON] = .some(nil) }
+    }
+    policyLoads[key] = load
+    await load.value
   }
 
   /// The picker's rule counts; without files, so no list is read.

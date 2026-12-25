@@ -781,11 +781,12 @@ struct RoutingView: View {
   }
 
   private var otherStep: some View {
-    let direct = restServer != nil && restServer == directRestServer
+    let unread = active != nil && rules == nil
+    let direct = !unread && restServer != nil && restServer == directRestServer
     return RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3,
                 dim: (stopStep != nil && stopStep != 3) || (stopStep == nil && profileInactive),
                 identifier: "routing.step.other") {
-      if direct { RuleTag(action: .direct) } else { PolicyTargetTag(target: fallbackTarget, serverRouting: serverRouting) }
+      if direct { RuleTag(action: .direct) } else if !unread { PolicyTargetTag(target: fallbackTarget, serverRouting: serverRouting) }
     } content: {
       if direct { subtle(String(localized: "By the server configuration’s rules")) }
     }

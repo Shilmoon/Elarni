@@ -153,6 +153,7 @@ struct RoutingEditor: View {
           }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.section")
         }
       }
+      problems
       switch custom ? "dns" : section {
       case "dns": dnsTab
       case "advanced": advancedTab
@@ -315,6 +316,7 @@ struct RoutingEditor: View {
         }
       }
     }
+    .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { _ in draft.beginTyping() }
     .task(id: OverviewInput(json: draft.json, files: files, udp: serverCarriesUdp)) { await loadOverview() }
     .task(id: files) { lists = await RoutingListsCache.shared.lists(files) }
     .task(id: CheckInput(text: query.trimmingCharacters(in: .whitespacesAndNewlines), json: draft.json, invalid: invalid)) { await runCheck() }
@@ -365,9 +367,8 @@ struct RoutingEditor: View {
     return used
   }
 
-  // MARK: Rules
-
-  @ViewBuilder private var rulesTab: some View {
+  /// Why the profile was not saved or cannot be, on every tab.
+  @ViewBuilder private var problems: some View {
     if let conflictMessage {
       Section {
         VStack(alignment: .leading, spacing: 8) {
@@ -390,6 +391,11 @@ struct RoutingEditor: View {
           .accessibilityIdentifier("routing.editor.budgetWarning")
       }
     }
+  }
+
+  // MARK: Rules
+
+  @ViewBuilder private var rulesTab: some View {
     Section {
       HStack(spacing: 8) {
         Image(systemName: "magnifyingglass").foregroundStyle(AppPalette.secondary)
@@ -874,12 +880,7 @@ struct RoutingEditor: View {
           }
         }
         let added = field(\.pending)
-        let add = {
-          let items = added.wrappedValue.split(whereSeparator: \.isWhitespace).map(String.init)
-          var seen = Set(sites)
-          if !items.isEmpty { draft.setDNSSites(index, sites + items.filter { seen.insert($0).inserted }) }
-          added.wrappedValue = ""
-        }
+        let add = { draft.addPendingSites(index) }
         HStack {
           // Custom DNS has no profile whose geodata files a list reads.
           TextField(custom ? "Add a site…" : "Add a site or a list…", text: added).onSubmit(add)
@@ -894,23 +895,22 @@ struct RoutingEditor: View {
 
   // MARK: Advanced
 
-  private func binding(_ key: String) -> Binding<String> { Binding(get: { draft.string(key) }, set: { draft[key] = $0 }) }
+  private func binding(_ key: String) -> Binding<String> { Binding(get: { draft.string(key) }, set: { draft[key, typing: true] = $0 }) }
 
   /// A list file's link, shown from the key or its alias; an edit writes the key alone.
   private func geofile(_ key: String, alias: String) -> Binding<String> {
-    Binding(get: { draft.string(key).isEmpty ? draft.string(alias) : draft.string(key) }, set: { draft[key] = $0; draft[alias] = nil })
+    Binding(get: { draft.string(key).isEmpty ? draft.string(alias) : draft.string(key) }, set: {
+      draft[key, typing: true] = $0; draft[alias, typing: true] = nil
+    })
   }
 
   private func source(_ index: Int, _ key: String) -> Binding<String> {
-    Binding(get: { draft.sources.indices.contains(index) ? draft.sources[index][key] as? String ?? "" : "" }, set: { text in
-      guard draft.sources.indices.contains(index) else { return }
-      draft.sources[index][key] = text
-    })
+    Binding(get: { draft.sources.indices.contains(index) ? draft.sources[index][key] as? String ?? "" : "" }, set: { draft.setSource(at: index, key, $0) })
   }
 
   @ViewBuilder private var advancedTab: some View {
     Section {
-      LabeledContent("Profile name") { TextField("Profile name", text: binding("Name")).multilineTextAlignment(.trailing) }
+      LabeledContent("Profile name") { TextField("Profile name", text: binding("Name")).multilineTextAlignment(.trailing).accessibilityIdentifier("routing.editor.name") }
     }
     Section {
       Picker("Network lists", selection: Binding<String>(get: {
@@ -929,7 +929,7 @@ struct RoutingEditor: View {
       Text("Network rules need an address. This sets when a site’s name is looked up to get one.")
     }
     Section {
-      LabeledContent("Sites") { TextField("List URL", text: geofile("Geositeurl", alias: "GeositeUrl")).keyboardType(.URL).multilineTextAlignment(.trailing) }
+      LabeledContent("Sites") { TextField("List URL", text: geofile("Geositeurl", alias: "GeositeUrl")).keyboardType(.URL).multilineTextAlignment(.trailing).accessibilityIdentifier("routing.editor.geosite") }
       LabeledContent("Networks") { TextField("List URL", text: geofile("Geoipurl", alias: "GeoipUrl")).keyboardType(.URL).multilineTextAlignment(.trailing) }
       Toggle("Reduce routing-data size", isOn: Binding(get: { draft.flag("UseChunkFiles") }, set: { draft["UseChunkFiles"] = $0 }))
     } header: { Text("List files").textCase(nil) } footer: {
@@ -942,7 +942,8 @@ struct RoutingEditor: View {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 8) {
             TextField("List URL", text: source(index, "url")).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-            if draft.sources.count > 1 {
+            // With a policy, the rules' own order decides (Rules).
+            if draft.sources.count > 1 && draft.policy == nil {
               Button { draft.moveSource(from: index, to: index - 1) } label: { Image(systemName: "arrow.up") }
                 .buttonStyle(.borderless).disabled(index == 0)
                 .accessibilityLabel(Text("Move up"))

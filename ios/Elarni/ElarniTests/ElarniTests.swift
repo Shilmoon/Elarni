@@ -6345,6 +6345,42 @@ final class ElarniTests: XCTestCase {
     for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
   }
 
+  // Cancel, Disconnect and leaving the app end the whole pass, not only the download it is at.
+  func testAnInterruptedRefreshAllStopsAtTheSubscriptionItIsAt() async throws {
+    let feed = try await serveFeed()
+    defer { feed.stop() }
+    let model = IOSAppModel()
+    await model.start()
+    let existing = Set(model.subscriptions.map(\.id))
+    defer { model.approval = nil }
+    for name in ["first", "second"] {
+      try await model.importInput("http://127.0.0.1:\(feed.port)/flaky/\(name)")
+      for _ in 0..<2 {
+        guard let warning = model.approval else { break }
+        try await model.refresh(warning.subscriptionID, challenge: warning.challenge)
+      }
+    }
+    model.reload()
+    XCTAssertEqual(model.subscriptions.filter { !existing.contains($0.id) }.count, 2)
+    feed.fail()
+    let refused = { model.recentIssues.contains { $0.message.contains("reported an error") } }
+    let interruptions: [(String, @MainActor () async -> Void)] = [
+      ("Cancel", { model.cancelOperations() }),
+      ("leaving the app", { model.setForeground(false) }),
+      ("Disconnect", { await model.disconnect() }),
+    ]
+    for (name, interrupt) in interruptions {
+      let pass = Task { await model.refreshAll() }
+      while !model.refreshingAll { await Task.yield() }
+      await interrupt()
+      await pass.value
+      XCTAssertFalse(refused(), "\(name) left the pass running")
+    }
+    await model.refreshAll()
+    XCTAssertTrue(refused(), "the next pass did not run")
+    for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
+  }
+
   // A failed refresh names its provider and the cause, so provider outages are not reported as app bugs.
   func testFailedRefreshNamesTheProvider() async throws {
     let feed = try await serveFeed()
@@ -14983,6 +15019,11 @@ final class ElarniTests: XCTestCase {
     nilSessionLateFailureReply(nil)
     for _ in 0..<20 { await Task.yield() }
     XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "delayed nil-session failure must not clobber established session capability")
+    // The session has answered: later refreshes do not ask it again.
+    try await capModel.vpn.refreshProvider()
+    await capModel.readLivePolicy()
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capReplies.count, 3, "an answered session was asked for its capabilities again")
   }
 
   /// Defect 1: v2 `TunnelPlanEnvelope` accepts `failover.reserve` alongside all merged v2 + wave-2026-12-16 fields,
