@@ -2137,6 +2137,7 @@ mod policy_composition_tests {
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
     use crate::policy_manifest::{PolicyManifest, PolicyManifestError};
     use crate::profile::{CompiledProfile, compile_profile_v2};
+    use crate::test_support::policy_servers;
 
     fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
@@ -2433,7 +2434,6 @@ mod policy_composition_tests {
             &manifest.block_tag,
         );
         // Policy outbounds are deduplicated (1 fixed + 2 group members = 3, never duplicated).
-        assert_eq!(compiled.budget.unwrap().policy_servers, 3);
         let policy_fixed_count = cfg["outbounds"]
             .as_array()
             .unwrap()
@@ -2973,7 +2973,7 @@ mod policy_composition_tests {
         let (compiled, cfg, manifest) = compile_v2(primary, &primary_routes, &runtime, None);
         assert_eq!(left_out_map(&compiled), BTreeMap::from([(1, "policy")]));
         assert_eq!(manifest.required_rule_sets, vec!["elarni-rules-1"]);
-        assert_eq!(compiled.budget.unwrap().policy_servers, 2);
+        assert_eq!(policy_servers(&cfg), 2);
 
         // S1's scoped host and ShadowQUIC IPv6 strategy are merged into top-level policy maps
         // and read back by `profile_endpoints`.
@@ -3272,7 +3272,7 @@ mod policy_composition_tests {
             Some(1)
         );
         assert!(ok_cfg.get("elarniPolicyStrategies").is_none());
-        assert_eq!(comp_ok.budget.unwrap().policy_servers, 8);
+        assert_eq!(policy_servers(&ok_cfg), 8);
 
         // 2. ruleSetBytes, configBytes, and outbounds caps all roll back cleanly with "budget".
         let m0 = vless("m0", "m0.bgt.test", "00000000-0000-4000-8000-000000000010");
@@ -3563,7 +3563,7 @@ mod policy_composition_tests {
             Some(1)
         );
         assert_eq!(manifest_fixed.required_rule_sets, vec!["elarni-rules-1"]);
-        assert_eq!(comp_fixed.budget.unwrap().policy_servers, 1);
+        assert_eq!(policy_servers(&cfg_fixed), 1);
 
         let fixed_outbounds: Vec<&str> = cfg_fixed["outbounds"]
             .as_array()

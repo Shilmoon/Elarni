@@ -348,10 +348,8 @@ extension _ProxyCommands on DesktopProxy {
         }
         final result = <String, Object?>{
           'excluded': backup.excluded,
-          if (backup.version == catalogBackupVersionV2) ...{
+          if (backup.version == catalogBackupVersionV2)
             'version': catalogBackupVersionV2,
-            'exclusionCounts': ?backup.exclusionCounts,
-          },
         };
         if (args['headless'] == true)
           return {'text': sealed['text'], ...result};

@@ -2906,8 +2906,8 @@ void main() {
       ).firstWhere((r) => r['id'] == 'hide-ref');
       expect(sealedRule['target'], {'kind': 'unavailable', 'reason': 'excluded'});
       expect(
-        catalogMap(v2Export['exclusionCounts'])['sharingDisabledSources'],
-        1,
+        catalogList(v2Export['excluded']).single['reason'],
+        'sharing_disabled',
       );
 
       // 3. Unknown backup version rejected without mutating catalog.
@@ -3312,7 +3312,6 @@ void main() {
       );
       final v2 = catalog.backupAuto();
       expect(catalogList(v2.document['routes']), isEmpty);
-      expect(catalogMap(v2.exclusionCounts)['excludedRoutes'], 3);
 
       // Duplicating from an unrefreshed remote sub, then deleting that sub,
       // strips the dangling subscription ID AND permanently latches hideURL: true.

@@ -34,7 +34,6 @@ struct PolicyLiveSnapshot: Codable, Equatable, Sendable {
     let state: String
     let active: Int?
     let activeMemberId: String?
-    let activeMemberLabel: String?
     let reason: String?
     let members: [Member]
     var id: String { groupId }

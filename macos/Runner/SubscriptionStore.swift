@@ -2909,13 +2909,10 @@ final class SubscriptionStore {
   }
 
   /// The document a backup seals, v2 while the catalog holds policy state v1 cannot carry, and what it leaves out.
-  func backupDocument() throws -> (document: [String: Any], excluded: [[String: String]], counts: [String: Any]?) {
-    if routing.hasV2PolicyState {
-      let backup = try backupCatalogV2()
-      return (backup.document, backup.excluded, backup.counts)
-    }
-    let backup = try backupCatalog()
-    return (backup.document, backup.excluded, nil)
+  func backupDocument() throws -> (document: [String: Any], excluded: [[String: String]]) {
+    guard routing.hasV2PolicyState else { return try backupCatalog() }
+    let backup = try backupCatalogV2()
+    return (backup.document, backup.excluded)
   }
 
   // The existing durable journal covers both catalog files. All restored IDs

@@ -710,11 +710,10 @@ impl Combined {
             {
                 return Err("invalid");
             }
-            let staged_policy_servers = next.registry.budget_summary().policy_servers;
             let staged_bytes = serde_json::to_vec(&next.config).map_err(|_| "invalid")?;
             draft
                 .clone()
-                .finalize(&staged_bytes, &next.config, staged_policy_servers)
+                .finalize(&staged_bytes, &next.config)
                 .map_err(|err| match err {
                     PolicyManifestError::InvalidJson => "invalid",
                     _ => "policy",

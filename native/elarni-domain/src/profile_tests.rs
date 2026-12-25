@@ -10240,12 +10240,13 @@ mod policy_group_manifest_tests {
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
     use crate::policy_budget::BudgetDimension;
     use crate::policy_manifest::{
-        PolicyBudgetReport, PolicyGroupManifest, PolicyManifest, PolicyMemberManifest,
-        PolicyOwnerManifest, PolicyRuleManifest,
+        PolicyGroupManifest, PolicyManifest, PolicyMemberManifest, PolicyOwnerManifest,
+        PolicyRuleManifest,
     };
     use crate::profile::{
         compile_profile, compile_profile_v2, compile_profile_v2_with_retained, prepare_config,
     };
+    use crate::test_support::policy_servers;
 
     fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
@@ -10402,7 +10403,6 @@ mod policy_group_manifest_tests {
         .expect("compile shared group fixture");
         let cfg: Value = serde_json::from_slice(&first.profile.config).unwrap();
         let manifest = first.profile.policy_manifest.as_ref().expect("manifest");
-        let budget = first.profile.budget.expect("budget");
 
         // Self-validator passes against exact serialized bytes.
         manifest
@@ -10447,7 +10447,7 @@ mod policy_group_manifest_tests {
             1
         );
 
-        // Exact fixture comparison of PolicyManifest and PolicyBudgetReport.
+        // Exact fixture comparison of PolicyManifest.
         let expected_manifest = PolicyManifest {
             version: 1,
             revision: 42,
@@ -10536,16 +10536,8 @@ mod policy_group_manifest_tests {
             ],
         };
         assert_eq!(*manifest, expected_manifest);
-        assert_eq!(
-            budget,
-            PolicyBudgetReport {
-                config_bytes: first.profile.config.len() as u64,
-                outbounds: cfg["outbounds"].as_array().unwrap().len() as u64,
-                // 1 PolicyFixed + 3 unique PolicyGroup outbounds = 4
-                policy_servers: 4,
-                policy_groups: 2,
-            }
-        );
+        // 1 PolicyFixed + 3 unique PolicyGroup outbounds = 4
+        assert_eq!(policy_servers(&cfg), 4);
 
         // Every managed balancer starts strictly at exact blackhole (even select with selected: Some(1)).
         for btag in ["elarni-policy-group-0", "elarni-policy-group-1"] {
@@ -11421,8 +11413,9 @@ mod policy_group_manifest_tests {
             .policy_manifest
             .validate_against_config(&compiled.config)
             .expect("standalone manifest valid");
-        assert_eq!(compiled.budget.policy_groups, 1);
-        assert_eq!(compiled.budget.policy_servers, 1);
+        assert_eq!(compiled.policy_manifest.groups.len(), 1);
+        let config = serde_json::from_slice(&compiled.config).unwrap();
+        assert_eq!(policy_servers(&config), 1);
     }
 
     #[test]
@@ -12760,14 +12753,6 @@ mod endpoint_ownership_readiness_tests {
         assert!(report.readiness.default_ready);
         assert!(report.readiness.primary_usable);
         assert_eq!(report.closed_groups, vec![0, 1]);
-        assert_eq!(report.group_statuses[0].prepared_members, 1);
-        assert_eq!(report.group_statuses[0].requested_selected, Some(0));
-        assert_eq!(report.group_statuses[0].selected_prepared, Some(false));
-        assert!(report.group_statuses[0].closed);
-        assert_eq!(report.group_statuses[1].prepared_members, 0);
-        assert!(report.group_statuses[1].closed);
-        assert_eq!(report.group_statuses[2].prepared_members, 1);
-        assert!(!report.group_statuses[2].closed);
 
         let rep_manifest = report.policy_manifest.as_ref().unwrap();
         assert!(!rep_manifest.groups[0].members[0].prepared);

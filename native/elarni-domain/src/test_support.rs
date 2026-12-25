@@ -226,6 +226,18 @@ pub(crate) fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
     found[0]
 }
 
+/// How many outbounds of a compiled Xray config belong to policy rules and groups.
+pub(crate) fn policy_servers(config: &Value) -> usize {
+    let outbounds = config["outbounds"].as_array().unwrap();
+    let tags = outbounds
+        .iter()
+        .filter_map(|outbound| outbound["tag"].as_str());
+    tags.filter(|tag| {
+        tag.starts_with("elarni-policy-fixed-") || tag.starts_with("elarni-policy-group-")
+    })
+    .count()
+}
+
 /// Measures work done on the calling thread, for tests that limit it. On Unix it counts the
 /// processor time of that thread, so a busy machine does not use up the limit; elsewhere it is the
 /// time passed. Requests run on the thread that sends them.

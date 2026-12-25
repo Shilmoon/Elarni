@@ -287,22 +287,9 @@ pub fn validate_effective_targets(routes: &RouteModel) -> Result<(), RoutingErro
 
 // The size of a serializable model as JSON, without building the JSON buffer.
 pub(crate) fn encoded_json_len<T: Serialize>(value: &T) -> Result<usize, RoutingError> {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("encoded length overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, value).map_err(|_| RoutingError::InvalidJson)?;
-    Ok(count.0)
+    let len = crate::policy_budget::serialized_json_len(value);
+    len.map(|len| len as usize)
+        .map_err(|_| RoutingError::InvalidJson)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

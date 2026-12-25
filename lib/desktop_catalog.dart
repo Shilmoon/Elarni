@@ -708,7 +708,6 @@ final class DesktopCatalog {
     int version,
     CatalogMap document,
     List<CatalogMap> excluded,
-    CatalogMap? exclusionCounts,
   })
   backupAuto() {
     if (!hasV2Features) {
@@ -717,7 +716,6 @@ final class DesktopCatalog {
         version: catalogVersionV1,
         document: v1.document,
         excluded: v1.excluded,
-        exclusionCounts: null,
       );
     }
     final excluded = <CatalogMap>[];
@@ -733,7 +731,6 @@ final class DesktopCatalog {
       policyGroupImportVersion: policyGroupImportVersion,
     );
     final normalized = catalogMap(sanitized['catalog']);
-    final counts = catalogMap(sanitized['excluded']);
     final hadRestrictedRoute = routes.any((r) => r['hideURL'] == true);
     if ((excluded.isNotEmpty || hadRestrictedRoute) &&
         catalogList(normalized['subscriptions']).isEmpty &&
@@ -749,7 +746,6 @@ final class DesktopCatalog {
       version: catalogBackupVersionV2,
       document: normalized,
       excluded: excluded,
-      exclusionCounts: counts,
     );
   }
 
