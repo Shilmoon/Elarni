@@ -3,14 +3,13 @@ use std::ptr;
 use std::slice;
 
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 
 use crate::closed::Strict;
 use crate::compiler::{
-    CompileError, CompiledPolicyConfig, PolicyDnsWarning, compile_xray_config,
-    compile_xray_config_v2_with_manifest, compile_xray_outbound_config_v2_with_manifest,
-    compile_xray_outbound_config_with_options,
+    CompileError, CompiledPolicyConfig, compile_xray_config, compile_xray_config_v2_with_manifest,
+    compile_xray_outbound_config_v2_with_manifest, compile_xray_outbound_config_with_options,
 };
 use crate::model::{
     CompileRequest, PacketBackend, PreferredIp, RouteModel, RouteModelV2, RuntimeOptions,
@@ -1046,104 +1045,12 @@ fn skip_ws(raw: &[u8], mut p: usize) -> usize {
     p
 }
 
-fn scan_str(raw: &[u8], mut p: usize) -> Option<usize> {
-    if raw.get(p) != Some(&b'"') {
-        return None;
-    }
-    p += 1;
-    while let Some(&b) = raw.get(p) {
-        match b {
-            b'"' => return Some(p + 1),
-            b'\\' => p += 2,
-            0..=0x1f => return None,
-            _ => p += 1,
-        }
-    }
-    None
-}
-
-fn scan_val(raw: &[u8], start: usize) -> Option<usize> {
-    let mut p = skip_ws(raw, start);
-    let mut stack: Vec<u8> = Vec::new();
-    loop {
-        match *raw.get(p)? {
-            b'"' => {
-                p = scan_str(raw, p)?;
-            }
-            b'{' => {
-                p = skip_ws(raw, p + 1);
-                if raw.get(p) == Some(&b'}') {
-                    p += 1;
-                } else {
-                    stack.push(b'}');
-                    p = skip_ws(raw, scan_str(raw, p)?);
-                    if raw.get(p) != Some(&b':') {
-                        return None;
-                    }
-                    p = skip_ws(raw, p + 1);
-                    continue;
-                }
-            }
-            b'[' => {
-                p = skip_ws(raw, p + 1);
-                if raw.get(p) == Some(&b']') {
-                    p += 1;
-                } else {
-                    stack.push(b']');
-                    continue;
-                }
-            }
-            b'}' | b']' | b',' | b':' => return None,
-            _ => {
-                let mut q = p;
-                while q < raw.len()
-                    && !matches!(
-                        raw[q],
-                        b' ' | b'\t'
-                            | b'\r'
-                            | b'\n'
-                            | b','
-                            | b'}'
-                            | b']'
-                            | b':'
-                            | b'"'
-                            | b'{'
-                            | b'['
-                    )
-                {
-                    q += 1;
-                }
-                if q == p {
-                    return None;
-                }
-                p = q;
-            }
-        }
-        loop {
-            let Some(&close) = stack.last() else {
-                return Some(p);
-            };
-            p = skip_ws(raw, p);
-            match *raw.get(p)? {
-                b',' => {
-                    p = skip_ws(raw, p + 1);
-                    if close == b'}' {
-                        p = skip_ws(raw, scan_str(raw, p)?);
-                        if raw.get(p) != Some(&b':') {
-                            return None;
-                        }
-                        p = skip_ws(raw, p + 1);
-                    }
-                    break;
-                }
-                b if b == close => {
-                    stack.pop();
-                    p += 1;
-                }
-                _ => return None,
-            }
-        }
-    }
+/// The JSON value at [p] in [raw], read as `T`, and where it ends. `IgnoredAny` takes a value of any
+/// depth, and numbers no type holds.
+fn read_value<T: DeserializeOwned>(raw: &[u8], p: usize) -> Option<(T, usize)> {
+    let mut values = serde_json::Deserializer::from_slice(raw.get(p..)?).into_iter();
+    let value = values.next()?.ok()?;
+    Some((value, p + values.byte_offset()))
 }
 
 /// The spans of the values of [target] in the object [raw] holds, up to the first one when [first].
@@ -1159,14 +1066,13 @@ fn json_field_spans(raw: &[u8], target: &str, first: bool) -> Option<Vec<(usize,
         return Some(spans);
     }
     loop {
-        let ke = scan_str(raw, p)?;
-        let key: String = serde_json::from_slice(&raw[p..ke]).ok()?;
+        let (key, ke) = read_value::<String>(raw, p)?;
         p = skip_ws(raw, ke);
         if raw.get(p) != Some(&b':') {
             return None;
         }
         let vs = skip_ws(raw, p + 1);
-        let ve = scan_val(raw, vs)?;
+        let (IgnoredAny, ve) = read_value(raw, vs)?;
         if key == target {
             spans.push((vs, ve));
             if first {
@@ -1625,7 +1531,6 @@ fn add_policy_fields(
     policy_version: Option<u32>,
     manifest: Option<&PolicyManifest>,
     budget: Option<PolicyBudgetReport>,
-    dns_warnings: &[PolicyDnsWarning],
 ) {
     if let Some(version) = policy_version {
         response["policyVersion"] = json!(version);
@@ -1635,9 +1540,6 @@ fn add_policy_fields(
     }
     if let Some(budget) = budget {
         response["budget"] = json!(budget);
-    }
-    if policy_version.is_some() && !dns_warnings.is_empty() {
-        response["dnsWarnings"] = json!(dns_warnings);
     }
 }
 
@@ -1655,52 +1557,40 @@ fn add_server_use(
 /// One server compiled by `compileOutbound` or `compileHy2Uri`.
 struct CompiledOutbound {
     config: Vec<u8>,
-    endpoint_host: String,
     policy_version: Option<u32>,
     policy_manifest: Option<PolicyManifest>,
     budget: Option<PolicyBudgetReport>,
-    dns_warnings: Vec<PolicyDnsWarning>,
 }
 
 impl CompiledOutbound {
-    fn v1(config: Vec<u8>, endpoint_host: String, policy_version: Option<u32>) -> Self {
+    fn v1(config: Vec<u8>, policy_version: Option<u32>) -> Self {
         Self {
             config,
-            endpoint_host,
             policy_version,
             policy_manifest: None,
             budget: None,
-            dns_warnings: Vec::new(),
         }
     }
 
-    fn v2(
-        compiled: CompiledPolicyConfig,
-        endpoint_host: String,
-        policy_version: Option<u32>,
-    ) -> Self {
+    fn v2(compiled: CompiledPolicyConfig, policy_version: Option<u32>) -> Self {
         Self {
             config: compiled.config,
-            endpoint_host,
             policy_version,
             policy_manifest: Some(compiled.policy_manifest),
             budget: Some(compiled.budget),
-            dns_warnings: compiled.dns_warnings,
         }
     }
 
     fn response(&self) -> Value {
         let mut response = json!({
             "schemaVersion": 1,
-            "configUtf8": String::from_utf8_lossy(&self.config),
-            "endpointHost": self.endpoint_host
+            "configUtf8": String::from_utf8_lossy(&self.config)
         });
         add_policy_fields(
             &mut response,
             self.policy_version,
             self.policy_manifest.as_ref(),
             self.budget,
-            &self.dns_warnings,
         );
         response
     }
@@ -1728,7 +1618,6 @@ impl CompileUriRequest {
         check_routes(self.routes.as_ref(), self.routes_v2.as_ref(), &self.runtime)?;
         let parsed = parse_hy2_uri(&self.uri, self.authentication_ref, self.obfuscation_ref)
             .map_err(|error| (ELARNI_STATUS_PARSE_ERROR, invalid_error(error).1))?;
-        let endpoint_host = parsed.endpoint.host.clone();
         let authentication = SecretMaterial {
             secret_ref: parsed.endpoint.secret_ref.clone(),
             value: parsed.authentication,
@@ -1755,7 +1644,7 @@ impl CompileUriRequest {
                 tun_mtu: self.tun_mtu,
                 runtime: self.runtime,
             })
-            .map(|config| CompiledOutbound::v1(config, endpoint_host, policy_version)),
+            .map(|config| CompiledOutbound::v1(config, policy_version)),
             (None, Some(routes)) => compile_xray_config_v2_with_manifest(
                 &parsed.endpoint,
                 &authentication,
@@ -1766,7 +1655,7 @@ impl CompileUriRequest {
                 self.tun_mtu,
                 &self.runtime,
             )
-            .map(|compiled| CompiledOutbound::v2(compiled, endpoint_host, policy_version)),
+            .map(|compiled| CompiledOutbound::v2(compiled, policy_version)),
         }
         .map_err(|error| compile_refused_for(policy_version, error))
     }
@@ -1788,7 +1677,7 @@ impl CompileOutboundRequest {
                 self.tun_mtu,
                 &self.runtime,
             )
-            .map(|(config, host)| CompiledOutbound::v1(config, host, policy_version)),
+            .map(|config| CompiledOutbound::v1(config, policy_version)),
             (None, Some(routes)) => compile_xray_outbound_config_v2_with_manifest(
                 self.outbound,
                 routes,
@@ -1797,7 +1686,7 @@ impl CompileOutboundRequest {
                 self.tun_mtu,
                 &self.runtime,
             )
-            .map(|(compiled, host)| CompiledOutbound::v2(compiled, host, policy_version)),
+            .map(|compiled| CompiledOutbound::v2(compiled, policy_version)),
         }
         .map_err(|error| compile_refused_for(policy_version, error))
     }
@@ -1866,7 +1755,6 @@ impl CompileProfileRequest {
             self.policy_version,
             result.policy_manifest.as_ref(),
             result.budget,
-            &result.dns_warnings,
         );
         response
     }
@@ -2293,21 +2181,21 @@ fn version_folder_rule_request(payload: Value) -> Result<Value, Refused> {
 /// and non-object map fields before typed deserialization.
 fn per_app_routing_request(payload: Value) -> Result<Value, Refused> {
     let error = || invalid(json!({"error": "invalid per-app routing payload"}));
-    let fields = payload.as_object().ok_or_else(error)?;
-    let op = fields.get("op").and_then(Value::as_str).ok_or_else(error)?;
-    let op = op.to_owned();
+    let Value::Object(mut fields) = payload else {
+        return Err(error());
+    };
+    let Some(Value::String(op)) = fields.remove("op") else {
+        return Err(error());
+    };
     let all = |keys: &[&str], shape: fn(&Value) -> bool| {
         keys.iter().all(|key| fields.get(*key).is_none_or(shape))
     };
     if !all(&["platform", "mode"], Value::is_string)
-        || !all(
-            &["targets", "nodeIdMap", "identityFallback"],
-            Value::is_object,
-        )
+        || !all(&["targets", "nodeIdMap"], Value::is_object)
     {
         return Err(error());
     }
-    crate::per_app::per_app_routing(&op, payload).map_err(invalid_error)
+    crate::per_app::per_app_routing(&op, Value::Object(fields)).map_err(invalid_error)
 }
 
 /// `routingDraft`: profile normalization, change diffing, independent per-change undo, and

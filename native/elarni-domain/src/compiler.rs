@@ -294,14 +294,13 @@ pub struct PolicyDnsWarning {
     pub rule_id: String,
 }
 
-/// Compiled v2 policy configuration paired with its validated [`PolicyManifest`],
-/// [`PolicyBudgetReport`], and any structured DNS warnings (Plan §§2.5, 3.2, 3.5, PRs 09, 21).
+/// Compiled v2 policy configuration paired with its validated [`PolicyManifest`] and
+/// [`PolicyBudgetReport`] (Plan §§3.2, 3.5, PR 09).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompiledPolicyConfig {
     pub config: Vec<u8>,
     pub policy_manifest: crate::policy_manifest::PolicyManifest,
     pub budget: crate::policy_manifest::PolicyBudgetReport,
-    pub dns_warnings: Vec<PolicyDnsWarning>,
 }
 
 pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileError> {
@@ -325,7 +324,7 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
         request.tun_mtu,
         &request.runtime,
     )
-    .map(|(config, _, _, _)| config)
+    .map(|(config, _, _)| config)
 }
 
 /// Compiles a standalone Hysteria2 endpoint under a compiled v2 route model, returning the
@@ -349,7 +348,7 @@ pub fn compile_xray_config_v2_with_manifest(
     }
     let proxy_outbound = build_hy2_proxy_outbound(endpoint, authentication, obfuscation_password)?;
     let scaffold = routes_v2.dns_scaffold();
-    let (config, policy_manifest, budget, dns_warnings) = compile_server_config(
+    let (config, policy_manifest, budget) = compile_server_config(
         proxy_outbound,
         &scaffold,
         Some(routes_v2),
@@ -362,7 +361,6 @@ pub fn compile_xray_config_v2_with_manifest(
         config,
         policy_manifest: policy_manifest.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
         budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
-        dns_warnings,
     })
 }
 
@@ -382,7 +380,6 @@ fn compile_server_config(
         Vec<u8>,
         Option<crate::policy_manifest::PolicyManifest>,
         Option<crate::policy_manifest::PolicyBudgetReport>,
-        Vec<PolicyDnsWarning>,
     ),
     CompileError,
 > {
@@ -414,13 +411,13 @@ pub fn compile_xray_outbound_config_with_options(
     packet_backend: PacketBackend,
     tun_mtu: u16,
     runtime: &RuntimeOptions,
-) -> Result<(Vec<u8>, String), CompileError> {
+) -> Result<Vec<u8>, CompileError> {
     if socks_port == 0 {
         return Err(CompileError::InvalidSocksPort);
     }
-    let endpoint_host = normalize_client_outbound(&mut outbound)?;
+    normalize_client_outbound(&mut outbound)?;
     outbound["tag"] = json!("elarni-proxy");
-    let (config, _, _, _) = compile_server_config(
+    let (config, _, _) = compile_server_config(
         outbound,
         routes,
         None,
@@ -429,11 +426,11 @@ pub fn compile_xray_outbound_config_with_options(
         tun_mtu,
         runtime,
     )?;
-    Ok((config, endpoint_host))
+    Ok(config)
 }
 
 /// Compiles a standalone Xray outbound under a compiled v2 route model, returning the
-/// finalized [`PolicyManifest`] and [`PolicyBudgetReport`] alongside the compiled config bytes and endpoint host.
+/// finalized [`PolicyManifest`] and [`PolicyBudgetReport`] alongside the compiled config bytes.
 pub fn compile_xray_outbound_config_v2_with_manifest(
     mut outbound: Value,
     routes_v2: &RouteModelV2,
@@ -441,14 +438,14 @@ pub fn compile_xray_outbound_config_v2_with_manifest(
     packet_backend: PacketBackend,
     tun_mtu: u16,
     runtime: &RuntimeOptions,
-) -> Result<(CompiledPolicyConfig, String), CompileError> {
+) -> Result<CompiledPolicyConfig, CompileError> {
     if socks_port == 0 {
         return Err(CompileError::InvalidSocksPort);
     }
-    let endpoint_host = normalize_client_outbound(&mut outbound)?;
+    normalize_client_outbound(&mut outbound)?;
     outbound["tag"] = json!("elarni-proxy");
     let scaffold = routes_v2.dns_scaffold();
-    let (config, policy_manifest, budget, dns_warnings) = compile_server_config(
+    let (config, policy_manifest, budget) = compile_server_config(
         outbound,
         &scaffold,
         Some(routes_v2),
@@ -457,20 +454,15 @@ pub fn compile_xray_outbound_config_v2_with_manifest(
         tun_mtu,
         runtime,
     )?;
-    Ok((
-        CompiledPolicyConfig {
-            config,
-            policy_manifest: policy_manifest
-                .ok_or(CompileError::InvalidPolicy("policyManifest"))?,
-            budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
-            dns_warnings,
-        },
-        endpoint_host,
-    ))
+    Ok(CompiledPolicyConfig {
+        config,
+        policy_manifest: policy_manifest.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
+        budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
+    })
 }
 
-/// Checks one client outbound and drops what a compiled config sets itself; returns its endpoint host.
-fn normalize_client_outbound(outbound: &mut Value) -> Result<String, CompileError> {
+/// Checks one client outbound and drops what a compiled config sets itself.
+fn normalize_client_outbound(outbound: &mut Value) -> Result<(), CompileError> {
     reject_ambiguous_keys(outbound)?;
     crate::profile::validate_provider_policy(outbound)?;
     normalize_legacy_reality_names(outbound)?;
@@ -510,10 +502,10 @@ fn normalize_client_outbound(outbound: &mut Value) -> Result<String, CompileErro
     if matches!(protocol.as_str(), "wireguard" | "amneziawg") {
         settings.insert("noKernelTun".to_owned(), json!(true));
     }
-    let endpoint_host = outbound_host(settings).ok_or(CompileError::InvalidOutbound)?;
+    outbound_host(settings).ok_or(CompileError::InvalidOutbound)?;
     object.remove("sendThrough");
     object.remove("proxySettings");
-    Ok(endpoint_host)
+    Ok(())
 }
 
 pub(crate) fn normalize_legacy_reality_names(value: &mut Value) -> Result<(), CompileError> {
@@ -1204,7 +1196,7 @@ pub(crate) fn compile_owned_config(
         tun_mtu,
         runtime,
     )
-    .map(|(config, _, _, _)| config)
+    .map(|(config, _, _)| config)
 }
 
 #[allow(clippy::type_complexity)]
@@ -1221,7 +1213,6 @@ fn compile_owned_config_internal(
         Vec<u8>,
         Option<crate::policy_manifest::PolicyManifest>,
         Option<crate::policy_manifest::PolicyBudgetReport>,
-        Vec<PolicyDnsWarning>,
     ),
     CompileError,
 > {
@@ -1307,7 +1298,6 @@ fn compile_owned_config_internal(
     // server whatever the rules say, and Fake DNS asks it for the names that keep their address.
     let mut primary = 0;
     let mut system_domains = Vec::new();
-    let mut dns_warnings = Vec::new();
     if let Some(policy) = &routes.dns_policy {
         dns_servers.clear();
         let lookups = policy.ordered();
@@ -1327,10 +1317,7 @@ fn compile_owned_config_internal(
         }
         if !runtime.system_dns_unavailable {
             if let Some(v2) = routes_v2 {
-                let (filtered, warnings) =
-                    resolve_system_domains_v2(v2, &policy.system_domains, false)?;
-                system_domains = filtered;
-                dns_warnings = warnings;
+                (system_domains, _) = resolve_system_domains_v2(v2, &policy.system_domains, false)?;
             } else {
                 system_domains.clone_from(&policy.system_domains);
             }
@@ -1807,14 +1794,13 @@ fn compile_owned_config_internal(
             &default_http_tags,
             false,
         )?;
-        // Populate final physical endpoint paths for placed policy outbounds before budget check.
+        // Count the final physical endpoints of placed policy outbounds before budget check.
         let eps = crate::profile::profile_endpoints(&config)?;
         for (offset, tag) in placed_tags.iter().enumerate() {
             let idx = base_idx + offset;
-            let placed =
-                crate::outbound_registry::placed_endpoints_for_outbound(&eps, idx, Some(idx));
+            let physical = crate::outbound_registry::physical_endpoints(&eps, idx);
             registry
-                .set_endpoints(tag, placed)
+                .set_physical_endpoints(tag, physical)
                 .map_err(|_| CompileError::InvalidOutbound)?;
         }
         apply_per_app_routing_with_registry(
@@ -1841,16 +1827,13 @@ fn compile_owned_config_internal(
         {
             return Err(CompileError::InvalidOutbound);
         }
-        let summary = registry.budget_summary().map_err(budget_error_to_compile)?;
-        let policy_servers = summary
-            .policy_fixed_outbounds
-            .saturating_add(summary.policy_group_outbounds);
+        let policy_servers = registry.budget_summary().policy_servers;
         let bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidRoute)?;
         let (manifest, budget) = layer
             .manifest_draft
             .finalize(&bytes, &config, policy_servers)
             .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
-        Ok((bytes, Some(manifest), Some(budget), dns_warnings))
+        Ok((bytes, Some(manifest), Some(budget)))
     } else {
         apply_per_app_routing(&mut config, runtime, "elarni-")?;
         if config["outbounds"]
@@ -1861,7 +1844,7 @@ fn compile_owned_config_internal(
         }
         block_tun_own_subnets(&mut config, "elarni-block", packet_backend);
         let bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidRoute)?;
-        Ok((bytes, None, None, Vec::new()))
+        Ok((bytes, None, None))
     }
 }
 
@@ -2008,9 +1991,6 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// What stands for a secret in the settings a per-app target's outbound is named after.
 pub(crate) const PER_APP_NAME_PLACEHOLDER: &str = "elarni-secret";
 
-#[cfg(test)]
-pub use crate::outbound_registry::sanitized_outbound_name_settings as per_app_name_settings;
-
 /// The system that matches the per-app rules.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum PerAppSystem {
@@ -2065,8 +2045,8 @@ pub(crate) fn apply_per_app_routing_with_registry(
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
     use crate::outbound_registry::{
-        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
-        OutboundRegistryError, OwnershipDomain, PlacementRequest, placed_endpoints_for_outbound,
+        EffectiveOutboundConfig, HelperOwnerKind, OutboundRegistry, OutboundRegistryError,
+        OwnershipDomain, PlacementRequest, physical_endpoints,
     };
     if runtime.per_app_processes.len() > crate::per_app::MAX_PER_APP_RULES
         || runtime
@@ -2187,7 +2167,7 @@ pub(crate) fn apply_per_app_routing_with_registry(
                 let synthetic = json!({"outbounds": [&outbound], "dns": {"hosts": &dns_hosts}});
                 let eps = crate::profile::profile_endpoints(&synthetic).unwrap_or_default();
                 let dns_view = dns_index.view_for(&eps, 0);
-                let placed_eps = placed_endpoints_for_outbound(&eps, 0, None);
+                let physical = physical_endpoints(&eps, 0);
                 let effective = EffectiveOutboundConfig::new(
                     outbound.clone(),
                     PreferredIp::Automatic,
@@ -2199,10 +2179,7 @@ pub(crate) fn apply_per_app_routing_with_registry(
                 pending_requests.push(PlacementRequest::new(
                     OwnershipDomain::PerApp,
                     effective,
-                    LogicalOwner::PerApp {
-                        process: item.process.clone(),
-                    },
-                    placed_eps,
+                    physical,
                 ));
             }
         }
@@ -2366,11 +2343,9 @@ pub(crate) fn apply_per_app_routing_with_registry(
     let outbounds = config["outbounds"]
         .as_array_mut()
         .ok_or(CompileError::InvalidOutbound)?;
-    let base_index = outbounds.len();
-    for (offset, (tag, mut outbound, eps)) in extra.into_iter().enumerate() {
-        let placed_eps = placed_endpoints_for_outbound(&eps, 0, Some(base_index + offset));
+    for (tag, mut outbound, eps) in extra {
         registry
-            .set_endpoints(&tag, placed_eps)
+            .set_physical_endpoints(&tag, physical_endpoints(&eps, 0))
             .map_err(|_| CompileError::InvalidOutbound)?;
         outbound["tag"] = json!(tag);
         outbounds.push(outbound);
@@ -2383,8 +2358,8 @@ pub(crate) fn apply_per_app_routing_with_registry(
         .register_helper_with_tag(
             reentry.clone(),
             reentry_effective,
-            HelperOwnerKind::PerAppReentry,
-            Vec::new(),
+            HelperOwnerKind::Other,
+            0,
         )
         .map_err(|_| CompileError::InvalidOutbound)?;
     outbounds.push(reentry_outbound);
@@ -2393,7 +2368,7 @@ pub(crate) fn apply_per_app_routing_with_registry(
             .map_err(|_| CompileError::InvalidOutbound)?;
         let tag = outbound["tag"].as_str().unwrap_or_default().to_owned();
         registry
-            .register_helper_with_tag(tag, effective, HelperOwnerKind::Other, Vec::new())
+            .register_helper_with_tag(tag, effective, HelperOwnerKind::Other, 0)
             .map_err(|_| CompileError::InvalidOutbound)?;
         outbounds.push(outbound);
     }
@@ -3107,7 +3082,7 @@ pub(crate) struct CompiledPolicyLayer {
 struct ExtractedPolicyServer {
     outbound: Value,
     effective: crate::outbound_registry::EffectiveOutboundConfig,
-    endpoints: Vec<crate::outbound_registry::PlacedEndpointPath>,
+    physical_endpoints: u64,
     scoped_hosts: BTreeMap<String, Vec<String>>,
     strategy_override: Option<&'static str>,
     is_http: bool,
@@ -3433,8 +3408,7 @@ fn extract_policy_server_target(
         }
     }
     let dns_view = crate::profile::outbound_dns_view(&effective_eps, 0, &effective_dns_val);
-    let placed_eps =
-        crate::outbound_registry::placed_endpoints_for_outbound(&effective_eps, 0, None);
+    let physical_endpoints = crate::outbound_registry::physical_endpoints(&effective_eps, 0);
     let effective_ip = target.preferred_ip.unwrap_or(PreferredIp::Automatic);
     let effective = crate::outbound_registry::EffectiveOutboundConfig::new(
         outbound.clone(),
@@ -3447,7 +3421,7 @@ fn extract_policy_server_target(
     Ok(ExtractedPolicyServer {
         outbound,
         effective,
-        endpoints: placed_eps,
+        physical_endpoints,
         scoped_hosts,
         strategy_override,
         is_http,
@@ -3631,8 +3605,8 @@ pub(crate) fn compile_policy_layer(
     targets: PolicyRouteTargets<'_>,
 ) -> Result<CompiledPolicyLayer, CompileError> {
     use crate::outbound_registry::{
-        LogicalOwner, OutboundRegistryError, OwnershipDomain, POLICY_FIXED_RULE_PREFIX,
-        POLICY_GROUP_RULE_PREFIX, POLICY_RULE_PREFIX, PlacementRequest,
+        HelperOwnerKind, OutboundRegistryError, OwnershipDomain, POLICY_FIXED_RULE_PREFIX,
+        POLICY_GROUP_ROLE_SEGMENT, POLICY_GROUP_RULE_PREFIX, POLICY_RULE_PREFIX, PlacementRequest,
     };
     use crate::policy::PolicyGroupStrategy;
     use crate::policy_manifest::{
@@ -3696,11 +3670,7 @@ pub(crate) fn compile_policy_layer(
                 placement_requests.push(PlacementRequest::new(
                     OwnershipDomain::PolicyFixed,
                     extracted.effective.clone(),
-                    LogicalOwner::PolicyFixed {
-                        rule_id: rule.id.clone(),
-                        server_slot: slot,
-                    },
-                    extracted.endpoints.clone(),
+                    extracted.physical_endpoints,
                 ));
             }
             EffectiveTarget::Group { slot } => {
@@ -3733,12 +3703,7 @@ pub(crate) fn compile_policy_layer(
             placement_requests.push(PlacementRequest::new(
                 OwnershipDomain::PolicyGroup,
                 extracted.effective.clone(),
-                LogicalOwner::PolicyGroupMember {
-                    group_slot,
-                    member_slot,
-                    server_slot,
-                },
-                extracted.endpoints.clone(),
+                extracted.physical_endpoints,
             ));
         }
     }
@@ -3805,12 +3770,9 @@ pub(crate) fn compile_policy_layer(
     // Always place the reserved fail-closed policy blackhole outbound for v2 policy compilation
     // so the top-level elarniPolicy marker, PolicyManifest.blockTag, and exact group selectors
     // always bind to a dedicated blackhole outbound disjoint from primary/Recovery tags.
-    let had_block = registry.entries().any(|entry| {
-        entry.domain == OwnershipDomain::Helper
-            && entry.owners.contains(&LogicalOwner::Helper {
-                kind: crate::outbound_registry::HelperOwnerKind::PolicyBlock,
-            })
-    });
+    let had_block = registry
+        .entries()
+        .any(|entry| entry.helper == HelperOwnerKind::PolicyBlock);
     let policy_block_tag = registry.allocate_policy_block().map_err(|err| match err {
         OutboundRegistryError::BudgetExceeded(budget) => budget_error_to_compile(budget),
         _ => CompileError::InvalidOutbound,
@@ -3838,7 +3800,7 @@ pub(crate) fn compile_policy_layer(
     for &group_slot in &reachable_group_slots {
         let group = groups_by_slot[&group_slot];
         let balancer_tag = registry
-            .allocate_policy_balancer_tag(group_slot)
+            .allocate_policy_balancer_tag(POLICY_GROUP_ROLE_SEGMENT, group_slot)
             .map_err(|_| CompileError::InvalidRoute)?;
         balancers.push(json!({
             "tag": balancer_tag,
@@ -4149,15 +4111,7 @@ pub(crate) fn enforce_policy_compile_budget(
     max_members_per_group: usize,
 ) -> Result<(), CompileError> {
     let limits = crate::policy_budget::PolicyBudgetLimits::for_device_class(budget_class, true);
-    let summary = registry.budget_summary().map_err(budget_error_to_compile)?;
-    let policy_servers = summary
-        .policy_fixed_outbounds
-        .checked_add(summary.policy_group_outbounds)
-        .ok_or(CompileError::PolicyBudgetExceeded {
-            dimension: crate::policy_budget::BudgetDimension::AdditionalUniquePolicyServers,
-            actual: None,
-            allowed: limits.additional_unique_policy_servers,
-        })?;
+    let policy_servers = registry.budget_summary().policy_servers;
     if policy_servers > limits.additional_unique_policy_servers {
         return Err(CompileError::PolicyBudgetExceeded {
             dimension: crate::policy_budget::BudgetDimension::AdditionalUniquePolicyServers,

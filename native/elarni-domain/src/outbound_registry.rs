@@ -353,121 +353,13 @@ impl OwnershipDomain {
     }
 }
 
-/// Kind of infrastructure helper tracked under [`OwnershipDomain::Helper`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// The infrastructure helpers that placement tells apart under [`OwnershipDomain::Helper`]; every
+/// other placed outbound is `Other`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HelperOwnerKind {
-    Direct,
-    Block,
-    Dns,
-    DnsForward,
-    DnsBootstrap,
-    Fragment,
-    ProviderReentry,
-    PerAppReentry,
     RuleSetCopy,
     PolicyBlock,
     Other,
-}
-
-/// Logical owner attached to a placed outbound in the compile-scoped reverse map
-/// (`placed_tag -> Vec<LogicalOwner>`) for diagnostics, manifest emission, readiness,
-/// and cleanup (Plan §2.2 item 4, PRs 07–11).
-///
-/// `Debug` is redacted so process paths, rule IDs, and provider tags never leak.
-#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum LogicalOwner {
-    DefaultPrimary,
-    Provider {
-        original_tag: String,
-    },
-    RecoveryMember {
-        server_index: Option<usize>,
-        candidate_index: Option<usize>,
-        rule_set: Option<String>,
-    },
-    PerApp {
-        process: String,
-    },
-    /// Session `server_slot` is recorded for diagnostics/manifest only and never influences
-    /// the placed outbound tag (slot independence, F4).
-    PolicyFixed {
-        rule_id: String,
-        server_slot: u32,
-    },
-    /// Session slots (`group_slot`, `member_slot`, `server_slot`) are recorded for
-    /// diagnostics/manifest only and never influence the placed outbound tag (F4).
-    PolicyGroupMember {
-        group_slot: u32,
-        member_slot: u32,
-        server_slot: u32,
-    },
-    /// Imported provider automatic group member; strictly separated from local `PolicyGroupMember`
-    /// owners. `provider_group_name` is redacted in `Debug`.
-    ProviderPolicyGroupMember {
-        group_slot: u32,
-        member_slot: u32,
-        provider_group_name: String,
-    },
-    Helper {
-        kind: HelperOwnerKind,
-    },
-}
-
-impl LogicalOwner {
-    pub const fn domain(&self) -> OwnershipDomain {
-        match self {
-            Self::DefaultPrimary => OwnershipDomain::DefaultPrimary,
-            Self::Provider { .. } => OwnershipDomain::Provider,
-            Self::RecoveryMember { .. } => OwnershipDomain::Recovery,
-            Self::PerApp { .. } => OwnershipDomain::PerApp,
-            Self::PolicyFixed { .. } => OwnershipDomain::PolicyFixed,
-            Self::PolicyGroupMember { .. } => OwnershipDomain::PolicyGroup,
-            Self::ProviderPolicyGroupMember { .. } => OwnershipDomain::ProviderPolicyGroup,
-            Self::Helper { .. } => OwnershipDomain::Helper,
-        }
-    }
-}
-
-impl fmt::Debug for LogicalOwner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DefaultPrimary => f.write_str("LogicalOwner::DefaultPrimary"),
-            Self::Provider { .. } => f.write_str("LogicalOwner::Provider([REDACTED])"),
-            Self::RecoveryMember {
-                server_index,
-                candidate_index,
-                rule_set,
-            } => write!(
-                f,
-                "LogicalOwner::RecoveryMember(server={server_index:?}, candidate={candidate_index:?}, has_rule_set={})",
-                rule_set.is_some()
-            ),
-            Self::PerApp { .. } => f.write_str("LogicalOwner::PerApp([REDACTED])"),
-            Self::PolicyFixed { server_slot, .. } => {
-                write!(
-                    f,
-                    "LogicalOwner::PolicyFixed([REDACTED], server_slot={server_slot})"
-                )
-            }
-            Self::PolicyGroupMember {
-                group_slot,
-                member_slot,
-                server_slot,
-            } => write!(
-                f,
-                "LogicalOwner::PolicyGroupMember(group_slot={group_slot}, member_slot={member_slot}, server_slot={server_slot})"
-            ),
-            Self::ProviderPolicyGroupMember {
-                group_slot,
-                member_slot,
-                ..
-            } => write!(
-                f,
-                "LogicalOwner::ProviderPolicyGroupMember([REDACTED], group_slot={group_slot}, member_slot={member_slot})"
-            ),
-            Self::Helper { kind } => write!(f, "LogicalOwner::Helper({kind:?})"),
-        }
-    }
 }
 
 /// Logical ownership classification of a compiled routing rule used by `lead_to_balancer`
@@ -549,73 +441,14 @@ pub(crate) fn classify_rule_object_ownership(
     RuleReferenceOwnership::Default
 }
 
-/// Physical endpoint path recorded for a placed outbound in [`OutboundRegistry`].
-/// `Debug` is redacted so hosts and resolved IP addresses never leak.
-#[derive(Clone, Eq, PartialEq)]
-pub struct PlacedEndpointPath {
-    pub outbound_index: Option<usize>,
-    pub address_path: String,
-    pub stream_path: Option<String>,
-    pub host: String,
-    pub port: u16,
-    pub physical: bool,
-    pub bootstrap_addresses: Vec<String>,
-    pub domain_strategy: String,
-}
-
-impl fmt::Debug for PlacedEndpointPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "PlacedEndpointPath(outbound_index={:?}, port={}, physical={}, bootstrap_count={}, strategy={:?})",
-            self.outbound_index,
-            self.port,
-            self.physical,
-            self.bootstrap_addresses.len(),
-            self.domain_strategy
-        )
-    }
-}
-
-/// Extracts [`PlacedEndpointPath`] records for outbound `source_index` directly from an
-/// already-computed full-graph `profile_endpoints` slice, preserving `dialerProxy` dependency
-/// physicality (`freedom` chains) and inherited `domain_strategy`, and rewriting paths to
-/// `target_index` when placing into another outbounds array.
-pub fn placed_endpoints_for_outbound(
-    endpoints: &[ProfileEndpoint],
-    source_index: usize,
-    target_index: Option<usize>,
-) -> Vec<PlacedEndpointPath> {
-    let source_prefix = format!("/outbounds/{source_index}/");
-    let source_root = format!("/outbounds/{source_index}");
+/// How many of [endpoints], the full graph's `profile_endpoints`, are physical ones of the outbound
+/// at [index]. A `dialerProxy` chain through `freedom` keeps them physical.
+pub fn physical_endpoints(endpoints: &[ProfileEndpoint], index: usize) -> u64 {
+    let prefix = format!("/outbounds/{index}/");
     endpoints
         .iter()
-        .filter(|ep| ep.address_path.starts_with(&source_prefix))
-        .map(|ep| {
-            let rewrite_path = |path: &str| -> String {
-                match target_index {
-                    Some(idx) if idx == source_index => path.to_owned(),
-                    Some(idx) => path.strip_prefix(&source_prefix).map_or_else(
-                        || path.to_owned(),
-                        |rest| format!("/outbounds/{idx}/{rest}"),
-                    ),
-                    None => path
-                        .strip_prefix(&source_root)
-                        .map_or_else(|| path.to_owned(), str::to_owned),
-                }
-            };
-            PlacedEndpointPath {
-                outbound_index: target_index,
-                address_path: rewrite_path(&ep.address_path),
-                stream_path: ep.stream_path.as_deref().map(rewrite_path),
-                host: ep.host.clone(),
-                port: ep.port,
-                physical: ep.physical,
-                bootstrap_addresses: ep.addresses.clone(),
-                domain_strategy: ep.domain_strategy.clone(),
-            }
-        })
-        .collect()
+        .filter(|ep| ep.physical && ep.address_path.starts_with(&prefix))
+        .count() as u64
 }
 
 /// Complete normalized effective configuration of a placed outbound held in memory for
@@ -900,28 +733,23 @@ impl fmt::Debug for ProviderNamespace {
 }
 
 /// One placed outbound entry tracked by [`OutboundRegistry`].
-/// `Debug` is redacted so credentials, hosts, and private owner identifiers never leak.
+/// `Debug` is redacted so credentials and hosts never leak.
 #[derive(Clone, Eq, PartialEq)]
 pub struct PlacedOutbound {
     pub tag: String,
     pub domain: OwnershipDomain,
     pub effective: EffectiveOutboundConfig,
     pub sanitized_hash: u64,
-    pub reserved: bool,
-    pub endpoints: Vec<PlacedEndpointPath>,
-    pub owners: Vec<LogicalOwner>,
+    pub helper: HelperOwnerKind,
+    pub physical_endpoints: u64,
 }
 
 impl fmt::Debug for PlacedOutbound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PlacedOutbound([REDACTED], domain={:?}, hash={:016x}, reserved={}, endpoints={}, owners={})",
-            self.domain,
-            self.sanitized_hash,
-            self.reserved,
-            self.endpoints.len(),
-            self.owners.len()
+            "PlacedOutbound([REDACTED], domain={:?}, hash={:016x}, helper={:?}, physical_endpoints={})",
+            self.domain, self.sanitized_hash, self.helper, self.physical_endpoints
         )
     }
 }
@@ -931,8 +759,7 @@ impl fmt::Debug for PlacedOutbound {
 pub struct PlacementRequest {
     pub domain: OwnershipDomain,
     pub effective: EffectiveOutboundConfig,
-    pub owner: LogicalOwner,
-    pub endpoints: Vec<PlacedEndpointPath>,
+    pub physical_endpoints: u64,
     /// Optional naming-hash override for freshly allocated Recovery tags (hashes the standing
     /// outbound before fragmentation/mux/fingerprint for legacy `{prefix}failover-<hash>` parity).
     pub(crate) naming_hash_override: Option<u64>,
@@ -942,14 +769,12 @@ impl PlacementRequest {
     pub fn new(
         domain: OwnershipDomain,
         effective: EffectiveOutboundConfig,
-        owner: LogicalOwner,
-        endpoints: Vec<PlacedEndpointPath>,
+        physical_endpoints: u64,
     ) -> Self {
         Self {
             domain,
             effective,
-            owner,
-            endpoints,
+            physical_endpoints,
             naming_hash_override: None,
         }
     }
@@ -964,10 +789,8 @@ impl fmt::Debug for PlacementRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PlacementRequest(domain={:?}, owner={:?}, endpoints={})",
-            self.domain,
-            self.owner,
-            self.endpoints.len()
+            "PlacementRequest(domain={:?}, physical_endpoints={})",
+            self.domain, self.physical_endpoints
         )
     }
 }
@@ -1043,18 +866,13 @@ impl fmt::Debug for ReconciliationReport {
     }
 }
 
-/// Checked outbound and physical-endpoint counts across ownership domains in [`OutboundRegistry`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// The counts of an [`OutboundRegistry`] that the budgets limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegistryBudgetSummary {
     pub total_outbounds: u64,
-    pub default_primary_outbounds: u64,
-    pub provider_outbounds: u64,
-    pub recovery_outbounds: u64,
-    pub per_app_outbounds: u64,
-    pub policy_fixed_outbounds: u64,
-    pub policy_group_outbounds: u64,
-    pub helper_outbounds: u64,
-    pub total_physical_endpoints: u64,
+    /// Outbounds placed for policy rules and for local or imported groups.
+    pub policy_servers: u64,
+    /// Physical endpoints that the provider's own profile does not have.
     pub additional_physical_endpoints: u64,
 }
 
@@ -1071,8 +889,6 @@ pub enum OutboundRegistryError {
     OwnerDomainMismatch,
     #[error("primary outbound is already reserved in this compile")]
     PrimaryAlreadyReserved,
-    #[error("tag conflicts with a permanently reserved primary or recovery tag")]
-    ReservedTagConflict,
     #[error("tag is already placed in this compile")]
     TagAlreadyPlaced,
     #[error("provider wildcard selector captures all candidate outbound namespaces")]
@@ -1091,30 +907,24 @@ fn validate_tag_str(tag: &str) -> Result<(), OutboundRegistryError> {
 }
 
 /// Compile-scoped registry tracking placed outbounds, ownership domains, full normalized
-/// effective configurations, physical endpoint paths, permanently reserved primary/Recovery
-/// tags (F1), provider namespace/wildcard collision avoidance (F4), and reverse owner maps.
+/// effective configurations, physical endpoint counts, permanently reserved primary/Recovery
+/// tags (F1), and provider namespace/wildcard collision avoidance (F4).
 #[derive(Clone)]
 pub struct OutboundRegistry {
     base_prefix: String,
     namespace: ProviderNamespace,
-    max_outbounds: usize,
     primary_tag: Option<String>,
-    reserved_tags: BTreeSet<String>,
     entries: Vec<PlacedOutbound>,
     index_by_tag: BTreeMap<String, usize>,
 }
 
 impl fmt::Debug for OutboundRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let owner_links: usize = self.entries.iter().map(|e| e.owners.len()).sum();
         write!(
             f,
-            "OutboundRegistry(prefix={:?}, entries={}, reserved={}, owner_links={}, max_outbounds={})",
+            "OutboundRegistry(prefix={:?}, entries={})",
             self.base_prefix,
-            self.entries.len(),
-            self.reserved_tags.len(),
-            owner_links,
-            self.max_outbounds
+            self.entries.len()
         )
     }
 }
@@ -1126,16 +936,6 @@ impl OutboundRegistry {
         base_prefix: impl Into<String>,
         namespace: ProviderNamespace,
     ) -> Result<Self, OutboundRegistryError> {
-        Self::with_max_outbounds(base_prefix, namespace, COMMON_MAX_OUTBOUNDS)
-    }
-
-    /// Creates an empty compile-scoped registry enforcing `max_outbounds` (clamped to
-    /// `COMMON_MAX_OUTBOUNDS`).
-    pub fn with_max_outbounds(
-        base_prefix: impl Into<String>,
-        namespace: ProviderNamespace,
-        max_outbounds: usize,
-    ) -> Result<Self, OutboundRegistryError> {
         let base_prefix = base_prefix.into();
         if base_prefix.is_empty()
             || base_prefix.len() > 64
@@ -1146,9 +946,7 @@ impl OutboundRegistry {
         Ok(Self {
             base_prefix,
             namespace,
-            max_outbounds: max_outbounds.min(COMMON_MAX_OUTBOUNDS),
             primary_tag: None,
-            reserved_tags: BTreeSet::new(),
             entries: Vec::new(),
             index_by_tag: BTreeMap::new(),
         })
@@ -1179,7 +977,7 @@ impl OutboundRegistry {
                 .ok_or(OutboundRegistryError::InvalidTag)?;
             validate_tag_str(tag)?;
             let dns_view = dns_index.view_for(&all_endpoints, idx);
-            let endpoints = placed_endpoints_for_outbound(&all_endpoints, idx, Some(idx));
+            let physical = physical_endpoints(&all_endpoints, idx);
             if idx == 0 {
                 let effective = EffectiveOutboundConfig::new(
                     outbound.clone(),
@@ -1187,7 +985,7 @@ impl OutboundRegistry {
                     dns_view,
                     BTreeMap::new(),
                 )?;
-                registry.reserve_primary(tag.to_owned(), effective, endpoints)?;
+                registry.reserve_primary(tag.to_owned(), effective, physical)?;
                 continue;
             }
             let is_recovery = explicit_recovery_tags.iter().any(|r| r == tag)
@@ -1196,74 +994,30 @@ impl OutboundRegistry {
                 outbound["protocol"].as_str(),
                 Some("freedom" | "blackhole" | "dns" | "loopback")
             );
-            let (domain, owner, mut eff_ip) = if is_recovery {
-                (
-                    OwnershipDomain::Recovery,
-                    LogicalOwner::RecoveryMember {
-                        server_index: None,
-                        candidate_index: None,
-                        rule_set: None,
-                    },
-                    preferred_ip,
-                )
+            let (domain, mut eff_ip) = if is_recovery {
+                (OwnershipDomain::Recovery, preferred_ip)
             } else if tag.starts_with(&per_app_prefix) {
-                (
-                    OwnershipDomain::PerApp,
-                    LogicalOwner::PerApp {
-                        process: tag.to_owned(),
-                    },
-                    // Legacy Per-App outbounds do not inherit tunnel `preferred_ip`.
-                    PreferredIp::Automatic,
-                )
+                // Legacy Per-App outbounds do not inherit tunnel `preferred_ip`.
+                (OwnershipDomain::PerApp, PreferredIp::Automatic)
             } else if tag.starts_with(&policy_fixed_prefix)
                 || tag.starts_with("elarni-policy-fixed-")
             {
-                (
-                    OwnershipDomain::PolicyFixed,
-                    LogicalOwner::PolicyFixed {
-                        rule_id: tag.to_owned(),
-                        server_slot: 0,
-                    },
-                    preferred_ip,
-                )
+                (OwnershipDomain::PolicyFixed, preferred_ip)
             } else if tag.starts_with(&policy_group_prefix)
                 || tag.starts_with("elarni-policy-group-")
             {
-                (
-                    OwnershipDomain::PolicyGroup,
-                    LogicalOwner::PolicyGroupMember {
-                        group_slot: 0,
-                        member_slot: 0,
-                        server_slot: 0,
-                    },
-                    preferred_ip,
-                )
+                (OwnershipDomain::PolicyGroup, preferred_ip)
             } else if tag.starts_with("elarni-policy-provider-") {
-                (
-                    OwnershipDomain::ProviderPolicyGroup,
-                    LogicalOwner::ProviderPolicyGroupMember {
-                        group_slot: 0,
-                        member_slot: 0,
-                        provider_group_name: String::new(),
-                    },
-                    preferred_ip,
-                )
+                (OwnershipDomain::ProviderPolicyGroup, preferred_ip)
             } else if is_helper_protocol || tag.starts_with(base_prefix) {
-                (
-                    OwnershipDomain::Helper,
-                    LogicalOwner::Helper {
-                        kind: classify_helper_kind(tag, outbound, base_prefix),
-                    },
-                    PreferredIp::Automatic,
-                )
+                (OwnershipDomain::Helper, PreferredIp::Automatic)
             } else {
-                (
-                    OwnershipDomain::Provider,
-                    LogicalOwner::Provider {
-                        original_tag: tag.to_owned(),
-                    },
-                    preferred_ip,
-                )
+                (OwnershipDomain::Provider, preferred_ip)
+            };
+            let helper = if domain == OwnershipDomain::Helper {
+                classify_helper_kind(tag, base_prefix)
+            } else {
+                HelperOwnerKind::Other
             };
             let mut bootstrap_hosts = BTreeMap::new();
             let mut entry_dns_view = dns_view;
@@ -1328,14 +1082,7 @@ impl OutboundRegistry {
                 entry_dns_view,
                 bootstrap_hosts,
             )?;
-            registry.insert_explicit_entry(
-                tag.to_owned(),
-                domain,
-                effective,
-                owner,
-                endpoints,
-                domain.is_reserved_domain(),
-            )?;
+            registry.insert_explicit_entry(tag.to_owned(), domain, helper, effective, physical)?;
         }
         Ok(registry)
     }
@@ -1348,17 +1095,14 @@ impl OutboundRegistry {
     pub(crate) fn take_free_tag(&mut self, name: &str) -> Option<String> {
         let tag = (0..=MAX_COLLISION_SUFFIXES)
             .map(|index| format!("{name}{index}"))
-            .find(|tag| {
-                self.namespace.is_available(tag)
-                    && !self.is_reserved(tag)
-                    && self.entry(tag).is_none()
-            })?;
+            .find(|tag| self.namespace.is_available(tag) && self.entry(tag).is_none())?;
         self.namespace.add_occupied(tag.clone());
         Some(tag)
     }
 
     pub fn is_reserved(&self, tag: &str) -> bool {
-        self.reserved_tags.contains(tag)
+        self.entry(tag)
+            .is_some_and(|entry| entry.domain.is_reserved_domain())
     }
 
     pub fn entry(&self, tag: &str) -> Option<&PlacedOutbound> {
@@ -1369,17 +1113,12 @@ impl OutboundRegistry {
         self.entries.iter()
     }
 
-    /// Reverse owner lookup: returns all logical owners attached to `tag`.
-    pub fn owners_of(&self, tag: &str) -> &[LogicalOwner] {
-        self.entry(tag).map_or(&[], |entry| entry.owners.as_slice())
-    }
-
     /// Permanently reserves the primary first outbound tag (`OwnershipDomain::DefaultPrimary`, F1).
     pub fn reserve_primary(
         &mut self,
         tag: impl Into<String>,
         effective: EffectiveOutboundConfig,
-        endpoints: Vec<PlacedEndpointPath>,
+        physical_endpoints: u64,
     ) -> Result<String, OutboundRegistryError> {
         if self.primary_tag.is_some() {
             return Err(OutboundRegistryError::PrimaryAlreadyReserved);
@@ -1389,10 +1128,9 @@ impl OutboundRegistry {
         self.insert_explicit_entry(
             tag.clone(),
             OwnershipDomain::DefaultPrimary,
+            HelperOwnerKind::Other,
             effective,
-            LogicalOwner::DefaultPrimary,
-            endpoints,
-            true,
+            physical_endpoints,
         )?;
         self.primary_tag = Some(tag.clone());
         Ok(tag)
@@ -1403,20 +1141,16 @@ impl OutboundRegistry {
         &mut self,
         tag: impl Into<String>,
         effective: EffectiveOutboundConfig,
-        endpoints: Vec<PlacedEndpointPath>,
+        physical_endpoints: u64,
     ) -> Result<String, OutboundRegistryError> {
         let tag = tag.into();
         validate_tag_str(&tag)?;
-        let owner = LogicalOwner::Provider {
-            original_tag: tag.clone(),
-        };
         self.insert_explicit_entry(
             tag.clone(),
             OwnershipDomain::Provider,
+            HelperOwnerKind::Other,
             effective,
-            owner,
-            endpoints,
-            false,
+            physical_endpoints,
         )?;
         Ok(tag)
     }
@@ -1427,21 +1161,17 @@ impl OutboundRegistry {
         &mut self,
         tag: impl Into<String>,
         effective: EffectiveOutboundConfig,
-        kind: HelperOwnerKind,
-        endpoints: Vec<PlacedEndpointPath>,
+        helper: HelperOwnerKind,
+        physical_endpoints: u64,
     ) -> Result<String, OutboundRegistryError> {
         let tag = tag.into();
         validate_tag_str(&tag)?;
-        if self.reserved_tags.contains(&tag) {
-            return Err(OutboundRegistryError::ReservedTagConflict);
-        }
         self.insert_explicit_entry(
             tag.clone(),
             OwnershipDomain::Helper,
+            helper,
             effective,
-            LogicalOwner::Helper { kind },
-            endpoints,
-            false,
+            physical_endpoints,
         )?;
         Ok(tag)
     }
@@ -1453,30 +1183,25 @@ impl OutboundRegistry {
     pub fn place_rule_set_helper(
         &mut self,
         effective: EffectiveOutboundConfig,
-        endpoints: Vec<PlacedEndpointPath>,
+        physical_endpoints: u64,
     ) -> Result<String, OutboundRegistryError> {
         let hash = effective.sanitized_hash(OwnershipDomain::Helper);
-        let owner = LogicalOwner::Helper {
-            kind: HelperOwnerKind::RuleSetCopy,
-        };
         if let Some(existing) = self.entries.iter().find(|entry| {
-            entry.domain == OwnershipDomain::Helper
-                && !entry.reserved
+            entry.helper == HelperOwnerKind::RuleSetCopy
                 && entry.sanitized_hash == hash
-                && entry.owners.contains(&owner)
                 && entry.effective == effective
         }) {
             return Ok(existing.tag.clone());
         }
-        let tag = self.allocate_hashed_tag(RULE_SET_HELPER_ROLE_SEGMENT, hash, &BTreeSet::new())?;
+        let suffix = format!("{RULE_SET_HELPER_ROLE_SEGMENT}{hash:016x}");
+        let tag = self.allocate_tag(false, &suffix, &BTreeSet::new())?;
         self.insert_entry_with_hash(
             tag.clone(),
             OwnershipDomain::Helper,
+            HelperOwnerKind::RuleSetCopy,
             effective,
             hash,
-            owner,
-            endpoints,
-            false,
+            physical_endpoints,
         )?;
         Ok(tag)
     }
@@ -1490,57 +1215,34 @@ impl OutboundRegistry {
         }))?;
         // Reuse existing PolicyBlock helper if already placed in this compile.
         if let Some(existing) = self.entries.iter().find(|entry| {
-            entry.domain == OwnershipDomain::Helper
-                && !entry.reserved
-                && entry.owners.contains(&LogicalOwner::Helper {
-                    kind: HelperOwnerKind::PolicyBlock,
-                })
-                && entry.effective == effective
+            entry.helper == HelperOwnerKind::PolicyBlock && entry.effective == effective
         }) {
             return Ok(existing.tag.clone());
         }
-        let tag = self.allocate_named_tag_for_policy(POLICY_BLOCK_SUFFIX, &BTreeSet::new())?;
+        let tag = self.allocate_tag(true, POLICY_BLOCK_SUFFIX, &BTreeSet::new())?;
         self.insert_explicit_entry(
             tag.clone(),
             OwnershipDomain::Helper,
+            HelperOwnerKind::PolicyBlock,
             effective,
-            LogicalOwner::Helper {
-                kind: HelperOwnerKind::PolicyBlock,
-            },
-            Vec::new(),
-            false,
+            0,
         )?;
         Ok(tag)
     }
 
-    /// Allocates a collision-free managed policy group balancer tag (`elarni-policy-group-<slot>`),
-    /// avoiding all provider/Recovery balancer tags, wildcards, occupied strings, and outbound tags,
-    /// and marks the allocated tag occupied in the registry namespace.
-    pub fn allocate_policy_balancer_tag(
+    /// Allocates a collision-free managed policy balancer tag (`elarni-<segment><index>`), avoiding
+    /// all provider/Recovery balancer tags, wildcards, occupied strings, and outbound tags, and
+    /// marks it occupied in the registry namespace. [segment] is `POLICY_GROUP_ROLE_SEGMENT` for a
+    /// local group and `POLICY_PROVIDER_BALANCER_SEGMENT` for an imported provider automatic group.
+    pub(crate) fn allocate_policy_balancer_tag(
         &mut self,
-        group_slot: u32,
+        segment: &str,
+        index: u32,
     ) -> Result<String, OutboundRegistryError> {
         let mut blocked = BTreeSet::new();
         blocked.insert(crate::policy_manifest::PRIMARY_FAILOVER_BALANCER.to_owned());
         blocked.insert(format!("{}failover", self.base_prefix));
-        let suffix = format!("{POLICY_GROUP_ROLE_SEGMENT}{group_slot}");
-        let tag = self.allocate_named_tag_for_policy(&suffix, &blocked)?;
-        self.namespace.add_occupied(tag.clone());
-        Ok(tag)
-    }
-
-    /// Allocates a collision-free managed balancer tag for an imported provider automatic group
-    /// (`elarni-policy-provider-group-<imported_idx>`), strictly disjoint from local
-    /// `elarni-policy-group-*` balancers, provider/Recovery balancers, wildcards, and outbounds.
-    pub fn allocate_provider_policy_balancer_tag(
-        &mut self,
-        imported_index: u32,
-    ) -> Result<String, OutboundRegistryError> {
-        let mut blocked = BTreeSet::new();
-        blocked.insert(crate::policy_manifest::PRIMARY_FAILOVER_BALANCER.to_owned());
-        blocked.insert(format!("{}failover", self.base_prefix));
-        let suffix = format!("{POLICY_PROVIDER_BALANCER_SEGMENT}{imported_index}");
-        let tag = self.allocate_named_tag_for_policy(&suffix, &blocked)?;
+        let tag = self.allocate_tag(true, &format!("{segment}{index}"), &blocked)?;
         self.namespace.add_occupied(tag.clone());
         Ok(tag)
     }
@@ -1557,7 +1259,7 @@ impl OutboundRegistry {
         effective: &EffectiveOutboundConfig,
     ) -> Option<&PlacedOutbound> {
         let entry = self.entry(tag)?;
-        if entry.reserved || !domains_compatible_for_reuse(entry.domain, domain) {
+        if entry.domain != domain || domain.is_reserved_domain() {
             return None;
         }
         (entry.effective == *effective).then_some(entry)
@@ -1584,16 +1286,16 @@ impl OutboundRegistry {
         Ok(())
     }
 
-    /// Updates the recorded physical endpoint paths for an already-placed tag.
-    pub fn set_endpoints(
+    /// Updates the recorded physical endpoint count for an already-placed tag.
+    pub fn set_physical_endpoints(
         &mut self,
         tag: &str,
-        endpoints: Vec<PlacedEndpointPath>,
+        physical_endpoints: u64,
     ) -> Result<(), OutboundRegistryError> {
         let Some(&idx) = self.index_by_tag.get(tag) else {
             return Err(OutboundRegistryError::InvalidTag);
         };
-        self.entries[idx].endpoints = endpoints;
+        self.entries[idx].physical_endpoints = physical_endpoints;
         Ok(())
     }
 
@@ -1603,13 +1305,13 @@ impl OutboundRegistry {
         &mut self,
         tag: &str,
         effective: EffectiveOutboundConfig,
-        endpoints: Vec<PlacedEndpointPath>,
+        physical_endpoints: u64,
     ) -> Result<(), OutboundRegistryError> {
         let Some(&idx) = self.index_by_tag.get(tag) else {
             return Err(OutboundRegistryError::InvalidTag);
         };
         self.entries[idx].effective = effective;
-        self.entries[idx].endpoints = endpoints;
+        self.entries[idx].physical_endpoints = physical_endpoints;
         Ok(())
     }
 
@@ -1644,11 +1346,6 @@ impl OutboundRegistry {
         retained: &[RetainedOutbound],
         restart_reasons: &mut Vec<RestartReason>,
     ) -> Result<Vec<String>, OutboundRegistryError> {
-        for req in requests {
-            if req.owner.domain() != req.domain {
-                return Err(OutboundRegistryError::OwnerDomainMismatch);
-            }
-        }
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -1704,8 +1401,7 @@ impl OutboundRegistry {
             effective: EffectiveOutboundConfig,
             sanitized_hash: u64,
             naming_hash: u64,
-            endpoints: Vec<PlacedEndpointPath>,
-            owners: Vec<LogicalOwner>,
+            physical_endpoints: u64,
             assigned_tag: Option<String>,
         }
         let mut unique: Vec<UniqueCandidate> = Vec::new();
@@ -1719,9 +1415,6 @@ impl OutboundRegistry {
                     && cand.effective == req.effective
             });
             if let Some(u_idx) = existing {
-                if !unique[u_idx].owners.contains(&req.owner) {
-                    unique[u_idx].owners.push(req.owner.clone());
-                }
                 request_to_unique.push(u_idx);
             } else {
                 let u_idx = unique.len();
@@ -1730,8 +1423,7 @@ impl OutboundRegistry {
                     effective: req.effective.clone(),
                     sanitized_hash: hash,
                     naming_hash,
-                    endpoints: req.endpoints.clone(),
-                    owners: vec![req.owner.clone()],
+                    physical_endpoints: req.physical_endpoints,
                     assigned_tag: None,
                 });
                 request_to_unique.push(u_idx);
@@ -1777,9 +1469,6 @@ impl OutboundRegistry {
 
             if let Some(existing) = self.entry(old_tag) {
                 if existing.domain == cand.domain && existing.effective == cand.effective {
-                    for owner in &cand.owners {
-                        self.attach_owner(old_tag, owner.clone());
-                    }
                     cand.assigned_tag = Some(old_tag.clone());
                     preserved_retained_indices.insert(r_idx);
                     continue;
@@ -1789,32 +1478,27 @@ impl OutboundRegistry {
                 continue;
             }
 
-            if !self.namespace.is_available(old_tag) || self.reserved_tags.contains(old_tag) {
+            if !self.namespace.is_available(old_tag) {
                 push_reason(restart_reasons, RestartReason::RetainedTagConflict);
                 blocked_retained_tags.insert(old_tag.clone());
                 continue;
             }
 
-            let first_owner = cand.owners[0].clone();
             if cand.domain == OwnershipDomain::DefaultPrimary {
                 self.reserve_primary(
                     old_tag.clone(),
                     cand.effective.clone(),
-                    cand.endpoints.clone(),
+                    cand.physical_endpoints,
                 )?;
             } else {
                 self.insert_entry_with_hash(
                     old_tag.clone(),
                     cand.domain,
+                    HelperOwnerKind::Other,
                     cand.effective.clone(),
                     cand.naming_hash,
-                    first_owner,
-                    cand.endpoints.clone(),
-                    cand.domain.is_reserved_domain(),
+                    cand.physical_endpoints,
                 )?;
-            }
-            for owner in cand.owners.iter().skip(1) {
-                self.attach_owner(old_tag, owner.clone());
             }
             cand.assigned_tag = Some(old_tag.clone());
             preserved_retained_indices.insert(r_idx);
@@ -1833,7 +1517,6 @@ impl OutboundRegistry {
             if cand.assigned_tag.is_some() {
                 continue;
             }
-            let first_owner = cand.owners[0].clone();
             let role_segment = cand
                 .domain
                 .role_prefix_segment()
@@ -1843,14 +1526,9 @@ impl OutboundRegistry {
                 role_segment,
                 cand.naming_hash,
                 cand.effective.clone(),
-                first_owner,
-                cand.endpoints.clone(),
-                cand.domain.is_reserved_domain(),
+                cand.physical_endpoints,
                 &blocked_retained_tags,
             )?;
-            for owner in cand.owners.iter().skip(1) {
-                self.attach_owner(&tag, owner.clone());
-            }
             cand.assigned_tag = Some(tag);
         }
 
@@ -2029,85 +1707,28 @@ impl OutboundRegistry {
         }
     }
 
-    /// Computes checked counts of placed physical outbound instances and physical endpoints per
-    /// ownership domain, accurately counting intentionally separate F1 instances.
-    pub fn budget_summary(&self) -> Result<RegistryBudgetSummary, BudgetError> {
-        let mut summary = RegistryBudgetSummary::default();
-        let add = |acc: u64, delta: u64, dim: BudgetDimension| -> Result<u64, BudgetError> {
-            acc.checked_add(delta).ok_or(BudgetError::Overflow {
-                dimension: dim,
-                allowed: COMMON_MAX_OUTBOUNDS as u64,
-            })
-        };
-        for entry in &self.entries {
-            summary.total_outbounds =
-                add(summary.total_outbounds, 1, BudgetDimension::FinalOutbounds)?;
-            match entry.domain {
-                OwnershipDomain::DefaultPrimary => {
-                    summary.default_primary_outbounds = add(
-                        summary.default_primary_outbounds,
-                        1,
-                        BudgetDimension::FinalOutbounds,
-                    )?;
-                }
-                OwnershipDomain::Provider => {
-                    summary.provider_outbounds = add(
-                        summary.provider_outbounds,
-                        1,
-                        BudgetDimension::FinalOutbounds,
-                    )?;
-                }
-                OwnershipDomain::Recovery => {
-                    summary.recovery_outbounds = add(
-                        summary.recovery_outbounds,
-                        1,
-                        BudgetDimension::FinalOutbounds,
-                    )?;
-                }
-                OwnershipDomain::PerApp => {
-                    summary.per_app_outbounds = add(
-                        summary.per_app_outbounds,
-                        1,
-                        BudgetDimension::FinalOutbounds,
-                    )?;
-                }
-                OwnershipDomain::PolicyFixed => {
-                    summary.policy_fixed_outbounds = add(
-                        summary.policy_fixed_outbounds,
-                        1,
-                        BudgetDimension::FinalOutbounds,
-                    )?;
-                }
-                OwnershipDomain::PolicyGroup | OwnershipDomain::ProviderPolicyGroup => {
-                    summary.policy_group_outbounds = add(
-                        summary.policy_group_outbounds,
-                        1,
-                        BudgetDimension::FinalOutbounds,
-                    )?;
-                }
-                OwnershipDomain::Helper => {
-                    summary.helper_outbounds =
-                        add(summary.helper_outbounds, 1, BudgetDimension::FinalOutbounds)?;
-                }
-            }
-            let phys_count = entry.endpoints.iter().filter(|ep| ep.physical).count() as u64;
-            summary.total_physical_endpoints = add(
-                summary.total_physical_endpoints,
-                phys_count,
-                BudgetDimension::AdditionalPhysicalEndpoints,
-            )?;
-            if !matches!(
+    /// Counts the placed outbounds and their physical endpoints, intentionally separate F1 instances
+    /// each on their own.
+    pub fn budget_summary(&self) -> RegistryBudgetSummary {
+        let policy_servers = self.entries.iter().filter(|entry| {
+            matches!(
+                entry.domain,
+                OwnershipDomain::PolicyFixed
+                    | OwnershipDomain::PolicyGroup
+                    | OwnershipDomain::ProviderPolicyGroup
+            )
+        });
+        let additional = self.entries.iter().filter(|entry| {
+            !matches!(
                 entry.domain,
                 OwnershipDomain::DefaultPrimary | OwnershipDomain::Provider
-            ) {
-                summary.additional_physical_endpoints = add(
-                    summary.additional_physical_endpoints,
-                    phys_count,
-                    BudgetDimension::AdditionalPhysicalEndpoints,
-                )?;
-            }
+            )
+        });
+        RegistryBudgetSummary {
+            total_outbounds: self.entries.len() as u64,
+            policy_servers: policy_servers.count() as u64,
+            additional_physical_endpoints: additional.map(|entry| entry.physical_endpoints).sum(),
         }
-        Ok(summary)
     }
 
     /// Checks placed outbound instances and additional physical endpoints against PR 06's
@@ -2116,7 +1737,7 @@ impl OutboundRegistry {
         &self,
         limits: &PolicyBudgetLimits,
     ) -> Result<RegistryBudgetSummary, BudgetError> {
-        let summary = self.budget_summary()?;
+        let summary = self.budget_summary();
         let max_outbounds = limits.final_outbounds.min(COMMON_MAX_OUTBOUNDS as u64);
         if summary.total_outbounds > max_outbounds {
             return Err(BudgetError::Exceeded {
@@ -2160,52 +1781,42 @@ impl OutboundRegistry {
         check_final_xray_config_budget(config, limits)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn place_hashed_internal(
         &mut self,
         domain: OwnershipDomain,
         role_segment: &str,
         sanitized_hash: u64,
         effective: EffectiveOutboundConfig,
-        owner: LogicalOwner,
-        endpoints: Vec<PlacedEndpointPath>,
-        reserved: bool,
+        physical_endpoints: u64,
         blocked_tags: &BTreeSet<String>,
     ) -> Result<String, OutboundRegistryError> {
         // Deduplicate ONLY within the exact same ownership domain AND ONLY when complete
         // normalized effective config matches value-for-value in memory (F1 + F4).
         // Never deduplicate against a reserved entry from another domain (nor across distinct
         // client domains with different close/health semantics).
-        if let Some(existing_idx) = self.entries.iter().position(|entry| {
+        if let Some(existing) = self.entries.iter().find(|entry| {
             entry.domain == domain
                 && entry.effective == effective
                 && !blocked_tags.contains(&entry.tag)
         }) {
-            let entry = &mut self.entries[existing_idx];
-            if !entry.owners.contains(&owner) {
-                entry.owners.push(owner);
-            }
-            return Ok(entry.tag.clone());
+            return Ok(existing.tag.clone());
         }
 
-        let tag = if matches!(
+        let policy = matches!(
             domain,
             OwnershipDomain::PolicyFixed
                 | OwnershipDomain::PolicyGroup
                 | OwnershipDomain::ProviderPolicyGroup
-        ) {
-            self.allocate_hashed_tag_for_policy(role_segment, sanitized_hash, blocked_tags)?
-        } else {
-            self.allocate_hashed_tag(role_segment, sanitized_hash, blocked_tags)?
-        };
+        );
+        let suffix = format!("{role_segment}{sanitized_hash:016x}");
+        let tag = self.allocate_tag(policy, &suffix, blocked_tags)?;
         self.insert_entry_with_hash(
             tag.clone(),
             domain,
+            HelperOwnerKind::Other,
             effective,
             sanitized_hash,
-            owner,
-            endpoints,
-            reserved,
+            physical_endpoints,
         )?;
         Ok(tag)
     }
@@ -2214,40 +1825,26 @@ impl OutboundRegistry {
         &mut self,
         tag: String,
         domain: OwnershipDomain,
+        helper: HelperOwnerKind,
         effective: EffectiveOutboundConfig,
-        owner: LogicalOwner,
-        endpoints: Vec<PlacedEndpointPath>,
-        reserved: bool,
+        physical_endpoints: u64,
     ) -> Result<(), OutboundRegistryError> {
-        let sanitized_hash = effective.sanitized_hash(domain);
-        self.insert_entry_with_hash(
-            tag,
-            domain,
-            effective,
-            sanitized_hash,
-            owner,
-            endpoints,
-            reserved,
-        )
+        let hash = effective.sanitized_hash(domain);
+        self.insert_entry_with_hash(tag, domain, helper, effective, hash, physical_endpoints)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn insert_entry_with_hash(
         &mut self,
         tag: String,
         domain: OwnershipDomain,
+        helper: HelperOwnerKind,
         effective: EffectiveOutboundConfig,
         sanitized_hash: u64,
-        owner: LogicalOwner,
-        endpoints: Vec<PlacedEndpointPath>,
-        reserved: bool,
+        physical_endpoints: u64,
     ) -> Result<(), OutboundRegistryError> {
         validate_tag_str(&tag)?;
         if self.index_by_tag.contains_key(&tag) {
             return Err(OutboundRegistryError::TagAlreadyPlaced);
-        }
-        if !reserved && self.reserved_tags.contains(&tag) {
-            return Err(OutboundRegistryError::ReservedTagConflict);
         }
         let next_len =
             self.entries
@@ -2256,59 +1853,33 @@ impl OutboundRegistry {
                 .ok_or(OutboundRegistryError::BudgetExceeded(
                     BudgetError::Overflow {
                         dimension: BudgetDimension::FinalOutbounds,
-                        allowed: self.max_outbounds as u64,
+                        allowed: COMMON_MAX_OUTBOUNDS as u64,
                     },
                 ))?;
-        if next_len > self.max_outbounds {
+        if next_len > COMMON_MAX_OUTBOUNDS {
             return Err(OutboundRegistryError::BudgetExceeded(
                 BudgetError::Exceeded {
                     dimension: BudgetDimension::FinalOutbounds,
                     actual: next_len as u64,
-                    allowed: self.max_outbounds as u64,
+                    allowed: COMMON_MAX_OUTBOUNDS as u64,
                 },
             ));
         }
         let idx = self.entries.len();
-        if reserved {
-            self.reserved_tags.insert(tag.clone());
-        }
         self.index_by_tag.insert(tag.clone(), idx);
         self.entries.push(PlacedOutbound {
             tag,
             domain,
             effective,
             sanitized_hash,
-            reserved,
-            endpoints,
-            owners: vec![owner],
+            helper,
+            physical_endpoints,
         });
         Ok(())
     }
 
-    pub(crate) fn attach_owner(&mut self, tag: &str, owner: LogicalOwner) {
-        if let Some(&idx) = self.index_by_tag.get(tag)
-            && !self.entries[idx].owners.contains(&owner)
-        {
-            self.entries[idx].owners.push(owner);
-        }
-    }
-
-    pub(crate) fn set_recovery_rule_set(&mut self, tag: &str, rule_set: Option<String>) {
-        if let Some(&idx) = self.index_by_tag.get(tag) {
-            for owner in &mut self.entries[idx].owners {
-                if let LogicalOwner::RecoveryMember {
-                    rule_set: slot_set, ..
-                } = owner
-                {
-                    *slot_set = rule_set.clone();
-                }
-            }
-        }
-    }
-
     fn is_tag_taken(&self, candidate: &str, blocked_tags: &BTreeSet<String>) -> bool {
         self.namespace.is_occupied(candidate)
-            || self.reserved_tags.contains(candidate)
             || self.index_by_tag.contains_key(candidate)
             || blocked_tags.contains(candidate)
     }
@@ -2332,78 +1903,21 @@ impl OutboundRegistry {
         prefixes
     }
 
-    /// Policy-owned tags (`elarni-policy-*`) prefer `DEFAULT_NAMESPACE_PREFIX` ("elarni-") first
-    /// so they stay inside the reserved `elarni-policy-` namespace required by Go `PolicyManifest`
-    /// validation even when an unrelated provider outbound (e.g. `elarni-custom`) escalated
-    /// `base_prefix` to `elarni1-`, while still escaping any wildcard matching `elarni-policy-`.
-    fn candidate_prefixes_for_policy(&self) -> Vec<String> {
-        let mut prefixes =
-            Vec::with_capacity(2 + MAX_ELARNI_PREFIX_INDEX + FALLBACK_NAMESPACE_ROOTS.len());
-        prefixes.push(DEFAULT_NAMESPACE_PREFIX.to_owned());
-        if self.base_prefix != DEFAULT_NAMESPACE_PREFIX {
-            prefixes.push(self.base_prefix.clone());
-        }
-        for index in 1..=MAX_ELARNI_PREFIX_INDEX {
-            let p = format!("elarni{index}-");
-            if p != self.base_prefix {
-                prefixes.push(p);
-            }
-        }
-        for root in FALLBACK_NAMESPACE_ROOTS {
-            let p = format!("{root}-");
-            if p != self.base_prefix {
-                prefixes.push(p);
-            }
-        }
-        prefixes
-    }
-
-    fn allocate_hashed_tag(
+    /// The first free tag of [suffix_name] and, when taken, a number. [policy] tags
+    /// (`elarni-policy-*`) prefer `DEFAULT_NAMESPACE_PREFIX` ("elarni-") first so they stay inside
+    /// the reserved `elarni-policy-` namespace required by Go `PolicyManifest` validation even when
+    /// an unrelated provider outbound (e.g. `elarni-custom`) escalated `base_prefix` to
+    /// `elarni1-`, while still escaping any wildcard matching `elarni-policy-`.
+    fn allocate_tag(
         &self,
-        role_segment: &str,
-        sanitized_hash: u64,
-        blocked_tags: &BTreeSet<String>,
-    ) -> Result<String, OutboundRegistryError> {
-        let suffix = format!("{role_segment}{sanitized_hash:016x}");
-        self.allocate_named_tag(&suffix, blocked_tags)
-    }
-
-    fn allocate_hashed_tag_for_policy(
-        &self,
-        role_segment: &str,
-        sanitized_hash: u64,
-        blocked_tags: &BTreeSet<String>,
-    ) -> Result<String, OutboundRegistryError> {
-        let suffix = format!("{role_segment}{sanitized_hash:016x}");
-        self.allocate_named_tag_for_policy(&suffix, blocked_tags)
-    }
-
-    fn allocate_named_tag(
-        &self,
+        policy: bool,
         suffix_name: &str,
         blocked_tags: &BTreeSet<String>,
     ) -> Result<String, OutboundRegistryError> {
-        self.allocate_named_tag_with_prefixes(&self.candidate_prefixes(), suffix_name, blocked_tags)
-    }
-
-    fn allocate_named_tag_for_policy(
-        &self,
-        suffix_name: &str,
-        blocked_tags: &BTreeSet<String>,
-    ) -> Result<String, OutboundRegistryError> {
-        self.allocate_named_tag_with_prefixes(
-            &self.candidate_prefixes_for_policy(),
-            suffix_name,
-            blocked_tags,
-        )
-    }
-
-    fn allocate_named_tag_with_prefixes(
-        &self,
-        prefixes: &[String],
-        suffix_name: &str,
-        blocked_tags: &BTreeSet<String>,
-    ) -> Result<String, OutboundRegistryError> {
+        let mut prefixes = self.candidate_prefixes();
+        if policy && self.base_prefix != DEFAULT_NAMESPACE_PREFIX {
+            prefixes.insert(0, DEFAULT_NAMESPACE_PREFIX.to_owned());
+        }
         let mut saw_wildcard = false;
         for ns_prefix in prefixes {
             let base = format!("{ns_prefix}{suffix_name}");
@@ -2444,62 +1958,20 @@ impl OutboundRegistry {
     }
 }
 
-fn domains_compatible_for_reuse(existing: OwnershipDomain, requested: OwnershipDomain) -> bool {
-    if existing.is_reserved_domain() || requested.is_reserved_domain() {
-        return false;
+pub(crate) fn classify_helper_kind(tag: &str, base_prefix: &str) -> HelperOwnerKind {
+    let own_name = tag.strip_prefix(base_prefix);
+    if own_name.is_some_and(|name| name.starts_with(RULE_SET_HELPER_ROLE_SEGMENT)) {
+        return HelperOwnerKind::RuleSetCopy;
     }
-    existing == requested
-}
-
-pub(crate) fn classify_helper_kind(
-    tag: &str,
-    outbound: &Value,
-    base_prefix: &str,
-) -> HelperOwnerKind {
-    if let Some(rest) = tag.strip_prefix(base_prefix) {
-        if rest == "direct" {
-            return HelperOwnerKind::Direct;
-        }
-        if rest == "block" {
-            return HelperOwnerKind::Block;
-        }
-        if rest == "dns" {
-            return HelperOwnerKind::Dns;
-        }
-        if rest == "dns-forward" {
-            return HelperOwnerKind::DnsForward;
-        }
-        if rest.starts_with("dns-bootstrap-") {
-            return HelperOwnerKind::DnsBootstrap;
-        }
-        if rest.starts_with("fragment-") || rest == "fragment" {
-            return HelperOwnerKind::Fragment;
-        }
-        if rest == "proxy" || rest == "dns-proxy" {
-            return HelperOwnerKind::ProviderReentry;
-        }
-        if rest.starts_with("apps-") {
-            return HelperOwnerKind::PerAppReentry;
-        }
-        if rest.starts_with(RULE_SET_HELPER_ROLE_SEGMENT) {
-            return HelperOwnerKind::RuleSetCopy;
-        }
-        if rest == POLICY_BLOCK_SUFFIX || rest.starts_with(&format!("{POLICY_BLOCK_SUFFIX}-")) {
-            return HelperOwnerKind::PolicyBlock;
-        }
-    }
-    if tag.starts_with("elarni-apps-") {
-        return HelperOwnerKind::PerAppReentry;
-    }
-    if tag == "elarni-policy-block" || tag.starts_with("elarni-policy-block-") {
+    let is_policy_block = |name: &str| {
+        name.strip_prefix(POLICY_BLOCK_SUFFIX)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    let default_name = tag.strip_prefix(DEFAULT_NAMESPACE_PREFIX);
+    if own_name.is_some_and(is_policy_block) || default_name.is_some_and(is_policy_block) {
         return HelperOwnerKind::PolicyBlock;
     }
-    match outbound["protocol"].as_str() {
-        Some("freedom") => HelperOwnerKind::Direct,
-        Some("blackhole") => HelperOwnerKind::Block,
-        Some("dns") => HelperOwnerKind::Dns,
-        _ => HelperOwnerKind::Other,
-    }
+    HelperOwnerKind::Other
 }
 
 fn is_preference_bearing_direct_helper(outbound: &Value, base_prefix: &str) -> bool {

@@ -747,7 +747,7 @@ fn v1_route_model_and_compiler_remain_unchanged() {
     );
     assert_eq!(serde_json::to_value(&model).unwrap(), raw_v1);
 
-    let (compiled, _tag) = compile_xray_outbound_config_with_options(
+    let compiled = compile_xray_outbound_config_with_options(
         json!({"protocol": "vless", "settings": {"vnext": [{"address": "proxy.example.invalid", "port": 443,
             "users": [{"id": "11111111-1111-4111-8111-111111111111", "encryption": "none"}]}]}}),
         &model, 1080, PacketBackend::NativeTun2Proxy, 1500, &RuntimeOptions::default(),
@@ -8474,7 +8474,7 @@ mod pr09_policy_manifest_tests {
             fake_dns: false,
             dns_policy: None,
         };
-        let (compiled_http_prim, _) = compile_xray_outbound_config_v2_with_manifest(
+        let compiled_http_prim = compile_xray_outbound_config_v2_with_manifest(
             http_srv.clone(),
             &http_primary_routes,
             10890,
@@ -8582,7 +8582,7 @@ mod pr09_policy_manifest_tests {
             fake_dns: false,
             dns_policy: None,
         };
-        let (pref_compiled, _) = compile_xray_outbound_config_v2_with_manifest(
+        let pref_compiled = compile_xray_outbound_config_v2_with_manifest(
             primary,
             &pref_routes,
             10890,
@@ -8727,7 +8727,7 @@ mod pr09_policy_manifest_tests {
             fake_dns: false,
             dns_policy: None,
         };
-        let (compiled_two, _) = compile_xray_outbound_config_v2_with_manifest(
+        let compiled_two = compile_xray_outbound_config_v2_with_manifest(
             vless(
                 "primary",
                 "primary.example",
@@ -8789,7 +8789,7 @@ mod pr09_policy_manifest_tests {
             ],
             system_domains: vec![],
         });
-        let (compiled_two_pol, _) = compile_xray_outbound_config_v2_with_manifest(
+        let compiled_two_pol = compile_xray_outbound_config_v2_with_manifest(
             vless(
                 "primary",
                 "primary.example",
@@ -9040,7 +9040,7 @@ mod pr09_policy_manifest_tests {
         };
 
         // Standalone v2
-        let (standalone, _) = compile_xray_outbound_config_v2_with_manifest(
+        let standalone = compile_xray_outbound_config_v2_with_manifest(
             vless.clone(),
             &named_doh_routes,
             10890,
@@ -9214,7 +9214,6 @@ mod pr09_policy_manifest_tests {
                     &RuntimeOptions::default(),
                 )
                 .unwrap_or_else(|error| panic!("{address:?}: {error:?}"))
-                .0
                 .config
             };
             let inherited = compile_profile_v2(
@@ -9551,7 +9550,7 @@ mod pr09_policy_manifest_tests {
             policy_routing: Some(pr_mixed.clone()),
             ..Default::default()
         };
-        let (standalone, _) = compile_xray_outbound_config_v2_with_manifest(
+        let standalone = compile_xray_outbound_config_v2_with_manifest(
             vless(
                 "primary",
                 "primary.example",

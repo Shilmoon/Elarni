@@ -25,7 +25,7 @@ pub(crate) fn compile_outbound_with(
     outbound: Value,
     routes: &RouteModel,
     runtime: &RuntimeOptions,
-) -> Result<(Vec<u8>, String), CompileError> {
+) -> Result<Vec<u8>, CompileError> {
     let backend = PacketBackend::NativeTun2Proxy;
     compile_xray_outbound_config_with_options(outbound, routes, 1080, backend, 1500, runtime)
 }
@@ -262,7 +262,7 @@ fn native_backend_blocks_the_apple_tunnel_subnets_at_the_socks_inbound() {
         "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"}))
     .unwrap();
     let compile_outbound = |backend| {
-        let (config, _) = crate::compiler::compile_xray_outbound_config_with_options(
+        let config = crate::compiler::compile_xray_outbound_config_with_options(
             node("node", "edge.example.com"),
             &routes,
             1080,
@@ -4278,15 +4278,6 @@ fn bracketed_ipv6_server_addresses_are_ip_literals() {
         pinned["outbounds"][0]["settings"]["address"],
         "2001:db8::10"
     );
-    let routes: RouteModel =
-        serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
-    let (_, host) = compile_outbound_with(
-        node("v6", "[2001:db8::10]"),
-        &routes,
-        &RuntimeOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(host, "2001:db8::10");
 }
 
 fn fingerprint_runtime(value: &str) -> RuntimeOptions {
@@ -4296,7 +4287,7 @@ fn fingerprint_runtime(value: &str) -> RuntimeOptions {
 fn compile_server(outbound: Value, runtime: &RuntimeOptions) -> Value {
     let routes: RouteModel =
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
-    let (bytes, _) = compile_outbound_with(outbound, &routes, runtime).unwrap();
+    let bytes = compile_outbound_with(outbound, &routes, runtime).unwrap();
     serde_json::from_slice::<Value>(&bytes).unwrap()["outbounds"][0].clone()
 }
 
@@ -6077,8 +6068,7 @@ fn r2_2_4_cross_platform_policy_parity_and_no_kernel_tun() {
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
     let mut wg_standalone = wg;
     wg_standalone.as_object_mut().unwrap().remove("tag");
-    let (bytes, _) =
-        compile_outbound_with(wg_standalone, &routes, &RuntimeOptions::default()).unwrap();
+    let bytes = compile_outbound_with(wg_standalone, &routes, &RuntimeOptions::default()).unwrap();
     let standalone: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(standalone["outbounds"][0]["settings"]["noKernelTun"], true);
 }
@@ -6474,7 +6464,7 @@ fn r2_5_1_and_r2_5_7_finalmask_allowlist_and_send_through_stripping() {
     let routes: RouteModel =
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
     ob.as_object_mut().unwrap().remove("tag");
-    let (bytes, _) = compile_outbound_with(ob, &routes, &RuntimeOptions::default()).unwrap();
+    let bytes = compile_outbound_with(ob, &routes, &RuntimeOptions::default()).unwrap();
     let standalone: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(standalone["outbounds"][0].get("sendThrough").is_none());
 }
@@ -6573,7 +6563,7 @@ fn r2_2_15_ipv6_doh_bootstrap_strips_brackets() {
     .unwrap();
     let mut outbound = node("proxy", "edge.example.com");
     outbound.as_object_mut().unwrap().remove("tag");
-    let (bytes, _) = compile_outbound_with(outbound, &routes, &RuntimeOptions::default()).unwrap();
+    let bytes = compile_outbound_with(outbound, &routes, &RuntimeOptions::default()).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         config["dns"]["hosts"]["2001:db8::1"],
@@ -7682,8 +7672,7 @@ fn compile_profile_with_retained_reconciles_secret_colliding_per_app_targets() {
 }
 
 // Finding 5 regression: A provider client dialing through a `freedom` helper via `dialerProxy`
-// must record `physical == true`, full-graph endpoints, inherited `domain_strategy`, and exact
-// DNS view in `compile_tunnel`'s `OutboundRegistry`.
+// must count as physical and keep its exact DNS view in `compile_tunnel`'s `OutboundRegistry`.
 #[test]
 fn compile_tunnel_registry_records_physical_endpoints_and_dns_view_for_freedom_chained_client() {
     let profile = json!({
@@ -7740,16 +7729,9 @@ fn compile_tunnel_registry_records_physical_endpoints_and_dns_view_for_freedom_c
     .unwrap();
 
     let primary_entry = tunnel.registry.entry("primary").expect("primary entry");
-    assert_eq!(primary_entry.endpoints.len(), 1);
-    assert!(
-        primary_entry.endpoints[0].physical,
-        "freedom-chained primary must be physical"
-    );
-    assert_eq!(primary_entry.endpoints[0].host, "primary.example.com");
-    assert_eq!(primary_entry.endpoints[0].domain_strategy, "UseIPv4");
     assert_eq!(
-        primary_entry.endpoints[0].bootstrap_addresses,
-        vec!["192.0.2.11"]
+        primary_entry.physical_endpoints, 1,
+        "freedom-chained primary must be physical"
     );
     assert!(
         primary_entry
@@ -7763,17 +7745,9 @@ fn compile_tunnel_registry_records_physical_endpoints_and_dns_view_for_freedom_c
         .registry
         .entry("chained-node")
         .expect("chained-node entry");
-    assert_eq!(chained_entry.endpoints.len(), 1);
-    assert!(
-        chained_entry.endpoints[0].physical,
-        "freedom-chained provider client must be physical"
-    );
-    assert_eq!(chained_entry.endpoints[0].host, "chained.example.com");
-    assert_eq!(chained_entry.endpoints[0].port, 8443);
-    assert_eq!(chained_entry.endpoints[0].domain_strategy, "UseIPv4");
     assert_eq!(
-        chained_entry.endpoints[0].bootstrap_addresses,
-        vec!["203.0.113.42"]
+        chained_entry.physical_endpoints, 1,
+        "freedom-chained provider client must be physical"
     );
     assert!(
         chained_entry
@@ -11412,7 +11386,7 @@ mod policy_group_manifest_tests {
         }
 
         // Standalone compile_xray_outbound_config_v2_with_manifest produces validated manifest too.
-        let (compiled, host) = compile_xray_outbound_config_v2_with_manifest(
+        let compiled = compile_xray_outbound_config_v2_with_manifest(
             vless(
                 "p",
                 "standalone.test",
@@ -11443,7 +11417,6 @@ mod policy_group_manifest_tests {
             ),
         )
         .expect("standalone outbound with policy group");
-        assert_eq!(host, "standalone.test");
         compiled
             .policy_manifest
             .validate_against_config(&compiled.config)

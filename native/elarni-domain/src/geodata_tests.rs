@@ -1,6 +1,6 @@
 //! Ported from the desktop app's test/geodata_test.dart.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
 use crate::geodata::{
     Addr, GeoEntries, GeodataFiles, ListKind, Network, SiteEntry, SiteMatch, decode_geo_list,
-    geodata_list, in_network, index_geodata, sha256_hex,
+    geodata_list, in_network, index_file,
 };
 use crate::routing_explain::{GeoFiles, ProfileLists};
 use crate::test_support::{WorkClock, assert_golden, ffi, fixture_text};
@@ -93,7 +93,7 @@ pub(crate) fn file(entries: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn entries(file: &[u8], kind: ListKind, code: &str) -> GeoEntries {
-    let lists = index_geodata(file, kind).unwrap();
+    let lists = index_file(file, kind, &mut HashMap::new()).unwrap();
     let (_, list) = lists.iter().find(|(key, _)| key == code).unwrap();
     decode_geo_list(&file[list.offset..list.offset + list.length], kind).unwrap()
 }
@@ -194,7 +194,9 @@ fn entries_with_many_attribute_sets_are_grouped_in_one_pass() {
         let file = file(&[site("x", &entries)]);
         let started = WorkClock::start();
         assert_eq!(
-            index_geodata(&file, ListKind::Sites).unwrap()[0].1.count,
+            index_file(&file, ListKind::Sites, &mut HashMap::new()).unwrap()[0]
+                .1
+                .count,
             20_000
         );
         started.elapsed()
@@ -205,7 +207,7 @@ fn entries_with_many_attribute_sets_are_grouped_in_one_pass() {
 
 #[test]
 fn the_index_names_each_list_once_with_its_size_and_short_names() {
-    let lists = index_geodata(&sites_file(), ListKind::Sites).unwrap();
+    let lists = index_file(&sites_file(), ListKind::Sites, &mut HashMap::new()).unwrap();
     let keys: Vec<&str> = lists.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(keys, ["youtube", "google"]);
     let youtube = &lists[0].1;
@@ -248,7 +250,7 @@ fn site_entries_match_as_xray_matches_them() {
 #[test]
 fn network_lists_show_their_first_networks_and_match_addresses() {
     let networks = networks_file();
-    let lists = index_geodata(&networks, ListKind::Networks).unwrap();
+    let lists = index_file(&networks, ListKind::Networks, &mut HashMap::new()).unwrap();
     let ru = &lists.iter().find(|(key, _)| key == "ru").unwrap().1;
     assert_eq!(ru.count, 4);
     assert_eq!(
@@ -295,7 +297,7 @@ fn network_prefixes_read_as_the_core_reads_them() {
     let all = entries(&file, ListKind::Networks, "all");
     assert!(all.matches_address(address("8.8.8.8")));
     assert!(!all.matches_address(address("2001:db8::1")));
-    let lists = index_geodata(&file, ListKind::Networks).unwrap();
+    let lists = index_file(&file, ListKind::Networks, &mut HashMap::new()).unwrap();
     assert_eq!(lists[0].1.examples, ["0.0.0.0/0"]);
     // A prefix longer than the address is dropped, not shortened.
     let bad = entries(&file, ListKind::Networks, "bad");
@@ -358,7 +360,14 @@ fn a_request_reads_each_list_once() {
 #[test]
 fn a_damaged_file_is_refused() {
     let sites = sites_file();
-    assert!(index_geodata(&sites[..sites.len() - 3], ListKind::Sites).is_err());
+    assert!(
+        index_file(
+            &sites[..sites.len() - 3],
+            ListKind::Sites,
+            &mut HashMap::new()
+        )
+        .is_err()
+    );
 }
 
 // Ported from the overflow cases of test/geodata_test.dart; protowire.ConsumeVarint, which Xray reads geofiles
@@ -376,7 +385,7 @@ fn an_overflowing_varint_is_refused_and_a_negative_site_type_skipped() {
     bad_terminal.extend([0x80; 9]);
     bad_terminal.push(0x02);
     assert!(decode_geo_list(&bad_terminal, ListKind::Sites).is_err());
-    assert!(index_geodata(&bad_terminal, ListKind::Sites).is_err());
+    assert!(index_file(&bad_terminal, ListKind::Sites, &mut HashMap::new()).is_err());
 
     // -1 as a site type (ten bytes, the last 0x01) is no type Xray knows: the entry is skipped.
     let mut entry = vec![1 << 3];
@@ -612,15 +621,6 @@ fn geodata_requirements_helpers_and_validation() {
     ];
     for (s, w) in list_cases {
         assert_eq!(geodata_list(s).as_deref(), w, "{s}");
-    }
-    #[rustfmt::skip]
-    let hash_cases: [(&[u8], &str); 3] = [
-        (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
-        (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
-    ];
-    for (s, w) in hash_cases {
-        assert_eq!(sha256_hex(s), w);
     }
     #[rustfmt::skip]
     let bad_cases = [

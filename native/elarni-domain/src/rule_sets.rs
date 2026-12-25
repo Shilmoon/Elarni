@@ -24,10 +24,10 @@ use crate::model::{
     FailoverBudget, FailoverCandidate, PolicyRoutingRuntime, PreferredIp, RouteModel, RouteModelV2,
 };
 use crate::outbound_registry::{
-    EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
-    OutboundRegistryError, OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason,
-    RetainedOutbound, RuleReferenceOwnership, classify_rule_object_ownership,
-    placed_endpoints_for_outbound, sanitized_outbound_hash,
+    EffectiveOutboundConfig, HelperOwnerKind, OutboundRegistry, OutboundRegistryError,
+    OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason, RetainedOutbound,
+    RuleReferenceOwnership, classify_rule_object_ownership, physical_endpoints,
+    sanitized_outbound_hash,
 };
 use crate::policy_budget::{
     BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
@@ -491,17 +491,10 @@ impl Combined {
             member_bootstrap,
         )
         .map_err(|_| "invalid")?;
-        let member_placed_eps =
-            placed_endpoints_for_outbound(&its_endpoints, 0, Some(placed.outbounds.len()));
         let member_request = PlacementRequest::new(
             OwnershipDomain::Recovery,
             member_effective,
-            LogicalOwner::RecoveryMember {
-                server_index: None,
-                candidate_index: Some(place),
-                rule_set: None,
-            },
-            member_placed_eps,
+            physical_endpoints(&its_endpoints, 0),
         )
         .with_naming_hash(sanitized_outbound_hash(&identity.0));
         let tag = placed
@@ -662,7 +655,6 @@ impl Combined {
             sets["sets"].as_array_mut().ok_or("invalid")?.push(new_set);
             Some(name)
         };
-        next.registry.set_recovery_rule_set(&tag, set.clone());
         let after = profile_endpoints(&next.config).map_err(|_| "invalid")?;
         next.failover
             .as_mut()
@@ -702,11 +694,7 @@ impl Combined {
         check_failover_config_budget(&next.config, outbounds.len(), budget)
             .map_err(|_| "budget")?;
         if let Some(limits) = policy_limits {
-            let summary = next.registry.budget_summary().map_err(|_| "budget")?;
-            let policy_servers = summary
-                .policy_fixed_outbounds
-                .checked_add(summary.policy_group_outbounds)
-                .ok_or("budget")?;
+            let policy_servers = next.registry.budget_summary().policy_servers;
             if policy_servers > limits.additional_unique_policy_servers {
                 return Err("budget");
             }
@@ -722,10 +710,7 @@ impl Combined {
             {
                 return Err("invalid");
             }
-            let summary = next.registry.budget_summary().map_err(|_| "budget")?;
-            let staged_policy_servers = summary
-                .policy_fixed_outbounds
-                .saturating_add(summary.policy_group_outbounds);
+            let staged_policy_servers = next.registry.budget_summary().policy_servers;
             let staged_bytes = serde_json::to_vec(&next.config).map_err(|_| "invalid")?;
             draft
                 .clone()
@@ -1150,10 +1135,8 @@ impl Placed<'_> {
         // the candidate's provider namespace forced a suffixed block tag in `its`.
         let is_policy_block = self
             .its_registry
-            .owners_of(tag)
-            .contains(&LogicalOwner::Helper {
-                kind: HelperOwnerKind::PolicyBlock,
-            });
+            .entry(tag)
+            .is_some_and(|entry| entry.helper == HelperOwnerKind::PolicyBlock);
         if is_policy_block
             && let Some(primary_block) = self.primary_block_tag
             && self
@@ -1206,13 +1189,6 @@ impl Placed<'_> {
                         | OwnershipDomain::ProviderPolicyGroup
                 ) || self.same_helper_endpoints(held_index, its_index))
             {
-                if source_domain == OwnershipDomain::PolicyFixed {
-                    for owner in self.its_registry.owners_of(tag) {
-                        if owner.domain() == OwnershipDomain::PolicyFixed {
-                            self.registry.attach_owner(tag, owner.clone());
-                        }
-                    }
-                }
                 self.renamed.insert(tag.to_owned(), tag.to_owned());
                 return Ok(tag.to_owned());
             }
@@ -1221,96 +1197,13 @@ impl Placed<'_> {
             return Err("dnsOutbound");
         }
 
-        let placed_eps = placed_endpoints_for_outbound(
-            self.its_endpoints,
-            its_index,
-            Some(self.outbounds.len()),
-        );
+        let physical = physical_endpoints(self.its_endpoints, its_index);
         let name = match source_domain {
-            OwnershipDomain::PerApp => {
-                let req = PlacementRequest::new(
-                    OwnershipDomain::PerApp,
-                    its_effective,
-                    LogicalOwner::PerApp {
-                        process: format!("rule-set:{tag}"),
-                    },
-                    placed_eps,
-                );
-                self.registry
-                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
-                    .map_err(registry_error_to_reason)?
-                    .into_iter()
-                    .next()
-                    .ok_or("invalid")?
-            }
-            OwnershipDomain::PolicyFixed => {
-                let mut fixed_owners: Vec<LogicalOwner> = self
-                    .its_registry
-                    .owners_of(tag)
-                    .iter()
-                    .filter(|owner| owner.domain() == OwnershipDomain::PolicyFixed)
-                    .cloned()
-                    .collect();
-                if fixed_owners.is_empty() {
-                    fixed_owners.push(LogicalOwner::PolicyFixed {
-                        rule_id: format!("rule-set:{tag}"),
-                        server_slot: 0,
-                    });
-                }
-                let requests: Vec<PlacementRequest> = fixed_owners
-                    .into_iter()
-                    .map(|owner| {
-                        PlacementRequest::new(
-                            OwnershipDomain::PolicyFixed,
-                            its_effective.clone(),
-                            owner,
-                            placed_eps.clone(),
-                        )
-                    })
-                    .collect();
-                self.registry
-                    .reconcile_retained_step(&requests, self.retained, self.restart_reasons)
-                    .map_err(registry_error_to_reason)?
-                    .into_iter()
-                    .next()
-                    .ok_or("invalid")?
-            }
-            OwnershipDomain::PolicyGroup => {
-                let req = PlacementRequest::new(
-                    OwnershipDomain::PolicyGroup,
-                    its_effective,
-                    LogicalOwner::PolicyGroupMember {
-                        group_slot: 0,
-                        member_slot: 0,
-                        server_slot: 0,
-                    },
-                    placed_eps,
-                );
-                self.registry
-                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
-                    .map_err(registry_error_to_reason)?
-                    .into_iter()
-                    .next()
-                    .ok_or("invalid")?
-            }
-            OwnershipDomain::ProviderPolicyGroup => {
-                let owner = self
-                    .its_registry
-                    .owners_of(tag)
-                    .iter()
-                    .find(|owner| owner.domain() == OwnershipDomain::ProviderPolicyGroup)
-                    .cloned()
-                    .unwrap_or_else(|| LogicalOwner::ProviderPolicyGroupMember {
-                        group_slot: 0,
-                        member_slot: 0,
-                        provider_group_name: tag.to_owned(),
-                    });
-                let req = PlacementRequest::new(
-                    OwnershipDomain::ProviderPolicyGroup,
-                    its_effective,
-                    owner,
-                    placed_eps,
-                );
+            OwnershipDomain::PerApp
+            | OwnershipDomain::PolicyFixed
+            | OwnershipDomain::PolicyGroup
+            | OwnershipDomain::ProviderPolicyGroup => {
+                let req = PlacementRequest::new(source_domain, its_effective, physical);
                 self.registry
                     .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
                     .map_err(registry_error_to_reason)?
@@ -1323,7 +1216,7 @@ impl Placed<'_> {
             | OwnershipDomain::DefaultPrimary
             | OwnershipDomain::Recovery => self
                 .registry
-                .place_rule_set_helper(its_effective, placed_eps)
+                .place_rule_set_helper(its_effective, physical)
                 .map_err(registry_error_to_reason)?,
         };
         let already_materialized = self

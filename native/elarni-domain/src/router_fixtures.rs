@@ -47,7 +47,7 @@ fn compiled_fixtures() -> Value {
             "named-in-range.test": ["198.51.100.8"]},
         "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch"}))
     .unwrap();
-    let (outbound, _) = compile_xray_outbound_config_with_options(
+    let outbound = compile_xray_outbound_config_with_options(
         client("node"),
         &routes,
         10890,
@@ -86,7 +86,7 @@ fn compiled_fixtures() -> Value {
         "staticHosts": {"pinned-direct.test": ["127.0.0.1"]},
         "fallbackAction": "proxy"}))
     .unwrap();
-    let (automatic_ip, _) = compile_xray_outbound_config_with_options(
+    let automatic_ip = compile_xray_outbound_config_with_options(
         client("node"),
         &pinned,
         10890,
@@ -101,7 +101,7 @@ fn compiled_fixtures() -> Value {
     // The TUN backend (Android, Windows, Linux) with the same direct rule for 198.51.100.0/24,
     // which holds the TUN's own addresses; in proxy-only per-app mode unlisted apps go direct.
     let tun = |runtime: &RuntimeOptions| {
-        let (config, _) = compile_xray_outbound_config_with_options(
+        let config = compile_xray_outbound_config_with_options(
             client("node"),
             &routes,
             10890,
@@ -151,7 +151,7 @@ fn compiled_fixtures() -> Value {
     let fake_dns: RouteModel = serde_json::from_value(json!({
         "rules": [], "dnsServers": ["192.0.2.53"], "fakeDns": true, "fallbackAction": "proxy"}))
     .unwrap();
-    let (fake_dns, _) = compile_xray_outbound_config_with_options(
+    let fake_dns = compile_xray_outbound_config_with_options(
         client("node"),
         &fake_dns,
         10890,
@@ -173,7 +173,7 @@ fn compiled_fixtures() -> Value {
         let runtime: RuntimeOptions = serde_json::from_value(json!({"perAppMode": "bypass",
             "perAppProcesses": processes, "perAppTargets": targets}))
         .unwrap();
-        let (config, _) = compile_xray_outbound_config_with_options(
+        let config = compile_xray_outbound_config_with_options(
             client("node"),
             &routes,
             10890,
@@ -716,7 +716,7 @@ fn doh_spellings_fixture() -> Value {
                 system_domains: vec![],
             }),
         };
-        let (compiled, _) = crate::compiler::compile_xray_outbound_config_v2_with_manifest(
+        let compiled = crate::compiler::compile_xray_outbound_config_v2_with_manifest(
             json!({"tag": "node", "protocol": "vless", "settings": {"address": "127.0.0.1", "port": 1,
                 "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}}),
             &routes,
