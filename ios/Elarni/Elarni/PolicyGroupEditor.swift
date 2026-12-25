@@ -263,18 +263,15 @@ struct PolicyGroupDraft: Equatable {
 
 enum PolicyDeleteResolution: Equatable {
   case block
-  case replaceWithServer(PolicyServerRef)
   case replaceWithTarget(PolicyTarget)
 
   /// The `resolution` of a `PolicyEdit` (native/elarni-domain/src/policy_edit.rs).
   var payload: [String: Any] {
-    let target: PolicyTarget
     switch self {
-    case .block: return ["action": "block"]
-    case .replaceWithServer(let server): target = .server(server)
-    case .replaceWithTarget(let other): target = other
+    case .block: ["action": "block"]
+    case .replaceWithTarget(let target):
+      ["action": "replaceWith", "target": (try? RoutingDomainDecoder.encodeJSONObject(target)) ?? [:]]
     }
-    return ["action": "replaceWith", "target": (try? RoutingDomainDecoder.encodeJSONObject(target)) ?? [:]]
   }
 }
 
@@ -651,16 +648,17 @@ struct PolicyDestinationPickerSheet: View {
     .accessibilityLabel("\(choice.name), \(choice.subscriptionName)\(choice.eligibility.isEligible ? "" : ", \(choice.eligibility.localizedReason)")")
     .accessibilityIdentifier("policy.server.\(choice.ref.subscriptionId).\(choice.ref.nodeId)")
   }
+}
 
-  private func serverLabels(_ choice: PolicyServerChoice) -> some View {
-    VStack(alignment: .leading, spacing: 3) {
-      Text(choice.name).foregroundStyle(AppPalette.text).fixedSize(horizontal: false, vertical: true)
-      Text("\(choice.subscriptionName) · \(choice.protocolName.uppercased())")
-        .font(.caption).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
-      if !choice.eligibility.isEligible {
-        Text(choice.eligibility.localizedReason)
-          .font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
-      }
+/// A server in a picker: its name, subscription and protocol, and why it cannot be picked.
+@MainActor private func serverLabels(_ choice: PolicyServerChoice) -> some View {
+  VStack(alignment: .leading, spacing: 3) {
+    Text(choice.name).foregroundStyle(AppPalette.text).fixedSize(horizontal: false, vertical: true)
+    Text("\(choice.subscriptionName) · \(choice.protocolName.uppercased())")
+      .font(.caption).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
+    if !choice.eligibility.isEligible {
+      Text(choice.eligibility.localizedReason)
+        .font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
     }
   }
 }
@@ -691,15 +689,7 @@ struct PolicyServerPickerSheet: View {
               } label: {
                 HStack(spacing: 10) {
                   LocationFlag(location: choice.location)
-                  VStack(alignment: .leading, spacing: 3) {
-                    Text(choice.name).foregroundStyle(AppPalette.text).fixedSize(horizontal: false, vertical: true)
-                    Text("\(choice.subscriptionName) · \(choice.protocolName.uppercased())")
-                      .font(.caption).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
-                    if !choice.eligibility.isEligible {
-                      Text(choice.eligibility.localizedReason)
-                        .font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
-                    }
-                  }
+                  serverLabels(choice)
                   Spacer(minLength: 8)
                 }.frame(minHeight: 44).contentShape(Rectangle())
               }
@@ -1005,12 +995,7 @@ struct PolicyGroupEditorView: View {
             .accessibilityIdentifier("policy.groupEditor.save")
         }
       }
-      .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
-        Button("Discard", role: .destructive) { dismiss() }
-        Button("Cancel", role: .cancel) {}
-      } message: {
-        Text("Changes to this server group are not saved yet.")
-      }
+      .discardDialog($discarding, message: Text("Changes to this server group are not saved yet.")) { dismiss() }
       .confirmationDialog(
         "Delete this server group?",
         isPresented: Binding(get: { confirmingUnusedDeleteRevision != nil }, set: { if !$0 { confirmingUnusedDeleteRevision = nil } }),
@@ -1203,10 +1188,7 @@ struct PolicyImpactSheet: View {
 
   private var chosenResolution: PolicyDeleteResolution? {
     if mode == "block" { return .block }
-    guard let replacementTarget else { return nil }
-    if allowGroupTargetReplacement { return .replaceWithTarget(replacementTarget) }
-    if case .server(let ref) = replacementTarget { return .replaceWithServer(ref) }
-    return nil
+    return replacementTarget.map { .replaceWithTarget($0) }
   }
 
   var body: some View {
@@ -1704,7 +1686,6 @@ struct RoutingExportSheet: View {
     do {
       let result = try model.performRoutingExport(
         profileID: profileID,
-        format: "json",
         acceptLoss: acceptLoss,
         allowManagedSnapshot: allowManagedSnapshot
       )

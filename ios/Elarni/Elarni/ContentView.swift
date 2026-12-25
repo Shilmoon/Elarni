@@ -1113,12 +1113,7 @@ struct ServerConfigView: View {
               .appConfirmButton().disabled(!dirty || model.busy || node == nil).accessibilityIdentifier("server-config-save")
           }
         }
-        .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
-          Button("Discard", role: .destructive) { dismiss() }
-          Button("Cancel", role: .cancel) {}
-        } message: {
-          Text("Changes to \(node?.name ?? String(localized: "Configuration")) are not saved yet.")
-        }
+        .discardDialog($discarding, message: Text("Changes to \(node?.name ?? String(localized: "Configuration")) are not saved yet.")) { dismiss() }
         .interactiveDismissDisabled(dirty || model.busy).appErrors()
     }
   }

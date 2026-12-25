@@ -97,22 +97,4 @@ final class DomainBridgeTests: XCTestCase {
       XCTAssertEqual((env["payload"] as? [String: Any])?["k"] as? String, "v")
     }
   }
-
-  func testAssetRevisionValidationAndDelegation() {
-    let hex = String(repeating: "0123456789abcdef", count: 4)
-    let uuid = "01234567-89ab-cdef-0123-456789abcdef"
-    XCTAssertTrue(AssetRevision.isHex(hex) && !AssetRevision.isLegacyUUID(hex) && AssetRevision.isValid(hex))
-    XCTAssertTrue(AssetRevision.isHex(hex) && AssetRevision.isValid(hex))
-    XCTAssertTrue(!AssetRevision.isHex(uuid) && AssetRevision.isLegacyUUID(uuid) && AssetRevision.isValid(uuid))
-    XCTAssertTrue(AssetRevision.isLegacyUUID(uuid) && AssetRevision.isValid(uuid))
-
-    for bad in [
-      "", hex.uppercased(), uuid.uppercased(), String(hex.dropLast()), hex + "0", String(uuid.dropLast()), uuid + "0",
-      "0123456-789ab-cdef-0123-456789abcdef", "01234567089ab-cdef-0123-456789abcdef",
-      String(hex.dropLast()) + "g", "01234567-89ab-cdef-0123-456789abcdeg", "../01234567-89ab-cdef-0123-456789abc",
-    ] {
-      XCTAssertFalse(AssetRevision.isValid(bad), bad)
-      XCTAssertFalse(AssetRevision.isValid(bad), bad)
-    }
-  }
 }

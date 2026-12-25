@@ -1677,16 +1677,6 @@
         }
       }
     },
-    "Add domain list" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Добавить список доменов"
-          }
-        }
-      }
-    },
     "Add it here." : {
       "localizations" : {
         "ru" : {
@@ -1713,16 +1703,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сначала добавьте или верните из скрытых подходящий сервер."
-          }
-        }
-      }
-    },
-    "Add preset" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Добавить набор"
           }
         }
       }
@@ -2217,16 +2197,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Опрашивается только для этих сайтов"
-          }
-        }
-      }
-    },
-    "Assignments" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Назначения"
           }
         }
       }
@@ -2885,16 +2855,6 @@
         }
       }
     },
-    "Choose direct DNS by domain" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Выбирать прямой DNS по домену"
-          }
-        }
-      }
-    },
     "Choose how to update the routing rules that use this group before deleting it." : {
       "localizations" : {
         "ru" : {
@@ -3255,16 +3215,6 @@
         }
       }
     },
-    "Connection idle timeout (seconds)" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Тайм-аут простоя соединения (секунды)"
-          }
-        }
-      }
-    },
     "Connection needs attention" : {
       "localizations" : {
         "ru" : {
@@ -3495,16 +3445,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Конфликт DNS: для цели только по TCP требуется TCP- или DoH-резолвер."
-          }
-        }
-      }
-    },
-    "DNS over HTTPS" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DNS over HTTPS"
           }
         }
       }
@@ -4318,16 +4258,6 @@
         }
       }
     },
-    "Earlier rules take all of it." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Правила выше перехватывают его полностью."
-          }
-        }
-      }
-    },
     "Earlier rules take some of it." : {
       "localizations" : {
         "ru" : {
@@ -4890,16 +4820,6 @@
         }
       }
     },
-    "Expected body (optional)" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ожидаемое тело ответа (необязательно)"
-          }
-        }
-      }
-    },
     "Expected response body" : {
       "localizations" : {
         "ru" : {
@@ -5303,16 +5223,6 @@
         }
       }
     },
-    "HTTP or HTTPS URL" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "URL с HTTP или HTTPS"
-          }
-        }
-      }
-    },
     "HTTP port" : {
       "localizations" : {
         "ru" : {
@@ -5359,16 +5269,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проверка не пройдена: %lld из 3"
-          }
-        }
-      }
-    },
-    "Health check timed out." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Истекло время проверки доступности."
           }
         }
       }
@@ -5576,16 +5476,6 @@
         }
       }
     },
-    "IPv4 or IPv6 address" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Адрес IPv4 или IPv6"
-          }
-        }
-      }
-    },
     "IPv6" : {
       "shouldTranslate" : false
     },
@@ -5645,16 +5535,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Если в ней выбранный сервер, VPN отключится. Маршрутизация провайдера из этой подписки тоже будет удалена."
-          }
-        }
-      }
-    },
-    "If no match" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Если нет совпадения"
           }
         }
       }
@@ -6004,26 +5884,6 @@
         }
       }
     },
-    "Keep domain identity with Fake DNS" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сохранять домены с помощью Fake DNS"
-          }
-        }
-      }
-    },
-    "Keep names" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Не разрешать имена"
-          }
-        }
-      }
-    },
     "Keep one resolver for every other site: add another before removing this one or giving it only some sites." : {
       "localizations" : {
         "ru" : {
@@ -6183,16 +6043,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Список с %@"
-          }
-        }
-      }
-    },
-    "Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit routing and DNS." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Списки обновляются раз в день, пока приложение открыто. При неудачной загрузке остаются последние рабочие правила. Списки редактируются в разделе «Дополнительно» экрана «Изменить маршрутизацию и DNS»."
           }
         }
       }
@@ -6419,16 +6269,6 @@
         }
       }
     },
-    "Manual" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Вручную"
-          }
-        }
-      }
-    },
     "Manual selection" : {
       "localizations" : {
         "ru" : {
@@ -6475,16 +6315,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Только соединения по адресу"
-          }
-        }
-      }
-    },
-    "Matching domains use direct DNS; the others use remote DNS. Off preserves ordered fallback." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Подходящие домены используют прямой DNS, остальные — удалённый. Если выключено, остаётся порядок с запасным вариантом."
           }
         }
       }
@@ -7545,16 +7375,6 @@
         }
       }
     },
-    "One target per line. Domains support domain:, full:, regexp:, and geosite:. Networks support IPv4, IPv6, CIDR, and geoip:." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "По одной цели на строку. Для доменов поддерживаются domain:, full:, regexp: и geosite:, для сетей — IPv4, IPv6, CIDR и geoip:."
-          }
-        }
-      }
-    },
     "Online" : {
       "localizations" : {
         "ru" : {
@@ -7787,16 +7607,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Пакеты"
-          }
-        }
-      }
-    },
-    "Packets (tlshello or range)" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Пакеты (tlshello или диапазон)"
           }
         }
       }
@@ -8254,16 +8064,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Правилам прокси и серверам нужны коды, которых нет в геофайлах: %@. Исправьте профиль или ссылки на его геофайлы."
-          }
-        }
-      }
-    },
-    "Proxy unmatched traffic" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Проксировать остальной трафик"
           }
         }
       }
@@ -9078,16 +8878,6 @@
         }
       }
     },
-    "Resolve these hostnames to the addresses you specify. Hostnames must be unique." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Эти имена хостов разрешаются в указанные вами адреса. Имена хостов не должны повторяться."
-          }
-        }
-      }
-    },
     "Resolver" : {
       "localizations" : {
         "ru" : {
@@ -9114,26 +8904,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "IP-адрес резолвера"
-          }
-        }
-      }
-    },
-    "Resolver or bootstrap IP" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "IP резолвера или начального DNS"
-          }
-        }
-      }
-    },
-    "Resolver type" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Тип резолвера"
           }
         }
       }
@@ -9326,16 +9096,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Профили маршрутизации"
-          }
-        }
-      }
-    },
-    "Rule order" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Порядок правил"
           }
         }
       }
@@ -12001,16 +11761,6 @@
         }
       }
     },
-    "Transfer check stalled." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Проверка передачи данных зависла."
-          }
-        }
-      }
-    },
     "Transport" : {
       "localizations" : {
         "ru" : {
@@ -12394,16 +12144,6 @@
         }
       }
     },
-    "Use domains for" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Использовать домены для"
-          }
-        }
-      }
-    },
     "Use for %@" : {
       "localizations" : {
         "ru" : {
@@ -12706,16 +12446,6 @@
         }
       }
     },
-    "Waiting before retrying." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ожидание перед повторной попыткой."
-          }
-        }
-      }
-    },
     "Waiting for network" : {
       "localizations" : {
         "ru" : {
@@ -12762,26 +12492,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Еженедельно"
-          }
-        }
-      }
-    },
-    "When needed" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "При необходимости"
-          }
-        }
-      }
-    },
-    "When off, traffic that does not match a rule goes directly to its destination." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Если выключено, трафик, не подпавший ни под одно правило, идёт напрямую."
           }
         }
       }
@@ -12842,16 +12552,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проводная сеть"
-          }
-        }
-      }
-    },
-    "With real DNS, domain rules depend on supported traffic sniffing. Encrypted hostnames and other protocols may need IP rules." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "С обычным DNS правила по доменам зависят от поддерживаемого распознавания трафика. Для зашифрованных имён и других протоколов могут понадобиться правила по IP."
           }
         }
       }
@@ -13083,9 +12783,6 @@
           }
         }
       }
-    },
-    "example.com" : {
-      "shouldTranslate" : false
     },
     "example.com or *.internal.lan" : {
       "localizations" : {

@@ -256,11 +256,11 @@ struct CoreChecks {
     try check("asset revision validator accepts 64-hex and legacy lowercase UUID and rejects malformed values") {
       let hex = String(repeating: "0123456789abcdef", count: 4)
       let uuid = "01234567-89ab-cdef-0123-456789abcdef"
-      try expect(AssetRevision.isHex(hex) && !AssetRevision.isLegacyUUID(hex), "64-hex")
-      try expect(!AssetRevision.isHex(uuid) && AssetRevision.isLegacyUUID(uuid), "legacy UUID")
+      try expect(AssetRevision.isHex(hex) && !AssetRevision.isLegacyUUID(hex) && AssetRevision.isValid(hex), "64-hex")
+      try expect(!AssetRevision.isHex(uuid) && AssetRevision.isLegacyUUID(uuid) && AssetRevision.isValid(uuid), "legacy UUID")
       for bad in ["", hex.uppercased(), uuid.uppercased(), String(hex.dropLast()), hex + "0",
-                  String(uuid.dropLast()), uuid + "0", "0123456-789ab-cdef-0123-456789abcdef",
-                  String(hex.dropLast()) + "g", "01234567-89ab-cdef-0123-456789abcdeg"] {
+                  String(uuid.dropLast()), uuid + "0", "0123456-789ab-cdef-0123-456789abcdef", "01234567089ab-cdef-0123-456789abcdef",
+                  String(hex.dropLast()) + "g", "01234567-89ab-cdef-0123-456789abcdeg", "../01234567-89ab-cdef-0123-456789abc"] {
         try expect(!AssetRevision.isValid(bad), "accepted invalid revision: \(bad)")
       }
     }

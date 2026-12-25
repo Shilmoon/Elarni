@@ -231,13 +231,10 @@ void main() {
       final name = entry['name'] as String;
       final initial = Map<String, dynamic>.from(entry['initial'] as Map);
       final edits = [for (final op in entry['edits'] as List) Map<String, dynamic>.from(op as Map)];
-      final div = (entry['divergences'] as Map?)?['dart'] as Map<String, dynamic>?;
-      final expectedDraft = (div?['expectedDraft'] ?? entry['expectedDraft']) as Map<String, dynamic>?;
-      final expectedOutcome = Map<String, dynamic>.from((div?['outcome'] ?? entry['outcome']) as Map);
+      final expectedDraft = entry['expectedDraft'] as Map<String, dynamic>?;
+      final expectedOutcome = Map<String, dynamic>.from(entry['outcome'] as Map);
 
       testWidgets(name, (tester) async {
-        if (div != null) expect((div['reason'] as String).trim(), isNotEmpty);
-
         await tester.binding.setSurfaceSize(const Size(1100, 800));
         addTearDown(() => tester.binding.setSurfaceSize(null));
         final ok = expectedOutcome['ok'] == true, issue = expectedOutcome['issue'] as String?;

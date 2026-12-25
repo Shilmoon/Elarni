@@ -204,10 +204,7 @@ struct RoutingEditor: View {
         .accessibilityIdentifier("routing.changes")
       }
     }
-    .confirmationDialog(String(localized: "Discard changes?"), isPresented: $leaving, titleVisibility: .visible) {
-      Button("Discard", role: .destructive) { dismiss() }
-      Button("Cancel", role: .cancel) {}
-    } message: { Text("Changes to \(title) are not saved yet.") }
+    .discardDialog($leaving, message: Text("Changes to \(title) are not saved yet.")) { dismiss() }
     .sheet(item: $chip) { selection in
       RoutingChipSheet(action: selection.action, rule: selection.rule,
                        view: RoutingWords.editorView(rule: selection.rule, sites: draft.sites(selection.action), labels: labels),
@@ -1055,22 +1052,9 @@ struct RoutingEditor: View {
 
   /// Takes the groups as they are after Server groups closes, and this profile when nothing in it was edited.
   private func followCatalog() {
-    let fresh = model.policyEditingSnapshot()
     if !dirty {
-      snapshot = fresh
-      if let id = profile?.id {
-        if let reloaded = fresh.profile(id: id) {
-          let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
-          draft = next
-          baseline = next.composed()
-          baselinePolicy = next.policy
-          deletedRemotely = false
-        } else {
-          deletedRemotely = true
-          saveProblem = String(localized: "This routing profile was deleted.")
-        }
-      }
-    } else if snapshot != nil, !takeRevision(of: fresh) {
+      reloadAtomically()
+    } else if snapshot != nil, !takeRevision(of: model.policyEditingSnapshot()) {
       conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
     }
   }

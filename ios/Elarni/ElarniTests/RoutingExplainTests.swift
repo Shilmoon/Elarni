@@ -1,6 +1,16 @@
 import XCTest
 @testable import Elarni
 
+/// The cache key of a profile's overview without a selected server or a running tunnel.
+func policyKey(_ profileJSON: String) -> RoutingExplainCache.PolicyKey {
+  RoutingExplainCache.PolicyKey(
+    profileID: "p1", profileJSON: profileJSON, files: RoutingFiles(), isViewedOnly: false,
+    catalogRevision: 1, coordinatedRevision: 1, selectedID: nil, serverCarriesUdp: true,
+    serverRouting: false, systemDNSUnavailable: false, liveSession: nil, liveRevision: nil,
+    livePolicySequence: nil, liveUnknown: false, usingPreviousConfig: false
+  )
+}
+
 /// The Routing tab's answers come from the Rust domain crate; these decode its real responses into the Swift model.
 /// Local files only: a geosite file written here, and paths that do not exist.
 @MainActor
@@ -52,9 +62,20 @@ final class RoutingExplainTests: XCTestCase {
     try RoutingExplain.decode(RoutingExplain.request("routingOverview", payload: ["profile": profile, "files": files.payload]))
   }
 
+  private func policyOverview(_ files: RoutingFiles) throws -> PolicyOverviewData {
+    try RoutingExplain.decode(RoutingExplain.request("routingOverview", payload: ["policyVersion": 1, "profile": profile, "files": files.payload]))
+  }
+
+  /// The chips of one of the profile's own groups.
+  private func chips(_ action: RuleAction, _ overview: PolicyOverviewData) throws -> [RuleChip] {
+    let rule = try XCTUnwrap(overview.rules.first { if case .builtin(action, _) = $0.origin { true } else { false } })
+    return RuleChips.policyChips(rule, overview: overview)
+  }
+
   func testOverviewDecodesGroupsInRunOrderWithListSizesAndLabels() throws {
     let sites = try geosite(["youtube": ["youtube.com", "youtube.ru", "ytimg.com"], "private": ["lan", "local"]])
-    let data = try overview(RoutingFiles(sites: sites, networks: directory.appendingPathComponent("missing-geoip.dat").path))
+    let files = RoutingFiles(sites: sites, networks: directory.appendingPathComponent("missing-geoip.dat").path)
+    let data = try overview(files)
     XCTAssertEqual(data.groups.map(\.action), [.block, .direct, .proxy])
     // Site rules, then network rules, each as the profile writes it.
     XCTAssertEqual(data.groups[1].rules.map(\.text), ["domain:ru", "lkfl2.nalog.ru", "geosite:private", "geoip:ru", "192.0.2.0/24"])
@@ -80,11 +101,12 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertTrue(data.dns.fakeDns)
 
     // Chips: named lists and labels first, then single sites; sizes from the file.
-    let direct = RuleChips.chips(data.groups[1], overview: data)
+    let policy = try policyOverview(files)
+    let direct = try chips(.direct, policy)
     XCTAssertEqual(direct.map(\.rule), ["domain:ru", "geosite:private", "geoip:ru", "lkfl2.nalog.ru", "192.0.2.0/24"])
     XCTAssertEqual(direct[0].text, String(localized: "All .\("ru") sites"))
     XCTAssertEqual(direct[1].text, "\(String(localized: "Local network")) · \(String(localized: "\(2) sites"))")
-    XCTAssertEqual(RuleChips.chips(data.groups[2], overview: data).first?.text, "YouTube · \(String(localized: "\(3) sites"))")
+    XCTAssertEqual(try chips(.proxy, policy).first?.text, "YouTube · \(String(localized: "\(3) sites"))")
   }
 
   func testUnreadFilesLeaveListsWithoutSizes() throws {
@@ -96,7 +118,7 @@ final class RoutingExplainTests: XCTestCase {
       XCTAssertEqual(lists.count, 4)
       XCTAssertTrue(lists.allSatisfy { $0.count == nil }, "an unread file has no sizes")
       // Its chips show only the kind of list.
-      let chip = RuleChips.chips(data.groups[2], overview: data)[0]
+      let chip = try chips(.proxy, policyOverview(files))[0]
       XCTAssertEqual(chip.text, "YouTube · \(String(localized: "sites"))")
       XCTAssertNil(data.overlaps, "overlaps wait for the lists")
     }
@@ -114,9 +136,9 @@ final class RoutingExplainTests: XCTestCase {
       XCTAssertEqual($0 as? RoutingExplain.Failure, .failed)
     }
     let cache = RoutingExplainCache()
-    let key = RoutingExplainCache.OverviewKey(profile: "[1, 2]", files: RoutingFiles(), udp: true)
-    await cache.load(key)
-    XCTAssertEqual(cache.overview(key), .invalid)
+    let key = policyKey("[1, 2]")
+    await cache.loadPolicy(key, profileJSON: "[1, 2]") { ["policyVersion": 1, "profile": "[1, 2]"] }
+    XCTAssertEqual(cache.policyOverview(key), .invalid)
     await cache.loadCounts(["[1, 2]", profile])
     XCTAssertEqual(cache.counts["[1, 2]"], .some(nil))
     XCTAssertEqual(cache.counts[profile], 10)
@@ -126,6 +148,10 @@ final class RoutingExplainTests: XCTestCase {
     let files = RoutingFiles(sites: try geosite(["youtube": ["youtube.com", "youtube.ru"]]))
     var settings = IOSTunnelSettings()
     let all = RoutingNetworkRoutes(settings)
+    // The step of the path the page marks, and its rule.
+    func outcome(_ target: String, _ routes: RoutingNetworkRoutes) async throws -> PolicyCheckOutcome {
+      .site(try await RoutingExplain.policyCheck(["policyVersion": 1, "profile": profile, "files": files.payload, "target": target, "routes": routes.payload]))
+    }
     // The first group that matches decides; later ones are named.
     let ru = try await RoutingExplain.check(profile: profile, files: files, target: "https://www.youtube.ru/watch", routes: all)
     XCTAssertEqual(ru.target, .name("www.youtube.ru"))
@@ -133,8 +159,9 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(ru.alsoMatch, [RuleHit(action: .proxy, rule: "geosite:youtube")])
     XCTAssertEqual(ru.unchecked, [], "the read file has no such list: it takes nothing")
     XCTAssertFalse(ru.uncertain)
-    XCTAssertEqual(RoutingCheckOutcome.site(ru).step, 2)
-    XCTAssertEqual(RoutingCheckOutcome.site(ru).marked, ru.hit)
+    let ruOutcome = try await outcome("https://www.youtube.ru/watch", all)
+    XCTAssertEqual(ruOutcome.step, 2)
+    XCTAssertEqual(ruOutcome.markedHit?.matcher, "domain:ru")
     // Without the file, the lists before the decision are not checked.
     let unread = try await RoutingExplain.check(profile: profile, files: RoutingFiles(), target: "www.youtube.ru", routes: all)
     XCTAssertEqual(unread.hit, RuleHit(action: .direct, rule: "domain:ru"))
@@ -146,7 +173,8 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(other.action, .proxy)
     XCTAssertEqual(other.note, "addressNext")
     XCTAssertTrue(other.uncertain)
-    XCTAssertEqual(RoutingCheckOutcome.site(other).step, 3)
+    let otherStep = try await outcome("example.org", all).step
+    XCTAssertEqual(otherStep, 3)
     // No profile: nothing takes it.
     let none = try await RoutingExplain.check(profile: nil, files: RoutingFiles(), target: "192.0.2.1", routes: all)
     XCTAssertEqual(none.target, .address("192.0.2.1"))
@@ -161,26 +189,30 @@ final class RoutingExplainTests: XCTestCase {
     let narrow = RoutingNetworkRoutes(settings)
     let outside = try await RoutingExplain.check(profile: profile, files: files, target: "192.0.2.1", routes: narrow)
     XCTAssertTrue(outside.outsideVpn)
-    XCTAssertEqual(RoutingCheckOutcome.site(outside).step, 1)
+    let outsideStep = try await outcome("192.0.2.1", narrow).step
+    XCTAssertEqual(outsideStep, 1)
     let fakeDns = try await RoutingExplain.check(profile: profile, files: files, target: "198.18.0.5", routes: narrow)
     XCTAssertFalse(fakeDns.outsideVpn)
     // Neither a site nor an address.
     let typo = try await RoutingExplain.check(profile: profile, files: files, target: "exa mple", routes: all)
     XCTAssertNil(typo.target)
-    XCTAssertNil(RoutingCheckOutcome.site(typo).step)
+    let typoStep = try await outcome("exa mple", all).step
+    XCTAssertNil(typoStep)
   }
 
   func testAWordFindsTheRuleNamedLikeIt() throws {
-    let data = try overview(RoutingFiles())
-    XCTAssertTrue(RoutingCheckOutcome.isWord("youtube"))
-    XCTAssertFalse(RoutingCheckOutcome.isWord("youtube.com"))
-    XCTAssertEqual(RoutingCheckOutcome.namedRule("YouTube", in: data), RuleHit(action: .proxy, rule: "geosite:youtube"))
-    XCTAssertEqual(RoutingCheckOutcome.namedRule("tracker", in: data), RuleHit(action: .block, rule: "keyword:tracker"))
-    // Downloaded lists come after every rule.
-    XCTAssertEqual(RoutingCheckOutcome.namedRule("lists", in: data), RuleHit(action: .block, rule: "https://lists.example/block.txt"))
-    XCTAssertNil(RoutingCheckOutcome.namedRule("discord", in: data))
-    XCTAssertEqual(RoutingCheckOutcome.named(RuleHit(action: .block, rule: "keyword:tracker")).step, 2)
-    XCTAssertNil(RoutingCheckOutcome.nothingNamed("discord").step)
+    let data = try policyOverview(RoutingFiles())
+    XCTAssertTrue(PolicyCheckOutcome.isWord("youtube"))
+    XCTAssertFalse(PolicyCheckOutcome.isWord("youtube.com"))
+    func found(_ word: String) -> [String]? {
+      PolicyCheckOutcome.namedRule(word, in: data).map { [$0.target.ruleAction?.rawValue ?? "", $0.matcher] }
+    }
+    XCTAssertEqual(found("YouTube"), ["proxy", "geosite:youtube"])
+    XCTAssertEqual(found("tracker"), ["block", "keyword:tracker"])
+    XCTAssertEqual(found("lists"), ["block", "https://lists.example/block.txt"])
+    XCTAssertNil(found("discord"))
+    XCTAssertEqual(PolicyCheckOutcome.named(try XCTUnwrap(PolicyCheckOutcome.namedRule("tracker", in: data))).step, 2)
+    XCTAssertNil(PolicyCheckOutcome.nothingNamed("discord").step)
   }
 
   func testChipsFoldIntoTwoRowsAndTheCheckedOneIsPulledOut() {
@@ -559,12 +591,7 @@ final class RoutingExplainTests: XCTestCase {
   func testAnOverviewWhoseFirstReaderLeftIsReadyForTheNext() async {
     let cache = RoutingExplainCache()
     let profileJSON = #"{"Name":"Reopened","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:blocked.test"]}"#
-    let key = RoutingExplainCache.PolicyKey(
-      profileID: "p1", profileJSON: profileJSON, files: RoutingFiles(), isViewedOnly: false,
-      catalogRevision: 1, coordinatedRevision: 1, selectedID: nil, serverCarriesUdp: true,
-      serverRouting: false, systemDNSUnavailable: false, liveSession: nil, liveRevision: nil,
-      livePolicySequence: nil, liveUnknown: false, usingPreviousConfig: false
-    )
+    let key = policyKey(profileJSON)
     let load = { await cache.loadPolicy(key, profileJSON: profileJSON) {
       ["policyVersion": 1, "profile": profileJSON, "files": RoutingFiles().payload]
     } }
@@ -593,12 +620,7 @@ final class RoutingExplainTests: XCTestCase {
     // and that a subsequent `resolveCheckProfile` blocks calling `routingCheck` with a nil profile fallback.
     let cache = RoutingExplainCache()
     let profileJSON = #"{"Name":"BlockedRules","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:blocked.test"]}"#
-    let key = RoutingExplainCache.PolicyKey(
-      profileID: "p1", profileJSON: profileJSON, files: RoutingFiles(), isViewedOnly: false,
-      catalogRevision: 1, coordinatedRevision: 1, selectedID: nil, serverCarriesUdp: true,
-      serverRouting: false, systemDNSUnavailable: false, liveSession: nil, liveRevision: nil,
-      livePolicySequence: nil, liveUnknown: false, usingPreviousConfig: false
-    )
+    let key = policyKey(profileJSON)
     await cache.loadPolicy(key, profileJSON: profileJSON) {
       ["policyVersion": 2, "profile": profileJSON, "files": RoutingFiles().payload]
     }

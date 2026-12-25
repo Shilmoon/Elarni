@@ -173,20 +173,20 @@ final class RoutingExplainFixtureTests: XCTestCase {
     do { try await cancelDirect.value; XCTFail("Expected CancellationError") } catch is CancellationError {}
 
     let cache = RoutingExplainCache()
-    let key = RoutingExplainCache.OverviewKey(profile: validProfile, files: RoutingFiles(), udp: true)
-    let cancelLoad = Task { @MainActor in XCTAssertTrue(Task.isCancelled); await cache.load(key) }
-    cancelLoad.cancel()
-    await cancelLoad.value
-    XCTAssertNil(cache.overview(key), "Cancelled load must clear .loading and leave no entry")
-    XCTAssertFalse(cache.counts.keys.contains(validProfile))
-
     let cancelCounts = Task { @MainActor in XCTAssertTrue(Task.isCancelled); await cache.loadCounts([validProfile]) }
     cancelCounts.cancel()
     await cancelCounts.value
     XCTAssertFalse(cache.counts.keys.contains(validProfile))
 
-    await cache.load(key)
-    XCTAssertEqual(cache.overview(key)?.data?.ruleCount, 1)
+    // A load whose caller was cancelled still runs to its end.
+    let key = policyKey(validProfile)
+    let cancelLoad = Task { @MainActor in
+      XCTAssertTrue(Task.isCancelled)
+      await cache.loadPolicy(key, profileJSON: validProfile) { ["policyVersion": 1, "profile": validProfile] }
+    }
+    cancelLoad.cancel()
+    await cancelLoad.value
+    XCTAssertEqual(cache.policyOverview(key)?.data?.ruleCount, 1)
     XCTAssertEqual(cache.counts[validProfile], 1)
   }
 }

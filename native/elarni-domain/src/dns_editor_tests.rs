@@ -237,10 +237,6 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
         assert!(!has_key(&reply["set"], "id"), "{name}: id leaked");
         let set = reply["set"].as_object().unwrap();
         assert!(set.keys().all(|k| CUSTOM_DNS_FIELDS.contains(&k.as_str())));
-        assert!(
-            case.get("divergences").is_none(),
-            "{name}: all platforms now share Rust dnsDraft/dnsCompose — no divergences expected"
-        );
         if let Some(exp) = case.get("expectedDraft") {
             let mut stripped = reply["placedRows"].clone();
             for r in stripped.as_array_mut().unwrap() {

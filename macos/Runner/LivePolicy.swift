@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum PolicyLiveControlError: Error, Equatable, Sendable {
@@ -155,6 +156,7 @@ extension ConnectionSupportSnapshot {
 @MainActor
 protocol LivePolicyHost: AnyObject {
   var livePolicy: LivePolicyState { get set }
+  var rolledBackPlanDigests: Set<String> { get set }
   var policyRevisionHistory: PolicyRevisionHistory { get }
   var policyRepairStatus: PolicyRepairStatus { get }
   var tunnelConnected: Bool { get }
@@ -163,6 +165,20 @@ protocol LivePolicyHost: AnyObject {
 }
 
 extension LivePolicyHost {
+  nonisolated static func planDigest(_ plan: Data) -> String {
+    Data(SHA256.hash(data: plan)).base64EncodedString()
+  }
+
+  func noteRolledBackPlan(_ candidate: Data, restored previous: Data?) {
+    let candidateDigest = Self.planDigest(candidate)
+    if let previous {
+      let previousDigest = Self.planDigest(previous)
+      rolledBackPlanDigests.remove(previousDigest)
+      guard candidateDigest != previousDigest else { return }
+    }
+    rolledBackPlanDigests.insert(candidateDigest)
+  }
+
   /// The known status of the running groups as an explanation takes it.
   var livePolicyMap: [String: Any]? {
     guard let snapshot = livePolicy.snapshot,

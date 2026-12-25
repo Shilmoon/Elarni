@@ -188,12 +188,6 @@ struct RuleMeaning: Decodable, Equatable, Sendable {
   /// The rule to use instead of a plain one (domain:<text>).
   var suggestion: String?
 
-  init(form: String, text: String? = nil, suggestion: String? = nil) {
-    self.form = form
-    self.text = text
-    self.suggestion = suggestion
-  }
-
   /// Whether the rule goes into a group's network rules (…Ip) rather than its site rules.
   var isNetwork: Bool {
     switch form {
@@ -341,30 +335,13 @@ enum RoutingExplain {
     guard let data = reply.data else { throw Failure.failed }
     guard reply.status == ELARNI_STATUS_OK else {
       if reply.status == ELARNI_STATUS_UNSUPPORTED_VERSION { throw Failure.unsupportedVersion }
+      if let refusal = RoutingDomainDecoder.policyRefusal(reply.jsonObject()) { throw refusal }
       guard reply.status == ELARNI_STATUS_PARSE_ERROR else { throw Failure.failed }
       switch reply.jsonObject()?["code"] as? String {
       case "invalidRouting": throw Failure.invalidRouting
       case "notAListRule": throw Failure.notAList
       default: throw Failure.failed
       }
-    }
-    return data
-  }
-
-  /// Policy-aware Rust domain explain request routed through `RoutingDomainDecoder`.
-  nonisolated static func policyRequest(_ operation: String, payload: [String: Any]) throws -> Data {
-    let reply: (status: ElarniStatus, response: [String: Any]?)
-    do { reply = try RoutingDomainDecoder.requestStatus(operation, payload: payload) }
-    catch { throw Failure.failed }
-    guard reply.status == ELARNI_STATUS_OK, let response = reply.response,
-          JSONSerialization.isValidJSONObject(response),
-          let data = try? JSONSerialization.data(withJSONObject: response) else {
-      if reply.status == ELARNI_STATUS_UNSUPPORTED_VERSION { throw Failure.unsupportedVersion }
-      if reply.status == ELARNI_STATUS_PARSE_ERROR, reply.response?["code"] as? String == "invalidRouting" {
-        throw Failure.invalidRouting
-      }
-      if let refusal = RoutingDomainDecoder.policyRefusal(reply.response) { throw refusal }
-      throw Failure.failed
     }
     return data
   }
@@ -378,16 +355,14 @@ enum RoutingExplain {
   private static func perform<Value: Decodable & Sendable>(
     _ operation: String,
     _ payload: [String: Any],
-    as type: Value.Type,
-    policy: Bool = false
+    as type: Value.Type
   ) async throws -> Value {
     let body = try JSONSerialization.data(withJSONObject: payload)
     let value: Value = try await withCheckedThrowingContinuation { continuation in
       queue.async {
         continuation.resume(with: Result {
           guard let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw Failure.failed }
-          let data = policy ? try policyRequest(operation, payload: payload) : try request(operation, payload: payload)
-          return try decode(data, as: Value.self)
+          return try decode(request(operation, payload: payload), as: Value.self)
         })
       }
     }
@@ -402,12 +377,12 @@ enum RoutingExplain {
 
   /// Policy-aware v2 `routingOverview` (`policyVersion: 1`, secret-free).
   static func policyOverview(_ payload: [String: Any]) async throws -> PolicyOverviewData {
-    try await perform("routingOverview", payload, as: PolicyOverviewData.self, policy: true)
+    try await perform("routingOverview", payload, as: PolicyOverviewData.self)
   }
 
   /// Policy-aware v2 `routingCheck` (`policyVersion: 1`, secret-free).
   static func policyCheck(_ payload: [String: Any]) async throws -> PolicyCheckData {
-    try await perform("routingCheck", payload, as: PolicyCheckData.self, policy: true)
+    try await perform("routingCheck", payload, as: PolicyCheckData.self)
   }
 
   /// `directSources` of a compile payload with its `files`; fails when the domain refuses the compile.
@@ -439,16 +414,6 @@ enum RoutingExplain {
   }
 }
 
-/// The overview of a profile, as the page has it.
-enum RoutingOverviewState: Equatable {
-  case loading
-  case ready(RoutingOverviewData)
-  /// The crate refuses the profile: the path shows no rules.
-  case invalid
-  case failed
-  var data: RoutingOverviewData? { if case .ready(let data) = self { data } else { nil } }
-}
-
 /// The v2 policy-aware overview of a profile, as the Routing page renders it.
 enum PolicyOverviewState: Equatable {
   case loading
@@ -463,7 +428,6 @@ enum PolicyOverviewState: Equatable {
 /// not read its lists again. Keys hold the profile text and the files' paths, which change with every download.
 @MainActor @Observable
 final class RoutingExplainCache {
-  struct OverviewKey: Hashable { let profile: String; let files: RoutingFiles; let udp: Bool }
   /// Lightweight scalar identity for cached v2 policy overviews; computed without building FFI payloads
   /// or reading Keychain during SwiftUI body evaluation.
   struct PolicyKey: Hashable {
@@ -483,29 +447,12 @@ final class RoutingExplainCache {
     let liveUnknown: Bool
     let usingPreviousConfig: Bool
   }
-  private(set) var overviews: [OverviewKey: RoutingOverviewState] = [:]
   private(set) var policyOverviews: [PolicyKey: PolicyOverviewState] = [:]
   @ObservationIgnored private var policyLoads: [PolicyKey: Task<Void, Never>] = [:]
   /// Rule counts by profile text, for the picker; nil for a profile the crate refuses.
   private(set) var counts: [String: Int?] = [:]
 
-  func overview(_ key: OverviewKey) -> RoutingOverviewState? { overviews[key] }
   func policyOverview(_ key: PolicyKey) -> PolicyOverviewState? { policyOverviews[key] }
-
-  func load(_ key: OverviewKey) async {
-    if let known = overviews[key], known != .failed { return }
-    overviews[key] = .loading
-    let state: RoutingOverviewState
-    do { state = .ready(try await RoutingExplain.overview(profile: key.profile, files: key.files, serverCarriesUdp: key.udp)) }
-    catch RoutingExplain.Failure.invalidRouting { state = .invalid }
-    catch is CancellationError { overviews[key] = nil; return }
-    catch { state = .failed }
-    // Only the newest few stay: a profile is re-read when its text or files change.
-    if overviews.count > 24 { overviews = overviews.filter { $0.key == key || $0.value == .loading } }
-    overviews[key] = state
-    if case .ready(let data) = state { counts[key.profile] = data.ruleCount }
-    if state == .invalid { counts[key.profile] = .some(nil) }
-  }
 
   func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: () throws -> [String: Any]) async {
     if let running = policyLoads[key] { return await running.value }
@@ -519,6 +466,7 @@ final class RoutingExplainCache {
       catch RoutingExplain.Failure.invalidRouting { state = .invalid }
       catch RoutingExplain.Failure.unsupportedVersion { state = .unsupportedVersion }
       catch { state = .failed }
+      // Only the newest few stay: a profile is re-read when its text or files change.
       if policyOverviews.count > 24 { policyOverviews = policyOverviews.filter { $0.key == key || $0.value == .loading } }
       policyOverviews[key] = state
       policyLoads[key] = nil
@@ -609,25 +557,6 @@ enum RoutingWords {
   /// A short list of names: all of them up to three, else the first two and how many more.
   static func join(_ items: [String]) -> String {
     items.count <= 3 ? items.joined(separator: ", ") : String(localized: "\(items.prefix(2).joined(separator: ", ")) and \(items.count - 2) more")
-  }
-
-  /// What resolver `index` is asked for, under its address; nil for the first asked for every name.
-  static func resolverCaption(_ resolvers: [ResolverView], _ index: Int) -> String? {
-    let resolver = resolvers[index]
-    switch resolver.answers {
-    // A site list set but empty leaves it no site, and the core skips it as a fallback too.
-    case "none": return String(localized: "Used for no site: its site list is empty")
-    case "sites":
-      let names = resolver.sites.map(name) + resolver.lists.map(managedList)
-      return names.isEmpty ? nil : String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), join(names))
-    default:
-      // A later one asked for every name stands in for those before it.
-      switch resolvers.prefix(index).filter({ $0.answers == "all" }).count {
-      case 0: return nil
-      case 1: return String(localized: "Used when the first fails or takes over 2 s")
-      default: return String(localized: "Used when the ones before fail or take over 2 s")
-      }
-    }
   }
 
   /// How a checked name is looked up, in one line: the fixed address that answers it, else the network (System DNS)
@@ -729,22 +658,6 @@ struct RuleChip: Identifiable, Equatable {
 }
 
 enum RuleChips {
-  /// A group's chips: named lists and labels first, then single sites and addresses, as the desktop lane orders them.
-  static func chips(_ group: RuleGroupView, overview: RoutingOverviewData) -> [RuleChip] {
-    var named: [RuleChip] = [], single: [RuleChip] = []
-    for rule in group.rules {
-      let name = RoutingWords.label(rule), detail = RoutingWords.size(rule.list)
-      let chip = RuleChip(rule: rule.text, name: name, detail: detail, overlap: overview.overlap(group.action, rule.text))
-      if detail == nil && name == plain(rule.text) { single.append(chip) } else { named.append(chip) }
-    }
-    return named + single
-  }
-
-  private static func plain(_ rule: String) -> String {
-    for prefix in ["domain:", "full:"] where rule.lowercased().hasPrefix(prefix) { return String(rule.dropFirst(prefix.count)) }
-    return rule
-  }
-
   /// Which chips fit in `rows` rows of `width`, with an "N more" chip for the rest. A chip in `pinned` (the one a
   /// check stops at) is pulled out of "N more" and shown in place of the last chip that fits.
   static func fold(widths: [CGFloat], moreWidth: (Int) -> CGFloat, width: CGFloat, spacing: CGFloat, rows: Int,
@@ -784,56 +697,6 @@ enum RuleChips {
       width += ceil((badge as NSString).size(withAttributes: [.font: small]).width) + 24
     }
     return width
-  }
-}
-
-// MARK: - The check
-
-/// Where a checked connection stops, as the iOS path numbers its steps: 1 Network routes, 2 Rules, 3 Everything else.
-enum RoutingCheckOutcome: Equatable {
-  /// A word without a dot is a service's name, not a site: the first rule named like it.
-  case named(RuleHit)
-  /// No rule is named like the word.
-  case nothingNamed(String)
-  /// What the crate answered for a site or an address.
-  case site(RoutingCheckData)
-
-  var step: Int? {
-    switch self {
-    case .named: 2
-    case .nothingNamed: nil
-    case .site(let check):
-      check.target == nil ? nil : check.outsideVpn ? 1 : check.hit == nil ? 3 : 2
-    }
-  }
-  /// The rule the path marks.
-  var marked: RuleHit? {
-    switch self {
-    case .named(let hit): hit
-    case .site(let check): check.hit
-    case .nothingNamed: nil
-    }
-  }
-
-  /// Whether the text is a word, so a name rather than a site (desktop `_find`).
-  static func isWord(_ text: String) -> Bool { text.rangeOfCharacter(from: CharacterSet(charactersIn: ".:/\\")) == nil }
-
-  /// The first rule whose name or value holds `word`, in the order the groups are checked; downloaded lists come
-  /// after every rule. Inverted rules name what they leave out.
-  static func namedRule(_ word: String, in overview: RoutingOverviewData) -> RuleHit? {
-    let query = word.lowercased()
-    let prefix = try! NSRegularExpression(pattern: "^(geosite|geoip|domain|full|keyword|regexp|ext:[^:]*):", options: .caseInsensitive)
-    for group in overview.groups {
-      for rule in group.rules where !rule.inverted {
-        let range = NSRange(rule.text.startIndex..., in: rule.text)
-        let value = prefix.stringByReplacingMatches(in: rule.text, range: range, withTemplate: "")
-        if value.lowercased().contains(query) || RoutingWords.name(rule).lowercased().contains(query) {
-          return RuleHit(action: group.action, rule: rule.text)
-        }
-      }
-    }
-    return overview.managed.first { RoutingWords.managedList($0.url).lowercased().contains(query) }
-      .map { RuleHit(action: $0.action, rule: $0.url) }
   }
 }
 
@@ -1061,10 +924,14 @@ struct PolicyCheckData: Decodable, Equatable, Sendable {
   }
 }
 
-/// Checked site/address/word result backed by Rust `PolicyCheckData` (no Swift matcher).
+/// Where a checked connection stops, as the iOS path numbers its steps: 1 Network routes, 2 Rules, 3 Everything else.
+/// Backed by Rust `PolicyCheckData` (no Swift matcher).
 enum PolicyCheckOutcome: Equatable {
+  /// A word without a dot is a service's name, not a site: the first rule named like it.
   case named(PolicyRuleHit)
+  /// No rule is named like the word.
   case nothingNamed(String)
+  /// What the crate answered for a site or an address.
   case site(PolicyCheckData)
 
   var step: Int? {
@@ -1077,6 +944,9 @@ enum PolicyCheckOutcome: Equatable {
   var markedHit: PolicyRuleHit? {
     switch self { case .named(let h): h; case .site(let c): c.hit; case .nothingNamed: nil }
   }
+  /// Whether the text is a word, so a name rather than a site (desktop `_find`).
+  static func isWord(_ text: String) -> Bool { text.rangeOfCharacter(from: CharacterSet(charactersIn: ".:/\\")) == nil }
+
   /// Display-label search for a single word (not a site/IP) over Rust-resolved rules.
   static func namedRule(_ word: String, in overview: PolicyOverviewData) -> PolicyRuleHit? {
     let query = word.lowercased()
@@ -1102,6 +972,7 @@ enum PolicyCheckOutcome: Equatable {
 }
 
 extension RuleChips {
+  /// A rule's chips: named lists and labels first, then single sites and addresses, as the desktop lane orders them.
   static func policyChips(_ rule: PolicyRuleOverview, overview: PolicyOverviewData) -> [RuleChip] {
     if case .managed(_, let url, _) = rule.origin {
       let label = RoutingWords.managedList(url ?? rule.id)
@@ -1132,11 +1003,10 @@ extension RuleChips {
   }
 }
 
-extension IOSTunnelSettings {
-  /// Under Standard kill switch, what `directSources` says leaves outside the VPN; nil for Off/Strict or empty/unknown.
-  func standardDirectWarning(_ sources: [DirectSource]?) -> String? {
-    guard killSwitch == .standard, let sources, !sources.isEmpty else { return nil }
-    let names = sources.map { source in
+extension [DirectSource] {
+  /// The sources as the Direct warnings name them.
+  var warningNames: String {
+    map { source in
       let name = switch source.id {
       case .rules: String(localized: "routing rules")
       case .defaultRoute: String(localized: "the default route")
@@ -1145,8 +1015,15 @@ extension IOSTunnelSettings {
       case .profileOwn: String(localized: "the provider profile’s own rules")
       }
       return source.certainty == .possible ? String(localized: "\(name) (possibly)") : name
-    }
-    return String(localized: "In Standard mode, Direct connections leave outside the VPN. Going Direct now: \(names.joined(separator: ", ")).")
+    }.joined(separator: ", ")
+  }
+}
+
+extension IOSTunnelSettings {
+  /// Under Standard kill switch, what `directSources` says leaves outside the VPN; nil for Off/Strict or empty/unknown.
+  func standardDirectWarning(_ sources: [DirectSource]?) -> String? {
+    guard killSwitch == .standard, let sources, !sources.isEmpty else { return nil }
+    return String(localized: "In Standard mode, Direct connections leave outside the VPN. Going Direct now: \(sources.warningNames).")
   }
 
   /// Unified Direct warning for BOTH Standard and Strict kill-switch modes.
@@ -1278,14 +1155,17 @@ extension RoutingWords {
     }
   }
 
+  /// What resolver `index` is asked for, under its address; nil for the first asked for every name.
   static func policyResolverCaption(_ resolvers: [PolicyResolverView], _ index: Int) -> String? {
     let resolver = resolvers[index]
     switch resolver.answers {
+    // A site list set but empty leaves it no site, and the core skips it as a fallback too.
     case "none": return String(localized: "Used for no site: its site list is empty")
     case "sites":
       let names = resolver.sites.map { name($0.legacyView) } + resolver.lists.map(managedList)
       return names.isEmpty ? nil : String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), join(names))
     default:
+      // A later one asked for every name stands in for those before it.
       switch resolvers.prefix(index).filter({ $0.answers == "all" }).count {
       case 0: return nil
       case 1: return String(localized: "Used when the first fails or takes over 2 s")
@@ -1306,30 +1186,23 @@ extension RoutingWords {
       servers.indices.contains(idx) ? (servers[idx].host.isEmpty ? servers[idx].address : servers[idx].host) : String(localized: "Resolver \(idx + 1)")
     }.joined(separator: " → ")
 
+    let suffix = names.isEmpty ? "" : " (\(names))"
+
     switch dns.path {
     case "blocked":
       lines.append(String(localized: "Protected DNS: blocked because the destination has no available server."))
-    case "pinnedToTarget":
+    case "pinnedToTarget",
+         "fakeDns" where dns.pinnedTarget != nil:
       let exitName = dns.pinnedTarget.map(targetLabel) ?? String(localized: "the selected target")
-      let resolverSuffix = names.isEmpty ? "" : " (\(names))"
-      lines.append(String(localized: "Protected DNS: pinned via \(exitName)\(resolverSuffix)."))
-    case "fakeDns":
-      if let pinned = dns.pinnedTarget {
-        let exitName = targetLabel(pinned)
-        let resolverSuffix = names.isEmpty ? "" : " (\(names))"
-        lines.append(String(localized: "Protected DNS: pinned via \(exitName)\(resolverSuffix)."))
+      lines.append(String(localized: "Protected DNS: pinned via \(exitName)\(suffix)."))
+    case "preliminaryPrimaryRemote":
+      lines.append(String(localized: "Protected DNS: preliminary lookup via primary remote resolver\(suffix) before IP rules."))
+    default:
+      if dns.path == "systemThenResolvers", !systemDNSUnavailable, let system = dns.system {
+        lines.append(String(localized: "DNS: your network first (\(system)), then \(names)."))
       } else if !names.isEmpty {
         lines.append(String(localized: "DNS: \(names)."))
       }
-    case "preliminaryPrimaryRemote":
-      let resolverSuffix = names.isEmpty ? "" : " (\(names))"
-      lines.append(String(localized: "Protected DNS: preliminary lookup via primary remote resolver\(resolverSuffix) before IP rules."))
-    case "systemThenResolvers":
-      let sys = systemDNSUnavailable ? nil : dns.system
-      if let sys { lines.append(String(localized: "DNS: your network first (\(sys)), then \(names).")) }
-      else if !names.isEmpty { lines.append(String(localized: "DNS: \(names).")) }
-    default:
-      if !names.isEmpty { lines.append(String(localized: "DNS: \(names).")) }
     }
     if dns.systemSuppressed { lines.append(String(localized: "System DNS suppressed for this protected domain.")) }
     else if dns.systemDisabledByStrict { lines.append(String(localized: "System DNS is disabled under Strict kill switch.")) }
