@@ -845,22 +845,26 @@ void main() {
   // directSources decodes strictly: the domain's order kept, an unknown source
   // left out, and another schema or an unknown certainty is not known (null).
   test('directSources answers decode strictly', () {
-    expect(
-      decodeDirectSources({
-        'schemaVersion': 1,
-        'sources': [
-          {'id': 'perApp', 'certainty': 'certain'},
-          {'id': 'later', 'certainty': 'certain'},
-          {'id': 'dns', 'certainty': 'possible'},
-        ],
-      }),
-      const [
-        DirectSource(DirectSourceId.perApp, DirectCertainty.certain),
-        DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+    final sources = decodeDirectSources({
+      'schemaVersion': 1,
+      'policyVersion': 1,
+      'sources': [
+        {'id': 'perApp', 'certainty': 'certain'},
+        {'id': 'later', 'certainty': 'certain'},
+        {'id': 'dns', 'certainty': 'possible'},
       ],
-    );
+    });
+    expect(sources, const [
+      DirectSource(DirectSourceId.perApp, DirectCertainty.certain),
+      DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+    ]);
+    expect(hasPossibleDirectSource(sources!), isTrue);
     expect(decodeDirectSources({'schemaVersion': 1, 'sources': []}), isEmpty);
     expect(decodeDirectSources({'schemaVersion': 2, 'sources': []}), isNull);
+    expect(
+      decodeDirectSources({'schemaVersion': 1, 'policyVersion': 2, 'sources': []}),
+      isNull,
+    );
     expect(
       decodeDirectSources({
         'schemaVersion': 1,
@@ -1117,32 +1121,6 @@ void main() {
         ),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_invalid')),
       );
-    });
-
-    test('older native hosts returning MissingPluginException map cleanly to unsupported_operation', () async {
-      messenger.setMockMethodCallHandler(channel, (call) async => throw MissingPluginException(call.method));
-      for (final call in [
-        () => control.policyGroupStatus(),
-        () => control.checkPolicyGroup(
-              'g-auto',
-              session: 'sess-1',
-              expectedRevision: 1,
-              expectedGroupGeneration: 1,
-            ),
-        () => control.selectPolicyMember(
-              'g-media',
-              'm1',
-              expectedRevision: 1,
-              session: 'sess-1',
-              expectedGroupGeneration: 1,
-              requestId: 'req-1',
-            ),
-      ]) {
-        await expectLater(
-          call(),
-          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'unsupported_operation')),
-        );
-      }
     });
 
     test('RecentConnection parses policy slots and PolicyRevisionLabelStore isolates revisions', () {

@@ -24,6 +24,7 @@ Map<String, Object?> _withGeoFiles(Map<String, Object?> payload) => switch (payl
 };
 
 final explainCases = fixtureCases('routing_explain.json');
+final policyExplainCases = fixtureCases('routing_explain.json', key: 'policyCases');
 
 final routingPresetsFixture = Map<String, Object?>.unmodifiable(
   liveDomain('routingPresets', const {}),

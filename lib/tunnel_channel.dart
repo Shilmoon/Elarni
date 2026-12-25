@@ -544,7 +544,6 @@ final class NativeTunnelControl
   final void Function(void Function(bool)?)? _waitingListenerRegistrar;
   void Function()? _stateListener;
   void Function(bool)? _waitingListener;
-  bool? _policySupported;
 
   @override
   Future<SubscriptionSnapshot> setNodeFavorite(
@@ -1239,34 +1238,13 @@ final class NativeTunnelControl
   @override
   Future<PolicyOverviewData> policyRoutingOverview(
     Map<String, Object?> payload,
-  ) async {
-    try {
-      return PolicyOverviewData.fromMap(
-        await _mapResult('routingOverview', payload),
-      );
-    } on MissingPluginException {
-      throw PlatformException(
-        code: 'policy_runtime_unsupported',
-        details: 'routingOverview',
-      );
-    }
-  }
+  ) async =>
+      PolicyOverviewData.fromMap(await _mapResult('routingOverview', payload));
 
   @override
   Future<PolicyCheckData> policyRoutingCheck(
     Map<String, Object?> payload,
-  ) async {
-    try {
-      return PolicyCheckData.fromMap(
-        await _mapResult('routingCheck', payload),
-      );
-    } on MissingPluginException {
-      throw PlatformException(
-        code: 'policy_runtime_unsupported',
-        details: 'routingCheck',
-      );
-    }
-  }
+  ) async => PolicyCheckData.fromMap(await _mapResult('routingCheck', payload));
 
   @override
   Future<List<DirectSource>?> directSources() async {
@@ -1426,66 +1404,9 @@ final class NativeTunnelControl
       if (item is Map) PolicyGroup.fromMap(Map<String, Object?>.from(item)),
   ];
 
-  /// Invokes a v2 routing-policy method channel call, translating unimplemented
-  /// host methods (`MissingPluginException`, e.g. macOS before PR 29) into a
-  /// structured `PlatformException(code: 'unsupported_operation')`.
-  Future<Map<String, Object?>> _policyMapResult(
-    String method, [
-    Map<String, Object?>? arguments,
-  ]) async {
-    try {
-      return await _mapResult(method, arguments);
-    } on MissingPluginException {
-      _policySupported = false;
-      throw PlatformException(
-        code: 'unsupported_operation',
-        details: method,
-      );
-    }
-  }
-
-  /// Confirms the native channel actually implements v2 policy handlers before
-  /// calling legacy-named write methods (`createRoutingProfile`,
-  /// `updateRoutingProfile`, `deleteNode`, `deleteNodes`, `deleteSubscription`)
-  /// that older native hosts (such as macOS before PR 29) accept while silently
-  /// ignoring extra policy arguments.
-  Future<void> _ensurePolicySupported(String method) async {
-    final supported = _policySupported;
-    if (supported == true) return;
-    if (supported == false) {
-      throw PlatformException(
-        code: 'unsupported_operation',
-        details: method,
-      );
-    }
-    try {
-      final reply = await _policyMapResult('policyGroups');
-      if (!reply.containsKey('groups') && !reply.containsKey('revision')) {
-        _policySupported = false;
-        throw PlatformException(
-          code: 'unsupported_operation',
-          details: method,
-        );
-      }
-      _policySupported = true;
-    } on PlatformException catch (e) {
-      if (e.code == 'unsupported_operation') {
-        _policySupported = false;
-        throw PlatformException(
-          code: 'unsupported_operation',
-          details: method,
-        );
-      }
-      rethrow;
-    }
-  }
-
   @override
   Future<({int revision, List<PolicyGroup> groups})> policyGroups() async {
-    final reply = await _policyMapResult('policyGroups');
-    if (reply.containsKey('groups') || reply.containsKey('revision')) {
-      _policySupported = true;
-    }
+    final reply = await _mapResult('policyGroups');
     return (
       revision: reply['revision'] as int? ?? 0,
       groups: _parsePolicyGroups(reply['groups']),
@@ -1501,7 +1422,7 @@ final class NativeTunnelControl
     String? selectedMemberId,
     int? expectedRevision,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'createPolicyGroup',
       <String, Object?>{
         'name': name,
@@ -1531,7 +1452,7 @@ final class NativeTunnelControl
     bool clearSelectedMember = false,
     int? expectedRevision,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'updatePolicyGroup',
       <String, Object?>{
         'id': id,
@@ -1561,7 +1482,7 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'deletePolicyGroup',
       <String, Object?>{
         'id': id,
@@ -1596,7 +1517,7 @@ final class NativeTunnelControl
     int? expectedGroupGeneration,
     String? requestId,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'selectPolicyMember',
       <String, Object?>{
         'id': id,
@@ -1624,7 +1545,7 @@ final class NativeTunnelControl
 
   @override
   Future<LivePolicyGroupsSnapshot> policyGroupStatus() async {
-    final reply = await _policyMapResult('policyGroupStatus');
+    final reply = await _mapResult('policyGroupStatus');
     return LivePolicyGroupsSnapshot.decode(reply);
   }
 
@@ -1641,7 +1562,7 @@ final class NativeTunnelControl
         expectedGroupGeneration < 0) {
       throw PlatformException(code: 'policy_invalid');
     }
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'checkPolicyGroup',
       <String, Object?>{
         'id': id,
@@ -1657,7 +1578,7 @@ final class NativeTunnelControl
   Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
     String id,
   ) async {
-    final reply = await _policyMapResult('routingPolicy', <String, Object?>{
+    final reply = await _mapResult('routingPolicy', <String, Object?>{
       'id': id,
     });
     return (
@@ -1676,7 +1597,7 @@ final class NativeTunnelControl
     String id,
     RoutingPolicy policy, {
     int? expectedRevision,
-  }) => _policyMapResult('updateRoutingPolicy', <String, Object?>{
+  }) => _mapResult('updateRoutingPolicy', <String, Object?>{
     'id': id,
     'policy': policy.toMap(),
     if (expectedRevision != null) 'expectedRevision': expectedRevision,
@@ -1685,14 +1606,14 @@ final class NativeTunnelControl
   @override
   Future<Map<String, Object?>> routingPolicyImpact(
     Map<String, Object?> mutation,
-  ) => _policyMapResult('routingPolicyImpact', <String, Object?>{
+  ) => _mapResult('routingPolicyImpact', <String, Object?>{
     'mutation': mutation,
   });
 
   @override
   Future<Map<String, Object?>> routingPolicyBatchImpact(
     List<Map<String, Object?>> mutations,
-  ) => _policyMapResult('routingPolicyImpact', <String, Object?>{
+  ) => _mapResult('routingPolicyImpact', <String, Object?>{
     'mutations': mutations,
   });
 
@@ -1703,7 +1624,7 @@ final class NativeTunnelControl
     String format = 'json',
     bool acceptLoss = false,
     bool allowManagedSnapshot = false,
-  }) => _policyMapResult('exportRoutingProfile', <String, Object?>{
+  }) => _mapResult('exportRoutingProfile', <String, Object?>{
     'id': id,
     'mode': mode,
     'format': format,
@@ -1713,20 +1634,20 @@ final class NativeTunnelControl
 
   @override
   Future<Map<String, Object?>> policyRepairState() =>
-      _policyMapResult('policyRepairState');
+      _mapResult('policyRepairState');
 
   @override
   Future<Map<String, Object?>> confirmRoutingTarget(
     List<Map<String, Object?>> confirmations, {
     int? expectedRevision,
-  }) => _policyMapResult('confirmRoutingTarget', <String, Object?>{
+  }) => _mapResult('confirmRoutingTarget', <String, Object?>{
     'confirmations': confirmations,
     if (expectedRevision != null) 'expectedRevision': expectedRevision,
   });
 
   @override
   Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
-      _policyMapResult('resetRoutingProfilePreview', <String, Object?>{
+      _mapResult('resetRoutingProfilePreview', <String, Object?>{
         'id': id,
       });
 
@@ -1736,9 +1657,8 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    await _ensurePolicySupported('deleteNode');
     return SubscriptionSnapshot.fromMap(
-      await _policyMapResult('deleteNode', <String, Object?>{
+      await _mapResult('deleteNode', <String, Object?>{
         'nodeId': nodeId,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
         if (policyResolution != null) 'policyResolution': policyResolution,
@@ -1752,9 +1672,8 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    await _ensurePolicySupported('deleteNodes');
     return SubscriptionSnapshot.fromMap(
-      await _policyMapResult('deleteNodes', <String, Object?>{
+      await _mapResult('deleteNodes', <String, Object?>{
         'nodeIds': nodeIds,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
         if (policyResolution != null) 'policyResolution': policyResolution,
@@ -1768,9 +1687,8 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    await _ensurePolicySupported('deleteSubscription');
     return SubscriptionSnapshot.fromMap(
-      await _policyMapResult('deleteSubscription', <String, Object?>{
+      await _mapResult('deleteSubscription', <String, Object?>{
         'id': id,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
         if (policyResolution != null) 'policyResolution': policyResolution,
@@ -1786,9 +1704,8 @@ final class NativeTunnelControl
     int? expectedRevision,
     bool discardPolicy = false,
   }) async {
-    await _ensurePolicySupported('updateRoutingProfile');
     return RoutingSnapshot.fromMap(
-      await _policyMapResult('updateRoutingProfile', <String, Object?>{
+      await _mapResult('updateRoutingProfile', <String, Object?>{
         'id': id,
         'content': content,
         if (policy != null) 'policy': policy.toMap(),
@@ -1804,9 +1721,8 @@ final class NativeTunnelControl
     RoutingPolicy? policy,
     int? expectedRevision,
   }) async {
-    await _ensurePolicySupported('createRoutingProfile');
     return RoutingSnapshot.fromMap(
-      await _policyMapResult('createRoutingProfile', <String, Object?>{
+      await _mapResult('createRoutingProfile', <String, Object?>{
         'content': content,
         if (policy != null) 'policy': policy.toMap(),
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
