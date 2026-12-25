@@ -884,6 +884,7 @@ struct NativeControlChecks {
     await record("directSourcesFreshInstallCheck") { try await directSourcesFreshInstallCheck() }
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
+    await record("logoutOnDemandCheck") { try await logoutOnDemandCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
     await record("darwinNetworkProbeCheck") { try await darwinNetworkProbeCheck() }
     await record("probeScheduleContractCheck") { try await probeScheduleContractCheck(defaults: defaults) }
@@ -2057,6 +2058,108 @@ struct NativeControlChecks {
       throw Failure(message: "repairTunnel did not clear wedged provider profile")
     }
     print("PASS explicit Disconnect and Repair proceed past unresponsive or rejected prepareStop IPC")
+  }
+
+  // A log out takes the On Demand rule out of the profile the Mac's accounts share, or macOS would hold all traffic of
+  // the next account for a tunnel that cannot start there. The next start puts it back.
+  static func logoutOnDemandCheck(defaults: UserDefaults) async throws {
+    for (reason, expected) in [(kAELogOut, true), (kAEReallyLogOut, true), (kAERestart, false), (kAEShutDown, false)] {
+      let event = NSAppleEventDescriptor.appleEvent(withEventClass: AEEventClass(kCoreEventClass),
+        eventID: AEEventID(kAEQuitApplication), targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+        transactionID: AETransactionID(kAnyTransactionID))
+      guard !AppDelegate.logsOut(event) else { throw Failure(message: "a quit without a reason read as a log out") }
+      event.setAttribute(NSAppleEventDescriptor(enumCode: OSType(reason)), forKeyword: AEKeyword(kAEQuitReason))
+      guard AppDelegate.logsOut(event) == expected else { throw Failure(message: "quit reason \(reason) misread") }
+    }
+    guard !AppDelegate.logsOut(nil) else { throw Failure(message: "a quit without an event read as a log out") }
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-logout-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
+    let rule = [NEOnDemandRuleConnect()]
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Own")
+    _ = try await store.refresh(id: subID, explicitImport: true)
+    guard let nodeID = store.selectedNodeID() else { throw Failure(message: "logout fixture selected no server") }
+    let ownPlan = try JSONSerialization.data(withJSONObject: ["secretRef": store.outboundRef(nodeID: nodeID)])
+    let foreignPlan = Data(#"{"secretRef":"subscription.other.node.other"}"#.utf8)
+
+    // Another account's plan may have a kill switch this account does not know of, and an installed Strict stays too.
+    for (label, plan, strict) in [("another account's rule", foreignPlan, false), ("an installed Strict", ownPlan, true)] {
+      var settings = AppTunnelSettings.defaults
+      settings.onDemandEnabled = true
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      let manager = SwitchManager(plan: plan)
+      let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
+      configuration.providerConfiguration?["planDigest"] = Data("digest".utf8)
+      configuration.includeAllNetworks = strict
+      manager.onDemandRules = rule
+      manager.isOnDemandEnabled = true
+      let (_, leaving) = channel(defaults, store, manager)
+      await leaving.releaseOnDemandForLogout()
+      guard manager.isOnDemandEnabled, defaults.object(forKey: "ElarniOnDemandReleasedV1") == nil else {
+        throw Failure(message: "a log out took away \(label)")
+      }
+    }
+
+    // A kill switch turned on while the log out reads the profile wins, whether its rule is already there or comes next.
+    for installed in [true, false] {
+      var settings = AppTunnelSettings.defaults
+      settings.onDemandEnabled = installed
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      let manager = SwitchManager(plan: ownPlan)
+      manager.onDemandRules = installed ? rule : nil
+      manager.isOnDemandEnabled = installed
+      let (_, leaving) = channel(defaults, store, manager)
+      settings.protectOnFailure = true
+      var saved = false
+      manager.onLoad = { saved = (try? leaving.settingsStore.save(settings)) != nil }
+      await leaving.releaseOnDemandForLogout()
+      guard saved, manager.isOnDemandEnabled == installed else {
+        throw Failure(message: "a log out took away a Standard rule turned on meanwhile (saved \(saved))")
+      }
+      try await leaving.setOnDemand(manager, enabled: false, retainingProtection: true)
+      guard manager.isOnDemandEnabled, TunnelCommandCoordinator.sameRules(manager.onDemandRules ?? [], rule) else {
+        throw Failure(message: "a log out kept a Standard kill switch from being turned on")
+      }
+    }
+
+    for (label, standard, otherPlan, stopped, blocksAfter, returns) in [
+      ("On Demand", false, false, false, false, true),
+      ("Standard kill switch", true, false, false, true, true),
+      ("another account's plan", false, true, false, false, false),
+      ("a Stop since", false, false, true, false, false),
+    ] {
+      var settings = AppTunnelSettings.defaults
+      settings.onDemandEnabled = true
+      settings.protectOnFailure = standard
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: ownPlan)
+      let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
+      configuration.providerConfiguration?["planDigest"] = Data("own".utf8)
+      manager.onDemandRules = rule
+      manager.isOnDemandEnabled = true
+
+      let (_, leaving) = channel(defaults, store, manager)
+      await leaving.releaseOnDemandForLogout()
+      // Work that was still running when the log out began.
+      try await leaving.setOnDemand(manager, enabled: true, retainingProtection: standard)
+      guard manager.isOnDemandEnabled == blocksAfter, (manager.onDemandRules ?? []).isEmpty != blocksAfter else {
+        throw Failure(message: "\(label): On Demand \(manager.isOnDemandEnabled) after a log out")
+      }
+
+      if otherPlan { configuration.providerConfiguration?["planDigest"] = Data("other".utf8) }
+      if stopped { try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected) }
+      let (_, starting) = channel(defaults, store, manager)
+      try await starting.restoreOnDemandAfterLogout()
+      guard manager.isOnDemandEnabled == returns, defaults.object(forKey: "ElarniOnDemandReleasedV1") == nil else {
+        throw Failure(message: "\(label): On Demand \(manager.isOnDemandEnabled) after the next start")
+      }
+    }
+    print("PASS a log out takes the On Demand rule away without a kill switch, and the next start puts it back")
   }
 
   // 5.11: Duplicate NETunnelProviderManagers must not brick repairTunnel, repair must verify
@@ -10987,7 +11090,12 @@ final class SwitchManager: NETunnelProviderManager {
     else { completionHandler?(nil) }
   }
   func resumeSave(_ error: Error? = nil) { let callback = pendingSave; pendingSave = nil; callback?(error) }
-  override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) { completionHandler(nil) }
+  // Runs once, during the next read of the profile.
+  var onLoad: (() -> Void)?
+  override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) {
+    let during = onLoad; onLoad = nil; during?()
+    completionHandler(nil)
+  }
   var removed: (() -> Void)?
   var removeError: Error?
   override func removeFromPreferences(completionHandler: ((Error?) -> Void)? = nil) {

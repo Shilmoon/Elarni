@@ -13,6 +13,8 @@ final class TunnelMethodChannel {
   var manager: NETunnelProviderManager?
   /// On Demand writes the system has not confirmed yet (setOnDemand); the cached manager already shows their rules.
   var onDemandWrites = 0
+  /// Set once this account logs out: On Demand stays off until the next start (releaseOnDemandForLogout).
+  var loggingOut = false
   /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
   /// preferences reads during idle polls until configuration changes or a local mutation runs.
   var managerMissing = false
@@ -1386,6 +1388,8 @@ final class TunnelMethodChannel {
         try await self.reconcileInterruptedPublication(allowProtectedTeardown: false)
       }
       self.startAutomationObservation()
+      // Once the recovery settings are read: recovery replaces On Demand.
+      try? await self.commands.perform { try await self.restoreOnDemandAfterLogout() }
       self.scheduleMaintenance()
     }
   }
