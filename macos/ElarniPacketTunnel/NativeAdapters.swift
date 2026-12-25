@@ -812,7 +812,8 @@ enum SystemEndpointResolver {
   static func classifyResolutionError(domain: CFIndex, code: Int32) -> NativeAdapterError {
     if domain == CFIndex(kCFStreamErrorDomainNetDB) {
       switch code {
-      case Int32(HOST_NOT_FOUND), Int32(NO_DATA), Int32(EAI_NONAME), Int32(EAI_NODATA):
+      // CFHost also gives EAI_NONAME when it reaches no resolver, so that code is no answer about the name.
+      case Int32(HOST_NOT_FOUND), Int32(NO_DATA), Int32(EAI_NODATA):
         return .dnsDenied
       default:
         return .resolutionFailed

@@ -59,6 +59,11 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
     lock.withLock { active != id || cancelled.contains(id) }
   }
 
+  /// Frees the slot of a switch that will be handled again: a cancel until then still rejects it.
+  func release(_ id: UUID) {
+    lock.withLock { if active == id { active = nil } }
+  }
+
   func finish(_ id: UUID) {
     lock.withLock {
       if active == id { active = nil }
