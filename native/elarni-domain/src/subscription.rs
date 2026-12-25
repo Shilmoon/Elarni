@@ -2,7 +2,6 @@
 //! (`schedule`) and which stored server each fetched one continues (`merge`). Time, the jitter
 //! draw and new IDs come from the caller, so the same input always gives the same answer.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -11,7 +10,7 @@ use crate::catalog::{
     PolicyNodeFacts, identity, keep_short_ids, node_identity, policy_node_facts,
     stable_node_identity,
 };
-use crate::closed::{closed_input, closed_object, closed_text};
+use crate::closed::{closed_input, closed_object, closed_text, redacted_debug};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SubscriptionError {
@@ -182,8 +181,7 @@ pub fn schedule(request: ScheduleRequest) -> Result<Value, SubscriptionError> {
                 state.next_refresh_at = Some(now + interval);
             } else {
                 state.failures = if request.manual { 0 } else { state.failures }.saturating_add(1);
-                let step = (state.failures as usize - 1).min(RETRY_DELAYS.len() - 1);
-                state.next_refresh_at = Some(now + RETRY_DELAYS[step]);
+                state.next_refresh_at = Some(now + retry_delay(state.failures));
             }
             state.status = Some("failed".into());
             state.refresh_error = Some(code);
@@ -197,10 +195,7 @@ pub fn schedule(request: ScheduleRequest) -> Result<Value, SubscriptionError> {
         }
         "next" => Ok(json!({"at": next_refresh(&state, interval, now)})),
         "due" => {
-            let horizon = clamp_delay(interval * 1.1) + CLOCK_DRIFT_GRACE;
-            let due = request
-                .at
-                .is_some_and(|at| at.is_finite() && (at <= now || at > now + horizon));
+            let (due, _) = clock_check(request.at, now, clamp_delay(interval * 1.1));
             Ok(json!({"due": due}))
         }
         _ => Err(SubscriptionError::Invalid("op")),
@@ -231,6 +226,15 @@ fn next_refresh(state: &ScheduleState, interval: f64, now: f64) -> f64 {
 closed_input!(PreviousNode, ImportedNode, Automation, MergeRequest);
 closed_object!(Skipped);
 closed_text!(MergeMatchQuality);
+redacted_debug!(
+    PreviousNode,
+    ImportedNode,
+    Automation,
+    MergeRequest,
+    MergedNode,
+    Candidate,
+    MergeReply,
+);
 
 fn deserialize_unique_json_value<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -263,18 +267,6 @@ pub struct PreviousNode {
     pub xdns: bool,
 }
 
-impl fmt::Debug for PreviousNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "PreviousNode([REDACTED], hidden={}, has_feed_index={}, overrides={})",
-            self.hidden,
-            self.feed_index.is_some(),
-            self.group_overrides.len()
-        )
-    }
-}
-
 #[derive(Clone, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedNode {
@@ -286,12 +278,6 @@ pub struct ImportedNode {
     /// The app's compiler refused it with the current settings.
     #[serde(default)]
     pub refused: bool,
-}
-
-impl fmt::Debug for ImportedNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ImportedNode([REDACTED], refused={})", self.refused)
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq, Deserialize)]
@@ -324,18 +310,6 @@ pub struct Automation {
 pub struct ReserveGroup {
     pub primary: Vec<usize>,
     pub reserve: Vec<usize>,
-}
-
-impl fmt::Debug for Automation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Automation(enabled={}, node_ids={}, elsewhere={})",
-            self.enabled,
-            self.node_ids.len(),
-            self.eligible_elsewhere.len()
-        )
-    }
 }
 
 /// Match quality reported per accepted node when `policyVersion: 1` is requested (Plan §2.4).
@@ -380,23 +354,6 @@ pub struct MergeRequest {
     pub policy_group_import_version: u32,
 }
 
-impl fmt::Debug for MergeRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "MergeRequest(previous={}, imported={}, has_selected={}, explicit={}, has_reserve={}, has_previous_anchor={}, policy_version={:?}, policy_group_import_version={})",
-            self.previous.len(),
-            self.imported.len(),
-            self.selected.is_some(),
-            self.explicit_import,
-            self.reserve.is_some(),
-            self.previous_anchor.is_some(),
-            self.policy_version,
-            self.policy_group_import_version
-        )
-    }
-}
-
 #[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MergedNode {
@@ -419,37 +376,11 @@ pub struct MergedNode {
     pub facts: Option<PolicyNodeFacts>,
 }
 
-impl fmt::Debug for MergedNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "MergedNode(pos={}, has_prev={}, unchanged={}, hidden={}, has_config={}, quality={:?}, ambiguous={:?}, has_facts={})",
-            self.position,
-            self.previous_id.is_some(),
-            self.unchanged,
-            self.hidden,
-            self.config.is_some(),
-            self.match_quality,
-            self.ambiguous,
-            self.facts.is_some()
-        )
-    }
-}
-
 #[derive(Clone, Serialize, PartialEq, Eq, Hash)]
 #[serde(untagged)]
 pub enum Candidate {
     Elsewhere { id: String },
     Here { position: usize },
-}
-
-impl fmt::Debug for Candidate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Elsewhere { .. } => f.write_str("Candidate::Elsewhere([REDACTED])"),
-            Self::Here { position } => write!(f, "Candidate::Here({position})"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -472,20 +403,6 @@ pub struct MergeReply {
     /// The reserve policy over the kept servers; absent when the feed has none that holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserve: Option<ReserveGroup>,
-}
-
-impl fmt::Debug for MergeReply {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "MergeReply(policy_version={:?}, nodes={}, selection={}, candidates={}, skipped={})",
-            self.policy_version,
-            self.nodes.len(),
-            self.selection.action,
-            self.selection.candidates.len(),
-            self.skipped.count
-        )
-    }
 }
 
 /// Apple stored a bare outbound without a format, or as "xrayOutbound"; it is an Xray profile.
@@ -1081,11 +998,8 @@ fn refused_kind(node: &ImportedNode) -> String {
     if normalized_format(&node.format) == "telegram" {
         return "telegram".into();
     }
-    let first = match node.config.get("outbounds").and_then(Value::as_array) {
-        Some(outbounds) => outbounds.first(),
-        None => Some(&node.config),
-    };
-    let protocol = first
+    let protocol = effective_outbounds(&node.config)
+        .first()
         .and_then(|outbound| outbound.get("protocol"))
         .and_then(Value::as_str)
         .unwrap_or("");
@@ -1185,14 +1099,8 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
 
     let previous = &request.previous;
     let selected = request.selected.as_deref();
-    let formats: Vec<&str> = accepted
-        .iter()
-        .map(|node| normalized_format(&node.format))
-        .collect();
-    let old_formats: Vec<&str> = previous
-        .iter()
-        .map(|node| normalized_format(&node.format))
-        .collect();
+    let formats: Vec<&str> = accepted.iter().map(|node| node.format.as_str()).collect();
+    let old_formats: Vec<&str> = previous.iter().map(|node| node.format.as_str()).collect();
     let xdns: Vec<bool> = accepted
         .iter()
         .map(|node| sends_through_xdns(&node.config))
@@ -1553,19 +1461,14 @@ fn compute_ambiguity_flags(
     let old_stable_counts = count_keys(old_formats, &old_stable);
     let new_stable_counts = count_keys(formats, &new_stable);
 
+    fn more_than_once(counts: &HashMap<(&str, &str), usize>, key: (&str, &str)) -> bool {
+        counts.get(&key).is_some_and(|&count| count > 1)
+    }
     let duplicated = |fmt: &str, exact_k: &str, stable_k: &str| {
-        old_exact_counts.get(&(fmt, exact_k)).copied().unwrap_or(0) > 1
-            || new_exact_counts.get(&(fmt, exact_k)).copied().unwrap_or(0) > 1
-            || old_stable_counts
-                .get(&(fmt, stable_k))
-                .copied()
-                .unwrap_or(0)
-                > 1
-            || new_stable_counts
-                .get(&(fmt, stable_k))
-                .copied()
-                .unwrap_or(0)
-                > 1
+        more_than_once(&old_exact_counts, (fmt, exact_k))
+            || more_than_once(&new_exact_counts, (fmt, exact_k))
+            || more_than_once(&old_stable_counts, (fmt, stable_k))
+            || more_than_once(&new_stable_counts, (fmt, stable_k))
     };
 
     (0..accepted.len())
@@ -1811,14 +1714,9 @@ impl FetchOptionsReply {
 
 /// Whole ASCII hours in 1..=168 with no leading zero or whitespace.
 pub fn valid_refresh_hours(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > 3 || bytes[0] == b'0' {
-        return false;
-    }
-    if !bytes.iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-    matches!(value.parse::<u16>(), Ok(1..=168))
+    !value.starts_with('0')
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && matches!(value.parse::<u16>(), Ok(1..=168))
 }
 
 /// Host-only fallback mirror: non-empty ASCII <= 253 bytes, valid host/IPv4/bracketed IPv6,
@@ -1838,16 +1736,8 @@ pub fn valid_fallback_host(host: &str) -> bool {
     if !bracketed && host.bytes().any(|byte| matches!(byte, b':' | b'[' | b']')) {
         return false;
     }
-    let Ok(url) = url::Url::parse(&format!("https://{host}")) else {
-        return false;
-    };
-    url.host_str().is_some_and(|parsed| !parsed.is_empty())
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port().is_none()
-        && url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none()
+    // The characters left can start no other part of the URL.
+    url::Url::parse(&format!("https://{host}")).is_ok()
 }
 
 /// Validates subscription fetch options field set, value types, `refreshHours`, and `fallbackHosts`.
@@ -1940,14 +1830,6 @@ fn default_managed_interval() -> f64 {
     DEFAULT_MANAGED_INTERVAL
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum RetryMode {
-    #[default]
-    Cap,
-    Reset,
-}
-
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum AppleStepAction {
@@ -1979,11 +1861,7 @@ pub struct AppleScheduleState {
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ManagedScheduleRequest {
     #[serde(rename_all = "camelCase")]
-    RetryDelay {
-        failures: u32,
-        #[serde(default)]
-        mode: RetryMode,
-    },
+    RetryDelay { failures: u32 },
     #[serde(rename_all = "camelCase")]
     ClockCheck {
         #[serde(default)]
@@ -2032,21 +1910,9 @@ pub enum ManagedScheduleRequest {
     },
 }
 
-fn retry_step(failures: u32, mode: RetryMode) -> (Option<f64>, u32) {
-    match mode {
-        RetryMode::Cap => {
-            let index = (failures.saturating_sub(1) as usize).min(RETRY_DELAYS.len() - 1);
-            (Some(RETRY_DELAYS[index]), failures)
-        }
-        RetryMode::Reset => {
-            let attempt = failures.max(1) as usize;
-            if attempt <= RETRY_DELAYS.len() {
-                (Some(RETRY_DELAYS[attempt - 1]), attempt as u32)
-            } else {
-                (None, 0)
-            }
-        }
-    }
+/// The wait after this many failures in a row: the last one repeats.
+fn retry_delay(failures: u32) -> f64 {
+    RETRY_DELAYS[(failures.saturating_sub(1) as usize).min(RETRY_DELAYS.len() - 1)]
 }
 
 fn clock_check(at: Option<f64>, now: f64, longest: f64) -> (bool, Option<f64>) {
@@ -2087,13 +1953,8 @@ pub fn managed_refresh_schedule(
     request: ManagedScheduleRequest,
 ) -> Result<Value, SubscriptionError> {
     match request {
-        ManagedScheduleRequest::RetryDelay { failures, mode } => {
-            let (delay, next) = retry_step(failures, mode);
-            Ok(match mode {
-                RetryMode::Cap => json!({"schemaVersion": 1, "delay": delay, "nextFailures": next}),
-                RetryMode::Reset => json!({"schemaVersion": 1, "delay": delay,
-                    "nextFailures": next, "nextRetryIndex": next}),
-            })
+        ManagedScheduleRequest::RetryDelay { failures } => {
+            Ok(json!({"schemaVersion": 1, "delay": retry_delay(failures)}))
         }
         ManagedScheduleRequest::ClockCheck { at, now, longest } => {
             require_finite(now, "now")?;
@@ -2138,7 +1999,7 @@ pub fn managed_refresh_schedule(
                 0
             };
             let delay = if failed {
-                retry_step(failures, RetryMode::Cap).0.unwrap()
+                retry_delay(failures)
             } else {
                 interval
             };
@@ -2207,10 +2068,10 @@ pub fn managed_refresh_schedule(
                             state.retry_index = 0;
                         }
                         AppleFailureKind::Other => {
-                            let (delay, next) =
-                                retry_step(state.retry_index.saturating_add(1), RetryMode::Reset);
-                            state.retry_at = delay.map(|s| now + s);
-                            state.retry_index = next;
+                            // After the last retry the regular schedule takes over.
+                            let delay = RETRY_DELAYS.get(state.retry_index as usize);
+                            state.retry_at = delay.map(|delay| now + delay);
+                            state.retry_index = delay.map_or(0, |_| state.retry_index + 1);
                         }
                     }
                     Ok(json!({"schemaVersion": 1, "state": state}))
@@ -2233,8 +2094,10 @@ pub(crate) const LINKABLE_PROTOCOLS: [&str; 9] = [
     "shadowquic",
 ];
 
+closed_input!(SourceSummary, NodeSummary);
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourceSummary {
     pub id: String,
     #[serde(default)]
@@ -2242,12 +2105,10 @@ pub struct SourceSummary {
     pub is_local: bool,
     #[serde(default)]
     pub metadata_hide_url: Option<bool>,
-    #[serde(default)]
-    pub has_hidden_node: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeSummary {
     pub id: String,
     #[serde(default)]
@@ -2298,14 +2159,6 @@ struct LinkableNodesRequest {
     nodes: Vec<NodeSummary>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BackupEligibilityRequest {
-    sources: Vec<SourceSummary>,
-    #[serde(default)]
-    route_provider_ids: Vec<Option<String>>,
-}
-
 fn has_linkable_protocol(node: &NodeSummary) -> bool {
     node.protocol
         .as_deref()
@@ -2318,30 +2171,18 @@ fn is_linkable(node: &NodeSummary) -> bool {
             || (node.outbound_count == Some(1) && has_linkable_protocol(node)))
 }
 
-fn validate_object_fields(map: &serde_json::Map<String, Value>) -> Result<(), SubscriptionError> {
-    for key in ["source", "node"] {
-        if let Some(value) = map.get(key)
-            && !value.is_object()
-        {
-            return Err(SubscriptionError::Invalid("object expected"));
-        }
+/// Why the provider's own setting refuses to share a subscription.
+fn source_refusal(is_local: bool, hide_url: Option<bool>) -> Option<&'static str> {
+    match hide_url {
+        Some(true) => Some("sharing_disabled"),
+        None if !is_local => Some("sharing_refresh_required"),
+        _ => None,
     }
-    for key in ["sources", "nodes"] {
-        if let Some(value) = map.get(key) {
-            let Some(items) = value.as_array() else {
-                return Err(SubscriptionError::Invalid("array expected"));
-            };
-            if items.iter().any(|item| !item.is_object()) {
-                return Err(SubscriptionError::Invalid("object expected"));
-            }
-        }
-    }
-    Ok(())
 }
 
-/// Evaluates sharing, configuration-view, local share-link and backup eligibility once for every
-/// app, taking only non-secret summaries and rejecting positional JSON arrays or object-shaped
-/// action values.
+/// Evaluates sharing, configuration-view and local share-link eligibility once for every app,
+/// taking only non-secret summaries and rejecting positional JSON arrays or object-shaped action
+/// values.
 pub fn sharing_eligibility(payload: Value) -> Result<Value, SubscriptionError> {
     let Value::Object(mut map) = payload else {
         return Err(SubscriptionError::Invalid("payload"));
@@ -2349,87 +2190,66 @@ pub fn sharing_eligibility(payload: Value) -> Result<Value, SubscriptionError> {
     let Some(Value::String(action)) = map.remove("action") else {
         return Err(SubscriptionError::Invalid("action"));
     };
-    validate_object_fields(&map)?;
     let rest = Value::Object(map);
+    let reply = |reason: Option<&str>| {
+        Ok(json!({"schemaVersion": 1, "allowed": reason.is_none(), "reason": reason}))
+    };
     match action.as_str() {
         "shareSubscription" => {
-            let request: ShareSubscriptionRequest = serde_json::from_value(rest)
+            let ShareSubscriptionRequest { source } = serde_json::from_value(rest)
                 .map_err(|_| SubscriptionError::Invalid("shareSubscription"))?;
-            let reason = if request.source.metadata_hide_url == Some(true) {
-                Some("sharing_disabled")
-            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
-                Some("sharing_refresh_required")
-            } else if request.source.is_local {
-                Some("invalid_profile")
-            } else {
-                None
-            };
-            Ok(json!({
-                "schemaVersion": 1,
-                "allowed": reason.is_none(),
-                "reason": reason,
-            }))
+            reply(
+                source_refusal(source.is_local, source.metadata_hide_url)
+                    .or(source.is_local.then_some("invalid_profile")),
+            )
         }
         "shareNode" => {
-            let request: ShareNodeRequest = serde_json::from_value(rest)
+            let ShareNodeRequest { source, node } = serde_json::from_value(rest)
                 .map_err(|_| SubscriptionError::Invalid("shareNode"))?;
-            let reason = if request.source.metadata_hide_url == Some(true) {
-                Some("sharing_disabled")
-            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
-                Some("sharing_refresh_required")
-            } else if request.node.hide_url {
-                Some("sharing_disabled")
-            } else {
-                None
-            };
-            Ok(json!({
-                "schemaVersion": 1,
-                "allowed": reason.is_none(),
-                "reason": reason,
-            }))
+            reply(
+                source_refusal(source.is_local, source.metadata_hide_url)
+                    .or(node.hide_url.then_some("sharing_disabled")),
+            )
         }
         "nodeConfig" => {
-            let request: NodeConfigRequest = serde_json::from_value(rest)
+            let NodeConfigRequest {
+                source,
+                node,
+                format_first,
+            } = serde_json::from_value(rest)
                 .map_err(|_| SubscriptionError::Invalid("nodeConfig"))?;
-            let reason = if request.format_first && request.node.format != "xrayProfile" {
-                Some("unsupported_profile")
-            } else if request.source.metadata_hide_url == Some(true) || request.node.hide_url {
-                Some("sharing_disabled")
-            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
-                Some("sharing_refresh_required")
-            } else if !request.format_first && request.node.format != "xrayProfile" {
-                Some("unsupported_profile")
+            let format = (node.format != "xrayProfile").then_some("unsupported_profile");
+            let sharing = node
+                .hide_url
+                .then_some("sharing_disabled")
+                .or(source_refusal(source.is_local, source.metadata_hide_url));
+            reply(if format_first {
+                format.or(sharing)
             } else {
-                None
-            };
-            Ok(json!({
-                "schemaVersion": 1,
-                "allowed": reason.is_none(),
-                "reason": reason,
-            }))
+                sharing.or(format)
+            })
         }
         "shareLinks" => {
             let request: ShareLinksRequest = serde_json::from_value(rest)
                 .map_err(|_| SubscriptionError::Invalid("shareLinks"))?;
+            let reply = |reason: Option<&str>, node: Option<&NodeSummary>, ids: &[&str]| {
+                Ok(json!({
+                    "schemaVersion": 1,
+                    "allowed": reason.is_none(),
+                    "reason": reason,
+                    "nodeId": node.map(|node| &node.id),
+                    "nodeName": node.map(|node| &node.name),
+                    "linkableIds": ids,
+                }))
+            };
             if !request.source.is_local {
-                return Ok(json!({
-                    "schemaVersion": 1,
-                    "allowed": false,
-                    "reason": "invalid_profile",
-                    "nodeId": null,
-                    "nodeName": null,
-                    "linkableIds": [],
-                }));
+                return reply(Some("invalid_profile"), None, &[]);
             }
-            if request.source.metadata_hide_url == Some(true) {
-                return Ok(json!({
-                    "schemaVersion": 1,
-                    "allowed": false,
-                    "reason": "sharing_disabled",
-                    "nodeId": null,
-                    "nodeName": null,
-                    "linkableIds": [],
-                }));
+            if let Some(reason) = source_refusal(true, request.source.metadata_hide_url) {
+                return reply(Some(reason), None, &[]);
+            }
+            if request.nodes.is_empty() {
+                return reply(Some("invalid_profile"), None, &[]);
             }
             let linkable_ids: Vec<&str> = request
                 .nodes
@@ -2437,49 +2257,18 @@ pub fn sharing_eligibility(payload: Value) -> Result<Value, SubscriptionError> {
                 .filter(|node| is_linkable(node))
                 .map(|node| node.id.as_str())
                 .collect();
-            if request.nodes.is_empty() {
-                return Ok(json!({
-                    "schemaVersion": 1,
-                    "allowed": false,
-                    "reason": "invalid_profile",
-                    "nodeId": null,
-                    "nodeName": null,
-                    "linkableIds": [],
-                }));
-            }
             for node in &request.nodes {
                 if node.hide_url {
-                    return Ok(json!({
-                        "schemaVersion": 1,
-                        "allowed": false,
-                        "reason": "sharing_disabled",
-                        "nodeId": node.id,
-                        "nodeName": node.name,
-                        "linkableIds": linkable_ids,
-                    }));
+                    return reply(Some("sharing_disabled"), Some(node), &linkable_ids);
                 }
                 if node.format != "telegram"
                     && (node.outbound_count != Some(1)
                         || (request.check_linkable && !has_linkable_protocol(node)))
                 {
-                    return Ok(json!({
-                        "schemaVersion": 1,
-                        "allowed": false,
-                        "reason": "no_share_link",
-                        "nodeId": node.id,
-                        "nodeName": node.name,
-                        "linkableIds": linkable_ids,
-                    }));
+                    return reply(Some("no_share_link"), Some(node), &linkable_ids);
                 }
             }
-            Ok(json!({
-                "schemaVersion": 1,
-                "allowed": true,
-                "reason": null,
-                "nodeId": null,
-                "nodeName": null,
-                "linkableIds": linkable_ids,
-            }))
+            reply(None, None, &linkable_ids)
         }
         "linkableNodes" => {
             let request: LinkableNodesRequest = serde_json::from_value(rest)
@@ -2493,54 +2282,6 @@ pub fn sharing_eligibility(payload: Value) -> Result<Value, SubscriptionError> {
             Ok(json!({
                 "schemaVersion": 1,
                 "linkableIds": linkable_ids,
-            }))
-        }
-        "backup" => {
-            let request: BackupEligibilityRequest =
-                serde_json::from_value(rest).map_err(|_| SubscriptionError::Invalid("backup"))?;
-            let mut included_ids: Vec<&str> = Vec::new();
-            let mut excluded_ids: HashSet<&str> = HashSet::new();
-            let mut excluded: Vec<(&str, &str, &'static str)> = Vec::new();
-            for source in &request.sources {
-                let reason = if source.metadata_hide_url == Some(true) || source.has_hidden_node {
-                    Some("sharing_disabled")
-                } else if !source.is_local && source.metadata_hide_url.is_none() {
-                    Some("sharing_refresh_required")
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    excluded_ids.insert(source.id.as_str());
-                    excluded.push((source.id.as_str(), source.name.as_str(), reason));
-                } else {
-                    included_ids.push(source.id.as_str());
-                }
-            }
-            let kept_routes = request
-                .route_provider_ids
-                .iter()
-                .filter(|provider_id| {
-                    !provider_id
-                        .as_deref()
-                        .is_some_and(|id| !id.is_empty() && excluded_ids.contains(id))
-                })
-                .count();
-            let empty_refusal =
-                if !excluded.is_empty() && included_ids.is_empty() && kept_routes == 0 {
-                    Some(excluded[0].2)
-                } else {
-                    None
-                };
-            let excluded_json: Vec<Value> = excluded
-                .into_iter()
-                .map(|(id, name, reason)| json!({"id": id, "name": name, "reason": reason}))
-                .collect();
-            Ok(json!({
-                "schemaVersion": 1,
-                "allowed": empty_refusal.is_none(),
-                "reason": empty_refusal,
-                "includedIds": included_ids,
-                "excluded": excluded_json,
             }))
         }
         _ => Err(SubscriptionError::Invalid("action")),
@@ -2630,8 +2371,22 @@ pub fn approval_eligibility(
 const CATALOG_MUTATION_SCHEMA_VERSION: u32 = 1;
 const FORMAT_LINK_KEYS: [&str; 3] = ["raw", "json", "clash"];
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+closed_input!(
+    RefreshPreviousNode,
+    RefreshMergedNode,
+    RefreshMergeSelection,
+    RefreshRecovery,
+    StrictSkipped,
+    RefreshFeedInput,
+    DeleteSubscription,
+    ShowSubscription,
+    ReconcileSubscription,
+);
+closed_object!(MutationAutomation);
+closed_text!(RefreshOutcome, SelectionAction);
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(remote = "Self", rename_all = "camelCase")]
 enum RefreshOutcome {
     Feed,
     ApprovalRequired,
@@ -2642,7 +2397,7 @@ enum RefreshOutcome {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 enum SelectionAction {
     Keep,
     Replace,
@@ -2651,7 +2406,7 @@ enum SelectionAction {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshPreviousNode {
     id: String,
     format: String,
@@ -2667,7 +2422,7 @@ struct RefreshPreviousNode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshMergedNode {
     position: usize,
     previous_id: Option<String>,
@@ -2678,27 +2433,21 @@ struct RefreshMergedNode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum RefreshMergeCandidate {
-    Elsewhere {
-        #[serde(rename = "id")]
-        id: String,
-    },
-    Here {
-        #[serde(rename = "position")]
-        position: usize,
-    },
+    Elsewhere { id: String },
+    Here { position: usize },
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshMergeSelection {
     action: SelectionAction,
     candidates: Vec<RefreshMergeCandidate>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshRecovery {
     enabled: bool,
     node_ids: Vec<String>,
@@ -2706,14 +2455,14 @@ struct RefreshRecovery {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct StrictSkipped {
     count: u64,
     kinds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshFeedInput {
     imported_count: usize,
     notices: Vec<String>,
@@ -2723,7 +2472,6 @@ struct RefreshFeedInput {
     merge_selection: RefreshMergeSelection,
     selection_at_merge: Option<String>,
     current_selected: Option<String>,
-    explicit_import: bool,
     recovery: RefreshRecovery,
     skipped: StrictSkipped,
     #[serde(rename = "providerHideURL")]
@@ -2764,7 +2512,7 @@ struct RefreshNodePlan {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct DeleteSubscription {
     id: String,
     is_local: bool,
@@ -2773,7 +2521,7 @@ struct DeleteSubscription {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct MutationAutomation {
     enabled: bool,
     node_ids: Vec<String>,
@@ -2801,7 +2549,7 @@ struct DeleteSubscriptionPlan {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct ShowSubscription {
     id: String,
     node_ids: Vec<String>,
@@ -2816,7 +2564,7 @@ struct ShowNodeRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct ReconcileSubscription {
     id: String,
     node_ids: Vec<String>,
@@ -2833,89 +2581,6 @@ struct ReconcileCatalogRequest {
     automation: MutationAutomation,
 }
 
-fn require_object<'a>(
-    value: &'a Value,
-    label: &'static str,
-) -> Result<&'a serde_json::Map<String, Value>, SubscriptionError> {
-    value.as_object().ok_or(SubscriptionError::Invalid(label))
-}
-
-fn require_object_field<'a>(
-    map: &'a serde_json::Map<String, Value>,
-    key: &str,
-    label: &'static str,
-) -> Result<&'a serde_json::Map<String, Value>, SubscriptionError> {
-    map.get(key)
-        .and_then(Value::as_object)
-        .ok_or(SubscriptionError::Invalid(label))
-}
-
-fn require_optional_object_field(
-    map: &serde_json::Map<String, Value>,
-    key: &str,
-    label: &'static str,
-) -> Result<(), SubscriptionError> {
-    match map.get(key) {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::Object(_)) => Ok(()),
-        Some(_) => Err(SubscriptionError::Invalid(label)),
-    }
-}
-
-fn require_array_of_objects<'a>(
-    map: &'a serde_json::Map<String, Value>,
-    key: &str,
-    label: &'static str,
-) -> Result<&'a [Value], SubscriptionError> {
-    let items = map
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or(SubscriptionError::Invalid(label))?;
-    if items.iter().any(|item| !item.is_object()) {
-        return Err(SubscriptionError::Invalid(label));
-    }
-    Ok(items.as_slice())
-}
-
-fn require_string_field<'a>(
-    map: &'a serde_json::Map<String, Value>,
-    key: &str,
-    label: &'static str,
-) -> Result<&'a str, SubscriptionError> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .ok_or(SubscriptionError::Invalid(label))
-}
-
-fn validate_refresh_feed_shape(
-    feed: &serde_json::Map<String, Value>,
-) -> Result<(), SubscriptionError> {
-    for node in require_array_of_objects(feed, "previousNodes", "previousNodes")? {
-        let obj = require_object(node, "previousNodes")?;
-        require_optional_object_field(obj, "groupOverrides", "groupOverrides")?;
-    }
-    let _ = require_array_of_objects(feed, "mergedNodes", "mergedNodes")?;
-    let merge_selection = require_object_field(feed, "mergeSelection", "mergeSelection")?;
-    let _ = require_string_field(merge_selection, "action", "mergeSelection.action")?;
-    for candidate in require_array_of_objects(merge_selection, "candidates", "candidates")? {
-        let obj = require_object(candidate, "candidates")?;
-        let valid_id = obj.len() == 1
-            && obj
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty());
-        let valid_pos = obj.len() == 1 && obj.get("position").and_then(Value::as_u64).is_some();
-        if !valid_id && !valid_pos {
-            return Err(SubscriptionError::Invalid("candidates"));
-        }
-    }
-    let _ = require_object_field(feed, "recovery", "recovery")?;
-    let _ = require_object_field(feed, "skipped", "skipped")?;
-    let _ = require_object_field(feed, "previousFormatLinks", "previousFormatLinks")?;
-    let _ = require_object_field(feed, "feedFormatLinks", "feedFormatLinks")?;
-    Ok(())
-}
-
 /// Pure catalog mutation planner around `subscriptionMerge`: refresh planning & outcome guards,
 /// all-or-none hide/delete, unhide, and catalog reconciliation.
 pub fn catalog_mutation(payload: Value) -> Result<Value, SubscriptionError> {
@@ -2929,36 +2594,21 @@ pub fn catalog_mutation(payload: Value) -> Result<Value, SubscriptionError> {
     };
     match op.as_str() {
         "refreshPlan" => {
-            let _ = require_string_field(&map, "outcome", "outcome")?;
-            if let Some(feed_val) = map.get("feed")
-                && !feed_val.is_null()
-            {
-                let feed_obj = require_object(feed_val, "feed")?;
-                validate_refresh_feed_shape(feed_obj)?;
-            }
             let request: RefreshPlanRequest = serde_json::from_value(Value::Object(map))
                 .map_err(|_| SubscriptionError::Invalid("refreshPlan"))?;
             refresh_plan(request)
         }
         "deleteNodes" => {
-            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
-            let _ = require_object_field(&map, "perAppTargets", "perAppTargets")?;
-            let _ = require_object_field(&map, "automation", "automation")?;
             let request: DeleteNodesRequest = serde_json::from_value(Value::Object(map))
                 .map_err(|_| SubscriptionError::Invalid("deleteNodes"))?;
             delete_nodes(request)
         }
         "showNode" => {
-            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
             let request: ShowNodeRequest = serde_json::from_value(Value::Object(map))
                 .map_err(|_| SubscriptionError::Invalid("showNode"))?;
             show_node(request)
         }
         "reconcileCatalog" => {
-            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
-            let _ = require_object_field(&map, "assignments", "assignments")?;
-            let _ = require_object_field(&map, "perAppTargets", "perAppTargets")?;
-            let _ = require_object_field(&map, "automation", "automation")?;
             let request: ReconcileCatalogRequest = serde_json::from_value(Value::Object(map))
                 .map_err(|_| SubscriptionError::Invalid("reconcileCatalog"))?;
             reconcile_catalog(request)
@@ -2983,13 +2633,7 @@ fn summarized_skipped(skipped: &StrictSkipped) -> (Option<u64>, Option<String>) 
     if skipped.count == 0 {
         return (None, None);
     }
-    let mut kinds = Vec::new();
-    for kind in &skipped.kinds {
-        if !kind.is_empty() && !kinds.contains(kind) && kinds.len() < MAX_SKIPPED_KINDS {
-            kinds.push(kind.clone());
-        }
-    }
-    (Some(skipped.count), Some(kinds.join(", ")))
+    (Some(skipped.count), Some(skipped.kinds.join(", ")))
 }
 
 fn refresh_plan(request: RefreshPlanRequest) -> Result<Value, SubscriptionError> {
@@ -3271,15 +2915,6 @@ fn resolve_refresh_selection(
         .collect();
 
     let Some(current) = feed.current_selected.as_deref() else {
-        if feed.explicit_import
-            && let Some(&first) = usable_here.first()
-        {
-            return Ok((
-                SelectionAction::Select,
-                Some(first.to_owned()),
-                vec![first.to_owned()],
-            ));
-        }
         return Ok((SelectionAction::Keep, None, Vec::new()));
     };
 
@@ -3523,7 +3158,6 @@ fn show_node(request: ShowNodeRequest) -> Result<Value, SubscriptionError> {
 
 fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, SubscriptionError> {
     let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
-    let mut known_node_ids = Vec::new();
     let mut known_set = HashSet::new();
     let mut removed_node_set = HashSet::new();
     for sub in &request.subscriptions {
@@ -3543,9 +3177,7 @@ fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, Subscrip
             if node_id.is_empty() {
                 return Err(SubscriptionError::Invalid("nodeIds"));
             }
-            if known_set.insert(node_id.as_str()) {
-                known_node_ids.push(node_id.clone());
-            }
+            known_set.insert(node_id.as_str());
         }
     }
 
@@ -3585,7 +3217,6 @@ fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, Subscrip
 
     Ok(json!({
         "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
-        "knownNodeIds": known_node_ids,
         "selectedNodeId": selected_node_id,
         "automation": automation,
         "perAppTargets": per_app_targets,
@@ -3593,16 +3224,25 @@ fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, Subscrip
     }))
 }
 
+closed_input!(
+    BackupExportSubscription,
+    BackupRouteRef,
+    BackupRestoreNode,
+    BackupRestoreSubscription,
+    BackupHostIds,
+);
+closed_text!(BackupNodeFormat);
+
 /// Wire format of a server node in backup export/restore planning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum BackupNodeFormat {
     XrayProfile,
     Telegram,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupExportSubscription {
     pub id: String,
     pub name: String,
@@ -3613,7 +3253,7 @@ pub struct BackupExportSubscription {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupRouteRef {
     pub id: String,
     pub provider_subscription_id: Option<String>,
@@ -3622,8 +3262,6 @@ pub struct BackupRouteRef {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupExportRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub subscriptions: Vec<BackupExportSubscription>,
     pub routes: Vec<BackupRouteRef>,
     pub assignments: BTreeMap<String, String>,
@@ -3652,7 +3290,7 @@ pub struct BackupExportReply {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupRestoreNode {
     pub id: String,
     pub format: BackupNodeFormat,
@@ -3660,18 +3298,16 @@ pub struct BackupRestoreNode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupRestoreSubscription {
     pub id: String,
-    #[allow(dead_code)]
-    pub is_local: bool,
     pub manual_routing: bool,
     pub nodes: Vec<BackupRestoreNode>,
     pub hidden_nodes: Vec<BackupRestoreNode>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupHostIds {
     pub source_ids: Vec<String>,
     pub node_ids: Vec<String>,
@@ -3681,8 +3317,6 @@ pub struct BackupHostIds {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupRestoreRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub subscriptions: Vec<BackupRestoreSubscription>,
     pub routes: Vec<BackupRouteRef>,
     pub assignments: BTreeMap<String, String>,
@@ -3701,7 +3335,6 @@ pub struct BackupRestoreReply {
     pub ok: bool,
     pub error: Option<&'static str>,
     pub source_id_map: BTreeMap<String, String>,
-    pub shown_node_id_map: BTreeMap<String, String>,
     pub all_node_id_map: BTreeMap<String, String>,
     pub route_id_map: BTreeMap<String, String>,
     pub route_provider_map: BTreeMap<String, String>,
@@ -3713,80 +3346,19 @@ pub struct BackupRestoreReply {
     pub moved_apps: Vec<String>,
 }
 
-fn require_object_array<'a>(
-    object: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<&'a [Value], SubscriptionError> {
-    match object.get(key) {
-        Some(Value::Array(items)) if items.iter().all(Value::is_object) => Ok(items),
-        _ => Err(SubscriptionError::Invalid("payload")),
-    }
-}
-
-fn require_restore_node_array<'a>(
-    object: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<&'a [Value], SubscriptionError> {
-    let items = require_object_array(object, key)?;
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            return Err(SubscriptionError::Invalid("payload"));
-        };
-        if !obj.get("format").is_some_and(Value::is_string) {
-            return Err(SubscriptionError::Invalid("payload"));
-        }
-    }
-    Ok(items)
-}
-
 /// Validates and dispatches the v1 `catalogBackup` FFI operation (`exportPlan` or `restorePlan`).
-/// Rejects positional arrays, non-object nested structures, and non-string enum formats before serde deserialization.
 pub fn catalog_backup(payload: Value) -> Result<Value, SubscriptionError> {
-    let root = payload
-        .as_object()
-        .ok_or(SubscriptionError::Invalid("payload"))?;
-    let op = root
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or(SubscriptionError::Invalid("op"))?;
-    match op {
-        "exportPlan" => {
-            require_object_array(root, "subscriptions")?;
-            require_object_array(root, "routes")?;
-            if !root.get("assignments").is_some_and(Value::is_object) {
-                return Err(SubscriptionError::Invalid("payload"));
-            }
-            export_plan(
-                serde_json::from_value(payload)
-                    .map_err(|_| SubscriptionError::Invalid("payload"))?,
-            )
-        }
+    let Value::Object(mut root) = payload else {
+        return Err(SubscriptionError::Invalid("payload"));
+    };
+    let Some(Value::String(op)) = root.remove("op") else {
+        return Err(SubscriptionError::Invalid("op"));
+    };
+    let invalid = |_| SubscriptionError::Invalid("payload");
+    match op.as_str() {
+        "exportPlan" => export_plan(serde_json::from_value(Value::Object(root)).map_err(invalid)?),
         "restorePlan" => {
-            for sub in require_object_array(root, "subscriptions")? {
-                let obj = sub
-                    .as_object()
-                    .ok_or(SubscriptionError::Invalid("payload"))?;
-                require_restore_node_array(obj, "nodes")?;
-                require_restore_node_array(obj, "hiddenNodes")?;
-            }
-            require_object_array(root, "routes")?;
-            require_restore_node_array(root, "previousNodes")?;
-            let valid_opt = |key: &str, check: fn(&Value) -> bool| {
-                root.get(key)
-                    .is_none_or(|value| value.is_null() || check(value))
-            };
-            if !root.get("assignments").is_some_and(Value::is_object)
-                || !root.get("hostIds").is_some_and(Value::is_object)
-                || !valid_opt("perAppTargets", Value::is_object)
-                || !valid_opt("perAppProcesses", Value::is_array)
-                || !valid_opt("perAppServerIds", Value::is_array)
-            {
-                return Err(SubscriptionError::Invalid("payload"));
-            }
-            restore_plan(
-                serde_json::from_value(payload)
-                    .map_err(|_| SubscriptionError::Invalid("payload"))?,
-            )
+            restore_plan(serde_json::from_value(Value::Object(root)).map_err(invalid)?)
         }
         _ => Err(SubscriptionError::Invalid("op")),
     }
@@ -3803,13 +3375,10 @@ fn export_plan(request: BackupExportRequest) -> Result<Value, SubscriptionError>
         if sub.shown_node_ids.len() > MAX_NODES {
             return Err(SubscriptionError::Invalid("too many items"));
         }
-        let reason = if sub.hide_url == Some(true) || sub.has_hidden_local_node {
-            Some("sharing_disabled")
-        } else if !sub.is_local && sub.hide_url.is_none() {
-            Some("sharing_refresh_required")
-        } else {
-            None
-        };
+        let reason = sub
+            .has_hidden_local_node
+            .then_some("sharing_disabled")
+            .or(source_refusal(sub.is_local, sub.hide_url));
         if let Some(reason) = reason {
             excluded_ids.insert(sub.id.as_str());
             excluded.push(BackupExcludedSubscription {
@@ -3909,8 +3478,7 @@ fn restore_plan(request: BackupRestoreRequest) -> Result<Value, SubscriptionErro
         return Ok(invalid_backup_reply());
     }
 
-    let (mut source_id_map, mut shown_node_id_map, mut all_node_id_map) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut source_id_map, mut all_node_id_map) = (BTreeMap::new(), BTreeMap::new());
     let mut manual_routing_source_ids = Vec::new();
     let (mut shown_xray_by_old_id, mut first_shown_xray_by_identity) =
         (HashMap::new(), HashMap::new());
@@ -3930,7 +3498,6 @@ fn restore_plan(request: BackupRestoreRequest) -> Result<Value, SubscriptionErro
             }
             let new_node_id = &request.host_ids.node_ids[node_cursor];
             node_cursor += 1;
-            shown_node_id_map.insert(node.id.clone(), new_node_id.clone());
             all_node_id_map.insert(node.id.clone(), new_node_id.clone());
             if node.format == BackupNodeFormat::XrayProfile {
                 shown_xray_by_old_id.insert(node.id.as_str(), new_node_id.as_str());
@@ -4051,7 +3618,6 @@ fn restore_plan(request: BackupRestoreRequest) -> Result<Value, SubscriptionErro
         ok: true,
         error: None,
         source_id_map,
-        shown_node_id_map,
         all_node_id_map,
         route_id_map,
         route_provider_map,

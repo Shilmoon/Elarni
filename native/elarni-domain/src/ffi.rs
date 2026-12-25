@@ -582,7 +582,6 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
             // serde never accepts positional JSON arrays or externally-tagged enum objects.
             let valid_shape = payload.as_object().is_some_and(|fields| {
                 fields.get("op").is_some_and(Value::is_string)
-                    && fields.get("mode").is_none_or(Value::is_string)
                     && fields.get("action").is_none_or(Value::is_string)
                     && fields
                         .get("failureKind")

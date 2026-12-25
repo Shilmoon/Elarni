@@ -2328,7 +2328,6 @@ final class SubscriptionStore {
         "mergeSelection": ["action": "keep", "candidates": [] as [[String: Any]]],
         "selectionAtMerge": selectionAtMerge ?? NSNull(),
         "currentSelected": currentSelected ?? NSNull(),
-        "explicitImport": false,
         "recovery": ["enabled": recovery.enabled, "nodeIds": recovery.nodeIDs, "eligibleElsewhere": eligible],
         "skipped": ["count": 0, "kinds": [] as [String]],
         "providerHideURL": false,
@@ -2429,7 +2428,6 @@ final class SubscriptionStore {
       "name": record.manualName ?? record.providerName,
       "isLocal": record.isLocal == true,
       "metadataHideUrl": record.metadata?.hideURL as Any? ?? NSNull(),
-      "hasHiddenNode": false,
     ]
   }
 
@@ -2990,7 +2988,7 @@ final class SubscriptionStore {
     var restorePayload: [String: Any] = [
       "op": "restorePlan",
       "subscriptions": preparedSources.map { s -> [String: Any] in
-        ["id": s.oldID, "isLocal": (s.raw["url"] as? String) == nil, "manualRouting": s.raw["manualRouting"] as? Bool == true,
+        ["id": s.oldID, "manualRouting": s.raw["manualRouting"] as? Bool == true,
          "nodes": s.shown.map { item -> [String: Any] in
            let ident: Any = (needBackupIdentities && item.parsed.format == "xrayProfile") ? ((try? outboundIdentity(item.parsed.outbound)) ?? NSNull()) : NSNull()
            return ["id": item.oldID, "format": item.parsed.format == "telegram" ? "telegram" : "xrayProfile", "identity": ident]
@@ -3484,7 +3482,6 @@ final class SubscriptionStore {
             "mergeSelection": mergeSelection,
             "selectionAtMerge": catalog.selectedNodeID ?? NSNull(),
             "currentSelected": catalog.selectedNodeID ?? NSNull(),
-            "explicitImport": merge.explicitImport,
             "recovery": ["enabled": recovery.enabled, "nodeIds": recovery.nodeIDs, "eligibleElsewhere": eligible],
             "skipped": ["count": (skipped["count"] as? Int) ?? 0, "kinds": (skipped["kinds"] as? [String]) ?? []],
             "providerHideURL": merge.providerHideURL,

@@ -30,7 +30,7 @@ class CatalogBackup(private val domain: (String, JSONObject) -> JSONObject = Nat
         val keptRouteIds: List<String>, val keptAssignments: Map<String, String>, val selectedNodeId: String?,
     )
     data class RestorePlan(
-        val ok: Boolean, val error: String?, val sourceIdMap: Map<String, String>, val shownNodeIdMap: Map<String, String>,
+        val ok: Boolean, val error: String?, val sourceIdMap: Map<String, String>,
         val allNodeIdMap: Map<String, String>, val routeIdMap: Map<String, String>, val routeProviderMap: Map<String, String>,
         val assignments: Map<String, String>, val manualRoutingSourceIds: List<String>, val selectedNodeId: String?,
         val restoredTargetNodeIds: Map<String, String>, val remappedPerAppTargets: Map<String, String>, val movedApps: List<String>,
@@ -54,7 +54,7 @@ class CatalogBackup(private val domain: (String, JSONObject) -> JSONObject = Nat
     fun restorePlan(payload: JSONObject): RestorePlan {
         val r = invoke(payload)
         return RestorePlan(r.getBoolean("ok"), optionalString(r, "error"), stringMap(r, "sourceIdMap"),
-            stringMap(r, "shownNodeIdMap"), stringMap(r, "allNodeIdMap"), stringMap(r, "routeIdMap"),
+            stringMap(r, "allNodeIdMap"), stringMap(r, "routeIdMap"),
             stringMap(r, "routeProviderMap"), stringMap(r, "assignments"), stringList(r, "manualRoutingSourceIds"),
             optionalString(r, "selectedNodeId"), stringMap(r, "restoredTargetNodeIds"),
             stringMap(r, "remappedPerAppTargets"), stringList(r, "movedApps"))
@@ -357,7 +357,6 @@ class Catalog(
                 "mergeSelection" to reply.mapObject("selection"),
                 "selectionAtMerge" to selected.ifEmpty { null },
                 "currentSelected" to selected.ifEmpty { null },
-                "explicitImport" to explicitImport,
                 "recovery" to obj(
                     "enabled" to automation.optBoolean("enabled"),
                     "nodeIds" to JSONArray(listed),
@@ -1711,7 +1710,7 @@ class Catalog(
         val plan = effectiveBridge.restorePlan(obj(
             "op" to "restorePlan",
             "subscriptions" to JSONArray(rawSources.map { raw ->
-                obj("id" to raw.string("id"), "isLocal" to raw.string("url").isEmpty(), "manualRouting" to raw.optBoolean("manualRouting"),
+                obj("id" to raw.string("id"), "manualRouting" to raw.optBoolean("manualRouting"),
                     "nodes" to JSONArray(raw.objects("nodes").map { n -> obj("id" to n.string("id"), "format" to n.string("format"), "identity" to if (needBackupIdentities) effectiveNodeIdentity(n) else null) }),
                     "hiddenNodes" to JSONArray(raw.objects("hiddenNodes").map { n -> obj("id" to n.string("id"), "format" to n.string("format"), "identity" to null) }))
             }),
@@ -1922,7 +1921,6 @@ class Catalog(
                 "name" to source.string("name"),
                 "isLocal" to (!source.has("url") || source.isNull("url")),
                 "metadataHideUrl" to hideUrl,
-                "hasHiddenNode" to source.objects("nodes").any { it.optBoolean("hideURL") },
             )
         }
         internal fun sharingNodeSummary(node: JSONObject): JSONObject {
@@ -2144,7 +2142,7 @@ class Catalog(
         fun managedRefreshSchedule(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
             domain("managedRefreshSchedule", payload).apply { requireSchemaV1("native_unavailable") }
         fun retryDelay(failures: Int, domain: (String, JSONObject) -> JSONObject = Native::domain): Int =
-            managedRefreshSchedule(obj("op" to "retryDelay", "failures" to failures.coerceAtLeast(0), "mode" to "cap"), domain)
+            managedRefreshSchedule(obj("op" to "retryDelay", "failures" to failures.coerceAtLeast(0)), domain)
                 .getDouble("delay").toInt()
         fun approvalWait(time: Double, interval: Double = 86400.0, existingAt: Double? = null,
             domain: (String, JSONObject) -> JSONObject = Native::domain): Double =
@@ -2337,7 +2335,6 @@ object CatalogMutation {
     )
 
     data class ReconcileCatalogResult(
-        val knownNodeIds: List<String>,
         val selectedNodeId: String?,
         val automation: AutomationState,
         val perAppTargets: Map<String, String>,
@@ -2471,7 +2468,6 @@ object CatalogMutation {
     fun decodeReconcileCatalog(reply: JSONObject): ReconcileCatalogResult {
         reply.requireSchemaV1()
         return ReconcileCatalogResult(
-            knownNodeIds = reply.strictStringList("knownNodeIds"),
             selectedNodeId = reply.strictOptionalString("selectedNodeId"),
             automation = decodeAutomation(reply, "automation"),
             perAppTargets = reply.strictStringMap("perAppTargets"),

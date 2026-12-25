@@ -399,7 +399,7 @@ void main() {
     for (final entry in cases) {
       final (:name, operation: _, :payload, :response) = entry;
       switch (payload['op']) {
-        case 'retryDelay' when payload['mode'] == 'cap':
+        case 'retryDelay':
           expect(catalog.managedRetryDelay(payload['failures']! as int), (response['delay']! as num).round(), reason: name);
         case 'clockCheck':
           expect(catalog.refreshDue(payload['at'], payload['longest']! as num), response['due'], reason: name);
@@ -443,9 +443,7 @@ void main() {
       final hostManagedOutcome =
           op == 'managedOutcome' &&
           !(p['hasApprovalRequired'] == true && p['failed'] != true);
-      if (op == 'clockCheck' ||
-          hostManagedOutcome ||
-          (op == 'retryDelay' && p['mode'] == 'cap')) {
+      if (op == 'clockCheck' || hostManagedOutcome || op == 'retryDelay') {
         expect(hitPayloads, contains(equals(p)), reason: 'Missed fixture case: ${entry.name}');
       }
     }

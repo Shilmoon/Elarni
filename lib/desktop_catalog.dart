@@ -393,9 +393,6 @@ final class DesktopCatalog {
       'name': source['name'] as String? ?? '',
       'isLocal': source['url'] == null,
       'metadataHideUrl': hideUrl is bool ? hideUrl : null,
-      'hasHiddenNode': catalogList(
-        source['nodes'],
-      ).any((node) => node['hideURL'] == true),
     };
   }
 
@@ -1029,7 +1026,6 @@ final class DesktopCatalog {
         for (final s in rawSources)
           {
             'id': s['id']! as String,
-            'isLocal': s['url'] == null,
             'manualRouting': s['manualRouting'] == true,
             'nodes': [
               for (final n in catalogList(s['nodes']))
@@ -3095,7 +3091,6 @@ final class DesktopCatalog {
         'mergeSelection': catalogMap(reply['selection']),
         'selectionAtMerge': selected,
         'currentSelected': selected,
-        'explicitImport': explicitImport,
         'recovery': {
           'enabled': automation['enabled'] == true,
           'nodeIds': listed,
@@ -4195,7 +4190,6 @@ final class DesktopCatalog {
       (_managedSchedule({
             'op': 'retryDelay',
             'failures': failures < 0 ? 0 : failures,
-            'mode': 'cap',
           })['delay']!
           as num)
           .round();
