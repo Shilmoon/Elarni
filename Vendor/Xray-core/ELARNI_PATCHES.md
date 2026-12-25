@@ -515,9 +515,9 @@ and a path that ends with `/` for the whole folder.
 - `proxy/tun/tun_windows.go`: `Close` does not end a Wintun session that the driver has ended because
   its adapter was disabled or removed: the driver has then closed the session's handle in this
   process, and closing the number again could hit another handle and crash the helper. The driver
-  takes the adapter down before it marks the ring, so `Close` waits for the mark while the adapter
-  is not up. Tests: `proxy/tun/tun_windows_test.go` and the `adapter-loss` case of
-  `scripts/check-windows-vpn`.
+  takes the adapter down before it marks the ring, so `Close` ends only the session of an adapter
+  that is up; any other adapter it closes instead of parking, and the driver ends the session.
+  Tests: `proxy/tun/tun_windows_test.go` and the `adapter-loss` case of `scripts/check-windows-vpn`.
 - `proxy/tun/tun_windows.go`: every failure of `NewTun` (Wintun could not open or create the
   adapter, or start its session) wraps `tun.ErrAdapter`, so the Windows helper reports it as the
   driver's failure instead of the core's. Test: `proxy/tun/tun_windows_test.go`.

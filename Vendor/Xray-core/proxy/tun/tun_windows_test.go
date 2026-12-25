@@ -34,8 +34,8 @@ func TestOrphanedIsOnlyADeviceThatIsGone(t *testing.T) {
 
 // Ending a session that the driver has ended closes another handle of the process. The driver takes the
 // adapter down before it marks the ring, and a session that just began has an adapter that is not up yet.
-func TestSessionLostWaitsForTheDriversMarkWhileTheAdapterIsDown(t *testing.T) {
-	const up, down, notPresent = winipcfg.IfOperStatusUp, winipcfg.IfOperStatusDown, winipcfg.IfOperStatusNotPresent
+func TestOnlyTheSessionOfAnAdapterThatIsUpIsEnded(t *testing.T) {
+	const up, down = winipcfg.IfOperStatusUp, winipcfg.IfOperStatusDown
 	for _, test := range []struct {
 		name     string
 		mark     int // the round with the mark, 0 for none
@@ -48,8 +48,7 @@ func TestSessionLostWaitsForTheDriversMarkWhileTheAdapterIsDown(t *testing.T) {
 		{name: "down before the mark", mark: 4, statuses: []winipcfg.IfOperStatus{down}, want: true},
 		{name: "gone before the mark", mark: 4, gone: true, want: true},
 		{name: "just begun", statuses: []winipcfg.IfOperStatus{down, down, up}},
-		{name: "down and never marked", statuses: []winipcfg.IfOperStatus{down}},
-		{name: "not present and never marked", statuses: []winipcfg.IfOperStatus{notPresent}, want: true},
+		{name: "down and never marked", statuses: []winipcfg.IfOperStatus{down}, want: true},
 		{name: "gone and never marked", gone: true, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
