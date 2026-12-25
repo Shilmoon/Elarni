@@ -719,6 +719,17 @@ func (tuicLoopbackHandler) NewConnectionEx(ctx context.Context, conn net.Conn, s
 		return
 	}
 	defer upstream.Close()
+	// The first bytes, which came with the request: a Close during io.Copy would give their buffer to another stream
+	// while it is still being written.
+	if first, ok := conn.(N.CachedReader); ok {
+		if buffer := first.ReadCached(); buffer != nil {
+			_, err = upstream.Write(buffer.Bytes())
+			buffer.Release()
+			if err != nil {
+				return
+			}
+		}
+	}
 	stop := context.AfterFunc(ctx, func() { conn.Close(); upstream.Close() })
 	defer stop()
 	done := make(chan struct{})
