@@ -14,8 +14,7 @@ use crate::policy_budget::{
     BudgetDimension, BudgetError, COMMON_MAX_OUTBOUNDS, PolicyBudgetLimits,
 };
 use crate::profile::{
-    DnsHostViewIndex, OutboundDnsView, lead_to_balancer, lead_to_balancer_scoped,
-    outbound_dns_view, profile_endpoints,
+    DnsHostViewIndex, OutboundDnsView, lead_to_balancer, outbound_dns_view, profile_endpoints,
 };
 
 /// The compiler places every outbound through `reconcile_retained_step`; these are its requests.
@@ -1211,23 +1210,6 @@ fn lead_to_balancer_rewrites_only_default_owned_rules() {
             "non-default rule {idx} lost outboundTag: {rule}"
         );
     }
-
-    // Custom scope predicate in lead_to_balancer_scoped can further exclude arbitrary indices.
-    let mut scoped_rules = vec![
-        json!({"type": "field", "domain": ["full:a.example"], "outboundTag": "proxy"}),
-        json!({"type": "field", "domain": ["full:b.example"], "outboundTag": "proxy"}),
-    ];
-    let mut scoped_routing = serde_json::Map::new();
-    let scoped_bal = lead_to_balancer_scoped(
-        &mut scoped_rules,
-        &mut scoped_routing,
-        "proxy",
-        "elarni-",
-        |i, _| i == 0,
-    )
-    .unwrap();
-    assert_eq!(scoped_rules[0]["balancerTag"], scoped_bal);
-    assert_eq!(scoped_rules[1]["outboundTag"], "proxy");
 }
 
 #[test]

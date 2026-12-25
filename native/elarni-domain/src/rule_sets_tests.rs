@@ -2137,7 +2137,7 @@ mod policy_composition_tests {
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
     use crate::policy_manifest::{PolicyManifest, PolicyManifestError};
     use crate::profile::{CompiledProfile, compile_profile_v2};
-    use crate::test_support::policy_servers;
+    use crate::test_support::{custom_rule, policy_servers, server_target};
 
     fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
@@ -2172,21 +2172,6 @@ mod policy_composition_tests {
         })
     }
 
-    fn custom_rule(
-        index: u32,
-        target: EffectiveTarget,
-        domains: &[&str],
-        ips: &[&str],
-    ) -> EffectiveRuleV2 {
-        EffectiveRuleV2 {
-            id: format!("r-{index}"),
-            target,
-            domains: domains.iter().map(|s| (*s).to_owned()).collect(),
-            ips: ips.iter().map(|s| (*s).to_owned()).collect(),
-            origin: EffectiveRouteOrigin::Custom { index },
-        }
-    }
-
     fn v2_routes(
         rules: Vec<EffectiveRuleV2>,
         dns_servers: &[&str],
@@ -2202,20 +2187,6 @@ mod policy_composition_tests {
             domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
             fake_dns,
             dns_policy: None,
-        }
-    }
-
-    fn server_target(
-        slot: u32,
-        server: Value,
-        preferred_ip: Option<PreferredIp>,
-        dns_hosts: BTreeMap<String, Vec<String>>,
-    ) -> PolicyServerTarget {
-        PolicyServerTarget {
-            slot,
-            server,
-            preferred_ip,
-            dns_hosts,
         }
     }
 

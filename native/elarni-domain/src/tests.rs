@@ -3293,24 +3293,26 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
         json!([{"group": 0, "member": 0}])
     );
 
-    // 3. Invalid / tampered manifest or unsupported version fails strictly on profileEndpoints.
+    // 3. Invalid / tampered manifest or unsupported version fails strictly on both operations.
     let mut bad_digest = manifest_val.clone();
     bad_digest["configDigest"] = json!("f".repeat(64));
-    let (st, rep) = ffi(
-        "profileEndpoints",
-        json!({"configUtf8": config_utf8, "policyManifest": bad_digest}),
-    );
-    assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
-    assert_eq!(rep["code"], "policy_invalid");
-
     let mut bad_ver = manifest_val.clone();
     bad_ver["version"] = json!(9);
-    let (st, rep) = ffi(
-        "profileEndpoints",
-        json!({"configUtf8": config_utf8, "policyManifest": bad_ver}),
-    );
-    assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION);
-    assert_eq!(rep["policyVersionMax"], 1);
+    for operation in ["profileEndpoints", "prepareConfig"] {
+        let (st, rep) = ffi(
+            operation,
+            json!({"configUtf8": config_utf8, "policyManifest": bad_digest}),
+        );
+        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT, "{operation}");
+        assert_eq!(rep["code"], "policy_invalid", "{operation}");
+
+        let (st, rep) = ffi(
+            operation,
+            json!({"configUtf8": config_utf8, "policyManifest": bad_ver}),
+        );
+        assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION, "{operation}");
+        assert_eq!(rep["policyVersionMax"], 1, "{operation}");
+    }
 
     let dup_manifest_req = format!(
         r#"{{"schemaVersion":1,"operation":"prepareConfig","payload":{{"configUtf8":{},"policyManifest":{{"version":1,"version":1}}}}}}"#,

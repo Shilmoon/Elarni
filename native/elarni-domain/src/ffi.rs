@@ -1247,7 +1247,6 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
             policy_manifest: manifest.as_ref(),
             failover: failover.as_ref(),
             reserve_failover: reserve,
-            raw_config_bytes: config_bytes.as_deref(),
         };
         let found = crate::profile::profile_endpoints_with_context(&config, &context)
             .map_err(compile_refused)?;
@@ -1269,7 +1268,6 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
         allow_recovery_fallback: payload
             .allow_recovery_fallback
             .unwrap_or(manifest.is_some() || failover.is_some()),
-        raw_config_bytes: config_bytes.as_deref(),
     };
     let report = crate::profile::evaluate_prepare_config_with_reserve(
         config,

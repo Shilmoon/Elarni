@@ -41,8 +41,8 @@ use crate::profile::{
     POLICY_STRATEGIES_KEY, ProfileEndpoint, ProfileFailover, ProfileFailoverMember, ServerIdentity,
     Tunnel, add_missing_hosts, apply_group_selections_with_version, bootstrap_addresses,
     chooses_among_servers_with_imported, host_answers, lead_to_balancer, outbound_dependencies,
-    outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules, profile_endpoints,
-    replace_hosts, server_profile, standing_outbound, uses_fake_dns,
+    outbound_dependency_paths, outbound_dns_view, outbound_index_from_path, own_hosts, own_rules,
+    profile_endpoints, replace_hosts, server_profile, standing_outbound, uses_fake_dns,
 };
 use crate::server_use::uses_no_server;
 
@@ -675,14 +675,7 @@ impl Combined {
         let dials_its_own = after
             .iter()
             .filter(|endpoint| endpoint.physical)
-            .filter_map(|endpoint| {
-                endpoint
-                    .address_path
-                    .split('/')
-                    .nth(2)?
-                    .parse::<usize>()
-                    .ok()
-            })
+            .filter_map(|endpoint| outbound_index_from_path(&endpoint.address_path).ok())
             .any(|index| {
                 outbounds[index]["tag"]
                     .as_str()
