@@ -18,9 +18,7 @@ void main() {
 
   // The fixtures select no node, so a Connect that gets past the controller's
   // busy gate stops at invalid_profile.
-  final pastTheGate = throwsA(
-    isA<PlatformException>().having((e) => e.code, 'code', 'invalid_profile'),
-  );
+  final pastTheGate = failsWith('invalid_profile');
   Future<Process> noCore(String _) =>
       Future.error(const ProcessException('unused-core', []));
 
@@ -96,9 +94,7 @@ void main() {
       release.complete();
       await expectLater(
         connect,
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-        ),
+        failsWith('cancelled'),
       );
       expect(await stop, {'state': 'disconnected'});
       // The next start reads this intent and would reconnect by itself.
@@ -204,9 +200,7 @@ void main() {
         'method': 'GET',
         'mode': 'default',
       }),
-      throwsA(
-        isA<PlatformException>().having((e) => e.code, 'code', 'ping_failed'),
-      ),
+      failsWith('ping_failed'),
     );
     expect(reloads, 0);
   });
@@ -384,9 +378,7 @@ void main() {
 
         await expectLater(
           proxy.request('connect'),
-          throwsA(
-            isA<PlatformException>().having((e) => e.code, 'code', failureCode),
-          ),
+          failsWith(failureCode),
         );
         expect(methods, ['runVPN']);
 

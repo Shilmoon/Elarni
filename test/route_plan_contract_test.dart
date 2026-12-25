@@ -177,6 +177,17 @@ void main() {
       );
       expect(seenPayloads.last['keepDiscovery'], isFalse);
 
+      final tun = base.copyWith(xrayTunEnabled: true);
+      final blocking = await proxy.control.updateTunnelSettings(
+        tun.copyWith(blockWithoutVPN: true, includedRoutes: const ['224.0.0.0/4']),
+      );
+      expect(blocking.blockWithoutVPN, isTrue);
+      expect((seenPayloads.last['blockWithoutVpn'], seenPayloads.last['keepDiscovery']), (true, true));
+      // Linux has no VPN icon to hide, so ::/128 stays a route there.
+      final hiding = tun.copyWith(hideVPNIcon: true, includedRoutes: const ['::/128']);
+      await expectLater(proxy.control.updateTunnelSettings(hiding), linux ? completes : invalid);
+      expect(seenPayloads.last['hideVpnIcon'], !linux);
+
       // Canonicalization of host bits and deduplication on Windows (via route_plans.json fixture).
       if (!linux) {
         final canon = await proxy.control.updateTunnelSettings(

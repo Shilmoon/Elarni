@@ -1492,7 +1492,7 @@ extension _ProxyCommands on DesktopProxy {
           if (!_releaseCheckpoint.policyGroupsEnabled) {
             throw desktopError('policy_runtime_unsupported');
           }
-          final groupId = args['id'] ?? args['groupId'];
+          final groupId = args['id'];
           final memberId = args['memberId'];
           if (groupId is! String ||
               groupId.isEmpty ||
