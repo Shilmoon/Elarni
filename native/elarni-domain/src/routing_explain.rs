@@ -30,12 +30,12 @@ use crate::model::{
     RouteModel, RouteModelV2,
 };
 use crate::policy::{
-    CatalogNode, MAX_POLICY_GROUPS, ManagedListState, ManagedSourceStatus,
-    MissingManagedListBehavior, NodeEligibility, PolicyCatalogContext, PolicyError,
-    PolicyErrorCode, PolicyGroup, PolicyGroupStrategy, PolicySlotMap, PolicyTarget,
-    ROUTING_POLICY_VERSION, ResolvedManagedSource, RouteModelV2Options, RoutingPolicy, ServerRef,
-    UnavailableReason, ValidationMode, deserialize_unique_map, ensure_limit,
-    resolve_effective_route_model_v2, some_label, some_non_null,
+    CatalogNode, MAX_POLICY_GROUPS, ManagedListState, ManagedSourceStatus, NodeEligibility,
+    PolicyCatalogContext, PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupStrategy,
+    PolicySlotMap, PolicyTarget, ROUTING_POLICY_VERSION, ResolvedManagedSource,
+    RouteModelV2Options, RoutingPolicy, ServerRef, UnavailableReason, ValidationMode,
+    deserialize_unique_map, ensure_limit, resolve_effective_route_model_v2, some_label,
+    some_non_null,
 };
 use crate::policy_live::{GroupState, MemberState, RunningGroup, RunningStatus};
 use crate::routing::{
@@ -4149,7 +4149,6 @@ impl PreparedPolicyExplain {
             let options = RouteModelV2Options {
                 validation_mode: ValidationMode::TrustedRepair,
                 catalog: policy_catalog.as_ref(),
-                missing_managed_lists: MissingManagedListBehavior::Record,
                 after: None,
             };
             let resolved =

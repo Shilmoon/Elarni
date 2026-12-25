@@ -17,7 +17,6 @@ use crate::model::{
     PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RouteModelV2, RuntimeOptions,
 };
 
-pub use crate::policy_manifest::PolicyGroupPreparationStatus;
 pub use crate::rule_sets::FailoverLeftOut;
 
 /// Logical responsibility domain that owns an outbound / endpoint path (Plan §2.2 F1/F2,
@@ -176,7 +175,6 @@ pub struct PreparedConfigReport {
     pub readiness: PreparationReadiness,
     pub closed_outbounds: Vec<String>,
     pub closed_groups: Vec<u32>,
-    pub group_statuses: Vec<PolicyGroupPreparationStatus>,
     pub preparation_digest: String,
 }
 
@@ -193,8 +191,6 @@ pub struct CompiledProfile {
     pub left_out: Vec<FailoverLeftOut>,
     /// Supplemental policy manifest emitted whenever policy routing (`RouteModelV2`) is compiled.
     pub policy_manifest: Option<crate::policy_manifest::PolicyManifest>,
-    /// Finalized resource budget summary paired with `policy_manifest`.
-    pub budget: Option<crate::policy_manifest::PolicyBudgetReport>,
     /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
     pub(crate) prefix: String,
 }
@@ -1290,7 +1286,6 @@ fn compile_profile_internal(
 ) -> Result<CompiledProfileReconciled, CompileError> {
     let prefix;
     let policy_draft;
-    let policy_servers;
     let (config, failover, left_out, next_retained, reconciliation) = if runtime
         .failover_candidates
         .is_empty()
@@ -1310,7 +1305,6 @@ fn compile_profile_internal(
             .registry
             .finalize_reconciliation(retained, &restart_reasons);
         let next_retained = tunnel.retained_outbounds();
-        policy_servers = tunnel.registry.budget_summary().policy_servers;
         policy_draft = tunnel.policy_draft;
         prefix = tunnel.prefix;
         (
@@ -1415,20 +1409,14 @@ fn compile_profile_internal(
                 .map(|(candidate_tunnel, _)| candidate_tunnel)
             },
         );
-        policy_servers = registry.budget_summary().policy_servers;
         let next_retained = registry.retained_snapshot();
         (config, failover, left_out, next_retained, reconciliation)
     };
     let config_bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?;
-    let (policy_manifest, budget) = match policy_draft {
-        Some(draft) => {
-            let (manifest, report) = draft
-                .finalize(&config_bytes, &config, policy_servers)
-                .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
-            (Some(manifest), Some(report))
-        }
-        None => (None, None),
-    };
+    let policy_manifest = policy_draft
+        .map(|draft| draft.finalize(&config_bytes, &config))
+        .transpose()
+        .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
     let ProfileEndpoints { endpoints, .. } = profile_endpoints_internal(
         &config,
         false,
@@ -1447,7 +1435,6 @@ fn compile_profile_internal(
             failover,
             left_out,
             policy_manifest,
-            budget,
             prefix,
         },
         retained: next_retained,
@@ -6581,7 +6568,6 @@ fn compute_preparation_digest(
     readiness: &PreparationReadiness,
     closed_outbounds: &[String],
     closed_groups: &[u32],
-    group_statuses: &[PolicyGroupPreparationStatus],
     manifest: Option<&crate::policy_manifest::PolicyManifest>,
 ) -> String {
     let prepared_groups: Option<Vec<Value>> = manifest.map(|m| {
@@ -6607,7 +6593,6 @@ fn compute_preparation_digest(
         "readiness": readiness,
         "closedOutbounds": closed_outbounds,
         "closedGroups": closed_groups,
-        "groupStatuses": group_statuses,
         "preparedGroups": prepared_groups,
         "requiredRuleSets": manifest.map(|m| &m.required_rule_sets),
     });
@@ -7031,14 +7016,14 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
         .collect();
 
     let config_bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?;
-    let (policy_manifest, group_statuses, closed_groups) = match options.policy_manifest {
+    let (policy_manifest, closed_groups) = match options.policy_manifest {
         Some(manifest) => {
-            let (reprepared, statuses, closed) = manifest
+            let (reprepared, closed) = manifest
                 .reprepare_against_config(&config, &config_bytes, &failed)
                 .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
-            (Some(reprepared), statuses, closed)
+            (Some(reprepared), closed)
         }
-        None => (None, Vec::new(), Vec::new()),
+        None => (None, Vec::new()),
     };
     let readiness = PreparationReadiness {
         requires_default_proxy,
@@ -7052,7 +7037,6 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
         &readiness,
         &closed_outbounds,
         &closed_groups,
-        &group_statuses,
         policy_manifest.as_ref(),
     );
 
@@ -7064,7 +7048,6 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
         readiness,
         closed_outbounds,
         closed_groups,
-        group_statuses,
         preparation_digest,
     })
 }

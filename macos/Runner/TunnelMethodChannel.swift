@@ -941,7 +941,6 @@ final class TunnelMethodChannel {
                 payload: ["catalog": backup.document, "password": password], timeout: 60)
               guard let text = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
               var out: [String: Any] = ["excluded": backup.excluded]
-              if let counts = backup.counts { out["excludedCounts"] = counts }
               if arguments["headless"] as? Bool == true { out["text"] = text } else { try CatalogBackupFile.save(text) }
               result(out)
             case "restoreCatalogBackup":

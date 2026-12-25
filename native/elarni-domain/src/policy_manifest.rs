@@ -1,4 +1,4 @@
-//! Closed v1 supplemental `PolicyManifest`, `PolicyBudgetReport`, and independent
+//! Closed v1 supplemental `PolicyManifest` and its independent
 //! compiled-config self-validator matching `Vendor/libXray/xray/policy.go`
 //! (PER_RULE_ROUTING_PLAN §§2.2 item 7, 3.2, 3.5, 4.3 PR 09).
 //!
@@ -39,11 +39,9 @@ pub(crate) const MAX_MANIFEST_REQUIRED_RULE_SETS: usize = 64;
 /// Case-insensitive check for the reserved `elarni-policy-` namespace prefix
 /// (matching Go `hasPolicyPrefixFold`).
 pub(crate) fn has_policy_prefix_fold(tag: &str) -> bool {
-    tag.len() >= POLICY_MANAGED_PREFIX.len()
-        && tag
-            .as_bytes()
-            .get(..POLICY_MANAGED_PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(POLICY_MANAGED_PREFIX.as_bytes()))
+    tag.as_bytes()
+        .get(..POLICY_MANAGED_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(POLICY_MANAGED_PREFIX.as_bytes()))
 }
 
 /// Checks whether a tag is a valid non-empty string without control characters
@@ -104,7 +102,6 @@ closed_object!(
     PolicyMemberManifest,
     PolicyRuleManifest,
     PolicyOwnerManifest,
-    PolicyBudgetReport,
 );
 
 /// Closed v1 supplemental policy manifest pairing a compiled Xray configuration with
@@ -244,33 +241,6 @@ impl fmt::Debug for PolicyOwnerManifest {
     }
 }
 
-/// Compact resource summary returned beside `policyManifest` in FFI compile responses (Plan §3.2).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
-pub struct PolicyBudgetReport {
-    pub config_bytes: u64,
-    pub outbounds: u64,
-    pub policy_servers: u64,
-    pub policy_groups: u64,
-}
-
-/// Per-group preparation status emitted beside a re-prepared [`PolicyManifest`] (Plan §2.2 F2,
-/// §2.4 F3, §4.3 PR 11).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PolicyGroupPreparationStatus {
-    pub slot: u32,
-    pub balancer: String,
-    pub strategy: PolicyGroupStrategy,
-    pub total_members: usize,
-    pub prepared_members: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested_selected: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_prepared: Option<bool>,
-    pub closed: bool,
-}
-
 /// Live runtime selection state for one declared [`PolicyGroupManifest`] when tracing a
 /// prepared policy graph (PR 23 `directSources`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -322,8 +292,7 @@ impl PolicyManifestDraft {
         self,
         config_bytes: &[u8],
         config: &Value,
-        policy_servers: u64,
-    ) -> Result<(PolicyManifest, PolicyBudgetReport), PolicyManifestError> {
+    ) -> Result<PolicyManifest, PolicyManifestError> {
         let mut required_rule_sets = Vec::new();
         if let Some(sets) = config
             .get(crate::rule_sets::RULE_SETS_KEY)
@@ -341,11 +310,6 @@ impl PolicyManifestDraft {
                 required_rule_sets.push(name.to_owned());
             }
         }
-        let outbounds_count = config
-            .get("outbounds")
-            .and_then(Value::as_array)
-            .map_or(0u64, |items| items.len() as u64);
-        let policy_groups = self.groups.len() as u64;
         let manifest = PolicyManifest {
             version: POLICY_MANIFEST_VERSION,
             revision: self.revision,
@@ -358,13 +322,7 @@ impl PolicyManifestDraft {
             owners: self.owners,
         };
         manifest.validate_against_config(config_bytes)?;
-        let budget = PolicyBudgetReport {
-            config_bytes: config_bytes.len() as u64,
-            outbounds: outbounds_count,
-            policy_servers,
-            policy_groups,
-        };
-        Ok((manifest, budget))
+        Ok(manifest)
     }
 }
 
@@ -632,32 +590,16 @@ impl PolicyManifest {
         }
 
         validate_scope_routing(&graph.base_routing, self, &declared_balancers)?;
-        let mut validated_names: BTreeSet<&str> = BTreeSet::new();
-        if !self.required_rule_sets.is_empty() {
-            let mut by_name: BTreeMap<&str, Vec<&CompiledRuleSet>> = BTreeMap::new();
-            for rs in &graph.rule_sets {
-                if !rs.name.is_empty() {
-                    by_name.entry(rs.name.as_str()).or_default().push(rs);
-                }
-            }
-            for req in &self.required_rule_sets {
-                let Some(entries) = by_name.get(req.as_str()) else {
-                    return Err(PolicyManifestError::InvalidRequiredRuleSet);
-                };
-                if entries.len() != 1 {
-                    return Err(PolicyManifestError::InvalidRequiredRuleSet);
-                }
-                validate_scope_routing(&entries[0].routing, self, &declared_balancers)?;
-                validated_names.insert(req.as_str());
+        for required in &self.required_rule_sets {
+            let named = graph.rule_sets.iter().filter(|rs| rs.name == *required);
+            if named.count() != 1 {
+                return Err(PolicyManifestError::InvalidRequiredRuleSet);
             }
         }
         // Mirror Go `installPolicyManifest` (`policy.go:1612–1620`): every rule set in
         // `elarniRuleSets` must also satisfy scope routing so no backup scope can omit a
         // declared policy balancer or protected rule.
         for rs in &graph.rule_sets {
-            if !rs.name.is_empty() && validated_names.contains(rs.name.as_str()) {
-                continue;
-            }
             validate_scope_routing(&rs.routing, self, &declared_balancers)?;
         }
 
@@ -677,7 +619,7 @@ impl PolicyManifest {
         config: &Value,
         config_bytes: &[u8],
         failed: &BTreeSet<String>,
-    ) -> Result<(Self, Vec<PolicyGroupPreparationStatus>, Vec<u32>), PolicyManifestError> {
+    ) -> Result<(Self, Vec<u32>), PolicyManifestError> {
         let mut live_outbounds: BTreeMap<&str, &str> = BTreeMap::new();
         if let Some(items) = config.get("outbounds").and_then(Value::as_array) {
             for item in items {
@@ -711,53 +653,28 @@ impl PolicyManifest {
         next.required_rule_sets
             .retain(|name| surviving_sets.contains(name.as_str()));
 
-        let mut group_statuses = Vec::with_capacity(next.groups.len());
         let mut closed_groups = Vec::new();
         for group in &mut next.groups {
-            let requested_selected = group.selected;
-            let mut prepared_members = 0usize;
             for member in &mut group.members {
-                let is_prepared = !failed.contains(&member.tag)
+                member.prepared = !failed.contains(&member.tag)
                     && live_outbounds
                         .get(member.tag.as_str())
                         .is_some_and(|proto| is_client_protocol(proto));
-                member.prepared = is_prepared;
-                if is_prepared {
-                    prepared_members += 1;
-                }
             }
-            let selected_prepared = if group.strategy == PolicyGroupStrategy::Select {
-                requested_selected.map(|idx| {
-                    group
-                        .members
-                        .get(idx as usize)
-                        .is_some_and(|member| member.prepared)
-                })
-            } else {
-                None
+            let prepared = |idx: &u32| {
+                let member = group.members.get(*idx as usize);
+                member.is_some_and(|member| member.prepared)
             };
-            if selected_prepared == Some(false) {
-                group.selected = None;
-            }
-            let closed = prepared_members == 0
-                || (group.strategy == PolicyGroupStrategy::Select
-                    && selected_prepared != Some(true));
-            if closed {
+            let open = if group.strategy == PolicyGroupStrategy::Select {
+                group.selected = group.selected.filter(prepared);
+                group.selected.is_some()
+            } else {
+                group.members.iter().any(|member| member.prepared)
+            };
+            if !open {
                 closed_groups.push(group.slot);
             }
-            group_statuses.push(PolicyGroupPreparationStatus {
-                slot: group.slot,
-                balancer: group.balancer.clone(),
-                strategy: group.strategy,
-                total_members: group.members.len(),
-                prepared_members,
-                requested_selected,
-                selected_prepared,
-                closed,
-            });
         }
-        closed_groups.sort_unstable();
-        closed_groups.dedup();
         next.config_digest = sha256_hex(config_bytes);
         crate::policy_budget::check_policy_manifest_size(&next).map_err(|_| {
             PolicyManifestError::Oversized {
@@ -765,7 +682,7 @@ impl PolicyManifest {
             }
         })?;
         next.validate_against_config(config_bytes)?;
-        Ok((next, group_statuses, closed_groups))
+        Ok((next, closed_groups))
     }
 
     /// Returns the declared [`PolicyGroupManifest`] owned by managed balancer tag `balancer`.

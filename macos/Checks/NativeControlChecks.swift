@@ -8974,7 +8974,7 @@ struct NativeControlChecks {
     let secret = "synthetic-private-secret"
     func group(_ reason: String) -> PolicyLiveSnapshot.Group {
       .init(slot: 0, groupId: secret, name: secret, generation: 1, strategy: "fallback", state: "blocked", active: nil,
-            activeMemberId: secret, activeMemberLabel: secret, reason: reason, members: [])
+            activeMemberId: secret, reason: reason, members: [])
     }
     var repair = PolicyRepairStatus()
     repair.usingPreviousConfig = true

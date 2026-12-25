@@ -2594,13 +2594,9 @@ fn v2_legacy_derivation_and_compiler_match_all_six_orders_and_new_profile_defaul
 
         let compiled_v2 = compile_policy_routes(m).unwrap();
         assert_eq!(compiled_v2.xray_rules(), v1_xray, "order={raw_order:?}");
-        // Each mixed built-in rule expands into adjacent Domain then IP arms sharing one logical ID.
+        // Each mixed built-in rule expands into adjacent Domain then IP arms.
         assert_eq!(compiled_v2.arms[0].arm, CompiledRouteArmKind::Domain);
         assert_eq!(compiled_v2.arms[1].arm, CompiledRouteArmKind::Ip);
-        assert_eq!(
-            compiled_v2.arms[0].logical_rule_id,
-            compiled_v2.arms[1].logical_rule_id
-        );
     }
 }
 
@@ -3299,7 +3295,8 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
 #[test]
 fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
     use crate::catalog::sha256_hex;
-    use crate::policy_manifest::{PolicyBudgetReport, PolicyManifest};
+    use crate::policy_manifest::PolicyManifest;
+    use crate::test_support::policy_servers;
 
     let node = |tag: &str, host: &str, uuid: &str| {
         json!({
@@ -3399,11 +3396,7 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
         assert_eq!(manifest.groups[0].selected, Some(1));
         assert_eq!(manifest.groups[1].members.len(), 0);
         assert_eq!(manifest.groups[1].selected, None);
-        let budget: PolicyBudgetReport =
-            serde_json::from_value(body["budget"].clone()).expect("decode budget");
-        assert_eq!(budget.config_bytes, cfg_utf8.len() as u64);
-        assert_eq!(budget.policy_servers, 2);
-        assert_eq!(budget.policy_groups, 2);
+        assert_eq!(policy_servers(&serde_json::from_str(cfg_utf8).unwrap()), 2);
     }
 
     // 3. Closed JSON errors (null revision / null selected / unknown group field) & typed budget error.
@@ -3748,9 +3741,9 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
     manifest
         .validate_against_config(config_utf8.as_bytes())
         .expect("FFI manifest must validate against exact configUtf8 bytes");
-    assert_eq!(body["budget"]["policyGroups"], 1);
-    assert_eq!(body["budget"]["policyServers"], 2);
-    assert_eq!(body["budget"]["configBytes"], config_utf8.len() as u64);
+    assert_eq!(manifest.groups.len(), 1);
+    let config: Value = serde_json::from_str(config_utf8).unwrap();
+    assert_eq!(crate::test_support::policy_servers(&config), 2);
 
     // 2. Strict JSON enforcement on candidate `routesV2`: missing policyVersion, unsupported
     //    routesV2 version, and duplicate keys inside candidate `routesV2` fail closed.
@@ -3825,7 +3818,6 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
     let v1_body = rep.unwrap();
     assert!(v1_body.get("policyVersion").is_none());
     assert!(v1_body.get("policyManifest").is_none());
-    assert!(v1_body.get("budget").is_none());
     assert_eq!(v1_body["failoverLeftOut"], json!([]));
     assert_eq!(v1_body["failover"]["members"][1]["set"], "elarni-rules-1");
 }

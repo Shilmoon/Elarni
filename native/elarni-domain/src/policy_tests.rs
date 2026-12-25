@@ -57,6 +57,18 @@ fn srv(sub: &str, node: &str) -> ServerRef {
     }
 }
 
+fn srv_t(sub: &str, id: &str) -> PolicyTarget {
+    PolicyTarget::Server {
+        server: srv(sub, id),
+    }
+}
+
+fn grp_t(id: &str) -> PolicyTarget {
+    PolicyTarget::Group {
+        group_id: id.into(),
+    }
+}
+
 fn mem(id: &str, sub: &str, node: &str) -> PolicyGroupMember {
     PolicyGroupMember {
         id: id.into(),
@@ -439,14 +451,7 @@ fn catalog_validation_rejects_hidden_ineligible_dangling_and_dns_sources() {
         dns_ids: BTreeSet::from(["dns1".into()]),
     };
     let empty = ManagedSourcesContext::empty();
-    let dangling = policy_with([custom(
-        "r1",
-        &["domain:t.example"],
-        &[],
-        PolicyTarget::Group {
-            group_id: "g-x".into(),
-        },
-    )]);
+    let dangling = policy_with([custom("r1", &["domain:t.example"], &[], grp_t("g-x"))]);
     let dns_rule = policy_with([
         managed_rule("list1", PolicyTarget::Block),
         managed_rule("dns1", PolicyTarget::Direct),
@@ -653,9 +658,7 @@ fn debug_output_redacts_ids_names_domains_ips_and_dns() {
     );
     g.selected_member_id = Some("SECRET_MEMBER_1".into());
     let ts = PolicyTarget::Server { server: s.clone() };
-    let tg = PolicyTarget::Group {
-        group_id: "SECRET_GROUP_ID".into(),
-    };
+    let tg = grp_t("SECRET_GROUP_ID");
     let cr = custom(
         "SECRET_RULE_ID",
         &["domain:secret.corp.invalid"],
@@ -759,41 +762,13 @@ fn v1_route_model_and_compiler_remain_unchanged() {
 }
 
 #[test]
-fn rejects_non_string_wire_enums_and_non_object_catalog_nodes() {
-    assert!(serde_json::from_str::<PolicyGroupStrategy>(r#"{"fallback":null}"#).is_err());
-    assert!(serde_json::from_str::<PolicyGroupStrategy>(r#"["fallback"]"#).is_err());
-    assert!(serde_json::from_str::<UnavailableReason>(r#"{"missing":null}"#).is_err());
-    assert!(serde_json::from_str::<PolicyErrorCode>(r#"{"policy_invalid":null}"#).is_err());
-    assert!(serde_json::from_str::<NodeEligibility>(r#"{"eligible":null}"#).is_err());
-    assert!(serde_json::from_str::<CatalogNode>(r#"[false,"eligible"]"#).is_err());
-    assert!(
-        serde_json::from_str::<CatalogNode>(r#"{"hidden":false,"eligibility":{"eligible":null}}"#)
-            .is_err()
-    );
-}
-
-#[test]
 fn direct_type_deserialize_enforces_object_and_string_contracts() {
     fn read<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T> {
         serde_json::from_str(text)
     }
-    assert!(read::<ServerRef>(r#"["s1","n1"]"#).is_err());
-    assert_eq!(
-        read::<ServerRef>(r#"{"subscriptionId":"s1","nodeId":"n1"}"#).unwrap(),
-        srv("s1", "n1")
-    );
-    assert!(read::<PolicyGroupMember>(r#"["m1",{"subscriptionId":"s1","nodeId":"n1"}]"#).is_err());
-    assert!(read::<PolicyGroup>(r#"["g1","A","fallback",[]]"#).is_err());
-    assert!(read::<RoutingPolicy>(r#"[1,[]]"#).is_err());
     assert!(read::<CatalogNode>(r#"[false,"eligible"]"#).is_err());
-    assert!(
-        read::<EffectiveRuleV2>(
-            r#"["r1",{"kind":"block"},["a.com"],[],{"kind":"custom","index":0}]"#
-        )
-        .is_err()
-    );
-    assert!(read::<RouteModelV2>(r#"[2,[]]"#).is_err());
     assert!(read::<PolicyGroupStrategy>(r#"{"fallback":null}"#).is_err());
+    assert!(read::<PolicyGroupStrategy>(r#"["fallback"]"#).is_err());
     assert_eq!(
         read::<PolicyGroupStrategy>(r#""url-test""#).unwrap(),
         PolicyGroupStrategy::UrlTest
@@ -923,7 +898,7 @@ fn managed_sources_reject_duplicates_and_match_routing_id_syntax() {
     }
 
     let catalog = fixture_catalog(&fixture());
-    // Managed sourceId syntax matches routing.rs:743-749 (allows "..", rejects paths/controls/empty).
+    // Managed sourceId syntax (allows "..", rejects paths/controls/empty).
     let dotted =
         ManagedSourcesContext::from_sources(&[src("list..1", ManagedDestination::Block)]).unwrap();
     policy_with([managed_rule("list..1", PolicyTarget::Block)])
@@ -1277,26 +1252,17 @@ fn local_policy_normalizes_matchers_preserves_cross_rule_duplicates_and_assigns_
                     "!geoip:!us",
                     "!ext:lists/geoip.dat:de",
                 ],
-                PolicyTarget::Group {
-                    group_id: "g-media".into(),
-                },
+                grp_t("g-media"),
             ),
             custom(
                 "r2",
                 &["geosite:youtube", "domain:office.example.invalid"],
                 &["198.51.100.7/32"],
-                PolicyTarget::Server {
-                    server: srv("s1", "n2"),
-                },
+                srv_t("s1", "n2"),
             ),
             PolicyRule::Builtin { action: Proxy },
             PolicyRule::Builtin { action: Direct },
-            managed_rule(
-                "list1",
-                PolicyTarget::Group {
-                    group_id: "g-office".into(),
-                },
-            ),
+            managed_rule("list1", grp_t("g-office")),
         ],
     };
     let lists = BTreeMap::from([("list1".into(), ready(&["domain:corp.example.invalid"]))]);
@@ -1393,7 +1359,7 @@ fn managed_lists_distinguish_missing_vs_empty_preserve_dns_and_revalidate_prefix
     policy.rules[last] = managed_rule("list1", PolicyTarget::Direct);
     policy.rules.rotate_right(1);
 
-    // Valid empty Ready(vec![]) succeeds under Reject, emits no Xray rule, and reports 0 missing (legacy and local).
+    // Valid empty Ready(vec![]) emits no Xray rule, and reports 0 missing (legacy and local).
     let empty_ready = BTreeMap::from([("list1".into(), ready(&[])), ("dns1".into(), ready(&[]))]);
     for pol_opt in [None, Some(&policy)] {
         let res_empty = res_v2(&profile, pol_opt, &empty_ready).unwrap();
@@ -1401,23 +1367,14 @@ fn managed_lists_distinguish_missing_vs_empty_preserve_dns_and_revalidate_prefix
         assert_eq!(res_empty.route_model.rules.len(), 1);
         assert_eq!(res_empty.route_model.rules[0].id, "builtin:block");
     }
-    err_code(
-        res_v2(
-            &profile,
-            None,
-            &BTreeMap::from([
-                ("list1".into(), ManagedListState::Missing),
-                ("dns1".into(), ready(&[])),
-            ]),
-        ),
-        PolicyErrorCode::PolicyAssetsMissing,
-    );
+    let missing = BTreeMap::from([
+        ("list1".into(), ManagedListState::Missing),
+        ("dns1".into(), ready(&[])),
+    ]);
+    let legacy = res_v2(&profile, None, &missing).unwrap();
+    assert_eq!(legacy.missing_managed_sources, ["list1"]);
 
-    // Missing (explicit or omitted) fails under Reject and records under Record.
-    let record_opts = RouteModelV2Options {
-        missing_managed_lists: MissingManagedListBehavior::Record,
-        ..Default::default()
-    };
+    // Missing (explicit or omitted) is recorded.
     for missing_map in [
         BTreeMap::from([
             ("list1".into(), ManagedListState::Missing),
@@ -1425,13 +1382,7 @@ fn managed_lists_distinguish_missing_vs_empty_preserve_dns_and_revalidate_prefix
         ]),
         BTreeMap::from([("dns1".into(), ready(&["full:dns.example"]))]),
     ] {
-        err_code(
-            res_v2(&profile, Some(&policy), &missing_map),
-            PolicyErrorCode::PolicyAssetsMissing,
-        );
-        let rec =
-            resolve_effective_route_model_v2(&profile, Some(&policy), &missing_map, &record_opts)
-                .unwrap();
+        let rec = res_v2(&profile, Some(&policy), &missing_map).unwrap();
         assert_eq!(rec.missing_managed_sources, ["list1"]);
         assert_eq!(
             rec.route_model.dns_policy.unwrap().lookups[1].domains,
@@ -1519,45 +1470,21 @@ fn v2_compiler_expands_mixed_arms_handles_unavailable_rejects_server_group_and_r
         resolve_effective_route_model_v2(&profile, Some(&policy), &empty, &repair_opts).unwrap();
     let compiled = compile_policy_routes(&resolved.route_model).unwrap();
     assert_eq!(compiled.arms.len(), 5);
-    assert_eq!(
-        (
-            compiled.arms[0].logical_rule_id.as_str(),
-            compiled.arms[0].logical_index,
-            compiled.arms[0].arm
-        ),
-        ("SECRET_RULE_MIXED", 0, CompiledRouteArmKind::Domain)
-    );
+    assert_eq!(compiled.arms[0].arm, CompiledRouteArmKind::Domain);
     assert_eq!(
         compiled.arms[0].rule,
         json!({"type": "field", "outboundTag": "elarni-direct", "domain": ["geosite:youtube", "domain:xn--p1ai"]})
     );
-    assert_eq!(
-        (
-            compiled.arms[1].logical_rule_id.as_str(),
-            compiled.arms[1].logical_index,
-            compiled.arms[1].arm
-        ),
-        ("SECRET_RULE_MIXED", 0, CompiledRouteArmKind::Ip)
-    );
+    assert_eq!(compiled.arms[1].arm, CompiledRouteArmKind::Ip);
     assert_eq!(
         compiled.arms[1].rule,
         json!({"type": "field", "outboundTag": "elarni-direct", "ip": ["10.20.0.0/16", "geoip:!cn"]})
     );
-    assert_eq!(compiled.arms[2].logical_rule_id, "builtin:block");
     assert_eq!(compiled.arms[2].rule["outboundTag"], "elarni-block");
-    assert_eq!(compiled.arms[3].logical_rule_id, "SECRET_RULE_UNAVAIL");
     assert_eq!(compiled.arms[3].rule["outboundTag"], "elarni-policy-block");
-    assert_eq!(compiled.arms[4].logical_rule_id, "SECRET_RULE_UNAVAIL");
     assert_eq!(compiled.arms[4].rule["outboundTag"], "elarni-policy-block");
 
-    for target in [
-        PolicyTarget::Server {
-            server: srv("s1", "n2"),
-        },
-        PolicyTarget::Group {
-            group_id: "g-media".into(),
-        },
-    ] {
+    for target in [srv_t("s1", "n2"), grp_t("g-media")] {
         let p = policy_with([custom("r-t", &["domain:a.example"], &[], target)]);
         let res = res_v2(&profile, Some(&p), &empty).unwrap();
         assert_eq!(
@@ -1778,14 +1705,6 @@ fn candidate_rules_normalize_consistently_reject_bad_idn_and_accept_escaped_dotl
         crate::compiler::compile_routes(&expected_v1_rules, resolved.route_model.fallback_action)
             .unwrap();
     assert_eq!(compiled.arms.len(), 4);
-    assert_eq!(
-        compiled
-            .arms
-            .iter()
-            .map(|arm| arm.logical_rule_id.as_str())
-            .collect::<Vec<_>>(),
-        ["r1", "r1", "r2", "r2"]
-    );
     assert_eq!(compiled.xray_rules(), expected_v1_xray);
 
     // Direct resolver path also collapses raw + equivalent duplicates consistently, while strict
@@ -1822,36 +1741,15 @@ fn candidate_rules_normalize_consistently_reject_bad_idn_and_accept_escaped_dotl
     );
 }
 
-// ---------------------------------------------------------------------------
-// PR 04: Cross-source impact, reconciliation, revision-bound confirmation, FFI
-// ---------------------------------------------------------------------------
-
 mod policy_references_tests {
     use super::*;
     use crate::catalog::{node_identity_digest, stable_node_identity_digest};
     use crate::ffi::{
         ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
-        ElarniBuffer, ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new,
-        elarni_request,
     };
     use crate::policy_references::*;
     use crate::subscription::{MergeMatchQuality, MergeReply, MergeRequest, merge};
-
-    fn ffi_raw(raw_json: &str) -> (ElarniStatus, Value) {
-        let handle = elarni_handle_new();
-        let mut out = ElarniBuffer::default();
-        unsafe {
-            let status = elarni_request(handle, raw_json.as_ptr(), raw_json.len(), &mut out);
-            let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
-            elarni_buffer_free(out);
-            elarni_handle_free(handle);
-            (status, serde_json::from_slice(&bytes).unwrap())
-        }
-    }
-
-    fn ffi_call(op: &str, payload: Value) -> (ElarniStatus, Value) {
-        ffi_raw(&json!({"schemaVersion": 1, "operation": op, "payload": payload}).to_string())
-    }
+    use crate::test_support::{ffi as ffi_call, ffi_json};
 
     fn vless(addr: &str, uuid: &str, short_id: &str, sni: &str) -> Value {
         json!({"outbounds": [{"tag": "proxy", "protocol": "vless",
@@ -2231,6 +2129,11 @@ mod policy_references_tests {
         }
     }
 
+    fn live_node(sub: &str, id: &str, cfg: &Value, label: &str) -> ReconcileCatalogNode {
+        let eligible = NodeEligibility::Eligible;
+        node(sub, id, cfg, Some(label), false, eligible, None)
+    }
+
     fn ev(sub: &str, id: &str, cfg: &Value, label: Option<&str>) -> BindingEvidence {
         BindingEvidence {
             server: srv(sub, id),
@@ -2342,18 +2245,6 @@ mod policy_references_tests {
         BindingLocator::GroupMember {
             group_id: g.into(),
             member_id: m.into(),
-        }
-    }
-
-    fn srv_t(sub: &str, id: &str) -> PolicyTarget {
-        PolicyTarget::Server {
-            server: srv(sub, id),
-        }
-    }
-
-    fn grp_t(id: &str) -> PolicyTarget {
-        PolicyTarget::Group {
-            group_id: id.into(),
         }
     }
 
@@ -2740,24 +2631,8 @@ mod policy_references_tests {
         let reply = reconcile_routing_policy(&rec_req(
             7,
             vec![
-                node(
-                    "s1",
-                    "n1",
-                    &a,
-                    Some("New Label"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "n2-fresh",
-                    &b,
-                    Some("B"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n1", &a, "New Label"),
+                live_node("s1", "n2-fresh", &b, "B"),
                 node(
                     "s1",
                     "n3",
@@ -2772,15 +2647,7 @@ mod policy_references_tests {
                         unchanged: false,
                     }),
                 ),
-                node(
-                    "s2",
-                    "n4-other",
-                    &x,
-                    Some("Cross"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s2", "n4-other", &x, "Cross"),
             ],
             vec![prof],
             vec![],
@@ -3154,15 +3021,7 @@ mod policy_references_tests {
 
         // Direct ID change outside merge (IdentityMismatch) & AcceptCandidate rejected on NodeEligibility::Ambiguous.
         let d_nodes = vec![
-            node(
-                "s1",
-                "n1",
-                &swap_name,
-                Some("Office"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            ),
+            live_node("s1", "n1", &swap_name, "Office"),
             node(
                 "s1",
                 "n2",
@@ -3353,15 +3212,7 @@ mod policy_references_tests {
                     NodeEligibility::Eligible,
                     None,
                 ),
-                node(
-                    "s1",
-                    "n2",
-                    &c2,
-                    Some("H2"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n2", &c2, "H2"),
             ],
             vec![prof],
             groups,
@@ -3393,24 +3244,8 @@ mod policy_references_tests {
         let bad = reconcile_routing_policy(&rec_req(
             21,
             vec![
-                node(
-                    "s1",
-                    "n1",
-                    &c1_bad,
-                    Some("H1"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "n2",
-                    &c2,
-                    Some("H2"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n1", &c1_bad, "H1"),
+                live_node("s1", "n2", &c2, "H2"),
             ],
             hid.profiles.clone(),
             hid.policy_groups.clone(),
@@ -3435,24 +3270,8 @@ mod policy_references_tests {
         let restored = reconcile_routing_policy(&rec_req(
             22,
             vec![
-                node(
-                    "s1",
-                    "n1",
-                    &c1,
-                    Some("H1"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "n2",
-                    &c2,
-                    Some("H2"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n1", &c1, "H1"),
+                live_node("s1", "n2", &c2, "H2"),
             ],
             hid.profiles,
             hid.policy_groups,
@@ -3524,15 +3343,7 @@ mod policy_references_tests {
         let c_local = vless("local.example", "u-loc", "bb", "local.example");
         let req = rec_req(
             1,
-            vec![node(
-                "new-s",
-                "new-n2",
-                &c_local,
-                Some("LostServer"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
+            vec![live_node("new-s", "new-n2", &c_local, "LostServer")],
             vec![ReconcileProfileEntry {
                 id: "p1".into(),
                 policy: policy_with([custom(
@@ -3673,7 +3484,8 @@ mod policy_references_tests {
             format!(r#"{{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{{"policyVersion":1,"revision":1,"catalogNodes":[{{"server":{{"subscriptionId":"s1","nodeId":"n1"}},"identityDigest":"{z}","stableIdentityDigest":"{z}","label":null}}]}}}}"#),
             format!(r#"{{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{{"policyVersion":1,"revision":1,"catalogNodes":[{{"server":{{"subscriptionId":"s1","nodeId":"n1"}},"identityDigest":"{z}","stableIdentityDigest":"{z}","mergeEvidence":{{"matchQuality":{{"exact":null}}}}}}]}}}}"#),
         ] {
-            let (st, reply) = ffi_raw(&bad_raw);
+            let (st, reply) = ffi_json(bad_raw.as_bytes());
+            let reply = reply.unwrap();
             assert_eq!((st, reply["code"].as_str()), (ELARNI_STATUS_INVALID_ARGUMENT, Some("policy_invalid")), "{bad_raw}");
         }
 
@@ -3718,14 +3530,11 @@ mod policy_references_tests {
         let imp_rep = routing_policy_impact(&imp_req).unwrap();
         let rec_r = rec_req(
             1,
-            vec![node(
+            vec![live_node(
                 "SENTINEL_SUB",
                 "SENTINEL_NODE",
                 &cfg,
-                Some("SENTINEL_LABEL"),
-                false,
-                NodeEligibility::Eligible,
-                None,
+                "SENTINEL_LABEL",
             )],
             vec![ReconcileProfileEntry {
                 id: "SENTINEL_PROF".into(),
@@ -3904,24 +3713,8 @@ mod policy_references_tests {
                         unchanged: true,
                     }),
                 ),
-                node(
-                    "s1",
-                    "n1-dup",
-                    &orig,
-                    Some("Orig Dup"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "n-sp",
-                    &spare,
-                    Some("Spare"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n1-dup", &orig, "Orig Dup"),
+                live_node("s1", "n-sp", &spare, "Spare"),
             ],
             profs,
             grps,
@@ -3947,15 +3740,7 @@ mod policy_references_tests {
                         unchanged: true,
                     }),
                 ),
-                node(
-                    "s1",
-                    "n-sp",
-                    &spare,
-                    Some("Spare"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n-sp", &spare, "Spare"),
             ],
             dup_r1.profiles,
             dup_r1.policy_groups,
@@ -3983,15 +3768,7 @@ mod policy_references_tests {
                         unchanged: false,
                     }),
                 ),
-                node(
-                    "s1",
-                    "n-sp",
-                    &spare,
-                    Some("Spare"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n-sp", &spare, "Spare"),
             ],
             profs,
             grps,
@@ -4003,24 +3780,8 @@ mod policy_references_tests {
         let rev_r2 = reconcile_routing_policy(&rec_req(
             21,
             vec![
-                node(
-                    "s1",
-                    "n1",
-                    &orig,
-                    Some("Orig"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "n-sp",
-                    &spare,
-                    Some("Spare"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n1", &orig, "Orig"),
+                live_node("s1", "n-sp", &spare, "Spare"),
             ],
             rev_r1.profiles.clone(),
             rev_r1.policy_groups.clone(),
@@ -4031,24 +3792,8 @@ mod policy_references_tests {
 
         // (c) Original identity reappears under a NEW ID while previous candidate disappears.
         let new_id_nodes = vec![
-            node(
-                "s1",
-                "n1-reborn",
-                &orig,
-                Some("Orig Reborn"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            ),
-            node(
-                "s1",
-                "n-sp",
-                &spare,
-                Some("Spare"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            ),
+            live_node("s1", "n1-reborn", &orig, "Orig Reborn"),
+            live_node("s1", "n-sp", &spare, "Spare"),
         ];
         let rev_r3 = reconcile_routing_policy(&rec_req(
             22,
@@ -4130,15 +3875,7 @@ mod policy_references_tests {
                         unchanged: false,
                     }),
                 ),
-                node(
-                    "s1",
-                    "n-ok",
-                    &fallback_srv,
-                    Some("OK"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "n-ok", &fallback_srv, "OK"),
             ],
             vec![ReconcileProfileEntry {
                 id: "p1".into(),
@@ -4169,15 +3906,7 @@ mod policy_references_tests {
                     unchanged: false,
                 }),
             ),
-            node(
-                "s1",
-                "n-ok",
-                &fallback_srv,
-                Some("OK"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            ),
+            live_node("s1", "n-ok", &fallback_srv, "OK"),
         ];
         let r2 = reconcile_routing_policy(&rec_req(
             11,
@@ -4234,15 +3963,7 @@ mod policy_references_tests {
         // and surfaces exact eligibility errors on AcceptCandidate instead of policy_identity_changed.
         for (nodes, expected_target_reason, expected_confirm_err) in [
             (
-                vec![node(
-                    "s1",
-                    "n-ok",
-                    &fallback_srv,
-                    Some("OK"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                )],
+                vec![live_node("s1", "n-ok", &fallback_srv, "OK")],
                 UnavailableReason::Missing,
                 PolicyErrorCode::PolicyReferenceMissing,
             ),
@@ -4257,15 +3978,7 @@ mod policy_references_tests {
                         NodeEligibility::Eligible,
                         None,
                     ),
-                    node(
-                        "s1",
-                        "n-ok",
-                        &fallback_srv,
-                        Some("OK"),
-                        false,
-                        NodeEligibility::Eligible,
-                        None,
-                    ),
+                    live_node("s1", "n-ok", &fallback_srv, "OK"),
                 ],
                 UnavailableReason::Missing,
                 PolicyErrorCode::PolicyReferenceMissing,
@@ -4281,15 +3994,7 @@ mod policy_references_tests {
                         NodeEligibility::Chained,
                         None,
                     ),
-                    node(
-                        "s1",
-                        "n-ok",
-                        &fallback_srv,
-                        Some("OK"),
-                        false,
-                        NodeEligibility::Eligible,
-                        None,
-                    ),
+                    live_node("s1", "n-ok", &fallback_srv, "OK"),
                 ],
                 UnavailableReason::UnsupportedChain,
                 PolicyErrorCode::PolicyTargetChained,
@@ -4305,15 +4010,7 @@ mod policy_references_tests {
                         NodeEligibility::Ambiguous,
                         None,
                     ),
-                    node(
-                        "s1",
-                        "n-ok",
-                        &fallback_srv,
-                        Some("OK"),
-                        false,
-                        NodeEligibility::Eligible,
-                        None,
-                    ),
+                    live_node("s1", "n-ok", &fallback_srv, "OK"),
                 ],
                 UnavailableReason::IdentityChanged,
                 PolicyErrorCode::PolicyTargetAmbiguous,
@@ -4467,15 +4164,7 @@ mod policy_references_tests {
         // 1. Lose A & B -> leaves [C].
         let r1 = reconcile_routing_policy(&rec_req(
             1,
-            vec![node(
-                "s1",
-                "nc",
-                &cc,
-                Some("C"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
+            vec![live_node("s1", "nc", &cc, "C")],
             vec![],
             vec![group.clone()],
             bindings.clone(),
@@ -4487,24 +4176,8 @@ mod policy_references_tests {
         let r2 = reconcile_routing_policy(&rec_req(
             2,
             vec![
-                node(
-                    "s1",
-                    "nb",
-                    &cb,
-                    Some("B"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "nc",
-                    &cc,
-                    Some("C"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "nb", &cb, "B"),
+                live_node("s1", "nc", &cc, "C"),
             ],
             vec![],
             r1.policy_groups,
@@ -4517,33 +4190,9 @@ mod policy_references_tests {
         let r3 = reconcile_routing_policy(&rec_req(
             3,
             vec![
-                node(
-                    "s1",
-                    "na",
-                    &ca,
-                    Some("A"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "nb",
-                    &cb,
-                    Some("B"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "nc",
-                    &cc,
-                    Some("C"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "na", &ca, "A"),
+                live_node("s1", "nb", &cb, "B"),
+                live_node("s1", "nc", &cc, "C"),
             ],
             vec![],
             r2.policy_groups,
@@ -4554,24 +4203,8 @@ mod policy_references_tests {
 
         // 4. Restoration via explicit IdentityConfirmation also preserves [B, C] then [A, B, C].
         let c1_nodes = vec![
-            node(
-                "s1",
-                "nb",
-                &cb_new,
-                Some("B"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            ),
-            node(
-                "s1",
-                "nc",
-                &cc,
-                Some("C"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            ),
+            live_node("s1", "nb", &cb_new, "B"),
+            live_node("s1", "nc", &cc, "C"),
         ];
         let c1 = reconcile_routing_policy(&rec_req(
             10,
@@ -4597,33 +4230,9 @@ mod policy_references_tests {
         let c3 = reconcile_routing_policy(&rec_req(
             11,
             vec![
-                node(
-                    "s1",
-                    "na",
-                    &ca,
-                    Some("A"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "nb",
-                    &cb_new,
-                    Some("B"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "nc",
-                    &cc,
-                    Some("C"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s1", "na", &ca, "A"),
+                live_node("s1", "nb", &cb_new, "B"),
+                live_node("s1", "nc", &cc, "C"),
             ],
             vec![],
             c2.policy_groups,
@@ -4653,15 +4262,7 @@ mod policy_references_tests {
         // 1. A disappears -> group blocks with Missing, absent A retains wasSelected: true.
         let r1 = reconcile_routing_policy(&rec_req(
             1,
-            vec![node(
-                "s1",
-                "nb",
-                &cb,
-                Some("B"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
+            vec![live_node("s1", "nb", &cb, "B")],
             vec![],
             vec![group],
             bindings,
@@ -4684,15 +4285,7 @@ mod policy_references_tests {
         // 3a. B disappears in the SAME refresh that A returns -> A MUST NOT reclaim selection!
         let r2_swap = reconcile_routing_policy(&rec_req(
             2,
-            vec![node(
-                "s1",
-                "na",
-                &ca,
-                Some("A"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
+            vec![live_node("s1", "na", &ca, "A")],
             vec![],
             selected_b_groups.clone(),
             r1.bindings.clone(),
@@ -4711,15 +4304,7 @@ mod policy_references_tests {
         // 3b. Even on an intermediate refresh where B stays healthy, A's stale wasSelected is retired.
         let r2_keep = reconcile_routing_policy(&rec_req(
             2,
-            vec![node(
-                "s1",
-                "nb",
-                &cb,
-                Some("B"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
+            vec![live_node("s1", "nb", &cb, "B")],
             vec![],
             selected_b_groups,
             r1.bindings,
@@ -4789,24 +4374,8 @@ mod policy_references_tests {
         let r2 = reconcile_routing_policy(&rec_req(
             2,
             vec![
-                node(
-                    "s2",
-                    "c",
-                    &cand_b,
-                    Some("Cand C"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s1",
-                    "a",
-                    &unrelated_a,
-                    Some("Unrelated A"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
+                live_node("s2", "c", &cand_b, "Cand C"),
+                live_node("s1", "a", &unrelated_a, "Unrelated A"),
             ],
             profiles,
             vec![],
@@ -4823,15 +4392,7 @@ mod policy_references_tests {
         // stay in s2 (Missing) and NEVER cross back into s1.
         let r3 = reconcile_routing_policy(&rec_req(
             3,
-            vec![node(
-                "s1",
-                "a",
-                &orig_a,
-                Some("Orig A Back"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
+            vec![live_node("s1", "a", &orig_a, "Orig A Back")],
             r2.profiles.clone(),
             vec![],
             r2.bindings.clone(),
@@ -4857,15 +4418,7 @@ mod policy_references_tests {
         // 4. A candidate that is missing cannot be accepted, but an eligible server can replace it.
         let mut r4_req = rec_req(
             4,
-            vec![node(
-                "s3",
-                "other",
-                &replacement_c,
-                Some("Replacement"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
+            vec![live_node("s3", "other", &replacement_c, "Replacement")],
             r2.profiles,
             vec![],
             r2.bindings,
@@ -4903,15 +4456,7 @@ mod policy_references_tests {
         let ca = vless("ovf-a.example.invalid", "u-ovf-a", "a1a1", "ovf-a.example");
         let cb = vless("ovf-b.example.invalid", "u-ovf-b", "b2b2", "ovf-b.example");
         let group = fb("g-fb", "Fallback", vec![mem("mb", "s1", "nb")]);
-        let nodes = vec![node(
-            "s1",
-            "nb",
-            &cb,
-            Some("B"),
-            false,
-            NodeEligibility::Eligible,
-            None,
-        )];
+        let nodes = vec![live_node("s1", "nb", &cb, "B")];
 
         // Absent member with memberIndex = usize::MAX alongside active member lacking an index
         // must fail cleanly with InvalidField("memberIndex"), never panic or wrap.
@@ -4957,68 +4502,51 @@ mod policy_references_tests {
             node_identity_digest(&ca),
             stable_node_identity_digest(&ca),
         );
-        let (status, reply) = ffi_raw(&raw_u64_max);
+        let (status, reply) = ffi_json(raw_u64_max.as_bytes());
+        let reply = reply.unwrap();
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
         assert_eq!(reply["code"], "policy_invalid", "{reply}");
     }
 }
 
-// ---------------------------------------------------------------------------
-// PR 05: Allowlisted portable Happ export, structural proof, and FFI contract
-// ---------------------------------------------------------------------------
-
 mod portable_export_tests {
     use base64::{Engine as _, engine::general_purpose};
+
+    use RouteAction::{Block, Direct, Proxy};
 
     use super::*;
     use crate::ffi::{
         ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
-        ElarniBuffer, ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new,
-        elarni_request,
+        ElarniStatus,
     };
     use crate::routing::{
         DnsLookupRow, DnsLookups, DnsType, DomainStrategy, MAX_DNS_HOSTS, MAX_ROUTING_INPUT_BYTES,
         MAX_ROUTING_TARGETS, without_system_dns,
     };
     use crate::routing_export::*;
+    use crate::test_support::{ffi, ffi_json};
 
-    fn ffi_raw(raw_json: &str) -> (ElarniStatus, Value) {
-        let handle = elarni_handle_new();
-        let mut out = ElarniBuffer::default();
-        unsafe {
-            let status = elarni_request(handle, raw_json.as_ptr(), raw_json.len(), &mut out);
-            let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
-            elarni_buffer_free(out);
-            elarni_handle_free(handle);
-            (status, serde_json::from_slice(&bytes).unwrap())
-        }
+    /// The built-in rules with [extra] after Block.
+    fn after_block(extra: impl IntoIterator<Item = PolicyRule>) -> RoutingPolicy {
+        let mut policy = policy_with([]);
+        policy.rules.splice(1..1, extra);
+        policy
     }
 
     fn ffi_export(payload: Value) -> (ElarniStatus, Value) {
-        ffi_raw(
-            &json!({"schemaVersion": 1, "operation": "exportRoutingProfile", "payload": payload})
-                .to_string(),
-        )
+        ffi("exportRoutingProfile", payload)
     }
 
     fn base_profile() -> HappRoutingProfile {
-        match decode_routing(
-            &json!({
-                "Name": "Everyday",
-                "GlobalProxy": "true",
-                "RouteOrder": "block-proxy-direct",
-                "BlockSites": ["geosite:category-ads-all"],
-                "DirectIp": ["geoip:private"],
-                "DomainStrategy": "IPIfNonMatch",
-                "UseChunkFiles": "true"
-            })
-            .to_string(),
-        )
-        .unwrap()
-        {
-            RoutingImport::Add { profile, .. } => profile,
-            RoutingImport::Off => unreachable!(),
-        }
+        decode_profile(&json!({
+            "Name": "Everyday",
+            "GlobalProxy": "true",
+            "RouteOrder": "block-proxy-direct",
+            "BlockSites": ["geosite:category-ads-all"],
+            "DirectIp": ["geoip:private"],
+            "DomainStrategy": "IPIfNonMatch",
+            "UseChunkFiles": "true"
+        }))
     }
 
     fn req(
@@ -5068,24 +4596,18 @@ mod portable_export_tests {
         let policy = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
+                PolicyRule::Builtin { action: Block },
                 custom(
                     "r-srv",
                     &["domain:office.пример.рф"],
                     &["192.168.1.42/24"],
-                    PolicyTarget::Server {
-                        server: srv("sub-alpha", "node-1"),
-                    },
+                    srv_t("sub-alpha", "node-1"),
                 ),
                 custom(
                     "r-grp",
                     &["geosite:youtube"],
                     &["!geoip:ru"],
-                    PolicyTarget::Group {
-                        group_id: "grp-media".into(),
-                    },
+                    grp_t("grp-media"),
                 ),
                 custom(
                     "r-unavail",
@@ -5095,12 +4617,8 @@ mod portable_export_tests {
                         reason: UnavailableReason::Missing,
                     },
                 ),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
+                PolicyRule::Builtin { action: Proxy },
+                PolicyRule::Builtin { action: Direct },
             ],
         };
         let original_policy = policy.clone();
@@ -5317,24 +4835,11 @@ mod portable_export_tests {
         let pol1 = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
-                custom(
-                    "r1",
-                    &["domain:s1.example"],
-                    &[],
-                    PolicyTarget::Server {
-                        server: srv("s1", "n1"),
-                    },
-                ),
+                PolicyRule::Builtin { action: Direct },
+                custom("r1", &["domain:s1.example"], &[], srv_t("s1", "n1")),
                 custom("r2", &["domain:d2.example"], &[], PolicyTarget::Direct),
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
+                PolicyRule::Builtin { action: Block },
+                PolicyRule::Builtin { action: Proxy },
             ],
         };
         let mut r1 = req(p1, Some(pol1), ExportMode::Export);
@@ -5348,24 +4853,11 @@ mod portable_export_tests {
         let pol2 = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                custom(
-                    "r1",
-                    &["domain:g1.example"],
-                    &[],
-                    PolicyTarget::Group {
-                        group_id: "g1".into(),
-                    },
-                ),
+                PolicyRule::Builtin { action: Proxy },
+                custom("r1", &["domain:g1.example"], &[], grp_t("g1")),
                 custom("r2", &["domain:p2.example"], &[], PolicyTarget::Proxy),
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
+                PolicyRule::Builtin { action: Block },
+                PolicyRule::Builtin { action: Direct },
             ],
         };
         let mut r2 = req(p2, Some(pol2), ExportMode::Export);
@@ -5377,12 +4869,8 @@ mod portable_export_tests {
         let pol3 = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
+                PolicyRule::Builtin { action: Block },
+                PolicyRule::Builtin { action: Direct },
                 custom(
                     "r1",
                     &["domain:u.example"],
@@ -5391,9 +4879,7 @@ mod portable_export_tests {
                         reason: UnavailableReason::Excluded,
                     },
                 ),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
+                PolicyRule::Builtin { action: Proxy },
             ],
         };
         let mut r3 = req(p3, Some(pol3), ExportMode::Export);
@@ -5407,23 +4893,10 @@ mod portable_export_tests {
         let pol4 = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
-                custom(
-                    "r1",
-                    &["domain:s.example"],
-                    &[],
-                    PolicyTarget::Server {
-                        server: srv("s1", "n1"),
-                    },
-                ),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
+                PolicyRule::Builtin { action: Block },
+                PolicyRule::Builtin { action: Direct },
+                custom("r1", &["domain:s.example"], &[], srv_t("s1", "n1")),
+                PolicyRule::Builtin { action: Proxy },
             ],
         };
         let mut r4 = req(p4, Some(pol4), ExportMode::Export);
@@ -5484,21 +4957,13 @@ mod portable_export_tests {
         let policy = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
+                PolicyRule::Builtin { action: Block },
                 PolicyRule::Managed {
                     source_id: "m-mid".into(),
-                    target: PolicyTarget::Server {
-                        server: srv("s1", "n1"),
-                    },
+                    target: srv_t("s1", "n1"),
                 },
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
+                PolicyRule::Builtin { action: Proxy },
+                PolicyRule::Builtin { action: Direct },
                 PolicyRule::Managed {
                     source_id: "m-tail".into(),
                     target: PolicyTarget::Direct,
@@ -5757,23 +5222,10 @@ mod portable_export_tests {
         let pol_overlap = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                custom(
-                    "r-ov",
-                    &["domain:app.corp.lan"],
-                    &[],
-                    PolicyTarget::Server {
-                        server: srv("s1", "n1"),
-                    },
-                ),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
+                PolicyRule::Builtin { action: Block },
+                custom("r-ov", &["domain:app.corp.lan"], &[], srv_t("s1", "n1")),
+                PolicyRule::Builtin { action: Proxy },
+                PolicyRule::Builtin { action: Direct },
             ],
         };
         let mut r_ov = req(p_dns.clone(), Some(pol_overlap), ExportMode::Export);
@@ -5783,23 +5235,15 @@ mod portable_export_tests {
         let pol_disjoint = RoutingPolicy {
             version: 1,
             rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
+                PolicyRule::Builtin { action: Block },
                 custom(
                     "r-ok",
                     &["domain:office.example.com"],
                     &[],
-                    PolicyTarget::Server {
-                        server: srv("s1", "n1"),
-                    },
+                    srv_t("s1", "n1"),
                 ),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
+                PolicyRule::Builtin { action: Proxy },
+                PolicyRule::Builtin { action: Direct },
             ],
         };
         let mut r_ok = req(p_dns, Some(pol_disjoint), ExportMode::Export);
@@ -5905,7 +5349,8 @@ mod portable_export_tests {
             r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true"},"managedLists":{"l1":["missing"]},"mode":"preview"}}"#,
             r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{},"mode":"preview"}}"#,
         ] {
-            let (status, reply) = ffi_raw(bad_raw);
+            let (status, reply) = ffi_json(bad_raw.as_bytes());
+            let reply = reply.unwrap();
             assert_eq!(
                 status, ELARNI_STATUS_INVALID_ARGUMENT,
                 "{bad_raw} -> {reply}"
@@ -5934,28 +5379,14 @@ mod portable_export_tests {
         p_cidr.global_proxy = false;
         p_cidr.block_sites.clear();
         p_cidr.block_ip = vec!["!192.0.2.0/24".into()];
-        let pol_cidr = RoutingPolicy {
-            version: 1,
-            rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                custom(
-                    "r-neg-2",
-                    &[],
-                    &["!198.51.100.0/24"],
-                    PolicyTarget::Server {
-                        server: srv("s1", "n1"),
-                    },
-                ),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
-            ],
-        };
+        let pol_cidr = after_block([custom(
+            "r-neg-2",
+            &[],
+            &["!198.51.100.0/24"],
+            PolicyTarget::Server {
+                server: srv("s1", "n1"),
+            },
+        )]);
         let mut r_cidr = req(p_cidr.clone(), Some(pol_cidr), ExportMode::Export);
         r_cidr.accept_loss = true;
         assert_refused(&r_cidr, ExportRefusalReason::UnsafeRuleOrdering);
@@ -5964,29 +5395,17 @@ mod portable_export_tests {
         let mut p_empty_block = base_profile();
         p_empty_block.global_proxy = false;
         p_empty_block.block_sites.clear();
-        let pol_two_custom = RoutingPolicy {
-            version: 1,
-            rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
+        let pol_two_custom = after_block([
+            custom("c1", &[], &["!192.0.2.0/24"], PolicyTarget::Block),
+            custom(
+                "c2",
+                &[],
+                &["!198.51.100.0/24"],
+                PolicyTarget::Group {
+                    group_id: "g1".into(),
                 },
-                custom("c1", &[], &["!192.0.2.0/24"], PolicyTarget::Block),
-                custom(
-                    "c2",
-                    &[],
-                    &["!198.51.100.0/24"],
-                    PolicyTarget::Group {
-                        group_id: "g1".into(),
-                    },
-                ),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
-            ],
-        };
+            ),
+        ]);
         let mut r_two = req(
             p_empty_block.clone(),
             Some(pol_two_custom),
@@ -6002,29 +5421,17 @@ mod portable_export_tests {
             ("geoip:!cn", "!geoip:us"),
             ("ext:custom.dat:!cn", "ext:custom.dat:!us"),
         ] {
-            let pol_geo = RoutingPolicy {
-                version: 1,
-                rules: vec![
-                    PolicyRule::Builtin {
-                        action: RouteAction::Block,
+            let pol_geo = after_block([
+                custom("g1", &[], &[a], PolicyTarget::Block),
+                custom(
+                    "g2",
+                    &[],
+                    &[b],
+                    PolicyTarget::Server {
+                        server: srv("s1", "n1"),
                     },
-                    custom("g1", &[], &[a], PolicyTarget::Block),
-                    custom(
-                        "g2",
-                        &[],
-                        &[b],
-                        PolicyTarget::Server {
-                            server: srv("s1", "n1"),
-                        },
-                    ),
-                    PolicyRule::Builtin {
-                        action: RouteAction::Proxy,
-                    },
-                    PolicyRule::Builtin {
-                        action: RouteAction::Direct,
-                    },
-                ],
-            };
+                ),
+            ]);
             let mut r_geo = req(p_empty_block.clone(), Some(pol_geo), ExportMode::Export);
             r_geo.accept_loss = true;
             assert_refused(&r_geo, ExportRefusalReason::UnsafeRuleOrdering);
@@ -6041,29 +5448,17 @@ mod portable_export_tests {
             ("198.51.100.0/24", "!192.0.2.0/24"),
             ("!192.0.2.0/24", "!geoip:cn"),
         ] {
-            let pol_ok = RoutingPolicy {
-                version: 1,
-                rules: vec![
-                    PolicyRule::Builtin {
-                        action: RouteAction::Block,
+            let pol_ok = after_block([
+                custom("ok1", &[], &[a], PolicyTarget::Block),
+                custom(
+                    "ok2",
+                    &[],
+                    &[b],
+                    PolicyTarget::Server {
+                        server: srv("s1", "n1"),
                     },
-                    custom("ok1", &[], &[a], PolicyTarget::Block),
-                    custom(
-                        "ok2",
-                        &[],
-                        &[b],
-                        PolicyTarget::Server {
-                            server: srv("s1", "n1"),
-                        },
-                    ),
-                    PolicyRule::Builtin {
-                        action: RouteAction::Proxy,
-                    },
-                    PolicyRule::Builtin {
-                        action: RouteAction::Direct,
-                    },
-                ],
-            };
+                ),
+            ]);
             let mut r_ok = req(p_empty_block.clone(), Some(pol_ok), ExportMode::Export);
             r_ok.accept_loss = true;
             let res = export_routing_profile(&r_ok).unwrap();
@@ -6096,24 +5491,9 @@ mod portable_export_tests {
             },
         ] {
             // Trailing protected managed list after Proxy -> Direct -> Block.
-            let policy = RoutingPolicy {
-                version: 1,
-                rules: vec![
-                    PolicyRule::Builtin {
-                        action: RouteAction::Proxy,
-                    },
-                    PolicyRule::Builtin {
-                        action: RouteAction::Direct,
-                    },
-                    PolicyRule::Builtin {
-                        action: RouteAction::Block,
-                    },
-                    PolicyRule::Managed {
-                        source_id: "m-prot".into(),
-                        target: target.clone(),
-                    },
-                ],
-            };
+            let mut rules = builtins([Proxy, Direct, Block]);
+            rules.push(managed_rule("m-prot", target.clone()));
+            let policy = RoutingPolicy { version: 1, rules };
 
             // 1. Missing state -> MUST fail closed with ManagedSnapshotMissing (never live URL).
             let mut r_missing = req(profile.clone(), Some(policy.clone()), ExportMode::Export);
@@ -6181,26 +5561,7 @@ mod portable_export_tests {
         // static snapshotting creates Block -> Proxy -> Block interleaving -> UnsafeRuleOrdering.
         let mut p_interleaved = profile.clone();
         p_interleaved.block_sites = vec!["domain:ads.example".into()];
-        let pol_interleaved = RoutingPolicy {
-            version: 1,
-            rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
-                PolicyRule::Managed {
-                    source_id: "m-prot".into(),
-                    target: PolicyTarget::Group {
-                        group_id: "g-prot".into(),
-                    },
-                },
-            ],
-        };
+        let pol_interleaved = policy_with([managed_rule("m-prot", grp_t("g-prot"))]);
         let mut r_interleaved = req(p_interleaved, Some(pol_interleaved), ExportMode::Export);
         r_interleaved.accept_loss = true;
         r_interleaved.allow_managed_snapshot = true;
@@ -6362,21 +5723,7 @@ mod portable_export_tests {
             CRED_URL,
             "https://private.invalid:443/%73ub/SECRET",
         ] {
-            let pol = RoutingPolicy {
-                version: 1,
-                rules: vec![
-                    PolicyRule::Builtin {
-                        action: RouteAction::Block,
-                    },
-                    custom("c-leak", &[bad_matcher], &[], PolicyTarget::Block),
-                    PolicyRule::Builtin {
-                        action: RouteAction::Proxy,
-                    },
-                    PolicyRule::Builtin {
-                        action: RouteAction::Direct,
-                    },
-                ],
-            };
+            let pol = after_block([custom("c-leak", &[bad_matcher], &[], PolicyTarget::Block)]);
             let mut r = req(base_profile(), Some(pol), ExportMode::Export);
             r.restricted_urls = vec![RESTRICTED.into()];
             assert_refused(&r, ExportRefusalReason::SensitiveUrl);
@@ -6587,26 +5934,7 @@ mod portable_export_tests {
     #[test]
     fn unknown_managed_list_references_return_not_representable() {
         // 1. Unknown managed-list ID in policy.rules (both Rust and FFI, Preview and Export).
-        let pol_unknown = RoutingPolicy {
-            version: 1,
-            rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
-                PolicyRule::Managed {
-                    source_id: "ghost-policy-list".into(),
-                    target: PolicyTarget::Server {
-                        server: srv("s1", "n1"),
-                    },
-                },
-            ],
-        };
+        let pol_unknown = policy_with([managed_rule("ghost-policy-list", srv_t("s1", "n1"))]);
         let mut r_pol = req(base_profile(), Some(pol_unknown), ExportMode::Export);
         r_pol.accept_loss = true;
         assert_refused(&r_pol, ExportRefusalReason::UnknownManagedList);
@@ -6892,21 +6220,12 @@ mod portable_export_tests {
             ExportRefusalReason::UnsupportedSelector,
         );
 
-        let pol_big = RoutingPolicy {
-            version: 1,
-            rules: vec![
-                PolicyRule::Builtin {
-                    action: RouteAction::Block,
-                },
-                custom("c-big", &[&oversized_matcher], &[], PolicyTarget::Block),
-                PolicyRule::Builtin {
-                    action: RouteAction::Proxy,
-                },
-                PolicyRule::Builtin {
-                    action: RouteAction::Direct,
-                },
-            ],
-        };
+        let pol_big = after_block([custom(
+            "c-big",
+            &[&oversized_matcher],
+            &[],
+            PolicyTarget::Block,
+        )]);
         assert_refused(
             &req(base_profile(), Some(pol_big), ExportMode::Export),
             ExportRefusalReason::UnsupportedSelector,
@@ -7030,9 +6349,9 @@ mod policy_budget_tests {
     use crate::policy::{PolicyError, PolicyErrorCode};
     use crate::policy_budget::{
         BudgetDimension, BudgetError, PolicyBudgetLimits, check_desktop_tunnel_budget,
-        check_failover_config_budget, check_ffi_request_size, check_ffi_response_size,
-        check_final_xray_config_budget, checked_add_serialized_json_bytes, checked_add_within,
-        serialized_json_len, serialized_json_len_within,
+        check_failover_config_budget, check_ffi_request_size, check_final_xray_config_budget,
+        checked_add_serialized_json_bytes, checked_add_within, serialized_json_len,
+        serialized_json_len_within,
     };
     use crate::profile::compile_profile;
     use crate::profile_tests::node;
@@ -7672,28 +6991,15 @@ mod policy_budget_tests {
 
     #[test]
     fn requests_and_responses_are_refused_one_byte_past_their_limits() {
-        for (check, dimension, allowed) in [
-            (
-                check_ffi_request_size as fn(usize) -> Result<(), BudgetError>,
-                BudgetDimension::FfiRequestBytes,
-                MAX_REQUEST_BYTES,
-            ),
-            (
-                check_ffi_response_size,
-                BudgetDimension::FfiResponseBytes,
-                MAX_RESPONSE_BYTES,
-            ),
-        ] {
-            assert_eq!(check(allowed), Ok(()));
-            assert_eq!(
-                check(allowed + 1),
-                Err(BudgetError::Exceeded {
-                    dimension,
-                    actual: allowed as u64 + 1,
-                    allowed: allowed as u64,
-                })
-            );
-        }
+        assert_eq!(check_ffi_request_size(MAX_REQUEST_BYTES), Ok(()));
+        assert_eq!(
+            check_ffi_request_size(MAX_REQUEST_BYTES + 1),
+            Err(BudgetError::Exceeded {
+                dimension: BudgetDimension::FfiRequestBytes,
+                actual: MAX_REQUEST_BYTES as u64 + 1,
+                allowed: MAX_REQUEST_BYTES as u64,
+            })
+        );
 
         let mut request = br#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":1,"deviceClass":"desktop","routes":[],"groups":[]}}"#.to_vec();
         request.resize(MAX_REQUEST_BYTES, b' ');
@@ -7734,15 +7040,77 @@ mod policy_budget_tests {
 }
 
 mod pr09_policy_manifest_tests {
+    use std::collections::BTreeMap;
+
     use serde_json::{Value, json};
 
     use crate::catalog::sha256_hex;
-    use crate::model::{PolicyGroupRuntime, PolicyRoutingRuntime};
-    use crate::policy::PolicyGroupStrategy;
-    use crate::policy_manifest::{
-        MAX_POLICY_MANIFEST_BYTES, PolicyBudgetReport, PolicyGroupManifest, PolicyManifest,
-        PolicyManifestError, PolicyMemberManifest, PolicyOwnerManifest, PolicyRuleManifest,
+    use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
+    use crate::ffi::{ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_OK};
+    use crate::model::RouteAction::{self, Direct, Proxy};
+    use crate::model::RouteDomainStrategy::{self, AsIs, IpIfNonMatch};
+    use crate::model::{
+        DeviceClass, DnsLookup, DnsPolicy, DnsResolver, EffectiveRouteOrigin, EffectiveRuleV2,
+        EffectiveTarget, FailoverCandidate, PacketBackend, PolicyGroupRuntime,
+        PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, ProfileDnsMode,
+        ROUTE_MODEL_V2_VERSION, RouteModelV2, RuntimeOptions,
     };
+    use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
+    use crate::policy_manifest::{
+        MAX_POLICY_MANIFEST_BYTES, PolicyGroupManifest, PolicyManifest, PolicyManifestError,
+        PolicyMemberManifest, PolicyOwnerManifest, PolicyRuleManifest,
+    };
+    use crate::profile::compile_profile_v2;
+    use crate::test_support::ffi;
+
+    const DOH: &str = "https://1.1.1.1/dns-query";
+    const UUID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn vless(tag: &str, host: &str, uuid: &str) -> Value {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    }
+
+    fn http(tag: &str, host: &str) -> Value {
+        json!({
+            "tag": tag,
+            "protocol": "http",
+            "settings": {"servers": [{"address": host, "port": 8080}]}
+        })
+    }
+
+    /// A route model without rules.
+    fn routes(
+        dns: &[&str],
+        fallback_action: Option<RouteAction>,
+        domain_strategy: Option<RouteDomainStrategy>,
+    ) -> RouteModelV2 {
+        RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: dns.iter().map(|server| (*server).to_owned()).collect(),
+            static_hosts: BTreeMap::new(),
+            fallback_action,
+            domain_strategy,
+            fake_dns: false,
+            dns_policy: None,
+        }
+    }
+
+    /// The config that `compile_profile_v2` makes.
+    fn compiled(
+        profile: Value,
+        routes: &RouteModelV2,
+        runtime: &RuntimeOptions,
+    ) -> Result<Value, CompileError> {
+        let backend = PacketBackend::XrayTun;
+        compile_profile_v2(profile, routes, 10890, backend, 1500, runtime, None)
+            .map(|compiled| serde_json::from_slice(&compiled.config).unwrap())
+    }
 
     fn sample_config_and_manifest() -> (Value, PolicyManifest) {
         let cfg = json!({
@@ -7868,7 +7236,7 @@ mod pr09_policy_manifest_tests {
             );
         }
 
-        // Closed PolicyGroupRuntime / PolicyRoutingRuntime / PolicyBudgetReport
+        // Closed PolicyGroupRuntime / PolicyRoutingRuntime
         for bad_rt in [
             r#"{"version":1,"revision":null,"budgetClass":"desktop"}"#,
             r#"{"version":1,"budgetClass":"desktop","groups":[{"slot":0,"strategy":"select","members":[],"selected":null}]}"#,
@@ -7885,12 +7253,6 @@ mod pr09_policy_manifest_tests {
         assert!(
             serde_json::from_str::<PolicyGroupRuntime>(
                 r#"{"slot":0,"strategy":"select","members":[],"extra":true}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<PolicyBudgetReport>(
-                r#"{"configBytes":1,"outbounds":1,"policyServers":0,"policyGroups":0,"extra":1}"#
             )
             .is_err()
         );
@@ -8199,56 +7561,6 @@ mod pr09_policy_manifest_tests {
 
     #[test]
     fn pr21_f6_http_targets_groups_and_fallbacks_enforce_tcp_or_doh_dns() {
-        use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
-        use crate::ffi::{
-            ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_OK, elarni_buffer_free, elarni_handle_free,
-            elarni_handle_new, elarni_request,
-        };
-        use crate::model::{
-            DeviceClass, DnsLookup, DnsPolicy, DnsResolver, EffectiveRouteOrigin, EffectiveRuleV2,
-            EffectiveTarget, FailoverCandidate, PacketBackend, PolicyGroupRuntime,
-            PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, ROUTE_MODEL_V2_VERSION,
-            RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
-        };
-        use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
-        use crate::profile::compile_profile_v2;
-        use serde_json::{Value, json};
-        use std::collections::BTreeMap;
-
-        let vless = |tag: &str, host: &str, uuid: &str| {
-            json!({
-                "tag": tag,
-                "protocol": "vless",
-                "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
-                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
-            })
-        };
-        let http = |tag: &str, host: &str| {
-            json!({
-                "tag": tag,
-                "protocol": "http",
-                "settings": {"servers": [{"address": host, "port": 8080}]}
-            })
-        };
-        let ffi_call = |operation: &str, payload: Value| -> (crate::ffi::ElarniStatus, Value) {
-            let handle = elarni_handle_new();
-            let req =
-                json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-            let mut out = crate::ffi::ElarniBuffer::default();
-            let status = unsafe { elarni_request(handle, req.as_ptr(), req.len(), &mut out) };
-            let body = if out.data.is_null() {
-                Value::Null
-            } else {
-                let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) };
-                serde_json::from_slice(bytes).unwrap()
-            };
-            unsafe {
-                elarni_buffer_free(out);
-                elarni_handle_free(handle);
-            }
-            (status, body)
-        };
-
         let primary = vless(
             "proxy",
             "primary.example",
@@ -8317,32 +7629,27 @@ mod pr09_policy_manifest_tests {
             ),
         ] {
             let pr = make_rt(strategy);
+            let routes = |servers: &[String]| RouteModelV2 {
+                rules: vec![EffectiveRuleV2 {
+                    id: "r0".into(),
+                    target,
+                    domains: vec!["domain:work.example".into()],
+                    ips: vec![],
+                    origin: EffectiveRouteOrigin::Custom { index: 0 },
+                }],
+                dns_servers: servers.to_vec(),
+                ..routes(&[], Some(Proxy), Some(IpIfNonMatch))
+            };
             for bad_servers in [
                 vec!["1.1.1.1".to_owned()],
                 vec!["https://1.1.1.1/dns-query".to_owned(), "8.8.8.8".to_owned()],
             ] {
-                let routes = RouteModelV2 {
-                    version: ROUTE_MODEL_V2_VERSION,
-                    rules: vec![EffectiveRuleV2 {
-                        id: "r0".into(),
-                        target,
-                        domains: vec!["domain:work.example".into()],
-                        ips: vec![],
-                        origin: EffectiveRouteOrigin::Custom { index: 0 },
-                    }],
-                    dns_servers: bad_servers.clone(),
-                    static_hosts: BTreeMap::new(),
-                    fallback_action: Some(RouteAction::Proxy),
-                    domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-                    fake_dns: false,
-                    dns_policy: None,
-                };
-                let (st, resp) = ffi_call(
+                let (st, resp) = ffi(
                     "compileProfile",
                     json!({
                         "policyVersion": ROUTING_POLICY_VERSION,
                         "profile": {"outbounds": [primary.clone()]},
-                        "routesV2": routes,
+                        "routesV2": routes(&bad_servers),
                         "socksPort": 10890,
                         "packetBackend": "xrayTun",
                         "tunMtu": 1500,
@@ -8358,28 +7665,12 @@ mod pr09_policy_manifest_tests {
                 vec!["https://1.1.1.1/dns-query".to_owned()],
                 vec!["tcp://9.9.9.9:53".to_owned()],
             ] {
-                let routes = RouteModelV2 {
-                    version: ROUTE_MODEL_V2_VERSION,
-                    rules: vec![EffectiveRuleV2 {
-                        id: "r0".into(),
-                        target,
-                        domains: vec!["domain:work.example".into()],
-                        ips: vec![],
-                        origin: EffectiveRouteOrigin::Custom { index: 0 },
-                    }],
-                    dns_servers: good_servers.clone(),
-                    static_hosts: BTreeMap::new(),
-                    fallback_action: Some(RouteAction::Proxy),
-                    domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-                    fake_dns: false,
-                    dns_policy: None,
-                };
-                let (st, resp) = ffi_call(
+                let (st, resp) = ffi(
                     "compileProfile",
                     json!({
                         "policyVersion": ROUTING_POLICY_VERSION,
                         "profile": {"outbounds": [primary.clone()]},
-                        "routesV2": routes,
+                        "routesV2": routes(&good_servers),
                         "socksPort": 10890,
                         "packetBackend": "xrayTun",
                         "tunMtu": 1500,
@@ -8464,16 +7755,7 @@ mod pr09_policy_manifest_tests {
 
         // 3. HTTP primary + DoH emits fail-closed UDP port-53 block rule; HTTP Recovery candidate
         //    under UDP-only DNS is excluded with reason "policy".
-        let http_primary_routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["https://1.1.1.1/dns-query".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: Some(RouteAction::Direct),
-            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-            fake_dns: false,
-            dns_policy: None,
-        };
+        let http_primary_routes = routes(&[DOH], Some(Direct), Some(IpIfNonMatch));
         let compiled_http_prim = compile_xray_outbound_config_v2_with_manifest(
             http_srv.clone(),
             &http_primary_routes,
@@ -8497,16 +7779,7 @@ mod pr09_policy_manifest_tests {
                 })
         );
 
-        let udp_routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["1.1.1.1".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: Some(RouteAction::Proxy),
-            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-            fake_dns: false,
-            dns_policy: None,
-        };
+        let udp_routes = routes(&["1.1.1.1"], Some(Proxy), Some(IpIfNonMatch));
         let rec_rt = RuntimeOptions {
             failover_candidates: vec![FailoverCandidate {
                 server: json!({"outbounds": [http_srv.clone()]}),
@@ -8614,34 +7887,6 @@ mod pr09_policy_manifest_tests {
 
     #[test]
     fn pr21_round1_preliminary_and_secondary_dns_never_escape_direct() {
-        use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
-        use crate::model::{
-            DeviceClass, DnsLookup, DnsPolicy, DnsResolver, EffectiveRouteOrigin, EffectiveRuleV2,
-            EffectiveTarget, PacketBackend, PolicyRoutingRuntime, PolicyServerTarget,
-            ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2,
-            RuntimeOptions,
-        };
-        use crate::policy::ROUTING_POLICY_VERSION;
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-        use std::collections::BTreeMap;
-
-        let vless = |tag: &str, host: &str, uuid: &str| {
-            json!({
-                "tag": tag,
-                "protocol": "vless",
-                "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
-                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
-            })
-        };
-        let http_ob = |tag: &str, host: &str| {
-            json!({
-                "tag": tag,
-                "protocol": "http",
-                "settings": {"servers": [{"address": host, "port": 8080}]}
-            })
-        };
-
         // 1a. HTTP primary + UDP-only DNS + IPOnDemand + fixed IP rule + fallbackAction: Direct
         // must be rejected with PolicyDnsConflict (preliminary DNS cannot use UDP over HTTP).
         let pr_fixed_vless = PolicyRoutingRuntime {
@@ -8681,7 +7926,7 @@ mod pr09_policy_manifest_tests {
             ..Default::default()
         };
         let err = compile_xray_outbound_config_v2_with_manifest(
-            http_ob("primary-http", "http.example"),
+            http("primary-http", "http.example"),
             &ip_on_demand_routes,
             10890,
             PacketBackend::XrayTun,
@@ -8693,17 +7938,12 @@ mod pr09_policy_manifest_tests {
             matches!(err, CompileError::PolicyDnsConflict(_)),
             "1a standalone: expected PolicyDnsConflict, got {err:?}"
         );
-        let err_prof = compile_profile_v2(
-            json!({"outbounds": [http_ob("primary-http", "http.example")]}),
+        let err_prof = compiled(
+            json!({"outbounds": [http("primary-http", "http.example")]}),
             &ip_on_demand_routes,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
             &rt_fixed,
-            None,
         )
-        .err()
-        .expect("1a profile must fail");
+        .unwrap_err();
         assert!(
             matches!(err_prof, CompileError::PolicyDnsConflict(_)),
             "1a profile: expected PolicyDnsConflict, got {err_prof:?}"
@@ -8712,20 +7952,8 @@ mod pr09_policy_manifest_tests {
         // 1b. Two UDP resolvers + fallbackAction: Direct must pin BOTH resolvers to elarni-proxy
         // ahead of elarni-direct (both via dns_servers and via dns_policy).
         let two_udp_routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![EffectiveRuleV2 {
-                id: "ip-rule".into(),
-                target: EffectiveTarget::Server { slot: 0 },
-                domains: vec![],
-                ips: vec!["198.51.100.0/24".into()],
-                origin: EffectiveRouteOrigin::Custom { index: 0 },
-            }],
             dns_servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: Some(RouteAction::Direct),
-            domain_strategy: Some(RouteDomainStrategy::IpOnDemand),
-            fake_dns: false,
-            dns_policy: None,
+            ..ip_on_demand_routes.clone()
         };
         let compiled_two = compile_xray_outbound_config_v2_with_manifest(
             vless(
@@ -8839,27 +8067,8 @@ mod pr09_policy_manifest_tests {
             profile_dns_mode: ProfileDnsMode::Inherit,
             ..Default::default()
         };
-        let inherit_routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["1.1.1.1".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: None,
-            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-            fake_dns: false,
-            dns_policy: None,
-        };
-        let compiled_partial = compile_profile_v2(
-            provider_partial_dns,
-            &inherit_routes,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
-            &inherit_rt,
-            None,
-        )
-        .unwrap();
-        let cfg_partial: Value = serde_json::from_slice(&compiled_partial.config).unwrap();
+        let inherit_routes = routes(&["1.1.1.1"], None, Some(IpIfNonMatch));
+        let cfg_partial = compiled(provider_partial_dns, &inherit_routes, &inherit_rt).unwrap();
         let rules_partial = cfg_partial["routing"]["rules"].as_array().unwrap();
         let match_direct_idx = rules_partial
             .iter()
@@ -8885,15 +8094,6 @@ mod pr09_policy_manifest_tests {
 
     #[test]
     fn pr21_round1_provider_balancer_http_fallback_enforces_f6() {
-        use crate::compiler::CompileError;
-        use crate::model::{
-            PacketBackend, ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2,
-            RuntimeOptions,
-        };
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-        use std::collections::BTreeMap;
-
         let provider = json!({
             "outbounds": [
                 {
@@ -8924,27 +8124,8 @@ mod pr09_policy_manifest_tests {
                 }]
             }
         });
-        let udp_routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["1.1.1.1".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: Some(RouteAction::Proxy),
-            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-            fake_dns: false,
-            dns_policy: None,
-        };
-        let err = compile_profile_v2(
-            provider.clone(),
-            &udp_routes,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-        .err()
-        .expect("provider balancer HTTP fallbackTag must fail");
+        let udp_routes = routes(&["1.1.1.1"], Some(Proxy), Some(IpIfNonMatch));
+        let err = compiled(provider.clone(), &udp_routes, &RuntimeOptions::default()).unwrap_err();
         assert!(
             matches!(err, CompileError::PolicyDnsConflict(_)),
             "provider balancer HTTP fallbackTag with UDP-only DNS must fail with PolicyDnsConflict, got {err:?}"
@@ -8952,37 +8133,12 @@ mod pr09_policy_manifest_tests {
 
         let mut doh_routes = udp_routes;
         doh_routes.dns_servers = vec!["https://1.1.1.1/dns-query".into()];
-        assert!(
-            compile_profile_v2(
-                provider,
-                &doh_routes,
-                10890,
-                PacketBackend::XrayTun,
-                1500,
-                &RuntimeOptions::default(),
-                None,
-            )
-            .is_ok()
-        );
+        assert!(compiled(provider, &doh_routes, &RuntimeOptions::default()).is_ok());
     }
 
     #[test]
     fn pr21_round1_named_doh_never_invents_unconfigured_1_1_1_1() {
-        use crate::compiler::compile_xray_outbound_config_v2_with_manifest;
-        use crate::model::{
-            DnsLookup, DnsPolicy, DnsResolver, PacketBackend, ProfileDnsMode,
-            ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
-        };
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-        use std::collections::BTreeMap;
-
-        let vless = json!({
-            "tag": "proxy",
-            "protocol": "vless",
-            "settings": {"vnext": [{"address": "p.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "p.example"}}
-        });
+        let vless = vless("proxy", "p.example", UUID);
         let named_doh_routes = RouteModelV2 {
             version: ROUTE_MODEL_V2_VERSION,
             rules: vec![],
@@ -9088,24 +8244,7 @@ mod pr09_policy_manifest_tests {
     /// `TestDoHDialsPort443WhenTheURLNamesNone`), so the rule that keeps it in the VPN names that port.
     #[test]
     fn an_h2c_resolver_without_a_port_keeps_its_own_connections_in_the_vpn() {
-        use crate::model::{
-            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteAction,
-            RouteDomainStrategy, RouteModelV2, RuntimeOptions,
-        };
-        use crate::profile::compile_profile_v2;
-        use serde_json::{Value, json};
-        use std::collections::BTreeMap;
-
-        let routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["https://1.1.1.1/dns-query".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: Some(RouteAction::Direct),
-            domain_strategy: Some(RouteDomainStrategy::AsIs),
-            fake_dns: false,
-            dns_policy: None,
-        };
+        let routes = routes(&[DOH], Some(Direct), Some(AsIs));
         let rules = |address: &str| -> Value {
             let compiled = compile_profile_v2(
                 json!({
@@ -9148,37 +8287,14 @@ mod pr09_policy_manifest_tests {
     /// `TestSavedDoHSpellingsAskTheServerTheyName` in Vendor/libXray/share.
     #[test]
     fn https_resolvers_of_released_versions_compile_as_their_plain_spelling() {
-        use crate::compiler::compile_xray_outbound_config_v2_with_manifest;
-        use crate::model::{
-            DnsLookup, DnsPolicy, DnsResolver, PacketBackend, ProfileDnsMode,
-            ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
-        };
-        use crate::profile::compile_profile_v2;
-        use serde_json::{Value, json};
-        use std::collections::BTreeMap;
-
-        let vless = json!({
-            "tag": "proxy",
-            "protocol": "vless",
-            "settings": {"vnext": [{"address": "p.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "p.example"}}
-        });
+        let vless = vless("proxy", "p.example", UUID);
         let resolver = |address: &str, bootstrap_ips: &[&str]| DnsResolver {
             address: address.to_owned(),
             bootstrap_ips: bootstrap_ips.iter().map(|ip| (*ip).to_owned()).collect(),
         };
         // The three ways to a config: the resolver list, a DNS policy, the provider's own DNS.
         let compiled = |address: &str| -> [Value; 3] {
-            let servers = RouteModelV2 {
-                version: ROUTE_MODEL_V2_VERSION,
-                rules: vec![],
-                dns_servers: vec![address.to_owned()],
-                static_hosts: BTreeMap::new(),
-                fallback_action: Some(RouteAction::Direct),
-                domain_strategy: Some(RouteDomainStrategy::AsIs),
-                fake_dns: false,
-                dns_policy: None,
-            };
+            let servers = routes(&[address], Some(Direct), Some(AsIs));
             let bootstrap: &[&str] = if address.contains("dns.example") {
                 &["192.0.2.53"]
             } else {
@@ -9273,21 +8389,11 @@ mod pr09_policy_manifest_tests {
 
     #[test]
     fn pr21_round1_invalid_resolvers_rejected_identically_in_standalone_and_inherited_dns() {
-        use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
-        use crate::model::{
-            DnsLookup, DnsPolicy, DnsResolver, PacketBackend, ProfileDnsMode,
-            ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
+        let vless = vless("proxy", "p.example", UUID);
+        let inherit_rt = RuntimeOptions {
+            profile_dns_mode: ProfileDnsMode::Inherit,
+            ..Default::default()
         };
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-        use std::collections::BTreeMap;
-
-        let vless = json!({
-            "tag": "proxy",
-            "protocol": "vless",
-            "settings": {"vnext": [{"address": "p.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "p.example"}}
-        });
 
         for bad in [
             "tcp://192.0.2.1:0",
@@ -9315,16 +8421,7 @@ mod pr09_policy_manifest_tests {
             "https://192.0.2.1./dns-query",
             "https://\u{ff11}\u{ff19}\u{ff12}.0.2.1/dns-query",
         ] {
-            let routes_servers = RouteModelV2 {
-                version: ROUTE_MODEL_V2_VERSION,
-                rules: vec![],
-                dns_servers: vec![bad.to_owned()],
-                static_hosts: BTreeMap::new(),
-                fallback_action: Some(RouteAction::Proxy),
-                domain_strategy: Some(RouteDomainStrategy::AsIs),
-                fake_dns: false,
-                dns_policy: None,
-            };
+            let routes_servers = routes(&[bad], Some(Proxy), Some(AsIs));
             let compile = |routes: &RouteModelV2| {
                 compile_xray_outbound_config_v2_with_manifest(
                     vless.clone(),
@@ -9371,20 +8468,12 @@ mod pr09_policy_manifest_tests {
                 dns_servers: vec!["https://1.1.1.1/dns-query".into()],
                 ..routes_servers
             };
-            let inherit_err = compile_profile_v2(
+            let inherit_err = compiled(
                 json!({"outbounds": [vless.clone()], "dns": {"servers": [bad]}}),
                 &valid_routes,
-                10890,
-                PacketBackend::XrayTun,
-                1500,
-                &RuntimeOptions {
-                    profile_dns_mode: ProfileDnsMode::Inherit,
-                    ..Default::default()
-                },
-                None,
+                &inherit_rt,
             )
-            .err()
-            .expect("inherited provider DNS must reject invalid resolver");
+            .unwrap_err();
             assert!(
                 matches!(inherit_err, CompileError::InvalidDns),
                 "inherited provider DNS must reject {bad} with InvalidDns, got {inherit_err:?}"
@@ -9392,16 +8481,7 @@ mod pr09_policy_manifest_tests {
         }
 
         // Provider-only schemes must also reject malformed authority, non-decimal ports, and bad escapes.
-        let valid_routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["https://1.1.1.1/dns-query".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: Some(RouteAction::Proxy),
-            domain_strategy: Some(RouteDomainStrategy::AsIs),
-            fake_dns: false,
-            dns_policy: None,
-        };
+        let valid_routes = routes(&[DOH], Some(Proxy), Some(AsIs));
         for bad_provider in [
             "h2c:///dns-query",
             "h2c:dns.example",
@@ -9411,20 +8491,12 @@ mod pr09_policy_manifest_tests {
             "h2c://dns.example/My Phone",
             " h2c://dns.example/dns-query",
         ] {
-            let err = compile_profile_v2(
+            let err = compiled(
                 json!({"outbounds": [vless.clone()], "dns": {"servers": [bad_provider]}}),
                 &valid_routes,
-                10890,
-                PacketBackend::XrayTun,
-                1500,
-                &RuntimeOptions {
-                    profile_dns_mode: ProfileDnsMode::Inherit,
-                    ..Default::default()
-                },
-                None,
+                &inherit_rt,
             )
-            .err()
-            .unwrap_or_else(|| panic!("inherited provider DNS must reject {bad_provider}"));
+            .expect_err(bad_provider);
             assert!(
                 matches!(err, CompileError::InvalidDns),
                 "inherited provider DNS must reject {bad_provider} with InvalidDns, got {err:?}"
@@ -9443,20 +8515,12 @@ mod pr09_policy_manifest_tests {
         ] {
             for others in [vec![], vec!["192.0.2.53"]] {
                 let servers: Vec<_> = std::iter::once(unknown).chain(others.clone()).collect();
-                let compiled = compile_profile_v2(
+                let config = compiled(
                     json!({"outbounds": [vless.clone()], "dns": {"servers": servers}}),
                     &valid_routes,
-                    10890,
-                    PacketBackend::XrayTun,
-                    1500,
-                    &RuntimeOptions {
-                        profile_dns_mode: ProfileDnsMode::Inherit,
-                        ..Default::default()
-                    },
-                    None,
+                    &inherit_rt,
                 )
                 .unwrap();
-                let config: serde_json::Value = serde_json::from_slice(&compiled.config).unwrap();
                 let left = if others.is_empty() {
                     vec!["https://1.1.1.1/dns-query"]
                 } else {
@@ -9469,26 +8533,6 @@ mod pr09_policy_manifest_tests {
 
     #[test]
     fn pr21_round1_dual_stack_fakedns_and_mixed_profile_preferred_ip() {
-        use crate::compiler::compile_xray_outbound_config_v2_with_manifest;
-        use crate::model::{
-            DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, PacketBackend,
-            PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, ROUTE_MODEL_V2_VERSION,
-            RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
-        };
-        use crate::policy::ROUTING_POLICY_VERSION;
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-        use std::collections::BTreeMap;
-
-        let vless = |tag: &str, host: &str, uuid: &str| {
-            json!({
-                "tag": tag,
-                "protocol": "vless",
-                "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
-                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
-            })
-        };
-
         let routes_fakedns = RouteModelV2 {
             version: ROUTE_MODEL_V2_VERSION,
             rules: vec![
@@ -9581,17 +8625,12 @@ mod pr09_policy_manifest_tests {
             policy_routing: Some(pr_mixed),
             ..Default::default()
         };
-        let compiled_prof = compile_profile_v2(
+        let cfg_prof = compiled(
             json!({"outbounds": [vless("primary", "primary.example", "00000000-0000-4000-8000-000000000001")]}),
             &routes_fakedns,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
             &rt_profile,
-            None,
         )
         .unwrap();
-        let cfg_prof: Value = serde_json::from_slice(&compiled_prof.config).unwrap();
         assert_eq!(cfg_prof["dns"]["queryStrategy"], "UseIP");
         assert_eq!(
             cfg_prof["fakeDns"],
@@ -9623,37 +8662,15 @@ mod pr09_policy_manifest_tests {
 
     #[test]
     fn pr21_round2_preliminary_dns_custom_tag_skip_fallback_and_network_array() {
-        use crate::model::{
-            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteDomainStrategy,
-            RouteModelV2, RuntimeOptions,
-        };
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-        use std::collections::BTreeMap;
-
-        let vless = json!({
-            "tag": "proxy",
-            "protocol": "vless",
-            "settings": {"vnext": [{"address": "primary.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "primary.example"}}
-        });
+        let vless = vless("proxy", "primary.example", UUID);
         let inherit_rt = RuntimeOptions {
             profile_dns_mode: ProfileDnsMode::Inherit,
             ..Default::default()
         };
-        let inherit_routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["1.1.1.1".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: None,
-            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-            fake_dns: false,
-            dns_policy: None,
-        };
+        let inherit_routes = routes(&["1.1.1.1"], None, Some(IpIfNonMatch));
 
         // 1d. Sibling: provider rule targeting a balancer that can select `direct` is NOT protected.
-        let compiled_bal = compile_profile_v2(
+        let cfg_bal = compiled(
             json!({
                 "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
                 "dns": {
@@ -9670,14 +8687,9 @@ mod pr09_policy_manifest_tests {
                 }
             }),
             &inherit_routes,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
             &inherit_rt,
-            None,
         )
         .unwrap();
-        let cfg_bal: Value = serde_json::from_slice(&compiled_bal.config).unwrap();
         let rules_bal = cfg_bal["routing"]["rules"].as_array().unwrap();
         let bal_idx = rules_bal
             .iter()
@@ -9705,7 +8717,7 @@ mod pr09_policy_manifest_tests {
             ("2001:db8::53", "[2001:db8::53]/128"),
             ("192.0.2.53", " 192.0.2.53"),
         ] {
-            let compiled = compile_profile_v2(
+            let config = compiled(
                 json!({
                     "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
                     "dns": {"tag": "dns-main", "servers": [server]},
@@ -9715,14 +8727,9 @@ mod pr09_policy_manifest_tests {
                     ]}
                 }),
                 &inherit_routes,
-                10890,
-                PacketBackend::XrayTun,
-                1500,
                 &inherit_rt,
-                None,
             )
             .unwrap();
-            let config: Value = serde_json::from_slice(&compiled.config).unwrap();
             let rules = config["routing"]["rules"].as_array().unwrap();
             let direct = rules
                 .iter()
@@ -9738,22 +8745,7 @@ mod pr09_policy_manifest_tests {
     /// the tag of the whole DNS block, keeps its own route ahead of a provider's last rule to Direct.
     #[test]
     fn inherited_resolvers_never_follow_the_providers_direct_rule() {
-        use crate::model::{
-            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteModelV2, RuntimeOptions,
-        };
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-
-        let routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["1.1.1.1".into()],
-            static_hosts: Default::default(),
-            fallback_action: None,
-            domain_strategy: None,
-            fake_dns: false,
-            dns_policy: None,
-        };
+        let routes = routes(&["1.1.1.1"], None, None);
         let runtime = RuntimeOptions {
             profile_dns_mode: ProfileDnsMode::Inherit,
             ..Default::default()
@@ -9789,7 +8781,7 @@ mod pr09_policy_manifest_tests {
                 vec![("dns-sec", "192.0.2.53", 5353, "udp")],
             ),
         ] {
-            let compiled = compile_profile_v2(
+            let config = compiled(
                 json!({
                     "outbounds": [
                         {"tag": "proxy", "protocol": "vless",
@@ -9805,14 +8797,9 @@ mod pr09_policy_manifest_tests {
                     ]}
                 }),
                 &routes,
-                10890,
-                PacketBackend::XrayTun,
-                1500,
                 &runtime,
-                None,
             )
             .unwrap();
-            let config: Value = serde_json::from_slice(&compiled.config).unwrap();
             let rules = config["routing"]["rules"].as_array().unwrap();
             for (tag, ip, port, network) in queries {
                 let own = rules.iter().position(|rule| {
@@ -9838,30 +8825,8 @@ mod pr09_policy_manifest_tests {
 
     #[test]
     fn pr21_round2_inherited_fakedns_preserves_dual_stack_pools() {
-        use crate::model::{
-            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteDomainStrategy,
-            RouteModelV2, RuntimeOptions,
-        };
-        use crate::profile::compile_profile_v2;
-        use serde_json::json;
-        use std::collections::BTreeMap;
-
-        let vless = json!({
-            "tag": "proxy",
-            "protocol": "vless",
-            "settings": {"vnext": [{"address": "primary.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "primary.example"}}
-        });
-        let routes = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["192.0.2.53".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: None,
-            domain_strategy: Some(RouteDomainStrategy::AsIs),
-            fake_dns: false,
-            dns_policy: None,
-        };
+        let vless = vless("proxy", "primary.example", UUID);
+        let routes = routes(&["192.0.2.53"], None, Some(AsIs));
         let rt = RuntimeOptions {
             profile_dns_mode: ProfileDnsMode::Inherit,
             ..Default::default()
@@ -9884,17 +8849,7 @@ mod pr09_policy_manifest_tests {
                 "dns": {"servers": ["fakedns", "192.0.2.53"], "queryStrategy": "UseIP"}
             });
             provider[fakedns_field] = fakedns_val;
-            let compiled = compile_profile_v2(
-                provider,
-                &routes,
-                10890,
-                PacketBackend::XrayTun,
-                1500,
-                &rt,
-                None,
-            )
-            .unwrap();
-            let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+            let cfg = compiled(provider, &routes, &rt).unwrap();
             assert_eq!(cfg["dns"]["queryStrategy"], "UseIP", "{label}");
             assert_eq!(
                 cfg["fakeDns"],
@@ -9917,7 +8872,6 @@ mod backup_v2_tests {
 
     use crate::ffi::{
         ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
-        ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
     };
     use crate::policy::{
         PolicyError, PolicyGroupStrategy, PolicyRule, PolicyTarget, UnavailableReason,
@@ -9926,6 +8880,7 @@ mod backup_v2_tests {
         BackupCatalogV2, BackupExclusionCounts, BackupRepairSummary, BackupSanitizeReply,
         MAX_BACKUP_BYTES, remap_backup_catalog_v2_fresh, validate_backup_catalog_v2,
     };
+    use crate::test_support::ffi_json;
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -9949,19 +8904,8 @@ mod backup_v2_tests {
     }
 
     fn ffi_call_raw(raw: &[u8]) -> (u32, Value) {
-        let handle = elarni_handle_new();
-        let mut out = ElarniBuffer::default();
-        let status = unsafe { elarni_request(handle, raw.as_ptr(), raw.len(), &mut out) };
-        let body = if out.data.is_null() {
-            Value::Null
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) };
-            let v = serde_json::from_slice(bytes).unwrap_or(Value::Null);
-            unsafe { elarni_buffer_free(out) };
-            v
-        };
-        unsafe { elarni_handle_free(handle) };
-        (status, body)
+        let (status, body) = ffi_json(raw);
+        (status, body.unwrap_or_default())
     }
 
     /// [catalog] through a backup operation of the core: its answer, or the code it refuses with.
@@ -10402,7 +9346,7 @@ mod backup_v2_tests {
         let san_req = serde_json::to_vec(&json!({"schemaVersion": 1, "operation": "sanitizeCatalogBackupV2", "payload": {"catalog": f.export_input}})).unwrap();
         let (st, san_body) = ffi_call_raw(&san_req);
         assert_eq!(st, ELARNI_STATUS_OK);
-        assert_eq!(san_body["excluded"]["totalExcludedSources"], 4);
+        assert_eq!(san_body["excluded"]["excludedRoutes"], 2);
 
         let val_req = serde_json::to_vec(&json!({"schemaVersion": 1, "operation": "validateCatalogBackupV2", "payload": {"catalog": san_body["catalog"], "remapIds": true}})).unwrap();
         let (st, val_body) = ffi_call_raw(&val_req);

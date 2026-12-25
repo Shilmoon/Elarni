@@ -232,12 +232,7 @@
     "mem-mb-1", "mem-mk-2", "mem-ap-1", "mem-ae-1", "mem-ae-2", "mem-ue-1", "mem-ue-2",
     "hideURL", "sharingStatus", "confirmed", "derivedFromSubscriptionIds"
   ],
-  "expectedExcluded": {
-    "totalExcludedSources": 4, "sharingDisabledSources": 2, "sharingRefreshRequiredSources": 1, "unconfirmedSources": 1,
-    "excludedNodes": 4, "excludedHiddenNodes": 1, "excludedRoutes": 2, "excludedAssignments": 2,
-    "unavailableTargets": 2, "removedGroupMembers": 7, "blockedManualGroups": 1,
-    "retainedEmptyGroups": 1, "droppedEmptyGroups": 1, "clearedSelection": true
-  },
+  "expectedExcluded": {"excludedRoutes": 2},
   "rejectCases": [
     {"name": "unknown top-level field", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[],\"extra\":1}"},
     {"name": "forged top-level capability", "json": "{\"version\":2,\"policyGroupImportVersion\":1,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},

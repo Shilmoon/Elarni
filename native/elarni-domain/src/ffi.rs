@@ -17,7 +17,7 @@ use crate::model::{
 };
 use crate::parser::parse_hy2_uri;
 use crate::policy::{PolicyError, PolicyErrorCode, ROUTING_POLICY_VERSION, UniqueJsonValue};
-use crate::policy_manifest::{PolicyBudgetReport, PolicyManifest, PolicyManifestError};
+use crate::policy_manifest::{PolicyManifest, PolicyManifestError};
 use crate::profile::{CompiledProfile, ProfileFailover};
 use crate::routing::decode_routing;
 use crate::server_use::{Groups, UserChoices, server_use};
@@ -500,9 +500,6 @@ pub unsafe extern "C" fn elarni_request(
         Ok(bytes) => bytes,
         Err(status) => return status,
     };
-    if crate::policy_budget::check_ffi_response_size(bytes.len()).is_err() {
-        return ELARNI_STATUS_RESPONSE_TOO_LARGE;
-    }
     output.data = bytes.as_mut_ptr();
     output.len = bytes.len();
     output.capacity = bytes.capacity();
@@ -1330,9 +1327,6 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
     if !report.readiness.default_ready {
         body["error"] = json!(CompileError::InvalidOutbound.to_string());
         body["code"] = json!(PolicyErrorCode::ConnectionFailed.as_str());
-        if has_manifest {
-            body["groupStatuses"] = json!(report.group_statuses);
-        }
         return Err((ELARNI_STATUS_COMPILE_ERROR, body));
     }
     if payload.desktop_tunnel && has_manifest {
@@ -1346,7 +1340,6 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
         // `configUtf8` carries the exact bytes hashed by `policyManifest.configDigest`.
         body["configUtf8"] = json!(String::from_utf8_lossy(&report.config_bytes));
         body["policyManifest"] = json!(manifest);
-        body["groupStatuses"] = json!(report.group_statuses);
     } else {
         body["config"] = report.config;
     }
@@ -1529,16 +1522,12 @@ fn add_policy_fields(
     response: &mut Value,
     policy_version: Option<u32>,
     manifest: Option<&PolicyManifest>,
-    budget: Option<PolicyBudgetReport>,
 ) {
     if let Some(version) = policy_version {
         response["policyVersion"] = json!(version);
     }
     if let Some(manifest) = manifest {
         response["policyManifest"] = json!(manifest);
-    }
-    if let Some(budget) = budget {
-        response["budget"] = json!(budget);
     }
 }
 
@@ -1558,7 +1547,6 @@ struct CompiledOutbound {
     config: Vec<u8>,
     policy_version: Option<u32>,
     policy_manifest: Option<PolicyManifest>,
-    budget: Option<PolicyBudgetReport>,
 }
 
 impl CompiledOutbound {
@@ -1567,7 +1555,6 @@ impl CompiledOutbound {
             config,
             policy_version,
             policy_manifest: None,
-            budget: None,
         }
     }
 
@@ -1576,7 +1563,6 @@ impl CompiledOutbound {
             config: compiled.config,
             policy_version,
             policy_manifest: Some(compiled.policy_manifest),
-            budget: Some(compiled.budget),
         }
     }
 
@@ -1589,7 +1575,6 @@ impl CompiledOutbound {
             &mut response,
             self.policy_version,
             self.policy_manifest.as_ref(),
-            self.budget,
         );
         response
     }
@@ -1753,7 +1738,6 @@ impl CompileProfileRequest {
             &mut response,
             self.policy_version,
             result.policy_manifest.as_ref(),
-            result.budget,
         );
         response
     }

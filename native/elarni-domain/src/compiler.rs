@@ -294,13 +294,11 @@ pub struct PolicyDnsWarning {
     pub rule_id: String,
 }
 
-/// Compiled v2 policy configuration paired with its validated [`PolicyManifest`] and
-/// [`PolicyBudgetReport`] (Plan §§3.2, 3.5, PR 09).
+/// Compiled v2 policy configuration paired with its validated [`PolicyManifest`] (Plan §§3.2, 3.5, PR 09).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompiledPolicyConfig {
     pub config: Vec<u8>,
     pub policy_manifest: crate::policy_manifest::PolicyManifest,
-    pub budget: crate::policy_manifest::PolicyBudgetReport,
 }
 
 pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileError> {
@@ -324,11 +322,11 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
         request.tun_mtu,
         &request.runtime,
     )
-    .map(|(config, _, _)| config)
+    .map(|(config, _)| config)
 }
 
 /// Compiles a standalone Hysteria2 endpoint under a compiled v2 route model, returning the
-/// finalized [`PolicyManifest`] and [`PolicyBudgetReport`] alongside the exact compiled Xray JSON bytes.
+/// finalized [`PolicyManifest`] alongside the exact compiled Xray JSON bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_xray_config_v2_with_manifest(
     endpoint: &CanonicalHy2Endpoint,
@@ -348,7 +346,7 @@ pub fn compile_xray_config_v2_with_manifest(
     }
     let proxy_outbound = build_hy2_proxy_outbound(endpoint, authentication, obfuscation_password)?;
     let scaffold = routes_v2.dns_scaffold();
-    let (config, policy_manifest, budget) = compile_server_config(
+    let (config, policy_manifest) = compile_server_config(
         proxy_outbound,
         &scaffold,
         Some(routes_v2),
@@ -360,13 +358,11 @@ pub fn compile_xray_config_v2_with_manifest(
     Ok(CompiledPolicyConfig {
         config,
         policy_manifest: policy_manifest.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
-        budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
     })
 }
 
 /// One server's config. Fragmentation is best effort, as in `compile_profile`: a server that
 /// cannot carry fragments connects without them; invalid fragment settings still fail.
-#[allow(clippy::type_complexity)]
 fn compile_server_config(
     proxy_outbound: Value,
     routes: &RouteModel,
@@ -375,14 +371,7 @@ fn compile_server_config(
     packet_backend: PacketBackend,
     tun_mtu: u16,
     runtime: &RuntimeOptions,
-) -> Result<
-    (
-        Vec<u8>,
-        Option<crate::policy_manifest::PolicyManifest>,
-        Option<crate::policy_manifest::PolicyBudgetReport>,
-    ),
-    CompileError,
-> {
+) -> Result<(Vec<u8>, Option<crate::policy_manifest::PolicyManifest>), CompileError> {
     let compile = |runtime: &RuntimeOptions| {
         compile_owned_config_internal(
             proxy_outbound.clone(),
@@ -417,7 +406,7 @@ pub fn compile_xray_outbound_config_with_options(
     }
     normalize_client_outbound(&mut outbound)?;
     outbound["tag"] = json!("elarni-proxy");
-    let (config, _, _) = compile_server_config(
+    let (config, _) = compile_server_config(
         outbound,
         routes,
         None,
@@ -430,7 +419,7 @@ pub fn compile_xray_outbound_config_with_options(
 }
 
 /// Compiles a standalone Xray outbound under a compiled v2 route model, returning the
-/// finalized [`PolicyManifest`] and [`PolicyBudgetReport`] alongside the compiled config bytes.
+/// finalized [`PolicyManifest`] alongside the compiled config bytes.
 pub fn compile_xray_outbound_config_v2_with_manifest(
     mut outbound: Value,
     routes_v2: &RouteModelV2,
@@ -445,7 +434,7 @@ pub fn compile_xray_outbound_config_v2_with_manifest(
     normalize_client_outbound(&mut outbound)?;
     outbound["tag"] = json!("elarni-proxy");
     let scaffold = routes_v2.dns_scaffold();
-    let (config, policy_manifest, budget) = compile_server_config(
+    let (config, policy_manifest) = compile_server_config(
         outbound,
         &scaffold,
         Some(routes_v2),
@@ -457,7 +446,6 @@ pub fn compile_xray_outbound_config_v2_with_manifest(
     Ok(CompiledPolicyConfig {
         config,
         policy_manifest: policy_manifest.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
-        budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
     })
 }
 
@@ -1196,10 +1184,9 @@ pub(crate) fn compile_owned_config(
         tun_mtu,
         runtime,
     )
-    .map(|(config, _, _)| config)
+    .map(|(config, _)| config)
 }
 
-#[allow(clippy::type_complexity)]
 fn compile_owned_config_internal(
     mut proxy_outbound: Value,
     routes: &RouteModel,
@@ -1208,14 +1195,7 @@ fn compile_owned_config_internal(
     packet_backend: PacketBackend,
     tun_mtu: u16,
     runtime: &RuntimeOptions,
-) -> Result<
-    (
-        Vec<u8>,
-        Option<crate::policy_manifest::PolicyManifest>,
-        Option<crate::policy_manifest::PolicyBudgetReport>,
-    ),
-    CompileError,
-> {
+) -> Result<(Vec<u8>, Option<crate::policy_manifest::PolicyManifest>), CompileError> {
     if let Some(v2) = routes_v2 {
         crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
             .map_err(policy_error_to_compile)?;
@@ -1827,13 +1807,12 @@ fn compile_owned_config_internal(
         {
             return Err(CompileError::InvalidOutbound);
         }
-        let policy_servers = registry.budget_summary().policy_servers;
         let bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidRoute)?;
-        let (manifest, budget) = layer
+        let manifest = layer
             .manifest_draft
-            .finalize(&bytes, &config, policy_servers)
+            .finalize(&bytes, &config)
             .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
-        Ok((bytes, Some(manifest), Some(budget)))
+        Ok((bytes, Some(manifest)))
     } else {
         apply_per_app_routing(&mut config, runtime, "elarni-")?;
         if config["outbounds"]
@@ -1844,7 +1823,7 @@ fn compile_owned_config_internal(
         }
         block_tun_own_subnets(&mut config, "elarni-block", packet_backend);
         let bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidRoute)?;
-        Ok((bytes, None, None))
+        Ok((bytes, None))
     }
 }
 
@@ -2957,23 +2936,17 @@ pub enum CompiledRouteArmKind {
     Ip,
 }
 
-/// One compiled Xray field routing rule paired with its logical v2 rule identity.
+/// One compiled Xray field routing rule of a logical v2 rule.
 #[derive(Clone, Eq, PartialEq)]
 pub struct CompiledRouteArmV2 {
-    pub logical_rule_id: String,
-    pub logical_index: u32,
     pub arm: CompiledRouteArmKind,
     pub rule: Value,
 }
 
-// Redacts logical rule IDs, domains, and IPs carried inside compiled routing rules.
+// Redacts domains and IPs carried inside compiled routing rules.
 impl std::fmt::Debug for CompiledRouteArmV2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "CompiledRouteArmV2([REDACTED], logical_index={}, arm={:?})",
-            self.logical_index, self.arm
-        )
+        write!(f, "CompiledRouteArmV2([REDACTED], arm={:?})", self.arm)
     }
 }
 
@@ -3036,16 +3009,12 @@ pub fn expand_effective_rule_v2(
             })
             .collect();
         arms.push(CompiledRouteArmV2 {
-            logical_rule_id: rule.id.clone(),
-            logical_index: rule.origin.index(),
             arm: CompiledRouteArmKind::Domain,
             rule: json!({"type": "field", "outboundTag": outbound_tag, "domain": domains}),
         });
     }
     if !rule.ips.is_empty() {
         arms.push(CompiledRouteArmV2 {
-            logical_rule_id: rule.id.clone(),
-            logical_index: rule.origin.index(),
             arm: CompiledRouteArmKind::Ip,
             rule: json!({"type": "field", "outboundTag": outbound_tag, "ip": rule.ips}),
         });
@@ -3525,8 +3494,6 @@ fn expand_policy_rule_arms(
             tcp_rule["ruleTag"] =
                 json!(format!("{rule_tag_prefix}{logical_index}-{arm_suffix}-tcp"));
             out.push(CompiledRouteArmV2 {
-                logical_rule_id: arm.logical_rule_id.clone(),
-                logical_index: arm.logical_index,
                 arm: arm.arm,
                 rule: tcp_rule,
             });
@@ -3537,8 +3504,6 @@ fn expand_policy_rule_arms(
                 "{rule_tag_prefix}{logical_index}-{arm_suffix}-udp-drop"
             ));
             out.push(CompiledRouteArmV2 {
-                logical_rule_id: arm.logical_rule_id,
-                logical_index: arm.logical_index,
                 arm: arm.arm,
                 rule: udp_rule,
             });
