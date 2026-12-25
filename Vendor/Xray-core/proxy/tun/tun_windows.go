@@ -691,6 +691,24 @@ startOver:
 	return nil
 }
 
+// sessionLost reports whether Wintun's driver ended the session (Elarni). The driver closes the handle, takes the
+// adapter down, which is what ends a connection whose adapter was disabled, and marks the end of the ring last.
+// So an adapter that is not up gets up to wait for that mark: a session that just began is not up yet either.
+func sessionLost(receive func() error, status func() (winipcfg.IfOperStatus, error), wait time.Duration) bool {
+	for deadline := time.Now().Add(wait); ; time.Sleep(time.Millisecond) {
+		if go_errors.Is(receive(), windows.ERROR_HANDLE_EOF) {
+			return true
+		}
+		oper, err := status()
+		if err == nil && oper == winipcfg.IfOperStatusUp {
+			return false
+		}
+		if time.Now().After(deadline) {
+			return err != nil || oper == winipcfg.IfOperStatusNotPresent
+		}
+	}
+}
+
 func (t *WindowsTun) Close() error {
 	t.closing.Store(true)
 	t.readMu.Lock()
@@ -723,7 +741,16 @@ func (t *WindowsTun) Close() error {
 		// When the adapter is disabled or removed, Wintun's driver ends the session and closes its handle in this
 		// process. End would close that number again, which by then may be another handle's: a thread's of the Go
 		// runtime ends the process. What End frees, the 16 MiB of rings, then stays until the process ends (Elarni).
-		if _, err := t.session.ReceivePacket(); !go_errors.Is(err, windows.ERROR_HANDLE_EOF) {
+		if !sessionLost(func() error {
+			_, err := t.session.ReceivePacket()
+			return err
+		}, func() (winipcfg.IfOperStatus, error) {
+			row, err := t.luid.Interface()
+			if err != nil {
+				return 0, err
+			}
+			return row.OperStatus, nil
+		}, time.Second) {
 			t.session.End()
 		}
 	}

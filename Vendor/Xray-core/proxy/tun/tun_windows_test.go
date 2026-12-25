@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wintun"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
 // An adapter whose process was ended stays as a device that is gone, and creating one over it
@@ -27,6 +29,50 @@ func TestOrphanedIsOnlyADeviceThatIsGone(t *testing.T) {
 	}
 	if got, want := adapterInstance("elarni-tun-1"), `SWD\WINTUN\{B1FC6508-D4D3-2523-4B87-F70E40703D17}`; got != want {
 		t.Errorf("the adapter's device is %s, want %s as Windows lists it", got, want)
+	}
+}
+
+// Ending a session that the driver has ended closes another handle of the process. The driver takes the
+// adapter down before it marks the ring, and a session that just began has an adapter that is not up yet.
+func TestSessionLostWaitsForTheDriversMarkWhileTheAdapterIsDown(t *testing.T) {
+	const up, down, notPresent = winipcfg.IfOperStatusUp, winipcfg.IfOperStatusDown, winipcfg.IfOperStatusNotPresent
+	for _, test := range []struct {
+		name     string
+		mark     int // the round with the mark, 0 for none
+		statuses []winipcfg.IfOperStatus
+		gone     bool // Windows no longer lists the adapter
+		want     bool
+	}{
+		{name: "ordinary close", statuses: []winipcfg.IfOperStatus{up}},
+		{name: "marked", mark: 1, statuses: []winipcfg.IfOperStatus{up}, want: true},
+		{name: "down before the mark", mark: 4, statuses: []winipcfg.IfOperStatus{down}, want: true},
+		{name: "gone before the mark", mark: 4, gone: true, want: true},
+		{name: "just begun", statuses: []winipcfg.IfOperStatus{down, down, up}},
+		{name: "down and never marked", statuses: []winipcfg.IfOperStatus{down}},
+		{name: "not present and never marked", statuses: []winipcfg.IfOperStatus{notPresent}, want: true},
+		{name: "gone and never marked", gone: true, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			wait := 50 * time.Millisecond
+			if test.mark > 0 {
+				wait = time.Minute
+			}
+			rounds := 0
+			got := sessionLost(func() error {
+				if rounds++; rounds == test.mark {
+					return windows.ERROR_HANDLE_EOF
+				}
+				return windows.ERROR_NO_MORE_ITEMS
+			}, func() (winipcfg.IfOperStatus, error) {
+				if test.gone {
+					return 0, windows.ERROR_FILE_NOT_FOUND
+				}
+				return test.statuses[min(rounds, len(test.statuses))-1], nil
+			}, wait)
+			if got != test.want || test.mark > 0 && rounds != test.mark {
+				t.Errorf("got %v after %d rounds, want %v", got, rounds, test.want)
+			}
+		})
 	}
 }
 
