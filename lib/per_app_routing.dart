@@ -10,7 +10,6 @@ import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
-import 'desktop_catalog.dart' show CatalogMap, DomainRequest;
 import 'desktop_integration.dart';
 import 'elarni_widgets.dart';
 import 'per_app_presets.dart';
@@ -318,65 +317,6 @@ final class PerAppProfile {
 
   String get platformName => platformLabel(platform);
 
-  static CatalogMap _perAppDomain(DomainRequest domain, CatalogMap payload) {
-    final reply = domain('perAppRouting', payload);
-    final version = reply['schemaVersion'];
-    if (version is! int || version != 1) {
-      throw FormatException(l10n.perAppInvalidProfile);
-    }
-    return reply;
-  }
-
-  static String _messageForCause(
-    String cause, {
-    required String platform,
-    required int processCount,
-    String? rule,
-    String? profilePlatform,
-    String Function(String rule)? name,
-  }) => switch (cause) {
-    'platform' => l10n.perAppUnsupportedPlatform,
-    'needsApp' => l10n.perAppNeedsOneApp,
-    'count' => l10n.perAppTooManyRules(processCount),
-    'ownPort' when rule != null => l10n.perAppTargetOwnPort(
-      name?.call(rule) ?? rule,
-    ),
-    'linuxRule' => l10n.perAppLinuxRulesElsewhere(platformLabel(platform)),
-    'serviceRule' => l10n.perAppServiceRulesElsewhere(platformLabel(platform)),
-    'androidPackages' => l10n.perAppAndroidPackages,
-    'windowsPath' => l10n.perAppWindowsPathsElsewhere(platformLabel(platform)),
-    'macBundle' => l10n.perAppMacBundlesOnLinux,
-    'unixPath' => l10n.perAppUnixPathsOnWindows,
-    'tooLarge' => l10n.perAppProfileTooLarge,
-    'unsupportedProfile' => l10n.perAppUnsupportedProfile,
-    'otherPlatform' => l10n.perAppOtherPlatformProfile(
-      platformLabel(profilePlatform ?? ''),
-      platformLabel(platform),
-    ),
-    _ => l10n.perAppInvalidProfile,
-  };
-
-  /// Why a local proxy target is refused, or null when valid. Uses Rust
-  /// `perAppRouting` when [domain] is supplied and validates `schemaVersion == 1`.
-  static String? validateProxy(
-    String text,
-    TunnelSettings settings, {
-    DomainRequest? domain,
-  }) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'validateProxy',
-        'text': text,
-        'socksPort': settings.socksPort,
-        'httpPort': settings.httpPort,
-        'httpInboundEnabled': settings.httpInboundEnabled,
-      });
-      if (reply['ok'] == true) return null;
-      return reply['problem'] as String? ?? 'scheme';
-    }
-    return TunnelSettings.perAppProxyError(text, settings);
-  }
-
   /// Why the profile cannot be used as data, copied or read: no port is
   /// Elarni's own until it is saved into settings.
   String? get validationError => validationErrorFor(null);
@@ -392,32 +332,7 @@ final class PerAppProfile {
     TunnelSettings? settings, {
     String Function(String rule)? name,
     bool edited = false,
-    DomainRequest? domain,
   }) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'validateSettings',
-        'platform': platform,
-        'mode': mode,
-        'processes': processes,
-        'targets': targets,
-        'xrayTunEnabled': true,
-        'edited': edited,
-        if (settings != null) ...{
-          'socksPort': settings.socksPort,
-          'httpPort': settings.httpPort,
-          'httpInboundEnabled': settings.httpInboundEnabled,
-        },
-      });
-      if (reply['ok'] == true) return null;
-      return _messageForCause(
-        reply['cause'] as String? ?? '',
-        platform: platform,
-        processCount: processes.length,
-        rule: reply['rule'] as String?,
-        name: name,
-      );
-    }
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       return l10n.perAppUnsupportedPlatform;
     }
@@ -466,50 +381,27 @@ final class PerAppProfile {
       return l10n.perAppAndroidPackages;
     }
     // Names can be shared deliberately; absolute paths belong to their OS.
-    final paths = processes.map(rulePath).toList();
     final windowsPath = RegExp(r'^[A-Za-z]:[\\/]');
     if (platform != 'windows' &&
-        paths.any(
+        rules.any(
           (path) => windowsPath.hasMatch(path) || path.startsWith(r'\\'),
         )) {
       return l10n.perAppWindowsPathsElsewhere(platformName);
     }
     if (platform == 'linux' &&
-        paths.any(
+        rules.any(
           (path) => path.split('/').any((part) => part.endsWith('.app')),
         )) {
       return l10n.perAppMacBundlesOnLinux;
     }
     if (platform == 'windows' &&
-        paths.any((path) => path.startsWith('/') && !path.startsWith('//'))) {
+        rules.any((path) => path.startsWith('/') && !path.startsWith('//'))) {
       return l10n.perAppUnixPathsOnWindows;
     }
     return null;
   }
 
-  String encode({DomainRequest? domain}) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'encodeProfile',
-        'platform': platform,
-        'mode': mode,
-        'processes': processes,
-        'targets': targets,
-      });
-      if (reply['ok'] != true) {
-        throw FormatException(
-          _messageForCause(
-            reply['cause'] as String? ?? '',
-            platform: platform,
-            processCount: processes.length,
-            rule: reply['rule'] as String?,
-          ),
-        );
-      }
-      final text = reply['text'];
-      if (text is! String) throw FormatException(l10n.perAppInvalidProfile);
-      return text;
-    }
+  String encode() {
     final error = validationError;
     if (error != null) throw FormatException(error);
     final shared = portableTargets;
@@ -534,54 +426,7 @@ final class PerAppProfile {
     required String platform,
     TunnelSettings? settings,
     String Function(String rule)? name,
-    DomainRequest? domain,
   }) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'decodeProfile',
-        'platform': platform,
-        'text': text,
-        if (settings != null) ...{
-          'socksPort': settings.socksPort,
-          'httpPort': settings.httpPort,
-          'httpInboundEnabled': settings.httpInboundEnabled,
-        },
-      });
-      if (reply['ok'] != true) {
-        throw FormatException(
-          _messageForCause(
-            reply['cause'] as String? ?? '',
-            platform: platform,
-            processCount: reply['processes'] is List
-                ? (reply['processes'] as List).length
-                : 257,
-            rule: reply['rule'] as String?,
-            profilePlatform: reply['profilePlatform'] as String?,
-            name: name,
-          ),
-        );
-      }
-      final decodedPlatform = reply['platform'];
-      final decodedMode = reply['mode'];
-      final decodedProcesses = reply['processes'];
-      final decodedTargets = reply['targets'];
-      if (decodedPlatform is! String ||
-          decodedMode is! String ||
-          decodedProcesses is! List ||
-          !decodedProcesses.every((item) => item is String) ||
-          decodedTargets is! Map ||
-          !decodedTargets.entries.every(
-            (entry) => entry.key is String && entry.value is String,
-          )) {
-        throw FormatException(l10n.perAppUnsupportedProfile);
-      }
-      return PerAppProfile(
-        decodedPlatform,
-        decodedMode,
-        List<String>.from(decodedProcesses),
-        Map<String, String>.from(decodedTargets),
-      );
-    }
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       throw FormatException(l10n.perAppUnsupportedPlatform);
     }
@@ -839,21 +684,16 @@ final class _HostIcons extends ChangeNotifier {
     final list = _list;
     _reading = true;
     Map<Object?, Object?>? reply;
-    var unsupported = false;
     var failed = false;
     try {
       reply = await _read(ids);
     } on MissingPluginException {
-      unsupported = true;
+      _closed = true;
     } on Object {
       failed = true;
     }
     _reading = false;
     if (_closed) return;
-    if (unsupported) {
-      _closed = true;
-      return;
-    }
     if (failed) {
       if (list == _list) {
         _errorRetries++;
@@ -1664,7 +1504,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     }
   }
 
-  /// Follows a change of the list or of the mode; call within setState. A
+  /// Follows a change of the list; call within setState. A
   /// rule taken off the list, by any of the ways to take one off, takes its
   /// target with it, so added again it follows the mode.
   void _countChanged() {
@@ -2109,13 +1949,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
               ..sort(_byName);
             _added.add(_RoutingApp(perAppRuleName(rule), rule));
           }
+          notice = l10n.perAppConnectionAdded(perAppRuleName(rule));
         });
-        if (mounted) {
-          setState(() {
-            notice = l10n.perAppConnectionAdded(perAppRuleName(rule));
-            _countChanged();
-          });
-        }
       });
 
   // Whether a listed rule already names the program: its app's rule, its
@@ -2451,7 +2286,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       apps.addAll(chosen);
       _added.addAll(chosen);
       apps.sort(_byName);
-      _countChanged();
     });
   });
 
@@ -2484,7 +2318,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       targets = listed.targets;
       view = _AppView.picker;
       notice = null;
-      _countChanged();
     });
   }
 
@@ -3299,6 +3132,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       );
     }
 
+    final modeHelp = switch (mode) {
+      'bypass' => l10n.perAppBypassHelp,
+      'proxyOnly' => l10n.perAppOnlyHelp,
+      _ => l10n.perAppOffHelp,
+    };
     return LayoutBuilder(
       builder: (context, constraints) {
         final narrow =
@@ -3312,12 +3150,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
               child: ElarniHelpLabel(
                 l10n.perAppRouting,
                 // What the mode does, then what an app's target can be.
-                help:
-                    '${switch (mode) {
-                      'bypass' => l10n.perAppBypassHelp,
-                      'proxyOnly' => l10n.perAppOnlyHelp,
-                      _ => l10n.perAppOffHelp,
-                    }}\n\n${l10n.perAppTargetsHelp}',
+                help: '$modeHelp\n\n${l10n.perAppTargetsHelp}',
               ),
             ),
             // The help label above names the control for screen readers too.
@@ -3345,10 +3178,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   ),
                 ],
                 onChanged: enabled
-                    ? (value) => setState(() {
-                        mode = value!;
-                        _countChanged();
-                      })
+                    ? (value) => setState(() => mode = value!)
                     : null,
               ),
             ),
@@ -3364,11 +3194,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Text(
-                switch (mode) {
-                  'bypass' => l10n.perAppBypassHelp,
-                  'proxyOnly' => l10n.perAppOnlyHelp,
-                  _ => l10n.perAppOffHelp,
-                },
+                modeHelp,
                 style: TextStyle(
                   fontSize: 13,
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -3910,7 +3736,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               targets = listed.targets;
                               view = _AppView.picker;
                               notice = l10n.perAppProfileLoaded(platformName);
-                              _countChanged();
                             });
                           })
                   : null,

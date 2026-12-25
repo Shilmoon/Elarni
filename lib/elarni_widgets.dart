@@ -1771,6 +1771,16 @@ class ElarniShell extends StatelessWidget {
                 ],
               ),
             );
+            final destinations = [
+              (DesktopPage.home, CupertinoIcons.house, l10n.home),
+              (
+                DesktopPage.subscriptions,
+                CupertinoIcons.rectangle_stack,
+                l10n.subscriptions,
+              ),
+              (DesktopPage.routing, CupertinoIcons.arrow_branch, l10n.routing),
+              (DesktopPage.settings, CupertinoIcons.gear_alt, l10n.settings),
+            ];
             // As on the phone apps, a narrow window keeps its pages in reach
             // of the bottom edge.
             final bottomBar = Container(
@@ -1780,24 +1790,7 @@ class ElarniShell extends StatelessWidget {
               ),
               child: Row(
                 children: [
-                  for (final (target, icon, label) in [
-                    (DesktopPage.home, CupertinoIcons.house, l10n.home),
-                    (
-                      DesktopPage.subscriptions,
-                      CupertinoIcons.rectangle_stack,
-                      l10n.subscriptions,
-                    ),
-                    (
-                      DesktopPage.routing,
-                      CupertinoIcons.arrow_branch,
-                      l10n.routing,
-                    ),
-                    (
-                      DesktopPage.settings,
-                      CupertinoIcons.gear_alt,
-                      l10n.settings,
-                    ),
-                  ])
+                  for (final (target, icon, label) in destinations)
                     Expanded(
                       child: Center(child: destination(target, icon, label)),
                     ),
@@ -1825,27 +1818,12 @@ class ElarniShell extends StatelessWidget {
                               child: Column(
                                 children: [
                                   const SizedBox(height: 12),
-                                  destination(
-                                    DesktopPage.home,
-                                    CupertinoIcons.house,
-                                    l10n.home,
-                                  ),
-                                  destination(
-                                    DesktopPage.subscriptions,
-                                    CupertinoIcons.rectangle_stack,
-                                    l10n.subscriptions,
-                                  ),
-                                  destination(
-                                    DesktopPage.routing,
-                                    CupertinoIcons.arrow_branch,
-                                    l10n.routing,
-                                  ),
-                                  const Spacer(),
-                                  destination(
-                                    DesktopPage.settings,
-                                    CupertinoIcons.gear_alt,
-                                    l10n.settings,
-                                  ),
+                                  for (final (target, icon, label)
+                                      in destinations) ...[
+                                    if (target == DesktopPage.settings)
+                                      const Spacer(),
+                                    destination(target, icon, label),
+                                  ],
                                   const SizedBox(height: 18),
                                 ],
                               ),
@@ -1937,6 +1915,18 @@ class SubscriptionUsage {
     return l10n.bytesCount(count.toStringAsFixed(0));
   }
 }
+
+/// What a subscription says while its figures are old, and whether that is a
+/// warning.
+(String, bool) staleFiguresNotice(
+  String status, {
+  required bool refreshFailed,
+}) => switch (refreshFailed ? 'refresh_failed' : status) {
+  'refresh_failed' => (l10n.refreshFailedLastReported, true),
+  'refreshing' => (l10n.refreshingLastReported, false),
+  'pending' => (l10n.notDownloadedYet, false),
+  _ => (l10n.providerAttentionLastReported, true),
+};
 
 class ProtocolTag extends StatelessWidget {
   const ProtocolTag(this.protocol, {super.key});
@@ -2382,6 +2372,10 @@ class SubscriptionUsageIndicators extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final usage = SubscriptionUsage(group.metadata, DateTime.now());
+    final (staleTitle, staleWarning) = staleFiguresNotice(
+      group.status,
+      refreshFailed: refreshFailed,
+    );
     Widget metric(
       String id,
       String label,
@@ -2458,20 +2452,11 @@ class SubscriptionUsageIndicators extends StatelessWidget {
           if (refreshFailed || group.status != 'ready') ...[
             const SizedBox(height: 14),
             Text(
-              refreshFailed || group.status == 'refresh_failed'
-                  ? l10n.refreshFailedLastReported
-                  : group.status == 'refreshing'
-                  ? l10n.refreshingLastReported
-                  : group.status == 'pending'
-                  ? l10n.notDownloadedYet
-                  : l10n.providerAttentionLastReported,
+              staleTitle,
               style: TextStyle(
-                color:
-                    !refreshFailed &&
-                        (group.status == 'refreshing' ||
-                            group.status == 'pending')
-                    ? scheme.onSurfaceVariant
-                    : statusToneColors(context, StatusTone.bad).$1,
+                color: staleWarning
+                    ? statusToneColors(context, StatusTone.bad).$1
+                    : scheme.onSurfaceVariant,
                 fontSize: 13,
               ),
             ),

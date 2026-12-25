@@ -445,9 +445,7 @@ extension _ProxyCommands on DesktopProxy {
         return _platformRequest('openURL', {'url': parsed.single['url']});
       case 'policyCapabilities':
         return {
-          ...(await _queryPolicyCapabilities()).toMap(
-            releaseGate: _policyGroupImportReleaseCap,
-          ),
+          ...(await _queryPolicyCapabilities()).toMap(),
           'releaseCheckpoint': _releaseCheckpoint.wire,
           'fixedTargetsEnabled': _releaseCheckpoint.fixedTargetsEnabled,
           'policyGroupsEnabled': _releaseCheckpoint.policyGroupsEnabled,

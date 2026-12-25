@@ -20,8 +20,6 @@ void main() {
       expect(decoded.canonicalIncluded, raw['canonicalIncluded'], reason: entry.name);
       expect(decoded.canonicalExcluded, raw['canonicalExcluded'], reason: entry.name);
       expect(decoded.hasEffectiveRoutes, raw['hasEffectiveRoutes'], reason: entry.name);
-      expect(decoded.routesIpv6, raw['routesIpv6'], reason: entry.name);
-      expect(decoded.requiredRoutes, raw['requiredRoutes'], reason: entry.name);
       expect(decoded.installed, raw['installed'], reason: entry.name);
       if (decoded.ok) {
         final wantPreview = raw['preview']! as Map<String, Object?>;

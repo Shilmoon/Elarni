@@ -231,9 +231,7 @@ void main() {
       expect(ServerLocation.isRussianEntry(unparsedNl), isFalse);
       expect(ServerLocation.of(unparsedRu), isNull);
       expect(ServerLocation.isRussianEntry(unparsedRu), isFalse);
-      expect(ServerLocation.fromName('🇳🇱 Amsterdam'), isNull);
-      expect(ServerLocation.displayName('🇳🇱 Amsterdam 01'), '🇳🇱 Amsterdam 01');
-      expect(ServerLocation.russianEntry('🇷🇺 → 🇩🇪'), isFalse);
+      expect(ServerLocation.isRussianEntry(server('ru-de', '🇷🇺 → 🇩🇪', 'VLESS')), isFalse);
 
       // Direct node metadata and cached parses resolve localized country names and flags.
       final parsedNl = server('nl2', '🇳🇱 Amsterdam 01', 'VLESS', location: const ParsedServerLocation(code: 'NL', displayName: 'Amsterdam 01'));
@@ -249,11 +247,12 @@ void main() {
       expect(ServerLocation.displayNameOf(ruChain), '🇷🇺 → 🇩🇪');
       expect(ServerLocation.isRussianEntry(ruChain), isTrue);
 
-      // Remembered parses back name-based lookups and nodes omitting inline location.
-      ServerLocation.remember('🇺🇸 New York', const ParsedServerLocation(code: 'US', displayName: 'New York'));
-      expect(ServerLocation.fromName('🇺🇸 New York')?.name, 'United States');
-      expect(ServerLocation.displayName('🇺🇸 New York'), 'New York');
-      expect(ServerLocation.of(server('us', '🇺🇸 New York', 'VLESS'))?.code, 'US');
+      // Remembered parses back nodes omitting inline location.
+      ParsedServerLocation.remember('🇺🇸 New York', const ParsedServerLocation(code: 'US', displayName: 'New York'));
+      final rememberedUs = server('us', '🇺🇸 New York', 'VLESS');
+      expect(ServerLocation.of(rememberedUs)?.code, 'US');
+      expect(ServerLocation.of(rememberedUs)?.name, 'United States');
+      expect(ServerLocation.displayNameOf(rememberedUs), 'New York');
       expect(ServerLocation.fromCode('EU')?.name, 'European Union');
       appLocale = const Locale('ru');
       expect(ServerLocation.of(parsedNl)?.name, 'Нидерланды');
@@ -334,14 +333,17 @@ void main() {
       expect(calls, hasLength(1));
       // UI lookups read the domain-parsed metadata instead of re-parsing in Dart.
       expect(snap.subscriptions.first.nodes.first.location?.code, 'JP');
-      expect(ServerLocation.fromName('Custom label')?.code, 'JP');
-      expect(ServerLocation.russianEntry('Custom label'), isTrue);
-      expect(ServerLocation.displayName('Custom label'), 'Tokyo edge');
+      // A node of the same name without its own metadata reads the remembered parse.
+      final custom = server('custom', 'Custom label', 'VLESS');
+      final flagOnly = server('flag', '🇪🇺', 'VLESS');
+      expect(ServerLocation.of(custom)?.code, 'JP');
+      expect(ServerLocation.isRussianEntry(custom), isTrue);
+      expect(ServerLocation.displayNameOf(custom), 'Tokyo edge');
       // Flag-only display names localize dynamically with appLocale.
       appLocale = const Locale('en');
-      expect(ServerLocation.displayName('🇪🇺'), 'European Union');
+      expect(ServerLocation.displayNameOf(flagOnly), 'European Union');
       appLocale = const Locale('ru');
-      expect(ServerLocation.displayName('🇪🇺'), 'Европейский союз');
+      expect(ServerLocation.displayNameOf(flagOnly), 'Европейский союз');
     },
   );
 
@@ -356,7 +358,7 @@ void main() {
       });
       ServerLocation.clearCache();
       // Confirm uncached names return null until snapshot metadata arrives.
-      expect(ServerLocation.fromName('Türkiye Istanbul'), isNull);
+      expect(ServerLocation.of(server('tr', 'Türkiye Istanbul', 'VLESS')), isNull);
       ServerLocation.clearCache();
       final batchSizes = <int>[];
       final catalog = DesktopCatalog(
@@ -908,11 +910,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(pending.keys, ['de', 'unknown']);
         for (final id in ['de', 'unknown']) {
+          if (id == 'unknown') {
+            pending[id]!.completeError(PlatformException(code: 'ping_failed'));
+            continue;
+          }
           pending[id]!.complete(
             PingResult(
               nodeId: id,
-              status: id == 'unknown' ? 'failed' : 'success',
-              latencyMs: id == 'unknown' ? 1 : 0,
+              status: 'success',
+              latencyMs: 0,
               timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
             ),
           );
@@ -938,13 +944,8 @@ void main() {
               .data,
           '80 ms',
         );
-        pending['nl-vless']!.complete(
-          PingResult(
-            nodeId: 'nl-vless',
-            status: 'success',
-            latencyMs: -1,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          ),
+        pending['nl-vless']!.completeError(
+          PlatformException(code: 'ping_failed'),
         );
         await tester.pumpAndSettle();
         expect(
@@ -1167,12 +1168,14 @@ void main() {
         ),
       );
       final control = NoticeControl()..snapshot = countryFixture();
-      control.onPing = (id) async => PingResult(
-        nodeId: id,
-        status: 'success',
-        latencyMs: {'nl-vless': -1, 'nl-trojan': 80, 'nl-vmess': 24}[id] ?? 100,
-        timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-      );
+      control.onPing = (id) async => id == 'nl-vless'
+          ? throw PlatformException(code: 'ping_failed')
+          : PingResult(
+              nodeId: id,
+              status: 'success',
+              latencyMs: {'nl-trojan': 80, 'nl-vmess': 24}[id] ?? 100,
+              timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+            );
       await tester.pumpWidget(ElarniApp(tunnelControl: control));
       await tester.pumpAndSettle();
       await tester.enterText(

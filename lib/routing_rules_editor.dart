@@ -23,6 +23,33 @@ typedef ManagedRow = ({Map<String, dynamic> source, TextEditingController url});
 /// Handle for a parent-owned async rule add that survives tab switches.
 typedef PendingRuleAdd = ({Future<String?> done, VoidCallback cancel});
 
+/// The rules of a text field, one per line.
+List<String> ruleLines(String text) => text
+    .split(RegExp(r'[\r\n]+'))
+    .map((line) => line.trim())
+    .where((line) => line.isNotEmpty)
+    .toList();
+
+/// What a profile without a policy does, as one: its groups in [order], then
+/// its lists that go to one of them.
+RoutingPolicy startingPolicy(
+  List<RuleAction> order,
+  List<ManagedRow> sources,
+) => RoutingPolicy(
+  version: routingPolicyVersion,
+  rules: [
+    for (final action in order) PolicyRule(kind: 'builtin', action: action.name),
+    for (final row in sources)
+      if (RuleAction.values.asNameMap()[row.source['destination']]
+          case final action?)
+        PolicyRule(
+          kind: 'managed',
+          sourceId: '${row.source['id']}',
+          target: PolicyTarget(kind: action.name),
+        ),
+  ],
+);
+
 /// Describes [items] via [explain] and adds valid rules to [fields] or
 /// [onAddSource]. Returns `null` on success/cancel, else an error message.
 Future<String?> classifyAndAddRules({
@@ -49,7 +76,7 @@ Future<String?> classifyAndAddRules({
         if (!onAddSource(item, action)) return l10n.routingListLimit;
       } else {
         final key = '${ruleKey(action)}${meanings[i]?.isNetwork == true ? 'Ip' : 'Sites'}';
-        final lines = fields[key]!.text.split(RegExp(r'[\r\n]+')).map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+        final lines = ruleLines(fields[key]!.text);
         if (!lines.contains(item)) fields[key]!.text = [...lines, item].join('\n');
       }
     }
@@ -119,12 +146,11 @@ class RuleLanes extends StatefulWidget {
     required this.proxyFallback,
     required this.onFallback,
     required this.sources,
-    required this.onAddSource,
     required this.onSource,
     required this.explain,
     this.files = GeoFilePaths.none,
     this.describeSettle = const Duration(milliseconds: 150),
-    this.onSubmitRules,
+    required this.onSubmitRules,
     this.labels = const {},
     this.overview,
     this.unreadable = false,
@@ -153,15 +179,12 @@ class RuleLanes extends StatefulWidget {
   final ValueChanged<bool> onFallback;
   final List<ManagedRow> sources;
 
-  /// Adds a downloaded list to a group; false when no more fit.
-  final bool Function(String url, RuleAction action) onAddSource;
-
   /// Moves a downloaded list to [to], or removes it when [to] is null.
   final void Function(ManagedRow row, RuleAction? to) onSource;
   final RoutingExplainClient explain;
   final GeoFilePaths files;
   final Duration describeSettle;
-  final PendingRuleAdd Function(RuleAction action, List<String> items, bool Function() isInline)? onSubmitRules;
+  final PendingRuleAdd Function(RuleAction action, List<String> items, bool Function() isInline) onSubmitRules;
 
   /// Accumulated rule views keyed by `(field, rule text)` from successful
   /// overviews.
@@ -298,11 +321,7 @@ class _RuleLanesState extends State<RuleLanes> {
   String _key(RuleAction action, {required bool network}) =>
       '${ruleKey(action)}${network ? 'Ip' : 'Sites'}';
 
-  List<String> _lines(String key) => widget.fields[key]!.text
-      .split(RegExp(r'[\r\n]+'))
-      .map((line) => line.trim())
-      .where((line) => line.isNotEmpty)
-      .toList();
+  List<String> _lines(String key) => ruleLines(widget.fields[key]!.text);
 
   void _write(String key, List<String> lines) =>
       widget.fields[key]!.text = lines.join('\n');
@@ -364,15 +383,9 @@ class _RuleLanesState extends State<RuleLanes> {
     _addGen[action] = gen;
     setState(() { _adding.add(action); _addErrors.remove(action); });
     bool stale() => !mounted || _addGen[action] != gen || !identical(widget.explain, client) || widget.files != files;
-    final Future<String?> done;
-    if (widget.onSubmitRules case final submit?) {
-      final pending = submit(action, items, () => !stale());
-      _addCancels[action] = pending.cancel;
-      done = pending.done;
-    } else {
-      done = classifyAndAddRules(explain: client, files: files, action: action, items: items, fields: widget.fields, onAddSource: widget.onAddSource, cancelled: stale);
-    }
-    final error = await done;
+    final pending = widget.onSubmitRules(action, items, () => !stale());
+    _addCancels[action] = pending.cancel;
+    final error = await pending.done;
     if (stale()) return;
     _addCancels.remove(action);
     if (error != null) return setState(() { _adding.remove(action); _addErrors[action] = error; });
@@ -398,7 +411,7 @@ class _RuleLanesState extends State<RuleLanes> {
         }
       }
     }
-    final picked = await _pickListEntry(
+    final picked = await pickList(
       context, title: l10n.addListTo(ruleActionName(action)), explain: widget.explain, files: widget.files, used: used,
     );
     if (picked != null && mounted) {
@@ -413,31 +426,22 @@ class _RuleLanesState extends State<RuleLanes> {
           widget.policyGroups.isNotEmpty ||
           (widget.policy?.referencedGroups.isNotEmpty ?? false));
 
+  void _revealGroups() {
+    if (mounted) setState(() => _groupsRevealed = true);
+  }
+
   Future<PolicyTarget?> _pickDestination({
     PolicyTarget? current,
     String? title,
-  }) async {
-    final picked = await showPolicyDestinationPicker(
-      context,
-      current: current,
-      servers: widget.servers,
-      groups: widget.policyGroups,
-      title: title,
-      onCreateGroup: widget.onCreateGroup == null
-          ? null
-          : () async {
-              setState(() => _groupsRevealed = true);
-              return widget.onCreateGroup!();
-            },
-      onGroupsOpened: () {
-        if (mounted) setState(() => _groupsRevealed = true);
-      },
-    );
-    if (picked?.kind == 'group' && mounted) {
-      setState(() => _groupsRevealed = true);
-    }
-    return picked;
-  }
+  }) => showPolicyDestinationPicker(
+    context,
+    current: current,
+    servers: widget.servers,
+    groups: widget.policyGroups,
+    title: title,
+    onCreateGroup: widget.onCreateGroup,
+    onGroupsOpened: _revealGroups,
+  );
 
   Future<void> _openCustomRuleDialog([PolicyRule? existing]) async {
     final edited = await showCustomRuleDialog(
@@ -445,43 +449,12 @@ class _RuleLanesState extends State<RuleLanes> {
       initial: existing,
       servers: widget.servers,
       groups: widget.policyGroups,
-      onCreateGroup: widget.onCreateGroup == null
-          ? null
-          : () async {
-              setState(() => _groupsRevealed = true);
-              return widget.onCreateGroup!();
-            },
-      onGroupsOpened: () {
-        if (mounted) setState(() => _groupsRevealed = true);
-      },
+      onCreateGroup: widget.onCreateGroup,
+      onGroupsOpened: _revealGroups,
     );
     if (edited == null || !mounted) return;
-    if (edited.target?.kind == 'group') {
-      setState(() => _groupsRevealed = true);
-    }
-    final current = widget.policy;
-    if (current == null) {
-      final rules = <PolicyRule>[
-        for (final action in widget.order)
-          PolicyRule(kind: 'builtin', action: action.name),
-        edited,
-        for (final row in widget.sources)
-          if (RuleAction.values.any((a) => a.name == row.source['destination']))
-            PolicyRule(
-              kind: 'managed',
-              sourceId: '${row.source['id']}',
-              target: switch (row.source['destination']) {
-                'direct' => PolicyTarget.direct,
-                'proxy' => PolicyTarget.proxy,
-                _ => PolicyTarget.block,
-              },
-            ),
-      ];
-      widget.onPolicyChanged?.call(
-        RoutingPolicy(version: routingPolicyVersion, rules: rules),
-      );
-      return;
-    }
+    final current =
+        widget.policy ?? startingPolicy(widget.order, widget.sources);
     final List<PolicyRule> nextRules;
     if (existing == null) {
       // Below a downloaded list, the list could take the rule's sites first.
@@ -695,56 +668,107 @@ class _RuleLanesState extends State<RuleLanes> {
     );
   }
 
+  /// The drag handle of the rule at [index], which a keyboard reaches too: ↑
+  /// and ↓ move the rule, as do a screen reader's Move up and Move down.
   Widget _policyHandle({
     required int index,
     required int totalCount,
     required String keyId,
     required ValueChanged<int> onShift,
-  }) => Semantics(
-    customSemanticsActions: {
-      if (index > 0)
-        CustomSemanticsAction(label: l10n.moveGroupUp): () => onShift(-1),
-      if (index < totalCount - 1)
-        CustomSemanticsAction(label: l10n.moveGroupDown): () => onShift(1),
-    },
-    child: Focus(
-      key: ValueKey('routing-drag-focus:$keyId'),
-      onKeyEvent: (node, event) {
-        if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-          return KeyEventResult.ignored;
-        }
-        final step = switch (event.logicalKey) {
-          LogicalKeyboardKey.arrowUp => -1,
-          LogicalKeyboardKey.arrowDown => 1,
-          _ => 0,
-        };
-        if (step == 0) return KeyEventResult.ignored;
-        onShift(step);
-        return KeyEventResult.handled;
-      },
-      child: Builder(
-        builder: (context) {
-          final scheme = Theme.of(context).colorScheme;
-          return Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(
-                color: Focus.of(context).hasFocus
-                    ? scheme.primary
-                    : Colors.transparent,
-                width: 2,
-              ),
+  }) => ReorderableDragStartListener(
+    index: index,
+    child: Tooltip(
+      message: l10n.dragToReorder,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.grab,
+        child: Semantics(
+          customSemanticsActions: {
+            if (index > 0)
+              CustomSemanticsAction(label: l10n.moveGroupUp): () => onShift(-1),
+            if (index < totalCount - 1)
+              CustomSemanticsAction(label: l10n.moveGroupDown): () => onShift(1),
+          },
+          child: Focus(
+            key: ValueKey('routing-drag-focus:$keyId'),
+            onKeyEvent: (node, event) {
+              if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+                return KeyEventResult.ignored;
+              }
+              final step = switch (event.logicalKey) {
+                LogicalKeyboardKey.arrowUp => -1,
+                LogicalKeyboardKey.arrowDown => 1,
+                _ => 0,
+              };
+              if (step == 0) return KeyEventResult.ignored;
+              onShift(step);
+              return KeyEventResult.handled;
+            },
+            child: Builder(
+              builder: (context) {
+                final scheme = Theme.of(context).colorScheme;
+                return Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                      color: Focus.of(context).hasFocus
+                          ? scheme.primary
+                          : Colors.transparent,
+                      width: 2,
+                    ),
+                  ),
+                  child: Icon(
+                    CupertinoIcons.line_horizontal_3,
+                    key: ValueKey('routing-drag:$keyId'),
+                    size: 18,
+                  ),
+                );
+              },
             ),
-            child: Icon(
-              CupertinoIcons.line_horizontal_3,
-              key: ValueKey('routing-drag:$keyId'),
-              size: 18,
-            ),
-          );
-        },
+          ),
+        ),
       ),
     ),
   );
+
+  /// Picks another destination for a rule that goes to [target].
+  Widget _targetButton(
+    String key,
+    PolicyTarget target,
+    ValueChanged<PolicyTarget> onPicked,
+  ) {
+    final unavailable = target.kind == 'unavailable';
+    return TextButton(
+      key: ValueKey(key),
+      onPressed: () async {
+        final next = await _pickDestination(
+          current: target,
+          title: unavailable
+              ? l10n.policyChooseReplacement
+              : l10n.policyChangeDestination,
+        );
+        if (next != null && mounted) onPicked(next);
+      },
+      child: Text(
+        unavailable ? l10n.policyChooseReplacement : l10n.policyDestination,
+      ),
+    );
+  }
+
+  /// [title] with [actions] beside it; a narrow box puts its actions on a row
+  /// of their own.
+  Widget _boxHeader(
+    BoxConstraints constraints,
+    List<Widget> title,
+    List<Widget> actions,
+  ) => constraints.maxWidth >= 480
+      ? Row(children: [...title, ...actions])
+      : Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(children: title),
+            Wrap(alignment: WrapAlignment.end, children: actions),
+          ],
+        );
 
   Widget _customRuleBox(
     BuildContext context,
@@ -767,20 +791,11 @@ class _RuleLanesState extends State<RuleLanes> {
           LayoutBuilder(
             builder: (context, constraints) {
               final leading = [
-                ReorderableDragStartListener(
+                _policyHandle(
                   index: index,
-                  child: Tooltip(
-                    message: l10n.dragToReorder,
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.grab,
-                      child: _policyHandle(
-                        index: index,
-                        totalCount: totalCount,
-                        keyId: 'custom:$ruleId',
-                        onShift: (step) => _shiftPolicy(index, step),
-                      ),
-                    ),
-                  ),
+                  totalCount: totalCount,
+                  keyId: 'custom:$ruleId',
+                  onShift: (step) => _shiftPolicy(index, step),
                 ),
                 const SizedBox(width: 8),
                 Flexible(
@@ -793,31 +808,18 @@ class _RuleLanesState extends State<RuleLanes> {
                 ),
               ];
               final actions = [
-                TextButton(
-                  key: ValueKey('routing-custom-target:$ruleId'),
-                  onPressed: () async {
-                    final next = await _pickDestination(
-                      current: target,
-                      title: isUnavailable
-                          ? l10n.policyChooseReplacement
-                          : l10n.policyChangeDestination,
-                    );
-                    if (next == null || !mounted) return;
-                    _updatePolicyRule(
-                      index,
-                      PolicyRule(
-                        kind: 'custom',
-                        id: ruleId,
-                        domains: rule.domains,
-                        ips: rule.ips,
-                        target: next,
-                      ),
-                    );
-                  },
-                  child: Text(
-                    isUnavailable
-                        ? l10n.policyChooseReplacement
-                        : l10n.policyDestination,
+                _targetButton(
+                  'routing-custom-target:$ruleId',
+                  target,
+                  (next) => _updatePolicyRule(
+                    index,
+                    PolicyRule(
+                      kind: 'custom',
+                      id: ruleId,
+                      domains: rule.domains,
+                      ips: rule.ips,
+                      target: next,
+                    ),
                   ),
                 ),
                 TextButton(
@@ -834,21 +836,9 @@ class _RuleLanesState extends State<RuleLanes> {
                   icon: const Icon(CupertinoIcons.xmark),
                 ),
               ];
-              if (constraints.maxWidth >= 480) {
-                return Row(
-                  children: [
-                    Expanded(child: Row(children: leading)),
-                    ...actions,
-                  ],
-                );
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(children: leading),
-                  Wrap(alignment: WrapAlignment.end, children: actions),
-                ],
-              );
+              return _boxHeader(constraints, [
+                Expanded(child: Row(children: leading)),
+              ], actions);
             },
           ),
           if (isUnavailable)
@@ -946,27 +936,17 @@ class _RuleLanesState extends State<RuleLanes> {
     final matchMode = row?.source['matchMode'] == 'exact'
         ? l10n.exactDomains
         : l10n.includeSubdomains;
-    final isUnavailable = target.kind == 'unavailable';
 
     return _Box(
       key: ValueKey('routing-managed-rule:$sid'),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final leading = [
-            ReorderableDragStartListener(
+            _policyHandle(
               index: index,
-              child: Tooltip(
-                message: l10n.dragToReorder,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.grab,
-                  child: _policyHandle(
-                    index: index,
-                    totalCount: totalCount,
-                    keyId: 'managed:$sid',
-                    onShift: (step) => _shiftPolicy(index, step),
-                  ),
-                ),
-              ),
+              totalCount: totalCount,
+              keyId: 'managed:$sid',
+              onShift: (step) => _shiftPolicy(index, step),
             ),
             const SizedBox(width: 8),
             PolicyTargetPill(
@@ -1003,31 +983,16 @@ class _RuleLanesState extends State<RuleLanes> {
             ),
           ];
           final actions = [
-            TextButton(
-              key: ValueKey('routing-managed-target:$sid'),
-              onPressed: () async {
-                final next = await _pickDestination(
-                  current: target,
-                  title: isUnavailable
-                      ? l10n.policyChooseReplacement
-                      : l10n.policyChangeDestination,
+            _targetButton('routing-managed-target:$sid', target, (next) {
+              if (row != null && widget.onManagedTargetChanged != null) {
+                widget.onManagedTargetChanged!(row, next);
+              } else {
+                _updatePolicyRule(
+                  index,
+                  PolicyRule(kind: 'managed', sourceId: sid, target: next),
                 );
-                if (next == null || !mounted) return;
-                if (row != null && widget.onManagedTargetChanged != null) {
-                  widget.onManagedTargetChanged!(row, next);
-                } else {
-                  _updatePolicyRule(
-                    index,
-                    PolicyRule(kind: 'managed', sourceId: sid, target: next),
-                  );
-                }
-              },
-              child: Text(
-                isUnavailable
-                    ? l10n.policyChooseReplacement
-                    : l10n.policyDestination,
-              ),
-            ),
+              }
+            }),
             if (row != null)
               IconButton(
                 key: ValueKey('routing-managed-remove:$sid'),
@@ -1038,16 +1003,7 @@ class _RuleLanesState extends State<RuleLanes> {
                 icon: const Icon(CupertinoIcons.xmark),
               ),
           ];
-          if (constraints.maxWidth >= 480) {
-            return Row(children: [...leading, ...actions]);
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(children: leading),
-              Wrap(alignment: WrapAlignment.end, children: actions),
-            ],
-          );
+          return _boxHeader(constraints, leading, actions);
         },
       ),
     );
@@ -1060,20 +1016,6 @@ class _RuleLanesState extends State<RuleLanes> {
     final order = [...widget.order];
     widget.onOrder(order..insert(to, order.removeAt(index)));
   }
-
-  /// A group's drag handle, which a keyboard reaches too: ↑ and ↓ move the
-  /// group, as do a screen reader's Move up and Move down.
-  Widget _handle(
-    int index,
-    RuleAction action, {
-    int? totalCount,
-    ValueChanged<int>? onShift,
-  }) => _policyHandle(
-    index: index,
-    totalCount: totalCount ?? widget.order.length,
-    keyId: action.name,
-    onShift: onShift ?? (step) => _shift(index, step),
-  );
 
   /// The downloaded lists, in the order the core checks them: after every
   /// group's rules.
@@ -1221,20 +1163,11 @@ class _RuleLanesState extends State<RuleLanes> {
           LayoutBuilder(
             builder: (context, constraints) {
               final title = [
-                ReorderableDragStartListener(
+                _policyHandle(
                   index: index,
-                  child: Tooltip(
-                    message: l10n.dragToReorder,
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.grab,
-                      child: _handle(
-                        index,
-                        action,
-                        totalCount: totalCount,
-                        onShift: onShift,
-                      ),
-                    ),
-                  ),
+                  totalCount: totalCount ?? widget.order.length,
+                  keyId: action.name,
+                  onShift: onShift ?? (step) => _shift(index, step),
                 ),
                 const SizedBox(width: 8),
                 RuleOutcome(action),
@@ -1256,17 +1189,7 @@ class _RuleLanesState extends State<RuleLanes> {
                   child: Text(text ? l10n.showRules : l10n.editAsText),
                 ),
               ];
-              // A narrow lane puts its actions on a row of their own.
-              if (constraints.maxWidth >= 480) {
-                return Row(children: [...title, ...actions]);
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(children: title),
-                  Wrap(alignment: WrapAlignment.end, children: actions),
-                ],
-              );
+              return _boxHeader(constraints, title, actions);
             },
           ),
           if (text) ...[
@@ -1575,20 +1498,17 @@ class _RuleLanesState extends State<RuleLanes> {
       StatusTone.warning,
     );
     final (:heading, lines: _) = overlapText(overlap);
-    final exampleField = overlap.sites ? RuleField.sites : RuleField.ips;
-    String exampleLabel(RuleAction action, String rule) {
-      final view =
-          widget.labels[(exampleField, rule)] ??
-          (widget.overview == null
-              ? null
-              : findRuleView(
-                  widget.overview!,
-                  rule,
-                  action: action,
-                  field: exampleField,
-                ));
-      return view == null ? rule : ruleViewLabel(view);
-    }
+    final field = overlap.sites ? RuleField.sites : RuleField.ips;
+    String exampleLabel(RuleAction action, String rule) =>
+        switch (widget.labels[(field, rule)]) {
+          final view? => ruleViewLabel(view),
+          null => overviewRuleLabel(
+            widget.overview,
+            rule,
+            action: action,
+            field: field,
+          ),
+        };
 
     return Container(
       key: const Key('routing-overlap-details'),
@@ -1846,16 +1766,7 @@ class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
 
 /// Asks for one of the lists of the profile's files, of [kinds]; null when
 /// none is picked. [used] names the group a list is in already.
-Future<String?> pickList(
-  BuildContext context, {
-  required String title, required RoutingExplainClient explain,
-  GeoFilePaths files = GeoFilePaths.none, Map<String, RuleAction> used = const {},
-  Set<ListKind> kinds = const {ListKind.sites, ListKind.networks},
-}) async => (await _pickListEntry(
-  context, title: title, explain: explain, files: files, used: used, kinds: kinds,
-))?.rule;
-
-Future<({String rule, ListKind kind})?> _pickListEntry(
+Future<({String rule, ListKind kind})?> pickList(
   BuildContext context, {
   required String title, required RoutingExplainClient explain,
   GeoFilePaths files = GeoFilePaths.none, Map<String, RuleAction> used = const {},
@@ -2517,10 +2428,10 @@ class ChangesPanel extends StatelessWidget {
   }
 }
 
-final _customRuleIdRandom = Random.secure();
+final _ruleIdRandom = Random.secure();
 
-String _newCustomRuleId() =>
-    'r-${List.generate(8, (_) => _customRuleIdRandom.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+String newPolicyRuleId() =>
+    'r-${List.generate(8, (_) => _ruleIdRandom.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
 
 /// Palette-styled destination badge for built-in, server, server-group, and
 /// unavailable targets (Plan §2.6).
@@ -2982,7 +2893,7 @@ class _CustomRuleDialogState extends State<_CustomRuleDialog> {
       context,
       PolicyRule(
         kind: 'custom',
-        id: widget.initial?.id ?? _newCustomRuleId(),
+        id: widget.initial?.id ?? newPolicyRuleId(),
         domains: parsed.domains,
         ips: parsed.ips,
         target: _target,

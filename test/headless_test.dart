@@ -482,12 +482,11 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
     );
     var state = 'connected';
     final lines = <String>[];
-    logHeadlessNotices(
+    await attachHeadlessDaemonNotices(
       control,
       (method, _) async =>
           method == 'state' ? {'state': state} : throw StateError(method),
       lines.add,
-      state: 'connected',
     );
     // A catalog change that leaves the connection as it was says nothing.
     listener!(null);
@@ -1471,7 +1470,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
 
   group('PR 35E headless policy routing parity', () {
     test(
-      'logHeadlessNotices reports startup and edge transitions for diverged snapshots and pending repairs',
+      'attachHeadlessDaemonNotices reports startup and edge transitions for diverged snapshots and pending repairs',
       () async {
         void Function(String?)? listener;
         final control = NativeTunnelControl(
@@ -1479,24 +1478,26 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
         );
         var stateReply = <String, Object?>{
           'state': 'connected',
-          'usingPreviousConfig': false,
-          'policyRepairCount': 0,
+          'usingPreviousConfig': true,
+          'policyRepairCount': 2,
         };
         final lines = <String>[];
-        logHeadlessNotices(
+        await attachHeadlessDaemonNotices(
           control,
           (method, _) async =>
               method == 'state' ? stateReply : throw StateError(method),
           lines.add,
-          state: 'connected',
-          diverged: true,
-          pendingRepairs: 2,
         );
         expect(lines, [
           'notice: using_previous_config',
           'notice: policy_repair_pending',
         ]);
         lines.clear();
+        stateReply = {
+          'state': 'connected',
+          'usingPreviousConfig': false,
+          'policyRepairCount': 0,
+        };
 
         // Transition back to clean, then diverge and gain a repair.
         listener!(null);
@@ -2509,7 +2510,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             final temp = await Directory.systemTemp.createTemp('rv-pr35e-gate-');
             addTearDown(() => temp.delete(recursive: true));
             final socketPath = '${temp.path}/private/control';
-            // Default policyGroupsEnabled (omitted -> hostPolicyGroupsReleaseEnabled == false).
+            // Default policyGroupsEnabled (omitted -> this build's checkpoint, groups off).
             final proxy = buildProxy(
               copyCatalog(v1Catalog),
               unattended: true,

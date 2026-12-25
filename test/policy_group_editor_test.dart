@@ -626,46 +626,29 @@ void main() {
           _app(
             child: Builder(
               builder: (context) => ElevatedButton(
-                onPressed: () => showPolicyRepairDialog(
-                  context,
-                  repairState: const {
-                    'revision': 11,
-                    'runningSnapshotDiverged': true,
-                    'pending': [
-                      {
-                        'locator': {
-                          'kind': 'customRule',
-                          'profileId': 'p1',
-                          'ruleId': 'r1',
-                        },
-                        'pending': {
-                          'candidateServer': {
-                            'subscriptionId': 'sub-a',
-                            'nodeId': 'n3',
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  barrierDismissible: false,
+                  builder: (_) => PolicyRepairDialog(
+                    repairState: const {
+                      'revision': 11,
+                      'runningSnapshotDiverged': true,
+                      'pending': [
+                        {
+                          'locator': {
+                            'kind': 'customRule',
+                            'profileId': 'p1',
+                            'ruleId': 'r1',
                           },
-                          'candidateIdentityDigest': 'sha256:abc',
+                          'pending': {
+                            'candidateServer': {
+                              'subscriptionId': 'sub-a',
+                              'nodeId': 'n3',
+                            },
+                            'candidateIdentityDigest': 'sha256:abc',
+                          },
                         },
-                      },
-                    ],
-                    'items': [
-                      {
-                        'kind': 'customRule',
-                        'profileId': 'p1',
-                        'ruleId': 'r2',
-                        'reason': 'missing',
-                      },
-                    ],
-                  },
-                  servers: _sampleServers(),
-                  groups: const [],
-                  profileNames: const {'p1': 'Work Routing'},
-                  onConfirmTarget: (confirmation, expectedRevision) async {
-                    confirmedPayload = confirmation;
-                    confirmedRev = expectedRevision;
-                    return const {
-                      'revision': 12,
-                      'runningSnapshotDiverged': false,
-                      'pending': <Object?>[],
+                      ],
                       'items': [
                         {
                           'kind': 'customRule',
@@ -674,19 +657,39 @@ void main() {
                           'reason': 'missing',
                         },
                       ],
-                    };
-                  },
-                  onRepairRule: (item, replacement, expectedRevision) async {
-                    repairedTarget = replacement;
-                    repairedRuleRev = expectedRevision;
-                    return const {
-                      'revision': 13,
-                      'runningSnapshotDiverged': false,
-                      'pending': <Object?>[],
-                      'items': <Object?>[],
-                    };
-                  },
-                  onRepairGroup: (_, _) async => const {},
+                    },
+                    servers: _sampleServers(),
+                    groups: const [],
+                    profileNames: const {'p1': 'Work Routing'},
+                    onConfirmTarget: (confirmation, expectedRevision) async {
+                      confirmedPayload = confirmation;
+                      confirmedRev = expectedRevision;
+                      return const {
+                        'revision': 12,
+                        'runningSnapshotDiverged': false,
+                        'pending': <Object?>[],
+                        'items': [
+                          {
+                            'kind': 'customRule',
+                            'profileId': 'p1',
+                            'ruleId': 'r2',
+                            'reason': 'missing',
+                          },
+                        ],
+                      };
+                    },
+                    onRepairRule: (item, replacement, expectedRevision) async {
+                      repairedTarget = replacement;
+                      repairedRuleRev = expectedRevision;
+                      return const {
+                        'revision': 13,
+                        'runningSnapshotDiverged': false,
+                        'pending': <Object?>[],
+                        'items': <Object?>[],
+                      };
+                    },
+                    onRepairGroup: (_, _) async => const {},
+                  ),
                 ),
                 child: const Text('Repair'),
               ),

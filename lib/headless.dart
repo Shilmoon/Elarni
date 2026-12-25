@@ -63,23 +63,7 @@ const headlessMethods = {
   'assignRoutingProfile',
   'refreshRoutingGeofiles',
   'refreshManagedLists',
-  'policyCapabilities',
-  'policyGroups',
-  'createPolicyGroup',
-  'updatePolicyGroup',
-  'deletePolicyGroup',
-  'selectPolicyMember',
-  'policyGroupStatus',
-  'checkPolicyGroup',
-  'policyRepairState',
-  'routingPolicy',
-  'updateRoutingPolicy',
-  'validateRoutingPolicy',
-  'routingPolicyImpact',
-  'confirmRoutingTarget',
-  'routingOverview',
-  'routingCheck',
-  'exportRoutingProfile',
+  ..._policyHeadlessMethods,
   'pingNode',
   'shareClient',
   'exportCatalogBackup',
@@ -111,6 +95,11 @@ const _policyHeadlessMethods = {
 };
 
 const _forbiddenPathKeys = {
+  'file',
+  'files',
+  'sites',
+  'networks',
+  'destination',
   'path',
   'filePath',
   'localPath',
@@ -199,11 +188,11 @@ final class HeadlessControl {
     return _normalizeCallResult(method, args, result);
   }
 
+  /// [allowedKey] counts at the top level only: the recursion drops it.
   static void _rejectForbiddenKeys(
-    Object? value, {
-    required String errorCode,
-    required bool allowTopLevelFile,
-    required bool allowTopLevelDestination,
+    Object? value,
+    String errorCode, {
+    String? allowedKey,
     int depth = 0,
   }) {
     if (depth > 16) throw desktopError(errorCode);
@@ -211,36 +200,28 @@ final class HeadlessControl {
       for (final entry in value.entries) {
         final key = entry.key;
         if (key is! String) continue;
-        final isAllowedTopFile = depth == 0 && allowTopLevelFile && key == 'file';
-        final isAllowedTopDest =
-            depth == 0 && allowTopLevelDestination && key == 'destination';
-        if (_forbiddenPathKeys.contains(key) ||
-            key == 'files' ||
-            key == 'sites' ||
-            key == 'networks' ||
-            (key == 'file' && !isAllowedTopFile) ||
-            (key == 'destination' && !isAllowedTopDest)) {
+        if (key != allowedKey && _forbiddenPathKeys.contains(key)) {
           throw desktopError(errorCode);
         }
-        _rejectForbiddenKeys(
-          entry.value,
-          errorCode: errorCode,
-          allowTopLevelFile: allowTopLevelFile,
-          allowTopLevelDestination: allowTopLevelDestination,
-          depth: depth + 1,
-        );
+        _rejectForbiddenKeys(entry.value, errorCode, depth: depth + 1);
       }
     } else if (value is List) {
       for (final item in value) {
-        _rejectForbiddenKeys(
-          item,
-          errorCode: errorCode,
-          allowTopLevelFile: allowTopLevelFile,
-          allowTopLevelDestination: allowTopLevelDestination,
-          depth: depth + 1,
-        );
+        _rejectForbiddenKeys(item, errorCode, depth: depth + 1);
       }
     }
+  }
+
+  static void _onlyKeys(CatalogMap args, Set<String> allowed) {
+    if (!args.keys.every(allowed.contains)) throw desktopError('policy_invalid');
+  }
+
+  static String _text(CatalogMap input, String key) {
+    final value = input[key];
+    if (value is! String || value.isEmpty) {
+      throw desktopError('invalid_request');
+    }
+    return value;
   }
 
   static String _requireToken(
@@ -273,6 +254,20 @@ final class HeadlessControl {
     final b = alias == null ? null : args[alias];
     if (a == null && b == null) return null;
     return _requireToken(args, key, alias: alias, code: code);
+  }
+
+  /// Moves the id a caller gave under [alias] to `id`.
+  static void _canonicalId(
+    CatalogMap args,
+    String alias, {
+    bool optional = false,
+    String code = 'policy_invalid',
+  }) {
+    final id = optional
+        ? _optionalToken(args, 'id', alias: alias, code: code)
+        : _requireToken(args, 'id', alias: alias, code: code);
+    args.remove(alias);
+    if (id != null) args['id'] = id;
   }
 
   static int? _optionalNonNegativeInt(
@@ -311,30 +306,20 @@ final class HeadlessControl {
     }
     _rejectForbiddenKeys(
       args,
-      errorCode: errCode,
-      allowTopLevelFile: method == 'refreshRoutingGeofiles',
-      allowTopLevelDestination: method == 'exportRecording',
+      errCode,
+      allowedKey: switch (method) {
+        'refreshRoutingGeofiles' => 'file',
+        'exportRecording' => 'destination',
+        _ => null,
+      },
     );
     switch (method) {
       case 'policyGroups':
-        for (final key in args.keys) {
-          if (key != 'id' && key != 'groupId') {
-            throw desktopError('policy_invalid');
-          }
-        }
-        final id = _optionalToken(args, 'id', alias: 'groupId');
-        args.remove('groupId');
-        if (id != null) args['id'] = id;
+        _onlyKeys(args, const {'id', 'groupId'});
+        _canonicalId(args, 'groupId', optional: true);
       case 'routingProfiles':
         if (args.containsKey('id') || args.containsKey('profileId')) {
-          final id = _requireToken(
-            args,
-            'id',
-            alias: 'profileId',
-            code: 'invalid_request',
-          );
-          args.remove('profileId');
-          args['id'] = id;
+          _canonicalId(args, 'profileId', code: 'invalid_request');
         }
       case 'createPolicyGroup':
         args['expectedRevision'] = _requireExpectedRevision(args);
@@ -360,24 +345,16 @@ final class HeadlessControl {
           args.remove('groupId');
           args['id'] = id;
         } else {
-          final id = _requireToken(args, 'id', alias: 'groupId');
-          args.remove('groupId');
-          args['id'] = id;
+          _canonicalId(args, 'groupId');
         }
       case 'deletePolicyGroup':
-        final id = _requireToken(args, 'id', alias: 'groupId');
-        args.remove('groupId');
-        args['id'] = id;
+        _canonicalId(args, 'groupId');
         args['expectedRevision'] = _requireExpectedRevision(args);
         if (args['policyResolution'] != null && args['policyResolution'] is! Map) {
           throw desktopError('policy_invalid');
         }
       case 'selectPolicyMember':
-        for (final key in args.keys) {
-          if (!_selectPolicyMemberAllowedKeys.contains(key)) {
-            throw desktopError('policy_invalid');
-          }
-        }
+        _onlyKeys(args, _selectPolicyMemberAllowedKeys);
         final id = _requireToken(args, 'id', alias: 'groupId');
         final memberId = _requireToken(args, 'memberId');
         final resolvedRev = _requireExpectedRevision(args);
@@ -399,11 +376,7 @@ final class HeadlessControl {
           if (requestId != null) 'requestId': requestId,
         };
       case 'checkPolicyGroup':
-        for (final key in args.keys) {
-          if (!_checkPolicyGroupAllowedKeys.contains(key)) {
-            throw desktopError('policy_invalid');
-          }
-        }
+        _onlyKeys(args, _checkPolicyGroupAllowedKeys);
         final id = _requireToken(args, 'id', alias: 'groupId');
         final revA = _optionalNonNegativeInt(args, 'expectedRevision');
         final revB = _optionalNonNegativeInt(args, 'revision');
@@ -420,19 +393,13 @@ final class HeadlessControl {
           if (groupGen != null) 'expectedGroupGeneration': groupGen,
         };
       case 'routingPolicy':
-        final id = _requireToken(args, 'id', alias: 'profileId');
-        args.remove('profileId');
-        args['id'] = id;
+        _canonicalId(args, 'profileId');
       case 'updateRoutingPolicy':
-        final id = _requireToken(args, 'id', alias: 'profileId');
-        args.remove('profileId');
-        args['id'] = id;
+        _canonicalId(args, 'profileId');
         if (args['policy'] is! Map) throw desktopError('policy_invalid');
         args['expectedRevision'] = _requireExpectedRevision(args);
       case 'validateRoutingPolicy':
-        final id = _requireToken(args, 'id', alias: 'profileId');
-        args.remove('profileId');
-        args['id'] = id;
+        _canonicalId(args, 'profileId');
         if (args['policy'] != null && args['policy'] is! Map) {
           throw desktopError('policy_invalid');
         }
@@ -462,19 +429,13 @@ final class HeadlessControl {
           throw desktopError('policy_invalid');
         }
       case 'routingCheck':
-        final id = _optionalToken(args, 'id', alias: 'profileId');
-        args.remove('profileId');
-        if (id != null) args['id'] = id;
+        _canonicalId(args, 'profileId', optional: true);
         final target = args['target'];
         if (target is! String || target.trim().isEmpty) {
           throw desktopError('policy_invalid');
         }
       case 'exportRoutingProfile':
-        for (final key in args.keys) {
-          if (!_exportRoutingProfileAllowedKeys.contains(key)) {
-            throw desktopError('policy_invalid');
-          }
-        }
+        _onlyKeys(args, _exportRoutingProfileAllowedKeys);
         final id = _requireToken(args, 'id', alias: 'profileId');
         final mode = args['mode'] ?? 'export';
         if (mode != 'preview' && mode != 'export') {
@@ -639,12 +600,7 @@ final class HeadlessControl {
   }
 
   Future<CatalogMap> request(CatalogMap input) async {
-    String text(String key) {
-      final value = input[key];
-      if (value is! String || value.isEmpty)
-        throw desktopError('invalid_request');
-      return value;
-    }
+    String text(String key) => _text(input, key);
 
     switch (input['command']) {
       case 'commands':
@@ -765,13 +721,7 @@ final class HeadlessControl {
   }
 
   Future<CatalogMap> _groupsCommand(CatalogMap input) async {
-    String text(String key) {
-      final value = input[key];
-      if (value is! String || value.isEmpty) {
-        throw desktopError('invalid_request');
-      }
-      return value;
-    }
+    String text(String key) => _text(input, key);
 
     switch (text('action')) {
       case 'list':
@@ -826,11 +776,7 @@ final class HeadlessControl {
         final options = input['options'] == null
             ? const <String, Object?>{}
             : headlessObject(input['options']);
-        for (final key in options.keys) {
-          if (!_selectPolicyMemberAllowedKeys.contains(key)) {
-            throw desktopError('policy_invalid');
-          }
-        }
+        _onlyKeys(options, _selectPolicyMemberAllowedKeys);
         final expectedRev =
             _optionalNonNegativeInt(options, 'expectedRevision') ??
             await _freshCatalogRevision();
@@ -871,11 +817,7 @@ final class HeadlessControl {
       case 'status':
         return call('policyGroupStatus');
       case 'check':
-        for (final key in input.keys) {
-          if (key != 'command' && key != 'action' && key != 'id') {
-            throw desktopError('policy_invalid');
-          }
-        }
+        _onlyKeys(input, const {'command', 'action', 'id'});
         final id = text('id');
         final status = await call('policyGroupStatus');
         if (status['active'] != true) {
@@ -905,13 +847,7 @@ final class HeadlessControl {
   }
 
   Future<CatalogMap> _routingCommand(CatalogMap input) async {
-    String text(String key) {
-      final value = input[key];
-      if (value is! String || value.isEmpty) {
-        throw desktopError('invalid_request');
-      }
-      return value;
-    }
+    String text(String key) => _text(input, key);
 
     switch (text('action')) {
       case 'show':
@@ -967,11 +903,7 @@ final class HeadlessControl {
       case 'confirm-target':
         return call('confirmRoutingTarget', headlessObject(input['confirmation']));
       case 'export':
-        for (final key in input.keys) {
-          if (key != 'command' && key != 'action' && key != 'id') {
-            throw desktopError('policy_invalid');
-          }
-        }
+        _onlyKeys(input, const {'command', 'action', 'id'});
         return call('exportRoutingProfile', {
           'id': text('id'),
           'mode': 'export',
@@ -1104,22 +1036,29 @@ String? _stableHeadlessNoticeCode(String rawLine) {
   return issue != 'operation_failed' ? issue : null;
 }
 
-/// What the window would show goes to the service log instead, one line each:
-/// `notice: <code>` for each recognized stable notice code (dropping private
-/// payloads and suppressing localized UI prose or arbitrary names), and
-/// `state: <state>` when the connection state read after one differs from the
-/// last, starting at [state].
-void logHeadlessNotices(
+/// Reads the daemon's state, then sends what the window would show to the
+/// service log, one line each: `notice: <code>` for each recognized stable
+/// notice code (dropping private payloads and suppressing localized UI prose or
+/// arbitrary names), and `state: <state>` when the connection state read after
+/// one differs from the last. The same on the Linux, Windows, and macOS daemon
+/// startup paths.
+Future<void> attachHeadlessDaemonNotices(
   TunnelControl control,
   DesktopRequest invoke,
-  void Function(String line) log, {
-  Object? state,
-  bool diverged = false,
-  int pendingRepairs = 0,
-}) {
-  var shown = state;
-  var wasDiverged = diverged;
-  var lastRepairs = pendingRepairs;
+  void Function(String line) log,
+) async {
+  bool isDiverged(CatalogMap state) =>
+      state['usingPreviousConfig'] == true ||
+      state['runningSnapshotDiverged'] == true;
+  int repairCount(CatalogMap state) => switch (state['policyRepairCount']) {
+    final int count => count,
+    _ => 0,
+  };
+
+  final started = await invoke('state', const {});
+  var shown = started['state'];
+  var wasDiverged = isDiverged(started);
+  var lastRepairs = repairCount(started);
   var checking = false;
   var checkAgain = false;
 
@@ -1135,16 +1074,12 @@ void logHeadlessNotices(
         if (current is String && current != shown) {
           log('state: ${shown = current}');
         }
-        final nowDiverged =
-            value['usingPreviousConfig'] == true ||
-            value['runningSnapshotDiverged'] == true;
+        final nowDiverged = isDiverged(value);
         if (nowDiverged && !wasDiverged) {
           log('notice: using_previous_config');
         }
         wasDiverged = nowDiverged;
-        final repairs = value['policyRepairCount'] is int
-            ? value['policyRepairCount']! as int
-            : 0;
+        final repairs = repairCount(value);
         if (repairs > lastRepairs) {
           log('notice: policy_repair_pending');
         }
@@ -1176,29 +1111,6 @@ void logHeadlessNotices(
     checkState();
   });
   control.setStateListener(checkState);
-}
-
-/// Reads initial daemon state and attaches [logHeadlessNotices] consistently
-/// across Linux, Windows, and macOS daemon startup paths.
-Future<CatalogMap> attachHeadlessDaemonNotices(
-  TunnelControl control,
-  DesktopRequest invoke,
-  void Function(String line) log,
-) async {
-  final started = await invoke('state', const {});
-  logHeadlessNotices(
-    control,
-    invoke,
-    log,
-    state: started['state'],
-    diverged:
-        started['usingPreviousConfig'] == true ||
-        started['runningSnapshotDiverged'] == true,
-    pendingRepairs: started['policyRepairCount'] is int
-        ? started['policyRepairCount']! as int
-        : 0,
-  );
-  return started;
 }
 
 /// The signals that end a daemon normally: Ctrl+C, a service manager's stop, and

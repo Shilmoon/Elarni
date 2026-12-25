@@ -2910,13 +2910,6 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(
-        find.descendant(
-          of: overview,
-          matching: find.byKey(const Key('routing-direct-sources-strict')),
-        ),
-        findsNothing,
-      );
       expect(find.text(warningTitle), findsNothing);
 
       // Switching Kill Switch Off clears the Standard Direct banner.

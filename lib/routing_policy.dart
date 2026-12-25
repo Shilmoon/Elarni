@@ -46,19 +46,6 @@ const PolicyReleaseCheckpoint hostPolicyReleaseCheckpoint =
     ? PolicyReleaseCheckpoint.fixed
     : PolicyReleaseCheckpoint.legacy;
 
-/// Build-time release gate for local fixed rules and managed targets (Plan §5.1).
-const bool hostFixedTargetsReleaseEnabled =
-    hostPolicyReleaseCheckpoint != PolicyReleaseCheckpoint.legacy;
-
-/// Build-time release gate for local policy server groups and live selection (Plan §5.1).
-const bool hostPolicyGroupsReleaseEnabled =
-    hostPolicyReleaseCheckpoint == PolicyReleaseCheckpoint.groups;
-
-/// Build-time release gate for automatic Clash group admission (Plan §§3.7, 5.1).
-const int hostPolicyGroupImportReleaseCap = hostPolicyGroupsReleaseEnabled
-    ? policyGroupImportV1
-    : policyGroupImportDisabled;
-
 const int maxPolicyGroups = 128;
 const int maxPolicyGroupMembers = 64;
 const int maxPolicyGroupNameBytes = 128;
@@ -127,11 +114,7 @@ void _validateId(Object? value) {
 }
 
 void _validateGroupName(Object? value) {
-  if (value is! String) throw desktopError('policy_invalid');
-  final trimmed = value.trim();
-  if (trimmed.isEmpty ||
-      utf8.encode(trimmed).length > maxPolicyGroupNameBytes ||
-      _controlChars.hasMatch(value)) {
+  if (value is! String || !isValidPolicyGroupName(value)) {
     throw desktopError('policy_invalid');
   }
 }
@@ -152,37 +135,17 @@ String managedListRevision(Iterable<Object?> domains) =>
     _sha256Hex(jsonEncode([for (final d in domains) d.toString()]));
 
 /// Asserts an explicit version marker on a Rust FFI policy response.
-void assertPolicyVersion(
-  CatalogMap reply, {
-  int expected = routingPolicyVersion,
-  String field = 'policyVersion',
-}) {
-  if (reply[field] != expected) {
+void assertPolicyVersion(CatalogMap reply) {
+  if (reply['policyVersion'] != routingPolicyVersion) {
     throw desktopError('policy_runtime_unsupported');
   }
 }
 
 /// Asserts an explicit version marker on a backup v2 FFI or libXray response.
-void assertBackupVersion(
-  CatalogMap reply, {
-  int expected = catalogBackupVersionV2,
-}) {
-  if (reply['version'] != expected) {
+void assertBackupVersion(CatalogMap reply) {
+  if (reply['version'] != catalogBackupVersionV2) {
     throw desktopError('policy_runtime_unsupported');
   }
-}
-
-/// Computes the trusted F7 Clash policy group import capability from the host
-/// release gate, linked helper capability, and domain capability.
-/// Never consults YAML, JSON, headers, remote directives, or CLI payloads.
-int intersectPolicyGroupImportVersion({
-  int releaseGate = hostPolicyGroupImportReleaseCap,
-  int helperCap = policyGroupImportDisabled,
-  int domainCap = policyGroupImportV1,
-}) {
-  final effective = min(min(releaseGate, helperCap), domainCap);
-  if (effective <= policyGroupImportDisabled) return policyGroupImportDisabled;
-  return min(effective, policyGroupImportV1);
 }
 
 /// Intersects a helper/library capability vector with an immutable build-time
@@ -191,7 +154,6 @@ int intersectPolicyGroupImportVersion({
 PolicyCapabilities intersectReleasePolicyCapabilities({
   required PolicyReleaseCheckpoint checkpoint,
   required PolicyCapabilities helper,
-  int domainCap = policyGroupImportV1,
 }) {
   if (checkpoint == PolicyReleaseCheckpoint.legacy) {
     return PolicyCapabilities.unsupported;
@@ -215,10 +177,9 @@ PolicyCapabilities intersectReleasePolicyCapabilities({
       selection: min(1, max(0, helper.selection)),
       reload: min(1, max(0, helper.reload)),
       dns: min(1, max(0, helper.dns)),
-      clashGroupImport: intersectPolicyGroupImportVersion(
-        releaseGate: checkpoint.policyGroupImportReleaseCap,
-        helperCap: helper.clashGroupImport,
-        domainCap: domainCap,
+      clashGroupImport: min(
+        policyGroupImportV1,
+        max(policyGroupImportDisabled, helper.clashGroupImport),
       ),
     ),
   };
@@ -316,52 +277,17 @@ bool isPolicyGroupImportRefusal(PlatformException error) =>
 
 /// Strips null optional fields from a decoded Happ routing profile so it
 /// matches Rust `ExportProfileInput` and Backup v2 closed profile schemas.
-CatalogMap sanitizeHappProfileMap(CatalogMap raw) {
-  final out = <String, Object?>{};
-  for (final MapEntry(:key, :value) in raw.entries) {
-    if (value == null) continue;
-    if (key == 'ManagedSources' && value is List) {
-      out[key] = [
-        for (final item in value)
-          if (item is Map)
-            <String, Object?>{
-              for (final MapEntry(key: mk, value: mv) in item.entries)
-                if (mk is String && mv != null) mk: mv,
-            }
-          else
-            item,
-      ];
-    } else if (key == 'DnsLookups' && value is Map) {
-      final lookups = <String, Object?>{};
-      for (final MapEntry(key: lk, value: lv) in value.entries) {
-        if (lk is! String || lv == null) continue;
-        if (lk == 'Resolvers' && lv is List) {
-          lookups[lk] = [
-            for (final row in lv)
-              if (row is Map)
-                <String, Object?>{
-                  for (final MapEntry(key: rk, value: rv) in row.entries)
-                    if (rk is String && rv != null) rk: rv,
-                }
-              else
-                row,
-          ];
-        } else {
-          lookups[lk] = lv;
-        }
-      }
-      out[key] = lookups;
-    } else if (key == 'DnsHosts' && value is Map) {
-      out[key] = <String, Object?>{
-        for (final MapEntry(key: hk, value: hv) in value.entries)
-          if (hk is String && hv != null) hk: hv,
-      };
-    } else {
-      out[key] = value;
-    }
-  }
-  return out;
-}
+CatalogMap sanitizeHappProfileMap(CatalogMap raw) =>
+    _withoutNulls(raw) as CatalogMap;
+
+Object? _withoutNulls(Object? value) => switch (value) {
+  final List<Object?> list => [for (final item in list) _withoutNulls(item)],
+  final Map<Object?, Object?> map => <String, Object?>{
+    for (final MapEntry(:key, :value) in map.entries)
+      if (key is String && value != null) key: _withoutNulls(value),
+  },
+  _ => value,
+};
 
 /// Closed runtime capability vector returned by `libXray` `policyCapabilities`.
 final class PolicyCapabilities {
@@ -385,15 +311,6 @@ final class PolicyCapabilities {
   bool get supportsSelection => selection >= 1;
   bool get supportsReload => reload >= 1;
   bool get supportsDns => dns >= 1;
-
-  int effectivePolicyGroupImportVersion({
-    int releaseGate = hostPolicyGroupImportReleaseCap,
-    int domainCap = policyGroupImportV1,
-  }) => intersectPolicyGroupImportVersion(
-    releaseGate: releaseGate,
-    helperCap: clashGroupImport,
-    domainCap: domainCap,
-  );
 
   factory PolicyCapabilities.fromMap(CatalogMap map) {
     const allowed = {
@@ -423,15 +340,13 @@ final class PolicyCapabilities {
     );
   }
 
-  CatalogMap toMap({int releaseGate = hostPolicyGroupImportReleaseCap}) => {
+  CatalogMap toMap() => {
     'manifest': manifest,
     'selection': selection,
     'reload': reload,
     'dns': dns,
     'clashGroupImport': clashGroupImport,
-    'effectivePolicyGroupImportVersion': effectivePolicyGroupImportVersion(
-      releaseGate: releaseGate,
-    ),
+    'effectivePolicyGroupImportVersion': clashGroupImport,
   };
 }
 

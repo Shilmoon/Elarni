@@ -34,10 +34,6 @@ final class ServerLocation {
     'EU': 'Европейский союз',
   };
 
-  /// Records a domain-parsed location for [name] so UI lookups never re-parse.
-  static void remember(String name, ParsedServerLocation parsed) =>
-      ParsedServerLocation.remember(name, parsed);
-
   /// Clears cached locations (for tests verifying fresh parses or overrides).
   @visibleForTesting
   static void clearCache() => ParsedServerLocation.clearCache();
@@ -64,20 +60,6 @@ final class ServerLocation {
       node.location?.russianEntry ??
       ParsedServerLocation.lookup(node.name)?.russianEntry ??
       false;
-
-  static ServerLocation? fromName(String name) {
-    final code = ParsedServerLocation.lookup(name)?.code;
-    return code == null ? null : _locations[code];
-  }
-
-  /// A Russian label anywhere, a chain's entry included.
-  static bool russianEntry(String name) =>
-      ParsedServerLocation.lookup(name)?.russianEntry ?? false;
-
-  static String displayName(String name) {
-    final parsed = ParsedServerLocation.lookup(name);
-    return parsed == null ? name : _formatDisplayName(name, parsed);
-  }
 
   static String _formatDisplayName(String name, ParsedServerLocation parsed) {
     if (parsed.displayName case final label?) return label;

@@ -100,7 +100,6 @@ void main() {
 
     final roscom = RoutingOverviewData.fromMap(responseOf('overview: roscom with lists'));
     expect(roscom.proxyFallback, isTrue);
-    expect(roscom.domainStrategy, DomainStrategy.asIs);
     expect(roscom.networkNote, DomainStrategy.asIs);
     expect(roscom.dns.fakeDns, isTrue);
     expect(roscom.dns.hosts.single, (name: 'lkfl2.nalog.ru', address: '198.51.100.5', wildcard: false));
@@ -165,7 +164,7 @@ void main() {
     expect(invalidNet.invalidAddress, isTrue);
 
     final lists = RoutingListsData.fromMap(responseOf('lists: read site and network files'));
-    expect(lists.sites!.singleWhere((i) => i.code == 'google').attributes, ['ads', 'cn']);
+    expect(lists.sites!.where((i) => i.code == 'google'), hasLength(1));
     final unreadLists = RoutingListsData.fromMap(responseOf('lists: unread files return null'));
     expect(unreadLists.sites, isNull);
     expect(unreadLists.networks, isNull);
@@ -281,7 +280,7 @@ void main() {
         jsonDecode(jsonEncode(explainCases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
     Map<String, Object?> mutate(String name, void Function(Map<String, Object?> m) fn) { final m = copyOf(name); fn(m); return m; }
 
-    for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'domainStrategy', 'dns']) {
+    for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'dns']) {
       expect(() => RoutingOverviewData.fromMap(copyOf('overview: roscom with lists')..remove(k)), throwsFormatException, reason: 'overview -$k');
     }
     for (final k in const ['schemaVersion', 'outsideVpn', 'alsoMatch', 'unchecked', 'uncertain']) {
@@ -304,7 +303,6 @@ void main() {
 
     // Unknown enum values across every enum decoder.
     for (final bad in [
-      copyOf('overview: roscom with lists')..['domainStrategy'] = 'Future',
       copyOf('overview: roscom with lists')..['networkNote'] = 'Future',
       mutate('overview: roscom with lists', (m) => ((m['groups']! as List).first as Map)['action'] = 'future'),
       mutate('overview: roscom with lists', (m) => ((((m['groups']! as List).first as Map)['rules']! as List).first as Map)['field'] = 'future'),
@@ -490,7 +488,7 @@ void main() {
             invertedRu,
           ]),
         ],
-        managed: [], proxyFallback: true, domainStrategy: DomainStrategy.asIs, networkNote: null,
+        managed: [], proxyFallback: true, networkNote: null,
         dns: DnsView(resolvers: [], hosts: [], fakeDns: false), overlaps: null,
       );
       expect(overviewRuleLabel(overview, 'geoip:!ru', action: RuleAction.direct, field: RuleField.ips), 'Not Russia');
@@ -501,8 +499,7 @@ void main() {
       // Overlaps.
       final partialOverlap = overlapText(
         const OverlapView(
-          action: RuleAction.proxy, rule: 'geosite:youtube', sites: true, taken: 5, whole: 1,
-          checked: 5, complete: true, never: false,
+          action: RuleAction.proxy, rule: 'geosite:youtube', sites: true, taken: 5, never: false,
           examples: [(item: 'youtube.ru', action: RuleAction.direct, rule: 'domain:ru')],
         ),
         ruleNameOf: (_, rule) => rule == 'domain:ru' ? 'All .ru sites' : rule,
@@ -511,16 +508,14 @@ void main() {
       expect(partialOverlap.lines, ['youtube.ru → Direct, by All .ru sites', 'and 4 more']);
 
       final neverOverlap = overlapText(const OverlapView(
-        action: RuleAction.direct, rule: 'domain:youtube.com', sites: true, taken: 1, whole: 1,
-        checked: 1, complete: true, never: true,
+        action: RuleAction.direct, rule: 'domain:youtube.com', sites: true, taken: 1, never: true,
         examples: [(item: 'youtube.com', action: RuleAction.block, rule: 'domain:com')],
       ));
       expect(neverOverlap.heading, 'Never applies: a group above takes all of it.');
       expect(neverOverlap.lines, ['youtube.com → Block, by domain:com']);
       expect(
         overlapText(const OverlapView(
-          action: RuleAction.proxy, rule: 'geoip:ru', sites: false, taken: 1, whole: 1,
-          checked: 3, complete: true, never: false,
+          action: RuleAction.proxy, rule: 'geoip:ru', sites: false, taken: 1, never: false,
           examples: [(item: '77.88.0.0/18', action: RuleAction.direct, rule: 'geoip:direct')],
         )).heading,
         '1 network goes elsewhere first:',

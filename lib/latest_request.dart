@@ -134,10 +134,7 @@ final class LatestRequest<V> extends ChangeNotifier {
     required bool hasValue,
   }) {
     _inFlight = false;
-    if (_disposed) {
-      _parked = null;
-      return;
-    }
+    if (_disposed) return;
     final next = _parked;
     _parked = null;
     if (_key != null && _generation == generation && _key == key) {
@@ -154,13 +151,7 @@ final class LatestRequest<V> extends ChangeNotifier {
       }
       notifyListeners();
     }
-    if (!_disposed &&
-        next != null &&
-        _key != null &&
-        _generation == next.generation &&
-        _key == next.key) {
-      _run(next.key, next.generation, next.load);
-    }
+    if (next != null) _run(next.key, next.generation, next.load);
   }
 
   @override

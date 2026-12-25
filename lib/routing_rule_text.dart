@@ -53,6 +53,24 @@ String ruleViewName(RuleView rule) => switch (ruleViewText(rule)) {
   (:final name, size: final size?) => l10n.routingListLabel(name, size),
 };
 
+/// Names the places [sources] go Direct from, in their order.
+String directSourceNames(List<DirectSource> sources) => [
+  for (final source in sources)
+    switch ((
+      switch (source.id) {
+        DirectSourceId.rules => l10n.directSourceRules,
+        DirectSourceId.defaultRoute => l10n.directSourceDefaultRoute,
+        DirectSourceId.dns => 'DNS',
+        DirectSourceId.perApp => l10n.directSourcePerApp,
+        DirectSourceId.profileOwn => l10n.directSourceProfileOwn,
+      },
+      source.certainty,
+    )) {
+      (final name, DirectCertainty.possible) => l10n.directSourcePossibly(name),
+      (final name, DirectCertainty.certain) => name,
+    },
+].join(', ');
+
 /// A downloaded domain list by the host it comes from.
 String managedListName(String url) {
   final host = Uri.tryParse(url)?.host ?? '';
