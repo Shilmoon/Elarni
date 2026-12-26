@@ -343,6 +343,7 @@ func (c *Config) FillStreamRequest(request *http.Request, sessionId string, seqS
 
 func (c *Config) FillPacketRequest(request *http.Request, sessionId string, seqStr string, payload buf.MultiBuffer) error {
 	dataPlacement := c.GetNormalizedUplinkDataPlacement()
+
 	data := make([]byte, payload.Len())
 	payload.Copy(data)
 	buf.ReleaseMulti(payload)

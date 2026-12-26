@@ -62,10 +62,10 @@ and a path that ends with `/` for the whole folder.
   within size limits. Exported monochrome codes are read without perspective detection, because some
   QR masks confuse the finder scan meant for photographs. Test: `share/client_qr_test.go`.
 - `share/{clash_meta,clash_profiles}.go`: Clash files import with their proxy groups, rules and
-  global mode (in any letter case) as compatible Xray profiles, and a proxy the core refuses is skipped instead of
-  failing the file. The whole YAML tree is checked before it is decoded: the alias walk charges
-  queued nodes against its budget, so self-referencing anchors cannot exhaust memory. Test:
-  `share/client_import_test.go`, `share/client_profile_traffic_test.go`.
+  global mode (in any letter case) as compatible Xray profiles, and a proxy the core refuses is
+  skipped instead of failing the file. The whole YAML tree is checked before it is decoded: the
+  alias walk charges queued nodes against its budget, so self-referencing anchors cannot exhaust
+  memory. Test: `share/client_import_test.go`, `share/client_profile_traffic_test.go`.
 - `share/clash_meta.go`: `ws-opts` read the Host header in any case, so it becomes the TLS SNI as in
   Mihomo. Mihomo's simple-obfs HTTP mode maps as it does from a link.
 - `share/{clash_meta,hysteria_mask}.go`: Clash Hysteria2 `up`, `down` and `hop-interval` follow
@@ -93,15 +93,20 @@ and a path that ends with `/` for the whole folder.
   client's own default holds. A server that sets what a link has no parameter for is shared as its
   profile. Test: `share/shadowquic_test.go`.
 - `share/generate_share.go`: sharing is lossless. A link is written only when it carries the whole
-  server; otherwise the full profile is shared. Test: `share/generate_share_test.go`.
+  server; otherwise the full profile is shared, as for a server with `multiplex` settings. A server
+  nested in `vnext` or `servers` is read with the core's own `FlattenLegacy`. Test:
+  `share/generate_share_test.go`.
+- `share/xray_json.go`: an imported server keeps the settings keys it always had, whatever fields
+  Xray adds or drops (`convertJsonToRawMessage`), because the app recognizes a server after a
+  refresh and in a routing policy by all of its JSON. Test: `share/client_import_test.go`.
 - `share/{xdns_link,parse_share,generate_share,transport_build}.go`: share links keep a FinalMask
   exactly or are refused, and the bounded VLESS form of an XDNS server converts to a profile and
   back. Test: `share/link_finalmask_test.go`, `share/xdns_link_test.go`.
-- `share/validate_outbound.go`: servers and rules that provider JSON leaves null make a profile
-  invalid before Xray's builders read them (`hasNullEntry`): Go cannot always recover from a nil
-  dereference on Windows (golang/go#81238), so the recover is only the last resort. Test:
-  `share/client_compatibility_test.go`, `share/fuzz_test.go`. A VLESS or Trojan server without
-  encryption at a public address, which Xray refuses, has an error of its own
+- `share/validate_outbound.go`: servers, rules, noises and `firewall` entries that provider JSON
+  leaves null make a profile invalid before Xray's builders read them (`hasNullEntry`): Go cannot
+  always recover from a nil dereference on Windows (golang/go#81238), so the recover is only the
+  last resort. Test: `share/client_compatibility_test.go`, `share/fuzz_test.go`. A VLESS or Trojan
+  server without encryption at a public address, which Xray refuses, has an error of its own
   (`ErrUnencryptedServer`) so the app can name the cause. Test: `cmd/elarni-core/main_test.go`,
   `invoke_test.go`.
 - `share/compose_server.go`: New server composes the share link of one server typed field by field,
@@ -225,18 +230,18 @@ and a path that ends with `/` for the whole folder.
 - `xray/xray.go`: runtime metrics are bounded and read the heap from `runtime/metrics`, which does
   not stop the world as `ReadMemStats` did every second. Test: `xray/xray_test.go`,
   `cmd/elarni-core/metrics_test.go`.
-- `xray/xray.go`, `cmd/elarni-core/main.go`: the metrics add an `xdns` object of numbers, the counts of
-  the running core's XDNS handlers, and leave it out without one. The helper sends them along with
-  other changes, never in a frame of their own. Test: `xray/xdns_metrics_test.go`.
-- `xray/{logs,xray,reload,failover,switch}.go`: an error of a core that does not load, start or reload
-  starts with its code, and its cause goes through the redaction of the logs. Test:
+- `xray/xray.go`, `cmd/elarni-core/main.go`: the metrics add an `xdns` object of numbers, the counts
+  of the running core's XDNS handlers, and leave it out without one. The helper sends them along
+  with other changes, never in a frame of their own. Test: `xray/xdns_metrics_test.go`.
+- `xray/{logs,xray,reload,failover,switch}.go`: an error of a core that does not load, start or
+  reload starts with its code, and its cause goes through the redaction of the logs. Test:
   `xray/logs_test.go`.
-- `xray/switch.go`, `xray/xray.go`: `SwitchXrayFromJSON` replaces the running core by a new one in the
-  same process over the TUN device it holds, so the desktop changes servers without a gap in which
-  apps' traffic leaves outside the tunnel. The new core takes over the FakeDNS tables and the QUIC
-  names. It refuses with `ErrRestartNeeded`, the running core untouched, when no healthy core runs, the
-  per-app gate differs or the configuration does not load, and ends the tunnel when the new core
-  fails. A core whose start fails forgets its system dialer. Test:
+- `xray/switch.go`, `xray/xray.go`: `SwitchXrayFromJSON` replaces the running core by a new one in
+  the same process over the TUN device it holds, so the desktop changes servers without a gap in
+  which apps' traffic leaves outside the tunnel. The new core takes over the FakeDNS tables and the
+  QUIC names. It refuses with `ErrRestartNeeded`, the running core untouched, when no healthy core
+  runs, the per-app gate differs or the configuration does not load, and ends the tunnel when the
+  new core fails. A core whose start fails forgets its system dialer. Test:
   `xray/{switch,switch_tun,switch_tun_linux,switch_tun_windows}_test.go`.
 - `xray/procs.go`: macOS runs the core on two Ps and Windows on up to four unless `GOMAXPROCS` is
   set. On macOS this cut the CPU per GB of WireGuard and Hysteria2 by more than half, because idle
@@ -268,15 +273,15 @@ and a path that ends with `/` for the whole folder.
   selector judges a server by its own traffic, confirms with a probe, and finds servers that freeze
   larger downloads with a transfer check. Test: `xray/failover_test.go`,
   `cmd/elarni-core/failover_test.go`.
-- `xray/failover.go`: while no server answers, a retry that has no other server to ask asks one backup
-  that only failed a probe, the one asked longest ago. A failed early request keeps the time of the
-  backup's failure, and so its next regular turn. Test: `xray/failover_test.go`.
+- `xray/failover.go`: while no server answers, a retry that has no other server to ask asks one
+  backup that only failed a probe, the one asked longest ago. A failed early request keeps the time
+  of the backup's failure, and so its next regular turn. Test: `xray/failover_test.go`.
 - `xray/failover.go`: the cleanup of a failed server the traffic left ends its unfinished dials past
   the stall limit too. Test: `xray/failover_dials_test.go`.
-- `xray/{failover,reload,xray}.go`: the selector applies what a check found under
-  `routingCommitMu`, wholly before or after a routing reload. An XDNS member passes only on a 2xx answer
-  read to its end, its fetches are never hedged, and a check of it that a reload outlived says nothing.
-  A reload may not remove a running selector's XDNS member. Test: `xray/failover_test.go`,
+- `xray/{failover,reload,xray}.go`: the selector applies what a check found under `routingCommitMu`,
+  wholly before or after a routing reload. An XDNS member passes only on a 2xx answer read to its
+  end, its fetches are never hedged, and a check of it that a reload outlived says nothing. A reload
+  may not remove a running selector's XDNS member. Test: `xray/failover_test.go`,
   `xray/reload_test.go`.
 - `xray/failover.go`: a provider's reserve (`FailoverSpec.reserve`) with strict targets: status 204,
   HTTPS, verified certificates, no redirects. The selector qualifies the first server at the start
@@ -322,10 +327,11 @@ and a path that ends with `/` for the whole folder.
 - `xray/policy.go`, `xray/{reload,rule_sets,switch,xray,failover}.go`: a tunnel may bring a
   `PolicyManifest`: the outbounds of the rules' own servers and the groups with their members. It is
   read strictly, checked against the configuration and installed with it in one step, for each rule
-  set. Hosts read the state of the groups by number, never by tag or address, and may pick another
-  server of a group live. `getXrayState` says which of this the build supports, by the stage it was
-  built with. Test: `xray/{policy,policy_reasons,reload}_test.go`,
-  `invoke_policy_test.go`.
+  set. The outbound that a closed rule leads to has to block everything: a blackhole, which Xray
+  builds as a freedom outbound whose firewall blocks (`blocksAll`); the failover restores no server
+  to one. Hosts read the state of the groups by number, never by tag or address, and may pick
+  another server of a group live. `getXrayState` says which of this the build supports, by the stage
+  it was built with. Test: `xray/{policy,policy_reasons,reload}_test.go`, `invoke_policy_test.go`.
 - `xray/policy_command.go`: every host sends the live commands for groups and checks through this
   one function.
 - `xray/policy_fallback.go`, `xray/policy_latency.go`: groups that choose by themselves, the first
@@ -350,8 +356,8 @@ and a path that ends with `/` for the whole folder.
   packet path, the way app traffic goes, and expect an exact HTTP response. A failed DNS lookup on
   the packet path is an error of its own. Test: `nodep/measure_test.go`, `invoke_test.go`.
 - `xray/ping.go`, `share/xdns_policy.go`, `invoke.go`: a check through the running core may name the
-  outbound it is forced through (`outboundTag`), and `getXrayState` says that the core supports it. A
-  core with an XDNS outbound refuses a check that names none. A check with a tag is stale when it
+  outbound it is forced through (`outboundTag`), and `getXrayState` says that the core supports it.
+  A core with an XDNS outbound refuses a check that names none. A check with a tag is stale when it
   outlives a reload, stop or restart of the core, and reports a transport failure by its kind. Test:
   `xray/ping_test.go`.
 - `nodep/measure.go`, `xray/{ping,probe}.go`, `invoke.go`: a probe may take 1 to 5 samples over one
@@ -464,8 +470,9 @@ and a path that ends with `/` for the whole folder.
 - `dns/{scoped_darwin,scoped_darwin_nocgo}.go`, `system_dns_darwin.go`: Apple platforms ask
   `DNSServiceQueryRecord` scoped to the interface of the physical default route, with bounded copies
   of the records, so the query never reaches the tunnel's own DNS. Of the point-to-point interfaces
-  only the cellular `pdp_ip<N>`, whose default route has no gateway, is one, and only when the device
-  has no other network. Without cgo there is no System DNS. Test: `dns/scoped_darwin_test.go`.
+  only the cellular `pdp_ip<N>`, whose default route has no gateway, is one, and only when the
+  device has no other network. Without cgo there is no System DNS. Test:
+  `dns/scoped_darwin_test.go`.
 - `memory/{memory_free,memory_ios,memory_other}.go`: buffers go back to the system once the core is
   idle, after a burst or when connections close, instead of on a timer. iOS forced a release every
   second under load, which only cost CPU, because its memory limit already returns memory. Test:
@@ -495,11 +502,12 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/reload.go`: `reloadVPN` hands a new configuration to the running tunnel, and
   `vpn_reload_restart` tells the app when only a restart can apply it. Test:
   `cmd/elarni-core/main_test.go`, `cmd/elarni-core/vpn_ipc_test.go`.
-- `cmd/elarni-core/{switch,main,vpn_linux,vpn_windows}.go`: `switchVPN` runs another server's core in
-  the running Linux worker or Windows child, whose network, firewall, guard and path stay. It does so
-  only when nothing but the configuration and the failover servers differs, the kill switch is off and
-  no reserve policy needs the wait of a start. A switch that hangs ends the tunnel as a start would.
-  The reply reaches the app before the new core's first event. Test: `cmd/elarni-core/switch_test.go`.
+- `cmd/elarni-core/{switch,main,vpn_linux,vpn_windows}.go`: `switchVPN` runs another server's core
+  in the running Linux worker or Windows child, whose network, firewall, guard and path stay. It
+  does so only when nothing but the configuration and the failover servers differs, the kill switch
+  is off and no reserve policy needs the wait of a start. A switch that hangs ends the tunnel as a
+  start would. The reply reaches the app before the new core's first event. Test:
+  `cmd/elarni-core/switch_test.go`.
 - `cmd/elarni-core/{main,vpn_linux,vpn_windows}.go`, `android_wrapper.go`: the user's limits on TCP
   and UDP sessions and on memory reach the core, through `tun.SetSessionLimits` and
   `xray.SetMemoryLimit`.
@@ -517,10 +525,10 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/{awake,awake_windows,awake_other}.go`: startup waits count only the time the
   machine was awake. Go's timers on Windows count sleep, so a wait that straddled one expired at
   resume. Test: `cmd/elarni-core/awake_test.go`.
--
-  `cmd/elarni-core/{other_vpn,other_vpn_names,other_vpn_names_linux,other_vpn_names_windows,other_vpn_report,other_vpn_report_linux,other_vpn_windows}.go`:
-  find the other VPNs that are up. The DNS guard lets their resolvers through, the system proxy
-  leaves their names direct, and the app names a VPN that takes all traffic. Test:
+- `cmd/elarni-core/other_vpn{,_windows,_report,_report_linux}.go`,
+  `cmd/elarni-core/other_vpn_names{,_linux,_windows}.go`: find the other VPNs that are up. The DNS
+  guard lets their resolvers through, the system proxy leaves their names direct, and the app names
+  a VPN that takes all traffic. Test:
   `cmd/elarni-core/{other_vpn,other_vpn_names,other_vpn_report}_test.go`.
 - `cmd/elarni-core/{diagnostics,diagnostics_disabled,diagnostics_enabled}.go`: the Settings switch
   starts the flight recorder in the core that carries traffic; a diagnostic build records from the
@@ -530,7 +538,8 @@ or owns a tunnel through a privileged copy of itself.
   `cmd/elarni-core/{linux_tun_config,network_linux,platform_linux,platform_windows}.go`: the policy
   of a tunnel and its live commands reach the core in the privileged process, bounded and checked
   there again. Test:
-  `cmd/elarni-core/{main,vpn_ipc,vpn_windows,network_linux,linux_tun_config,supervisor_linux}_test.go`.
+  `cmd/elarni-core/{main,vpn_ipc,vpn_windows}_test.go`,
+  `cmd/elarni-core/{network_linux,linux_tun_config,supervisor_linux}_test.go`.
 
 ## elarni-core on Windows
 
@@ -550,14 +559,12 @@ or owns a tunnel through a privileged copy of itself.
   Test: `cmd/elarni-core/vpn_windows_test.go`.
 - `cmd/elarni-core/{dns_guard,dns_windows}.go`: WFP filters stop DNS and the protected routes from
   leaving outside the tunnel, with exemptions for loopback resolvers, the helper itself and other
-  VPNs' resolvers. The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
-  connect or the app's start clear the guard of a crashed helper. The permits for the core and its
-  ShadowQUIC client hold their long paths, by which WFP knows a program however it was started. Test:
-  VPNs' resolvers. The same holds for the encrypted DNS of Windows' DNS Client service, matched by its
-  service SID and let out only while System DNS asks it (`tunnelDNSGuard`, `system_dns_windows.go`).
-  The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
-  connect or the app's start clear the guard of a crashed helper. Test:
-  `cmd/elarni-core/{dns_guard,dns_windows}_test.go`.
+  VPNs' resolvers. The same holds for the encrypted DNS of Windows' DNS Client service, matched by
+  its service SID and let out only while System DNS asks it (`tunnelDNSGuard`,
+  `system_dns_windows.go`). The filters follow the current routes. An unelevated `staleVPNGuard`
+  check lets a connect or the app's start clear the guard of a crashed helper. The permits for the
+  core and its ShadowQUIC client hold their long paths, by which WFP knows a program however it was
+  started. Test: `cmd/elarni-core/{dns_guard,dns_windows}_test.go`.
 - `cmd/elarni-core/vpn_windows.go`: the guard is installed from `tun.SetBeforeStart`, before
   Wintun's routes, the DNS settings and the cache flush take effect. A failure is still reported as
   `dns`, and an error after the guard cleans it up or holds it as the kill switch asks. Test:
@@ -569,9 +576,9 @@ or owns a tunnel through a privileged copy of itself.
   physical network. A default route that moved to another interface, gateway or address is reported,
   so WireGuard leaves the old adapter. Dials keep the last good snapshot while one refresh runs
   beside them. Test: `cmd/elarni-core/{routes_windows,adapter_move_windows}_test.go`.
-- `cmd/elarni-core/{path_watch_windows,main}.go`: a local proxy without a tunnel tells its core that the
-  network moved or the PC woke, so the failover does not go on counting failures of a network that
-  is gone. Test: `cmd/elarni-core/{routes_windows,main}_test.go`.
+- `cmd/elarni-core/{path_watch_windows,main}.go`: a local proxy without a tunnel tells its core that
+  the network moved or the PC woke, so the failover does not go on counting failures of a network
+  that is gone. Test: `cmd/elarni-core/{routes_windows,main}_test.go`.
 - `cmd/elarni-core/{windows_system_dns,system_dns_windows,vpn_windows,main}.go`, `dns/system.go`:
   System DNS in the VPN worker asks Windows' own resolver with `DnsQueryRaw` pinned to the physical
   interface, so its DoH, DoT and name rules apply. The network's own servers are asked over the
@@ -594,13 +601,14 @@ or owns a tunnel through a privileged copy of itself.
   capture, the DNS redirect, the guard, and the replies of connections that arrived from outside.
   Without IPv6 on the server IPv6 is rejected instead of leaking. Test:
   `cmd/elarni-core/network_linux_test.go`.
-- `cmd/elarni-core/{network_linux,vpn_linux,firewall_keeper}.go`: tables of the `arp`, `ip` and `ip6`
-  families keep the computer from answering other interfaces for the tunnel's addresses, from before
-  the core has them until they are gone; the firewall keeper puts them back when they alone are
-  removed. No sysctl changes. Test: `cmd/elarni-core/{hidden_address_linux,firewall_keeper}_test.go`.
-- `cmd/elarni-core/network_linux.go`: the lookups the DNS redirect leaves alone for who sends them have
-  a conntrack zone of their own, so a source port does not bring its last lookup's path along. When
-  nft refuses the zone, the firewall goes in without it and the log says so. Test:
+- `cmd/elarni-core/{network_linux,vpn_linux,firewall_keeper}.go`: tables of the `arp`, `ip` and
+  `ip6` families keep the computer from answering other interfaces for the tunnel's addresses, from
+  before the core has them until they are gone; the firewall keeper puts them back when they alone
+  are removed. No sysctl changes. Test:
+  `cmd/elarni-core/{hidden_address_linux,firewall_keeper}_test.go`.
+- `cmd/elarni-core/network_linux.go`: the lookups the DNS redirect leaves alone for who sends them
+  have a conntrack zone of their own, so a source port does not bring its last lookup's path along.
+  When nft refuses the zone, the firewall goes in without it and the log says so. Test:
   `cmd/elarni-core/dns_zone_linux_test.go`.
 - `cmd/elarni-core/{network_linux,vpn_linux,opened}.go`: with a per-app gate and a kernel that lets
   the core reset another program's TCP connection, the tunnel keeps the TCP connections the host
@@ -631,28 +639,28 @@ or owns a tunnel through a privileged copy of itself.
   operating system's resolver. Test: `cmd/elarni-core/linux_resolver_test.go`.
 - `cmd/elarni-core/vpn_linux.go`: a root supervisor starts a worker for each tunnel, so the kill
   switch can stay in place between two tunnels or after a lost one. Before a worker ends because the
-  core no longer runs, it sends the core's pending log lines. Both take SIGPIPE, so a write to an app
-  that is gone fails and the cleanup still runs. A failed write ends the supervisor as the end of its
-  input does, after it has read a quit's stop that was on its way. Test:
+  core no longer runs, it sends the core's pending log lines. Both take SIGPIPE, so a write to an
+  app that is gone fails and the cleanup still runs. A failed write ends the supervisor as the end
+  of its input does, after it has read a quit's stop that was on its way. Test:
   `cmd/elarni-core/{supervisor,supervisor_gone}_linux_test.go`.
 - `cmd/elarni-core/{main,vpn_linux}.go`: the core and its Linux helpers take the Ctrl+C and the
-  hang-up of a daemon's terminal and end with their input, so the daemon's stop can still lift the kill
-  switch. While they own a tunnel they take SIGTERM as well, which a service manager and a logout send to
-  all of them at once, and end by themselves only when no stop came for 20 s. Test:
-  `cmd/elarni-core/{main,supervisor_gone_linux}_test.go`, `scripts/check-linux-vpn --case service-stop`,
-  `scripts/check-linux-elevation`.
-- `cmd/elarni-core/vpn_windows.go`: at a logoff Windows ends the core and its helper after the app, whose
-  stop needs them.
+  hang-up of a daemon's terminal and end with their input, so the daemon's stop can still lift the
+  kill switch. While they own a tunnel they take SIGTERM as well, which a service manager and a
+  logout send to all of them at once, and end by themselves only when no stop came for 20 s. Test:
+  `cmd/elarni-core/{main,supervisor_gone_linux}_test.go`,
+  `scripts/check-linux-vpn --case service-stop`, `scripts/check-linux-elevation`.
+- `cmd/elarni-core/vpn_windows.go`: at a logoff Windows ends the core and its helper after the app,
+  whose stop needs them.
 - `cmd/elarni-core/helper_linux.go`: `pkexec` starts only a core that root alone can replace: an
   installed package, or the protected copy of this build with its pinned ShadowQUIC client. Test:
   `cmd/elarni-core/helper_linux_test.go`.
 - `cmd/elarni-core/service_linux.go`: a systemd socket service starts the supervisor without a
   prompt for the accounts an administrator listed. Test: `cmd/elarni-core/service_linux_test.go`.
 - `cmd/elarni-core/{probe_linux,probe_deadlines}.go`: a root service runs the probes that must
-  bypass the tunnel, with limits on their number and memory. It serves only the cores of the app that
-  started the supervisor, known by their parent process, its start time and their program; any other
-  program is denied and probes by itself. Its deadlines grow with the samples of a probe. Test:
-  `cmd/elarni-core/{probe_linux,probe_caller_linux,probe_deadlines}_test.go`.
+  bypass the tunnel, with limits on their number and memory. It serves only the cores of the app
+  that started the supervisor, known by their parent process, its start time and their program; any
+  other program is denied and probes by itself. Its deadlines grow with the samples of a probe.
+  Test: `cmd/elarni-core/{probe_linux,probe_caller_linux,probe_deadlines}_test.go`.
 - `cmd/elarni-core/platform_linux.go`: the encrypted catalog on Linux, recording directories and the
   lookup of system tools in fixed root-owned places, never through PATH. Test:
   `cmd/elarni-core/platform_linux_test.go`.
