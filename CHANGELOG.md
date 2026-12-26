@@ -60,6 +60,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows: when the VPN's network adapter was disabled or removed, the VPN's helper process could crash, and the reconnect then failed.
 - Windows: a ping or a connect no longer fails, very rarely and mostly on a busy computer, because Elarni's core ended by itself while it
   started.
+- Windows with User Account Control turned off: the VPN connects to VMess, Trojan and Shadowsocks servers, and to servers over WebSocket,
+  gRPC or HTTPUpgrade. It used to fail every time.
+- mKCP and XDNS: a connection no longer closes by itself, very rarely and mostly on a busy device, when a packet arrives at the wrong
+  moment.
 - iPhone, iPad, Mac: a device backup no longer shows the names of your servers and subscriptions, or your routing rules. Elarni
   now encrypts the files that hold them with a key that never leaves the device; saved ones are encrypted at the first start.
   On a new device restored from a backup the server list starts empty: the servers' own keys never came along either. An

@@ -885,6 +885,9 @@ and a path that ends with `/` for the whole folder.
   connections. Once it is closed, those that are closed end at once, also one whose dial ends later.
   Their closing exchange with a server that nobody reaches would hold the questions that the next
   one needs. Test: `transport/internet/kcp/xdns_orphan_test.go`.
+- `transport/internet/kcp/connection.go`: a packet that arrives, or a state that changes, while a flush
+  runs is later than the time the flush took. The flush took it for 49 days of silence and ended the
+  connection. Upstream has the bug (v26.12.22). Test: `transport/internet/kcp/flush_test.go`.
 - `transport/internet/stat/connection.go`: the counting connection tells the health account of each
   server about its writes and when it closes.
 - `transport/internet/masque/dialer.go`: a comment says why the packet connection closes before the
