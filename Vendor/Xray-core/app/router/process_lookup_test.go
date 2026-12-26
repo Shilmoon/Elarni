@@ -6,11 +6,11 @@ import (
 	"strconv"
 	"testing"
 
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: every process rule looked the process up again, and on Windows each lookup scans every

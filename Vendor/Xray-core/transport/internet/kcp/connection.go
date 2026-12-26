@@ -205,6 +205,8 @@ type Connection struct {
 
 	// orphaned tells that the outbound of the connection is closed (Elarni).
 	orphaned atomic.Bool
+	// dialer keeps this connection while it runs over DNS (Elarni).
+	dialer atomic.Pointer[dialer]
 }
 
 func (config *Config) dialMTU(writer io.Writer) (uint32, error) {
@@ -577,9 +579,9 @@ func (c *Connection) Terminate() {
 	c.sendingWorker.Release()
 	c.receivingWorker.Release()
 
-	dialedOverDNS.Lock()
-	delete(dialedOverDNS.of, c)
-	dialedOverDNS.Unlock()
+	if d := c.dialer.Load(); d != nil {
+		d.forget(c)
+	}
 }
 
 func (c *Connection) HandleOption(opt SegmentOption) {
@@ -645,13 +647,19 @@ func (c *Connection) Input(segments []Segment) {
 	}
 }
 
+// elapsedSince returns the milliseconds from the time at to current. Another goroutine can set the time after a flush
+// took current: that is 0, where the difference would wrap round to 49 days and end a connection in use (Elarni).
+func elapsedSince(at *uint32, current uint32) uint32 {
+	return uint32(max(0, int32(current-atomic.LoadUint32(at))))
+}
+
 func (c *Connection) flush() {
 	current := c.Elapsed()
 
 	if c.State() == StateTerminated {
 		return
 	}
-	if c.State() == StateActive && current-atomic.LoadUint32(&c.lastIncomingTime) >= 30000 {
+	if c.State() == StateActive && elapsedSince(&c.lastIncomingTime, current) >= 30000 {
 		c.Close()
 	}
 	if c.State() == StateReadyToClose && c.sendingWorker.IsEmpty() {
@@ -662,16 +670,16 @@ func (c *Connection) flush() {
 		errors.LogDebug(context.Background(), "#", c.meta.Conversation, " sending terminating cmd.")
 		c.Ping(current, CommandTerminate)
 
-		if current-atomic.LoadUint32(&c.stateBeginTime) > 8000 {
+		if elapsedSince(&c.stateBeginTime, current) > 8000 {
 			c.SetState(StateTerminated)
 		}
 		return
 	}
-	if c.State() == StatePeerTerminating && current-atomic.LoadUint32(&c.stateBeginTime) > 4000 {
+	if c.State() == StatePeerTerminating && elapsedSince(&c.stateBeginTime, current) > 4000 {
 		c.SetState(StateTerminating)
 	}
 
-	if c.State() == StateReadyToClose && current-atomic.LoadUint32(&c.stateBeginTime) > 15000 {
+	if c.State() == StateReadyToClose && elapsedSince(&c.stateBeginTime, current) > 15000 {
 		c.SetState(StateTerminating)
 	}
 
@@ -679,7 +687,7 @@ func (c *Connection) flush() {
 	c.receivingWorker.Flush(current)
 	c.sendingWorker.Flush(current)
 
-	if current-atomic.LoadUint32(&c.lastPingTime) >= 3000 {
+	if elapsedSince(&c.lastPingTime, current) >= 3000 {
 		c.Ping(current, CommandPing)
 	}
 }

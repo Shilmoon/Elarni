@@ -129,11 +129,6 @@ data class AppState(
     val currentServerName get() = Catalog(catalog).let { source ->
         activeNode?.let { source.nodeOrNull(it)?.string("name") } ?: source.selectedName
     }
-    /** The server in use, when nothing passes through it and it is Trojan with Mux on ([Catalog.trojanMux]); null while the
-     *  tunnel runs an older configuration than [source] has. A provider group's core may use another of its servers than the
-     *  selected entry. */
-    fun trojanMux(source: Catalog) = (activeNode ?: source.selected).takeIf {
-        connection == "connected" && trafficState == "noTraffic" && !usingPreviousConfig && source.trojanMux(it) != null }
     /** A subscription update is running, between its commands too. */
     val refreshing get() = updates > 0
     val busy get() = working || refreshing
@@ -2326,9 +2321,6 @@ class Repository(private val app: ElarniApplication) {
                 source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
             "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
-            "turnTrojanMuxOff" -> candidate.turnTrojanMuxOff(id) { text ->
-                candidate.replaceNodeConfig(id, text, policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
-            }
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
             "nodeIP" -> {
                 if (args.getString("value") !in listOf("inherit", "automatic", "ipv4", "ipv6")) throw AppFailure("invalid_settings")

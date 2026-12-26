@@ -8,35 +8,41 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const maxSniffCacheBytes = 64 * 1024
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
+// Native readers own attempted-input accounting, timeout and interruption.
+type nativeReader interface {
+	buf.TimeoutReader
+	common.Interruptible
+	SetUplinkCounter(stats.Counter)
+}
+
 type cachedReader struct {
 	sync.Mutex
-	reader     buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
-	cache      buf.MultiBuffer   // sniffed prefix, strictly bounded by maxSniffCacheBytes
-	overflow   buf.MultiBuffer   // excess bytes preserved in exact FIFO order for dispatch
-	pendingErr error             // error returned alongside non-empty data, surfaced after buffered bytes
+	reader     buf.TimeoutReader
+	cache      buf.MultiBuffer // sniffed prefix, strictly bounded by maxSniffCacheBytes
+	overflow   buf.MultiBuffer // excess bytes preserved in exact FIFO order for dispatch
+	pendingErr error           // error returned alongside non-empty data, surfaced after buffered bytes
 	capped     bool
 }
 
@@ -178,17 +184,15 @@ func (r *cachedReader) Interrupt() {
 		r.overflow = buf.ReleaseMulti(r.overflow)
 	}
 	r.Unlock()
-	if reader, ok := r.reader.(common.Interruptible); ok { // Elarni: a wrapped pipe too (WrapLink)
-		reader.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
 	ohm    outbound.Manager
-	router routing.Router
-	policy policy.Manager
-	stats  stats.Manager
+	router *router.Router
+	policy *policy.Instance
+	stats  *stats.Instance
 	fdns   dns.FakeDNSEngine
 	recent recentConnections
 	quic   quicNames
@@ -205,33 +209,13 @@ type DefaultDispatcher struct {
 	inFlight       map[uint64]int    // pinned reapSeq -> count of active pre-registration/loopback dispatches
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DefaultDispatcher)
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dc dns.Client) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				d.fdns = fdns
-			})
-			return d.Init(config.(*Config), om, router, pm, sm)
-		}); err != nil {
-			return nil, err
-		}
-		return d, nil
-	}))
-}
-
 // Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager) error {
+func (d *DefaultDispatcher) Init(om outbound.Manager, router *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
 	d.ohm = om
 	d.router = router
 	d.policy = pm
 	d.stats = sm
-	return nil
-}
-
-// Type implements common.HasType.
-func (*DefaultDispatcher) Type() interface{} {
-	return routing.DispatcherType()
+	d.fdns = fakeDNS
 }
 
 // Start implements common.Runnable.
@@ -250,17 +234,17 @@ func (d *DefaultDispatcher) Close() error {
 	return nil
 }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
 
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
@@ -276,7 +260,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				inboundLink.Writer = &SizeStatWriter{
+				inboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  inboundLink.Writer,
 				}
@@ -285,7 +269,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				outboundLink.Writer = &SizeStatWriter{
+				outboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  outboundLink.Writer,
 				}
@@ -300,27 +284,25 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 	return inboundLink, outboundLink
 }
 
-func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
+func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link) *buf.Link {
 	sessionInbound := session.InboundFromContext(ctx)
 	var user *protocol.MemoryUser
 	if sessionInbound != nil {
 		user = sessionInbound.User
 	}
 
-	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+	var uplinkCounter stats.Counter
 
 	if user != nil && len(user.Email) > 0 {
 		p := policyManager.ForLevel(user.Level)
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				link.Reader.(*buf.TimeoutWrapperReader).Counter = c
-			}
+			uplinkCounter, _ = statsManager.GetOrRegisterCounter(name)
 		}
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				link.Writer = &SizeStatWriter{
+				link.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  link.Writer,
 				}
@@ -331,10 +313,15 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		}
 	}
 
+	if reader, ok := link.Reader.(nativeReader); ok {
+		reader.SetUplinkCounter(uplinkCounter)
+	} else {
+		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
+	}
 	return link
 }
 
-func trackOnlineIP(ctx context.Context, sm stats.Manager, email, ip string) {
+func trackOnlineIP(ctx context.Context, sm *stats.Instance, email, ip string) {
 	name := "user>>>" + email + ">>>online"
 	if om, _ := sm.GetOrRegisterOnlineMap(name); om != nil {
 		om.AddIP(ip)
@@ -425,14 +412,14 @@ func (d *DefaultDispatcher) resumedQUIC(ctx context.Context, source net.Destinat
 // DNS are the flow's from now, before its first bytes are waited for, and stay its own when an
 // outbound sends it back in (routing.Pinner).
 func (d *DefaultDispatcher) pinned(ctx context.Context) context.Context {
-	if pinner, ok := d.router.(routing.Pinner); ok {
-		return pinner.Pin(ctx)
+	if d.router.Enabled() {
+		return d.router.Pin(ctx)
 	}
 	return ctx
 }
 
 // Dispatch implements routing.Dispatcher.
-func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
@@ -465,7 +452,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 				reader: outbound.Reader.(*pipe.Reader),
 			}
 			outbound.Reader = cReader
-			result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination)
+			result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination)
 			if err == nil {
 				content.Protocol = result.Protocol()
 			}
@@ -495,7 +482,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 }
 
 // DispatchLink implements routing.Dispatcher.
-func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
@@ -526,7 +513,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			reader: outbound.Reader.(buf.TimeoutReader),
 		}
 		outbound.Reader = cReader
-		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination)
+		result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination)
 		if err == nil {
 			content.Protocol = result.Protocol()
 		}
@@ -555,11 +542,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	return nil
 }
 
-func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, destination net.Destination) (SniffResult, error) {
+func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, destination net.Destination) (SniffResult, error) {
 	payload := buf.NewWithSize(32767)
 	defer payload.Release()
 
-	sniffer := NewSniffer(ctx)
+	sniffer := NewSniffer(d.fdns)
 
 	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
 
@@ -622,7 +609,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, generation, reapSeq uint64, finishInFlight func()) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination, generation, reapSeq uint64, finishInFlight func()) {
 	defer finishInFlight()
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
@@ -648,16 +635,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		}
 	} else if d.router != nil {
 		var route routing.Route
-		var err error
-		if resolver, ok := d.router.(interface {
-			PickRouteHandler(routing.Context) (routing.Route, outbound.Handler, error)
-		}); ok {
-			route, handler, err = resolver.PickRouteHandler(routingLink)
-		} else {
-			route, err = d.router.PickRoute(routingLink)
-			if err == nil {
-				handler = d.ohm.GetHandler(route.GetOutboundTag())
-			}
+		var err error = common.ErrNoClue // Elarni: of a core without routing, whose router has no outbounds to ask
+		if d.router.Enabled() {
+			route, handler, err = d.router.PickRouteHandler(routingLink)
 		}
 		if err == nil {
 			outTag := route.GetOutboundTag()
@@ -701,7 +681,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	// attribute the flow to its logical owner rather than mutable active state.
 	ownership := buildFlowOwnership(ctx, pickedRoute, ruleTag, handler, isPickRoute)
 	ctx = routing.ContextWithFlowOwner(ctx, ownership.OwnerKey())
-	if flow := routing_session.FlowRouteFromContext(ctx); flow != nil {
+	if flow := routing.FlowRouteFromContext(ctx); flow != nil {
 		noteFlowRoute(flow, routingLink, handler, ownership)
 	}
 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
@@ -737,9 +717,15 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 
 func isDirectHandler(handler outbound.Handler) bool {
 	if settings := handler.ProxySettings(); settings != nil {
-		return settings.Type == "xray.proxy.freedom.Config"
+		return settings.Type == "xray.proxy.freedom.Config" && !blocks(handler)
 	}
 	return strings.EqualFold(handler.Tag(), "direct") || strings.EqualFold(handler.Tag(), "elarni-direct")
+}
+
+// blocks reports whether handler sends nothing on (app/proxyman/outbound): a blocking outbound is a freedom one too.
+func blocks(handler outbound.Handler) bool {
+	blocking, ok := handler.(interface{ Blocks() bool })
+	return ok && blocking.Blocks()
 }
 
 // buildFlowOwnership captures the immutable pinned logical owner of a single routing hop from

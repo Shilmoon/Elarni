@@ -10,15 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/pipe"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 )
 
 // The tests below carry the CONNECT tunnel through a real mux client worker, as an outbound with mux on
@@ -30,16 +29,25 @@ import (
 // with a FIN first.
 type throughMux struct {
 	routing.Dispatcher
-	worker *mux.ClientWorker
+	worker *multiplex.ClientWorker
 	served chan struct{}
 }
 
-func (d throughMux) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (d throughMux) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
 	link.Writer = &gatedReply{Writer: link.Writer, served: d.served}
-	if !d.worker.Dispatch(ctx, link) {
-		return errors.New("not dispatched")
+	err := multiplex.Dispatch(ctx, link, func(ctx context.Context, s *multiplex.Session) error {
+		if !d.worker.TryAdmit(ctx, s) {
+			return errors.New("not dispatched")
+		}
+		return nil
+	})
+	if err != nil { // as the outbound's handler does (app/proxyman/outbound/handler.go)
+		pipe.FailReply(ctx, link.Writer)
+	} else {
+		common.Close(link.Writer)
 	}
+	common.Interrupt(link.Reader)
 	return nil
 }
 
@@ -67,9 +75,15 @@ type muxServer struct {
 // send writes data to the session as the mux server does.
 func (s muxServer) send(t *testing.T, data []byte) {
 	t.Helper()
-	w := mux.NewResponseWriter(s.id, s.down, protocol.TransferTypeStream)
-	if err := w.WriteMultiBuffer(buf.MergeBytes(nil, data)); err != nil {
-		t.Fatal(err)
+	for left := buf.MergeBytes(nil, data); !left.IsEmpty(); {
+		var chunk buf.MultiBuffer
+		left, chunk = buf.SplitSize(left, 8*1024)
+		frame := buf.New()
+		common.Must(multiplex.FrameMetadata{SessionID: s.id, SessionStatus: multiplex.SessionStatusKeep, Option: multiplex.OptionData}.WriteTo(frame))
+		common.Must2(serial.WriteUint16(frame, uint16(chunk.Len())))
+		if err := s.down.WriteMultiBuffer(append(buf.MultiBuffer{frame}, chunk...)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -77,9 +91,9 @@ func (s muxServer) send(t *testing.T, data []byte) {
 // reply failed).
 func (s muxServer) end(t *testing.T, failed bool) {
 	t.Helper()
-	meta := mux.FrameMetadata{SessionID: s.id, SessionStatus: mux.SessionStatusEnd}
+	meta := multiplex.FrameMetadata{SessionID: s.id, SessionStatus: multiplex.SessionStatusEnd}
 	if failed {
-		meta.Option.Set(mux.OptionError)
+		meta.Option.Set(multiplex.OptionError)
 	}
 	frame := buf.New()
 	if err := meta.WriteTo(frame); err != nil {
@@ -97,19 +111,16 @@ func connectThroughMux(t *testing.T) (*stdnet.TCPConn, muxServer) {
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
 	t.Cleanup(func() { downWriter.Close(); upReader.Interrupt() })
-	worker, err := mux.NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, mux.ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
-	if err != nil {
-		t.Fatal(err)
-	}
+	worker := multiplex.NewClientWorker(context.Background(), buf.Link{Reader: downReader, Writer: upWriter}, multiplex.ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 16})
 	served := make(chan struct{})
 	client := connectServed(t, throughMux{worker: worker, served: served}, served)
 
 	uplink := &buf.BufferedReader{Reader: upReader}
-	var meta mux.FrameMetadata
+	var meta multiplex.FrameMetadata
 	if err := meta.Unmarshal(uplink, false); err != nil {
 		t.Fatal(err)
 	}
-	if meta.SessionStatus != mux.SessionStatusNew {
+	if meta.SessionStatus != multiplex.SessionStatusNew {
 		t.Fatalf("the carrier's first frame has status %d; want a new session", meta.SessionStatus)
 	}
 	server := muxServer{id: meta.SessionID, down: downWriter}

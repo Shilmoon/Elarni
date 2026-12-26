@@ -18,11 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/core"
-	featureoutbound "github.com/xtls/xray-core/features/outbound"
-	featurestats "github.com/xtls/xray-core/features/stats"
-	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
@@ -143,12 +139,8 @@ func GetRuntimeMetrics() (RuntimeMetrics, error) {
 		}
 		result.HeapSysBytes += sample.Value.Uint64() // MemStats.HeapSys = objects + unused + free + released
 	}
-	manager, ok := coreServer.GetFeature(featurestats.ManagerType()).(featurestats.Manager)
-	if !ok {
-		return result, nil
-	}
 	value := func(name string) int64 {
-		if counter := manager.GetCounter(name); counter != nil {
+		if counter := coreServer.Stats.GetCounter(name); counter != nil {
 			return counter.Value()
 		}
 		return 0
@@ -168,12 +160,8 @@ func GetRuntimeMetrics() (RuntimeMetrics, error) {
 // xdnsCounters adds up the XDNS counts of the handlers the core has now: not those of a handler it no longer has
 // or of another core, as the account of the process would (Elarni).
 func xdnsCounters(server *core.Instance) (counters xdns.Counters) {
-	manager, ok := server.GetFeature(featureoutbound.ManagerType()).(featureoutbound.Manager)
-	if !ok {
-		return counters
-	}
-	for _, handler := range manager.ListHandlers(context.Background()) {
-		if owner, ok := handler.(interface{ UDPMasks() []finalmask.UDPMask }); ok {
+	for _, handler := range server.Outbound.ListHandlers(context.Background()) {
+		if owner, ok := handler.(interface{ UDPMasks() []internet.UDPMask }); ok {
 			xdns.AddCounters(&counters, owner.UDPMasks())
 		}
 	}

@@ -3374,7 +3374,7 @@ xdrive|concurrency:n eagerWindowMs:n flushIntervalMs:n holeTimeoutMs:n maxPollIn
 s3|endpoint:s region:s bucket:s pathStyle:b
 finalmask|tcp:A:maskItem udp:A:maskItem quicParams:O:quic
 maskItem|type:s settings:O:maskSet
-maskSet|blockedSourceIPs:sa allowedSourceIPs:sa delay:ns rand:ns randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s clients:AA:fmItem servers:AA:fmItem errors:AA:fmItem packets:s length:ns lengths:nsa delays:nsa maxSplit:ns reset:ns noise:A:fmNoise script:s mode:s client:A:fmItem server:A:fmItem header:s value:s password:s packetSize:ns ascii:s customTable:s custom_table:s customTables:sa custom_tables:sa paddingMin:n padding_min:n paddingMax:n padding_max:n domains:A:fmDom resolvers:A:fmRes extraPoll:n queriesPerSecond:n hostname:s profiles:A:fmProf dgram:b ips:sa url:s stunServers:sa tlsConfig:O:tls ipMode:s interval:ns remoteIPs:sa remotePorts:ns
+maskSet|blockedSourceIPs:sa allowedSourceIPs:sa delay:ns rand:ns randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s clients:AA:fmItem servers:AA:fmItem errors:AA:fmItem packets:s length:ns lengths:nsa delays:nsa maxSplit:ns reset:ns noise:A:fmNoise script:s mode:s client:A:fmItem server:A:fmItem header:s value:s password:s packetSize:ns ascii:s customTable:s custom_table:s customTables:sa custom_tables:sa paddingMin:n padding_min:n paddingMax:n padding_max:n domains:A:fmDom resolvers:A:fmRes extraPoll:n queriesPerSecond:n hostname:s profiles:A:fmProf noPadding:b paddings:A:fmPad dataChannel:s paddingChannel:s protocolVersion:n dgram:b ips:sa url:s stunServers:sa tlsConfig:O:tls ipMode:s interval:ns remoteIPs:sa remotePorts:ns
 fmItem|delay:ns rand:n randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s
 fmXform|op:s args:A:fmArg
 fmArg|type:s bytes:s u64:n reuse:s metadata:s transform:O:fmXform
@@ -3382,6 +3382,7 @@ fmNoise|delay:ns rand:ns randRange:ns type:s packet:s
 fmDom|names:sa lenLimit:n labelLimit:n types:na edns0:n
 fmRes|addrs:sa worker:n tlsConfig:O:tls quicConfig:O:quic
 fmProf|username:s uuid:s texturesValue:s texturesSignature:s
+fmPad|length:s direction:s delay:s
 quic|congestion:s debug:b bbrProfile:s brutalUp:s brutalDown:s brutalDisableLossCompensation:b initStreamReceiveWindow:n maxStreamReceiveWindow:n initConnectionReceiveWindow:n maxConnectionReceiveWindow:n maxIdleTimeout:n keepAlivePeriod:n disablePathMTUDiscovery:b disableChromeParrot:b disableGSO:b maxIncomingStreams:n disableStatelessReset:b
 routing|domainStrategy:s domainMatcher:s rules:A:rule balancers:A:balancer
 rule|type:s domain:ss domains:ss ip:ss port:ns sourcePort:ns localPort:ns network:ss source:ss sourceIP:ss localIP:ss user:ss vlessRoute:ns inboundTag:ss protocol:ss attrs:Ms outboundTag:s balancerTag:s ruleTag:s process:ss localOS:ss fallback:b
@@ -3404,16 +3405,16 @@ account|user:s pass:s
 sniff|enabled:b destOverride:sa domainsExcluded:sa ipsExcluded:sa metadataOnly:b routeOnly:b
 alloc|strategy:s refresh:n concurrency:n
 users|id:s encryption:s flow:s level:n email:s seed:s testpre:n testseed:na security:s experiments:s alterId:n user:s pass:s
-p_freedom|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_finalRules
-p_direct|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_finalRules
+p_freedom|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_firewall firewall:A:n_firewall
+p_direct|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_firewall firewall:A:n_firewall
 p_blackhole|response:O:n_response
 p_block|response:O:n_response
 p_loopback|inboundTag:s
 p_dns|network:s address:s port:n userLevel:n nonIPQuery:s blockTypes:na
 p_socks|servers:A:n_servers address:s port:n level:n email:s user:s pass:s
 p_http|servers:A:n_servers address:s port:n level:n email:s user:s pass:s headers:M
-p_vless|vnext:A:n_vnext address:s port:n level:n email:s id:s flow:s seed:s encryption:s testpre:n testseed:na
-p_vmess|vnext:A:n_vnext address:s port:n level:n email:s id:s security:s experiments:s
+p_vless|vnext:A:n_vnext address:s port:n level:n email:s id:s flow:s seed:s encryption:s testpre:n testseed:na multiplex:O:n_multiplex
+p_vmess|vnext:A:n_vnext address:s port:n level:n email:s id:s security:s experiments:s multiplex:O:n_multiplex
 p_trojan|servers:A:n_servers address:s port:n level:n email:s password:s flow:s
 p_shadowsocks|servers:A:n_servers address:s port:n level:n email:s method:s password:s network:s
 p_wireguard|secretKey:s address:ss peers:A:n_peers mtu:n reserved:na domainStrategy:s noKernelTun:b keepAlive:n keepAliveRange:nsa
@@ -3427,7 +3428,8 @@ n_peers|publicKey:s preSharedKey:s endpoint:s keepAlive:n keepAliveRange:nsa all
 n_response|type:s customResponseData:s
 n_fragment|packets:s length:ns interval:ns maxSplit:ns
 n_noise|type:s packet:s delay:ns applyTo:s
-n_finalRules|action:s network:ss port:ns ip:ss delay:ns logLevel:s blockDelay:ns
+n_firewall|action:s network:ss port:ns ip:ss delay:ns logLevel:s reply:O:n_response blockDelay:ns
+n_multiplex|maxInnerConns:n maxReuseTimes:n xudpMaxInnerConns:n xudpMaxReuseTimes:n xudpProxyUDP443:s concurrency:n xudpConcurrency:n
 n_amnezia|jc:n jmin:n jmax:n s1:n s2:n s3:n s4:n h1:ns h2:ns h3:ns h4:ns i1:s i2:s i3:s i4:s i5:s";
 
 fn has_word(words: &str, needle: &str) -> bool {

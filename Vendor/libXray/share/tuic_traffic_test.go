@@ -29,12 +29,12 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	ST "github.com/sagernet/sing/common/tls"
+	"github.com/xtls/xray-core/app/stats"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -368,7 +368,7 @@ func TestTUICConcurrentCancellationDatagramsAndCleanup(t *testing.T) {
 					}
 				}
 			}
-			manager := client.GetFeature(stats.ManagerType()).(stats.Manager)
+			manager := client.Stats
 			for _, direction := range []string{"uplink", "downlink"} {
 				// CounterConnection increments WriteCounter immediately after Write returns, so
 				// on fast loopback the echoed reply can arrive microseconds before Add runs.
@@ -468,7 +468,7 @@ func TestTUICUDPUpstreamChainTraffic(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
 		trafficRoundTrip(t, client, network, "127.0.0.1")
 	}
-	manager := client.GetFeature(stats.ManagerType()).(stats.Manager)
+	manager := client.Stats
 	for _, tag := range []string{"proxy", "upstream"} {
 		counter := manager.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
 		if counter == nil || counter.Value() == 0 {

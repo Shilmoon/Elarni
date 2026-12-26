@@ -19,13 +19,10 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/share"
-	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 	"golang.org/x/net/proxy"
 	"google.golang.org/protobuf/proto"
 )
@@ -521,7 +518,7 @@ func TestReloadRoutingWithPolicyPerAppChangesPreserveLiveChoice(t *testing.T) {
 		t.Fatalf("selected.test after remove reload = (%q, %v), want exit-B", got, err)
 	}
 	coreServerMu.Lock()
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	removedHandler := manager.GetHandler("elarni-app-live")
 	coreServerMu.Unlock()
 	if removedHandler != nil {
@@ -733,7 +730,7 @@ func TestReloadRoutingWithPolicyAtomicRejectionsLeaveStateUntouched(t *testing.T
 			t.Fatalf("%s mutated group state: got %+v, want %+v", label, snap, switched)
 		}
 		coreServerMu.Lock()
-		manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+		manager := coreServer.Outbound
 		leaked := manager.GetHandler("elarni-app-rollback")
 		coreServerMu.Unlock()
 		if leaked != nil {
@@ -893,7 +890,7 @@ func TestReloadRoutingWithPolicyRevisionMonotonicityAndIdempotentRetry(t *testin
 	waitTold(t, "after initial select", policyTold, 1)
 
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	beforeRouteGen := routes.RouteGeneration()
 	coreServerMu.Unlock()
 	beforeTold := policyTold.Load()
@@ -1025,7 +1022,7 @@ func TestReloadRoutingRejectsStagedOutboundMatchingNonPolicyBalancerSelector(t *
 	}
 
 	coreServerMu.Lock()
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	h1, h2 := manager.GetHandler("elarni-app-staged"), manager.GetHandler("elarni-setapp-staged")
 	coreServerMu.Unlock()
 	if h1 != nil || h2 != nil {
@@ -1049,12 +1046,12 @@ type sentinelDynamicOutbound struct {
 	closed atomic.Bool
 }
 
-func (s *sentinelDynamicOutbound) Tag() string                               { return s.tag }
-func (s *sentinelDynamicOutbound) Dispatch(context.Context, *transport.Link) {}
-func (s *sentinelDynamicOutbound) SenderSettings() *serial.TypedMessage      { return nil }
-func (s *sentinelDynamicOutbound) ProxySettings() *serial.TypedMessage       { return nil }
-func (s *sentinelDynamicOutbound) Start() error                              { return nil }
-func (s *sentinelDynamicOutbound) Close() error                              { s.closed.Store(true); return nil }
+func (s *sentinelDynamicOutbound) Tag() string                          { return s.tag }
+func (s *sentinelDynamicOutbound) Dispatch(context.Context, *buf.Link)  {}
+func (s *sentinelDynamicOutbound) SenderSettings() *serial.TypedMessage { return nil }
+func (s *sentinelDynamicOutbound) ProxySettings() *serial.TypedMessage  { return nil }
+func (s *sentinelDynamicOutbound) Start() error                         { return nil }
+func (s *sentinelDynamicOutbound) Close() error                         { s.closed.Store(true); return nil }
 
 // Finding 3 regression: staging rollback must never remove or close a handler already registered
 // in outbound.Manager before the reload began (e.g., dynamically added handlers absent from JSON).
@@ -1078,7 +1075,7 @@ func TestReloadRoutingRollbackPreservesPreExistingDynamicHandler(t *testing.T) {
 
 	dyn := &sentinelDynamicOutbound{tag: "elarni-dynamic-live"}
 	coreServerMu.Lock()
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	if err := manager.AddHandler(context.Background(), dyn); err != nil {
 		coreServerMu.Unlock()
 		t.Fatalf("AddHandler dynamic sentinel failed: %v", err)
@@ -1230,7 +1227,7 @@ func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailabili
 		t.Fatalf("restoring B did not advance groupGeneration: %d -> %d", blockedSnap.Groups[0].Generation, restoredSnap.Groups[0].Generation)
 	}
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	coreServerMu.Unlock()
 	if routes.Moves() != 0 {
 		t.Fatalf("policy restoration unexpectedly advanced recoverySequence to %d", routes.Moves())

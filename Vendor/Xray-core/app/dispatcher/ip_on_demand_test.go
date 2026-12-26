@@ -4,14 +4,14 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/transport"
 )
 
 type countingDNS struct {
@@ -19,10 +19,7 @@ type countingDNS struct {
 	hosts   map[string]net.IP
 }
 
-func (*countingDNS) Type() interface{} { return dns.ClientType() }
-func (*countingDNS) Start() error      { return nil }
-func (*countingDNS) Close() error      { return nil }
-func (c *countingDNS) LookupIP(domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
+func (c *countingDNS) LookupIP(_ context.Context, domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
 	c.lookups++
 	if ip, ok := c.hosts[domain]; ok {
 		return []net.IP{ip}, 60, nil
@@ -32,9 +29,6 @@ func (c *countingDNS) LookupIP(domain string, _ dns.IPOption) ([]net.IP, uint32,
 
 type fakePool struct{}
 
-func (fakePool) Type() interface{}                                    { return dns.FakeDNSEngine(nil) }
-func (fakePool) Start() error                                         { return nil }
-func (fakePool) Close() error                                         { return nil }
 func (fakePool) GetFakeIPForDomain(string) []net.Address              { return nil }
 func (fakePool) GetDomainFromFakeDNS(net.Address) string              { return "" }
 func (fakePool) GetFakeIPForDomain3(string, bool, bool) []net.Address { return nil }
@@ -49,7 +43,7 @@ type taggedHandler struct {
 }
 
 func (h taggedHandler) Tag() string { return h.tag }
-func (h taggedHandler) Dispatch(_ context.Context, link *transport.Link) {
+func (h taggedHandler) Dispatch(_ context.Context, link *buf.Link) {
 	*h.picked = h.tag
 	common.Interrupt(link.Reader)
 	common.Close(link.Writer)

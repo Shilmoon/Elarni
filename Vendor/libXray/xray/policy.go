@@ -24,14 +24,13 @@ import (
 	"github.com/xtls/libxray/nodep"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/outbound"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/loopback"
@@ -1233,13 +1232,9 @@ func installPolicyManifest(server *core.Instance, sets *ruleSets, graph *compile
 		return nil, err
 	}
 
-	routes, ok := server.GetFeature(routing.RouterType()).(*router.Router)
-	if !ok || routes == nil {
+	routes, manager := server.Router, server.Outbound
+	if !routes.Enabled() {
 		return nil, fmt.Errorf("%w: core has no router feature", ErrPolicyInstallFailed)
-	}
-	manager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok || manager == nil {
-		return nil, fmt.Errorf("%w: core has no outbound manager feature", ErrPolicyInstallFailed)
 	}
 	if !isBlackholeHandler(manager.GetHandler(manifest.BlockTag)) {
 		return nil, fmt.Errorf("%w: blockTag %q is not a blackhole outbound handler", ErrPolicyInvalid, manifest.BlockTag)
@@ -1281,11 +1276,14 @@ func installPolicyManifest(server *core.Instance, sets *ruleSets, graph *compile
 
 func isBlackholeHandler(h outbound.Handler) bool {
 	pm, ok := h.(*proxyman.Handler)
-	if !ok || pm == nil {
-		return false
-	}
-	_, isBH := pm.GetOutbound().(*blackhole.Handler)
-	return isBH
+	return ok && pm != nil && blocksAll(pm)
+}
+
+// blocksAll reports a closed outbound: a blackhole, by any of its names, which Xray builds as a freedom
+// outbound whose firewall blocks everything. One that sends anything out is open.
+func blocksAll(handler *proxyman.Handler) bool {
+	out, ok := handler.Proxy.(*freedom.Handler)
+	return ok && out.Blocks()
 }
 
 func isForbiddenPolicyMemberHandler(h outbound.Handler) bool {
@@ -1293,8 +1291,8 @@ func isForbiddenPolicyMemberHandler(h outbound.Handler) bool {
 	if !ok || pm == nil {
 		return true
 	}
-	switch pm.GetOutbound().(type) {
-	case *blackhole.Handler, *freedom.Handler, *proxydns.Handler, *loopback.Loopback:
+	switch pm.Proxy.(type) {
+	case *freedom.Handler, *proxydns.Handler, *loopback.Loopback:
 		return true
 	default:
 		return false
@@ -1343,9 +1341,8 @@ func ReadPolicyGroups() (PolicyGroupsSnapshot, error) {
 	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
 	}
-	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok || routes == nil || !managed || manager == nil {
+	routes, manager := coreServer.Router, coreServer.Outbound
+	if !routes.Enabled() {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
 	}
 	return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
@@ -1370,9 +1367,8 @@ func findLivePolicyGroup(session string, revision uint64, slot int) (*livePolicy
 	if slot < 0 || slot >= len(corePolicy.manifest.Groups) {
 		return nil, fmt.Errorf("%w: group slot %d out of bounds", ErrPolicyInvalid, slot)
 	}
-	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok || routes == nil || !managed || manager == nil {
+	routes, manager := coreServer.Router, coreServer.Outbound
+	if !routes.Enabled() {
 		return nil, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
 	}
 	group := corePolicy.manifest.Groups[slot]
@@ -1869,9 +1865,8 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 		return ProbeResult{}, fmt.Errorf("%w: member slot %d out of bounds for group %d", ErrPolicyInvalid, req.MemberSlot, req.GroupSlot)
 	}
 	member := group.Members[req.MemberSlot]
-	routes, routed := server.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !routed || routes == nil || !managed || manager == nil {
+	routes, manager := server.Router, server.Outbound
+	if !routes.Enabled() {
 		coreServerMu.Unlock()
 		return ProbeResult{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
 	}
@@ -1935,11 +1930,7 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 		if corePolicy.manifest.Revision != expectedRev {
 			return fmt.Errorf("%w: policy revision changed", ErrPolicySessionChanged)
 		}
-		curManager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-		if !ok || curManager == nil {
-			return fmt.Errorf("%w: outbound manager unavailable", ErrPolicySessionChanged)
-		}
-		curHandler := curManager.GetHandler(expectedTag)
+		curHandler := manager.GetHandler(expectedTag)
 		if !isUsablePolicyMemberHandler(curHandler) || curHandler != expectedHandler {
 			return fmt.Errorf("%w: policy member handler changed", ErrPolicySessionChanged)
 		}

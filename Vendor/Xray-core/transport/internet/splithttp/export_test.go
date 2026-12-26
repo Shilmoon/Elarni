@@ -2,9 +2,11 @@ package splithttp
 
 import (
 	"context"
+	"testing"
 	"time"
 
 	"github.com/apernet/quic-go/http3"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -37,7 +39,7 @@ func SetBeforePathRegister(hook func()) (restore func()) {
 func DialQUIC(ctx context.Context, dest net.Destination, settings *internet.MemoryStreamConfig) error {
 	releaseCtx, release := context.WithCancel(context.Background())
 	defer release()
-	transport := createHTTPClient(releaseCtx, dest, settings).(*DefaultDialerClient).client.Transport.(*http3.Transport)
+	transport := createHTTPClient(releaseCtx, dest, settings, nil).(*DefaultDialerClient).client.Transport.(*http3.Transport)
 	conn, err := transport.Dial(ctx, dest.NetAddr(), transport.TLSClientConfig.Clone(), transport.QUICConfig)
 	if conn != nil {
 		conn.CloseWithError(0, "")
@@ -45,11 +47,26 @@ func DialQUIC(ctx context.Context, dest net.Destination, settings *internet.Memo
 	return err
 }
 
-// XmuxConnClosed reports whether XMUX holds a connection for dest and settings that it would retire as closed.
-func XmuxConnClosed(dest net.Destination, settings *internet.MemoryStreamConfig) bool {
-	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
-	for _, client := range globalDialerMap[dialerConf{dest, settings}].xmuxClients {
+// OpenDialer returns the dialer of an outbound with settings; it closes when the test ends.
+func OpenDialer(t testing.TB, settings *internet.MemoryStreamConfig) internet.Dialer {
+	d, err := NewDialer(t.Context(), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { common.Close(d) })
+	return d
+}
+
+// XmuxConnClosed reports whether XMUX holds a connection of client for dest that it would retire as closed.
+func XmuxConnClosed(client internet.Dialer, dest net.Destination) bool {
+	d := client.(*dialer)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	manager, found := d.xmux[dialerConf{dest, d.settings}]
+	if !found {
+		return false
+	}
+	for _, client := range manager.xmuxClients {
 		if client.XmuxConn.IsClosed() {
 			return true
 		}

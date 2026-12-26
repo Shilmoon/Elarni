@@ -9,7 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // A datagram larger than buf.Size stays one buffer of its exact length.

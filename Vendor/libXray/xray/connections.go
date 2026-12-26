@@ -5,7 +5,6 @@ import (
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // ConnectionsResult is the running core's recent connections that changed after a seq (Elarni:
@@ -22,7 +21,7 @@ func ReadConnections(epoch int64, after uint64) (ConnectionsResult, error) {
 	if coreServer == nil {
 		return ConnectionsResult{}, errors.New("xray is not running")
 	}
-	recent, ok := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	recent, ok := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher)
 	if !ok {
 		return ConnectionsResult{}, errors.New("connections_unavailable")
 	}

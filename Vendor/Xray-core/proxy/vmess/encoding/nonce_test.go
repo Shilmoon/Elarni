@@ -94,7 +94,7 @@ func testVMessUser(t *testing.T) (*protocol.MemoryUser, *vmess.TimedUserValidato
 		Email:   "test@example.invalid",
 		Account: acc,
 	}
-	validator := vmess.NewTimedUserValidator()
+	validator := vmess.NewTimedUserValidator(t.Context())
 	if err := validator.Add(user); err != nil {
 		t.Fatal(err)
 	}

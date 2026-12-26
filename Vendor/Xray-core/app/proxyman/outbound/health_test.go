@@ -9,13 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -97,19 +95,20 @@ func TestHealthCountsARequestSentThroughABufferedWriter(t *testing.T) {
 // ShadowQUIC do: the account sees none of its bytes.
 type ownCarrier struct{}
 
-func (ownCarrier) Process(context.Context, *transport.Link, internet.Dialer) error { return nil }
+func (ownCarrier) Process(context.Context, *buf.Link) error { return nil }
 
 // A connection given to the server is use of the server, whatever its proxy dials with; a probe's
 // is not.
 func TestHealthCountsAConnectionGivenToTheServerAsUse(t *testing.T) {
-	handler := &Handler{proxy: ownCarrier{}}
+	handler := testHandler(nil)
+	handler.Proxy = ownCarrier{}
 	health := handler.Health()
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.DomainAddress("site.test"), 80)}})
-	handler.Dispatch(session.ContextWithProbe(ctx), &transport.Link{})
+	handler.Dispatch(session.ContextWithProbe(ctx), &buf.Link{})
 	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Used.IsZero() {
 		t.Fatalf("a probe counts as use: %+v", view)
 	}
-	handler.Dispatch(ctx, &transport.Link{})
+	handler.Dispatch(ctx, &buf.Link{})
 	if view := health.ViewOwner(anyOwner, time.Time{}); view.Used.IsZero() {
 		t.Fatalf("a connection given to the server is no use of it: %+v", view)
 	}
@@ -534,16 +533,7 @@ func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
 	}
 }
 
-// testTransport is a transport whose server is the dial's own: a testServer in the stream settings.
-const testTransport = "elarni-test-dial"
-
-func init() {
-	common.Must(internet.RegisterTransportDialer(testTransport, func(ctx context.Context, _ xnet.Destination, settings *internet.MemoryStreamConfig) (stat.Connection, error) {
-		return settings.ProtocolSettings.(*testServer).dial(ctx)
-	}))
-}
-
-// testServer hands each dial to the test, which answers it: nil connects it. A dial gives up when
+// testServer is an outbound's transport. It hands each dial to the test, which answers it: nil connects it. A dial gives up when
 // its context ends, as a TLS handshake does, unless the server is deaf.
 type testServer struct {
 	dials chan *testDial
@@ -557,7 +547,7 @@ type testDial struct {
 	far net.Conn
 }
 
-func (s *testServer) dial(ctx context.Context) (stat.Connection, error) {
+func (s *testServer) Dial(ctx context.Context, _ xnet.Destination) (stat.Connection, error) {
 	near, far := net.Pipe()
 	dial := &testDial{ctx: ctx, answer: make(chan error, 1), far: far}
 	s.dials <- dial
@@ -580,7 +570,7 @@ func (s *testServer) dial(ctx context.Context) (stat.Connection, error) {
 }
 
 func testHandler(server *testServer) *Handler {
-	return &Handler{streamSettings: &internet.MemoryStreamConfig{ProtocolName: testTransport, ProtocolSettings: server}}
+	return &Handler{Ctx: context.Background(), StreamSettings: &internet.MemoryStreamConfig{}, Transport: server}
 }
 
 var testDestination = xnet.TCPDestination(xnet.LocalHostIP, 443)

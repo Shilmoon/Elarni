@@ -4,13 +4,13 @@ import (
 	"context"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // RefusedUploadReplyIdle is how long a server that took no more of the upload may be silent before its connection
@@ -41,6 +41,10 @@ func NewExchange(ctx context.Context, timer *signal.ActivityTimer, timeouts poli
 func (e *Exchange) Run(ctx context.Context, reply buf.Writer, upload, download func() error) error {
 	refused := make(chan error, 1) // how the upload failed, once the server takes no more of it
 	replied := make(chan struct{})
+	var left <-chan struct{} // closed once nobody reads the reply: a cut need not end the ctx of a detached flow
+	if p, ok := reply.(interface{ Done() <-chan struct{} }); ok {
+		left = p.Done()
+	}
 	err := task.Run(ctx, func() error {
 		err := upload()
 		if !e.waits(err) {
@@ -53,6 +57,7 @@ func (e *Exchange) Run(ctx context.Context, reply buf.Writer, upload, download f
 		e.timer.EndWithin(RefusedUploadReplyIdle)
 		select {
 		case <-replied:
+		case <-left:
 		case <-e.ctx.Done():
 		}
 		return err
@@ -73,9 +78,7 @@ func (e *Exchange) Run(ctx context.Context, reply buf.Writer, upload, download f
 	return err
 }
 
-// waits reports whether an upload that ended with err leaves a reply to wait for. A connection that carries the
-// flows of many apps (Mux) does not wait: they would be stuck on it while one of them still gets its reply.
+// waits reports whether an upload that ended with err leaves a reply to wait for.
 func (e *Exchange) waits(err error) bool {
-	carrier := e.target.Address.Family().IsDomain() && e.target.Address.Domain() == "v1.mux.cool"
-	return buf.IsWriteError(err) && e.target.Network == net.Network_TCP && !carrier
+	return buf.IsWriteError(err) && e.target.Network == net.Network_TCP
 }

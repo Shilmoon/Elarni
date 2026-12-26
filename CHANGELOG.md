@@ -34,8 +34,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   at the bottom of the screen after a second. Before, the tap seemed to have done nothing until that work ended.
 - iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set
   it again or hide the notice.
-- When a Trojan server with Mux on passes no traffic, Home says that Mux may be the cause and offers to turn it off: Xray
-  servers from 26.12.22 refuse such connections.
+- The Xray core is updated to upstream v26.12.22, and its connections are harder to tell from a browser's. With Vision and with plain TLS
+  the app's second record was 1,208 bytes long in nine of ten connections; its size now varies. Closing a TLS connection no longer sends
+  a last record that Chrome does not send. A 30 MB download over XHTTP is acknowledged with about 50 small records instead of 3,900.
+  A Vision server sent the same 1,208 bytes, so it has to be updated to 26.12.22 as well.
+- XHTTP over TLS also reaches a server that speaks only HTTP/1.1.
+- A server with the XMC mask (Minecraft) has to run Xray 26.12.22 or newer: the mask changed its format and does not reach older ones. The
+  mask's account login (`yggdrasil`) is not supported.
+- Mux is no longer used with Trojan, Shadowsocks, SOCKS and HTTP servers, whatever their settings say: Xray servers from 26.12.22
+  refuse such connections. VLESS and VMess keep it.
 - A server imported as a complete Xray configuration connects without its `api`, `metrics`, `version` and `geodata` sections: the core no
   longer contains these parts.
 - For contributors: the repository is about 100,000 lines smaller. Upstream code that Elarni never runs (among it the XDRIVE transport) is
@@ -53,6 +60,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows: when the VPN's network adapter was disabled or removed, the VPN's helper process could crash, and the reconnect then failed.
 - Windows: a ping or a connect no longer fails, very rarely and mostly on a busy computer, because Elarni's core ended by itself while it
   started.
+- Windows with User Account Control turned off: the VPN connects to VMess, Trojan and Shadowsocks servers, and to servers over WebSocket,
+  gRPC or HTTPUpgrade. It used to fail every time.
+- mKCP and XDNS: a connection no longer closes by itself, very rarely and mostly on a busy device, when a packet arrives at the wrong
+  moment.
+- A server test that you cancel, or that runs out of time, is no longer reported, very rarely, as one the server failed.
 - iPhone, iPad, Mac: a device backup no longer shows the names of your servers and subscriptions, or your routing rules. Elarni
   now encrypts the files that hold them with a key that never leaves the device; saved ones are encrypted at the first start.
   On a new device restored from a backup the server list starts empty: the servers' own keys never came along either. An

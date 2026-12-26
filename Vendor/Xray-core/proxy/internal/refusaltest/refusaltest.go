@@ -7,13 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Answer is what the server says once it has Part bytes of the upload.
@@ -25,12 +24,15 @@ const (
 // A slow machine must not fail these tests. Set here, as they run in parallel.
 func init() { proxy.RefusedUploadReplyIdle = 20 * time.Second }
 
-// Policy has no time for the app's side once the reply has ended, as an imported profile can have it.
-type Policy struct{ policy.DefaultManager }
-
-func (Policy) ForLevel(uint32) policy.Session {
-	p := policy.SessionDefault()
-	p.Timeouts.UplinkOnly = 0
+// UplinkOnly is the default policy with this many seconds for the app's side once the reply has ended: an imported
+// profile can have none.
+func UplinkOnly(seconds uint32) *policy.Instance {
+	p, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
+		0: {Timeout: &policy.Policy_Timeout{UplinkOnly: &policy.Second{Value: seconds}}},
+	}})
+	if err != nil {
+		panic(err)
+	}
 	return p
 }
 
@@ -59,18 +61,6 @@ func (w *LateClose) Close() error {
 	case <-wait:
 	}
 	return w.Writer.Close()
-}
-
-// UplinkOnly is the default policy with that time for the app's side after the reply.
-type UplinkOnly struct {
-	policy.DefaultManager
-	time.Duration
-}
-
-func (p UplinkOnly) ForLevel(level uint32) policy.Session {
-	s := p.DefaultManager.ForLevel(level)
-	s.Timeouts.UplinkOnly = p.Duration
-	return s
 }
 
 // lateReply is a reply whose write or Close takes until the outbound has returned, or for a while.
@@ -110,7 +100,7 @@ func (w lateReply) Close() error {
 
 // Run tests the outbound that start returns, its Process, with the server of target. That server answers Part bytes
 // and closes the connection once given is closed: the outbound has the answer then, but not yet the app.
-func Run(t *testing.T, start func(t *testing.T, given chan struct{}) (target net.Destination, outbound func(context.Context, *transport.Link) error)) {
+func Run(t *testing.T, start func(t *testing.T, given chan struct{}) (target net.Destination, outbound func(context.Context, *buf.Link) error)) {
 	for _, test := range []struct {
 		name   string
 		pieces []int // what the app uploads, the last one again and again
@@ -141,7 +131,7 @@ func Run(t *testing.T, start func(t *testing.T, given chan struct{}) (target net
 			go func() {
 				defer close(ended)
 				ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
-				err := outbound(ctx, &transport.Link{Reader: uplink, Writer: late})
+				err := outbound(ctx, &buf.Link{Reader: uplink, Writer: late})
 				if err == nil && !whole {
 					t.Error("the outbound does not tell that the upload failed")
 				}

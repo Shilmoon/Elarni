@@ -13,20 +13,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -35,10 +36,7 @@ type staticClient struct {
 	err error
 }
 
-func (staticClient) Type() interface{} { return dns.ClientType() }
-func (staticClient) Start() error      { return nil }
-func (staticClient) Close() error      { return nil }
-func (c staticClient) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (c staticClient) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return c.ips, 60, c.err
 }
 
@@ -92,7 +90,7 @@ type failingFirst struct {
 	failures, lookups *int
 }
 
-func (c failingFirst) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (c failingFirst) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	if *c.lookups++; *c.lookups <= *c.failures {
 		return nil, 0, errors.New("returning nil for domain example.test").Base(errors.New("record not found"))
 	}
@@ -171,13 +169,18 @@ func TestALookupThatFailedIsMadeAgainOnceTheTrafficMoved(t *testing.T) {
 	newer()
 }
 
+// dialWith gives h the outbound it has in a core, which opens its connections with dialer.
+func dialWith(t testing.TB, h *Handler, dialer internet.Dialer) {
+	t.Helper()
+	dial := func(ctx context.Context, dest net.Destination) (net.Conn, error) { return dialer.Dial(ctx, dest) }
+	h.parent = outboundtest.New(t, outboundtest.Outbound{Dial: dial}, func(context.Context) (proxy.Outbound, error) { return h, nil })
+}
+
 type udpDialer struct{ upstream *net.UDPAddr }
 
 func (d udpDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
 	return net.DialUDP("udp", nil, d.upstream)
 }
-func (udpDialer) DestIpAddress() net.IP                                 { return nil }
-func (udpDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 type capturedWrites chan buf.MultiBuffer
 
@@ -213,7 +216,8 @@ func TestQueriesSentUpstreamGetTheUpstreamReply(t *testing.T) {
 	defer writer.Close()
 	replies := make(capturedWrites, 1)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
-	go h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, udpDialer{upstream})
+	dialWith(t, h, udpDialer{upstream})
+	go h.Process(ctx, &buf.Link{Reader: reader, Writer: replies})
 	query := testQuery()
 	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, query)))
 	select {
@@ -287,7 +291,8 @@ func TestAScopedServerThatCannotBeDialedLeavesTheFlowOpen(t *testing.T) {
 	dialer := failingDialer{udpDialer{upstream}, scoped, make(chan net.Destination, 4)}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	dialWith(t, h, dialer)
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: reader, Writer: replies}) }()
 	dialFails := func(what string) {
 		t.Helper()
 		select {
@@ -367,7 +372,8 @@ func TestHangingScopedDialDoesNotBlockOtherQueriesOnSameFlow(t *testing.T) {
 	}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	dialWith(t, h, dialer)
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: reader, Writer: replies}) }()
 
 	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(1, "voice.test.", dnsmessage.TypeSRV))))
 	select {
@@ -427,8 +433,6 @@ func (d tcpScopedDialer) Dial(_ context.Context, dest net.Destination) (stat.Con
 	}
 	return net.Dial("tcp", d.addr)
 }
-func (tcpScopedDialer) DestIpAddress() net.IP                                 { return nil }
-func (tcpScopedDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 // Elarni: when a UDP asker's query is forwarded to a tcp:// scoped server and the TCP answer
 // exceeds the asker's UDP limit (512 or EDNS, capped at 1232), the handler replies with TC=1 so
@@ -556,7 +560,10 @@ func answerFor(t *testing.T, h *Handler, network net.Network, query []byte, dial
 	}
 	replies := make(capturedWrites, 1)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
-	go h.Process(ctx, &transport.Link{Reader: queries, Writer: replies}, dialer)
+	if dialer != nil {
+		dialWith(t, h, dialer)
+	}
+	go h.Process(ctx, &buf.Link{Reader: queries, Writer: replies})
 	select {
 	case mb := <-replies:
 		answer := []byte(mb.String())
@@ -719,8 +726,8 @@ func BenchmarkLocallyAnsweredQueryFlow(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
-		link := &transport.Link{Reader: &oneQueryReader{query: query}, Writer: buf.Discard}
-		h.Process(ctx, link, nil) // ends with the flow's canceled context, as every flow does
+		link := &buf.Link{Reader: &oneQueryReader{query: query}, Writer: buf.Discard}
+		h.Process(ctx, link) // ends with the flow's canceled context, as every flow does
 	}
 }
 
@@ -729,24 +736,14 @@ type pr21SystemObserverClient struct {
 	scopedDest net.Destination
 }
 
-func (*pr21SystemObserverClient) Type() interface{} { return dns.ClientType() }
-func (*pr21SystemObserverClient) Start() error      { return nil }
-func (*pr21SystemObserverClient) Close() error      { return nil }
-
-func (c *pr21SystemObserverClient) LookupIP(domain string, opt dns.IPOption) ([]net.IP, uint32, error) {
-	c.localHits.Add(1)
-	return c.answer(opt), 60, nil
-}
-
-func (c *pr21SystemObserverClient) LookupIPContext(_ context.Context, _ string, opt dns.IPOption) ([]net.IP, uint32, error) {
-	return c.answer(opt), 60, nil
-}
-
-func (*pr21SystemObserverClient) answer(opt dns.IPOption) []net.IP {
-	if opt.IPv6Enable && !opt.IPv4Enable {
-		return []net.IP{net.ParseIP("2001:db8::53")}
+func (c *pr21SystemObserverClient) LookupIP(ctx context.Context, _ string, opt dns.IPOption) ([]net.IP, uint32, error) {
+	if _, isolated := routing.DNSContextFromContext(ctx); !isolated {
+		c.localHits.Add(1)
 	}
-	return []net.IP{net.ParseIP("198.51.100.53")}
+	if opt.IPv6Enable && !opt.IPv4Enable {
+		return []net.IP{net.ParseIP("2001:db8::53")}, 60, nil
+	}
+	return []net.IP{net.ParseIP("198.51.100.53")}, 60, nil
 }
 
 func (*pr21SystemObserverClient) UsesSystemDNS(domain string) bool {
@@ -787,9 +784,6 @@ func (d *pr21Dialer) Dial(ctx context.Context, dest net.Destination) (stat.Conne
 	}
 	return net.DialTCP("tcp", nil, d.tcpAddr)
 }
-
-func (*pr21Dialer) DestIpAddress() net.IP                                 { return nil }
-func (*pr21Dialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 // PR 21 (F6): tests A, AAAA, HTTPS, SVCB, and TXT over BOTH UDP and TCP DNS ingress with a
 // local/system DNS observer confirming ZERO protected names leak locally, plus controlled SERVFAIL
@@ -875,7 +869,8 @@ func TestProtectedDNSOverUDPAndTCPIngressZeroLocalLeakAndControlledError(t *test
 		ctx := routing.ContextWithDNSContext(context.Background(), protectedKey)
 		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}})
 		done := make(chan error, 1)
-		go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, d) }()
+		dialWith(t, h, d)
+		go func() { done <- h.Process(ctx, &buf.Link{Reader: reader, Writer: replies}) }()
 		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, wire)))
 		var payload []byte
 		select {
@@ -974,9 +969,6 @@ func TestProtectedDNSOverUDPAndTCPIngressZeroLocalLeakAndControlledError(t *test
 type asyncDropDialer struct {
 	answerCount int
 }
-
-func (*asyncDropDialer) DestIpAddress() net.IP                                 { return nil }
-func (*asyncDropDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 var _ internet.Dialer = (*asyncDropDialer)(nil)
 
@@ -1106,8 +1098,9 @@ func TestProtectedDNSAsyncUpstreamFailureReturnsSERVFAILWithoutDuplicates(t *tes
 			ctx = routing.ContextWithDNSContext(ctx, protectedKey)
 
 			done := make(chan error, 1)
+			dialWith(t, h, dialer)
 			go func() {
-				done <- h.Process(ctx, &transport.Link{Reader: uplinkR, Writer: downlinkW}, dialer)
+				done <- h.Process(ctx, &buf.Link{Reader: uplinkR, Writer: downlinkW})
 			}()
 
 			reqWriter := &dns_proto.TCPWriter{Writer: uplinkW}
@@ -1226,9 +1219,6 @@ func (d *scopedOverlapDialer) Dial(context.Context, net.Destination) (stat.Conne
 	d.dialed = true
 	return d.conn, nil
 }
-
-func (d *scopedOverlapDialer) DestIpAddress() net.IP                                 { return nil }
-func (d *scopedOverlapDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 // Round 2 audit (Finding 8): deterministic overlapping-failure test verifying mutually exclusive
 // single-reply ownership between reader delivery (`completeQuery`) and concurrent failure handling
@@ -1362,8 +1352,9 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		})
 
 		procDone := make(chan error, 1)
+		dialWith(t, h, dialer)
 		go func() {
-			procDone <- h.Process(ctx, &transport.Link{Reader: uplinkR, Writer: downlinkW}, dialer)
+			procDone <- h.Process(ctx, &buf.Link{Reader: uplinkR, Writer: downlinkW})
 		}()
 
 		reqWriter := &dns_proto.TCPWriter{Writer: uplinkW}

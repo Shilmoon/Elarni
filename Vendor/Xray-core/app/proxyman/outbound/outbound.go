@@ -8,11 +8,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 // Manager is to manage all outbound handlers.
@@ -100,12 +99,7 @@ func (m *Manager) TagIncarnation(tag string) (uint64, bool) {
 	return inc, ok
 }
 
-// Type implements common.HasType.
-func (m *Manager) Type() interface{} {
-	return outbound.ManagerType()
-}
-
-// Start implements core.Feature
+// Start implements common.Runnable
 func (m *Manager) Start() error {
 	m.access.Lock()
 	defer m.access.Unlock()
@@ -127,7 +121,7 @@ func (m *Manager) Start() error {
 	return nil
 }
 
-// Close implements core.Feature
+// Close implements common.Closable.
 func (m *Manager) Close() error {
 	var handlers []outbound.Handler
 	func() {
@@ -161,7 +155,6 @@ func (m *Manager) Close() error {
 	return errors.Combine(errs...)
 }
 
-// GetDefaultHandler implements outbound.Manager.
 func (m *Manager) GetDefaultHandler() outbound.Handler {
 	m.access.RLock()
 	defer m.access.RUnlock()
@@ -172,7 +165,6 @@ func (m *Manager) GetDefaultHandler() outbound.Handler {
 	return m.defaultHandler
 }
 
-// GetHandler implements outbound.Manager.
 func (m *Manager) GetHandler(tag string) outbound.Handler {
 	m.access.RLock()
 	defer m.access.RUnlock()
@@ -182,7 +174,6 @@ func (m *Manager) GetHandler(tag string) outbound.Handler {
 	return nil
 }
 
-// AddHandler implements outbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) error {
 	m.mutateMu.Lock()
 	defer m.mutateMu.Unlock()
@@ -191,28 +182,26 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 		m.access.Lock()
 		defer m.access.Unlock()
 
+		tag := handler.Tag()
+		if tag != "" && m.taggedHandler[tag] != nil {
+			return false, errors.New("existing tag found: " + tag)
+		}
+		if m.running {
+			if err := handler.Start(); err != nil {
+				return false, err
+			}
+		}
 		m.tagsCache.Store(&sync.Map{})
-
 		if m.defaultHandler == nil {
 			m.defaultHandler = handler
 		}
-
-		tag := handler.Tag()
-		if len(tag) > 0 {
-			if _, found := m.taggedHandler[tag]; found {
-				return false, errors.New("existing tag found: " + tag)
-			}
+		if tag != "" {
 			m.taggedHandler[tag] = handler
 			m.nextIncarnation++
 			m.tagIncarnations[tag] = m.nextIncarnation
 		} else {
 			m.untaggedHandlers = append(m.untaggedHandlers, handler)
 		}
-
-		if m.running {
-			return true, handler.Start()
-		}
-
 		return true, nil
 	}()
 	if added {
@@ -221,28 +210,42 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 	return err
 }
 
-// RemoveHandler implements outbound.Manager.
 func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	if tag == "" {
 		return common.ErrNoClue
 	}
+	if handler := m.takeOut(tag, nil); handler != nil {
+		return handler.Close() // outside the locks, as in Close
+	}
+	return nil
+}
+
+// RemoveHandlerIfCurrent removes a dynamic outbound only if its tag still belongs to it.
+func (m *Manager) RemoveHandlerIfCurrent(handler outbound.Handler) {
+	m.takeOut(handler.Tag(), handler)
+}
+
+// takeOut removes and returns the handler of tag, only when it is still current unless that is nil.
+func (m *Manager) takeOut(tag string, current outbound.Handler) outbound.Handler {
 	m.mutateMu.Lock()
 	defer m.mutateMu.Unlock()
 
-	func() {
-		m.access.Lock()
-		defer m.access.Unlock()
+	m.access.Lock()
+	handler := m.taggedHandler[tag]
+	if current != nil && handler != current {
+		m.access.Unlock()
+		return nil
+	}
+	m.tagsCache.Store(&sync.Map{})
+	delete(m.taggedHandler, tag)
+	delete(m.tagIncarnations, tag)
+	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
+		m.defaultHandler = nil
+	}
+	m.access.Unlock()
 
-		m.tagsCache.Store(&sync.Map{})
-
-		delete(m.taggedHandler, tag)
-		delete(m.tagIncarnations, tag)
-		if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
-			m.defaultHandler = nil
-		}
-	}()
 	m.notifyHandlerChange()
-	return nil
+	return handler
 }
 
 // ReplaceHandlers puts handlers in place in one step (Elarni): each takes the place of the handler
@@ -297,7 +300,6 @@ func (m *Manager) ReplaceHandlers(handlers []outbound.Handler, removed ...string
 	return replaced, nil
 }
 
-// ListHandlers implements outbound.Manager.
 func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
 	m.access.RLock()
 	defer m.access.RUnlock()
@@ -312,7 +314,7 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
 	return response
 }
 
-// Select implements outbound.HandlerSelector.
+// Select implements outbound.Manager.
 func (m *Manager) Select(selectors []string) []string {
 	encoded, _ := json.Marshal(selectors)
 	key := string(encoded)
@@ -339,13 +341,4 @@ func (m *Manager) Select(selectors []string) []string {
 	m.tagsCache.Load().Store(key, tags)
 
 	return tags
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*proxyman.OutboundConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*proxyman.OutboundConfig))
-	}))
-	common.Must(common.RegisterConfig((*core.OutboundHandlerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewHandler(ctx, config.(*core.OutboundHandlerConfig))
-	}))
 }

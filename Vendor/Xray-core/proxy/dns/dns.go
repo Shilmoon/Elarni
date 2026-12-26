@@ -13,6 +13,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -23,49 +28,34 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		h := new(Handler)
-		if err := core.RequireFeatures(ctx, func(dnsClient dns.Client, policyManager policy.Manager) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				h.fdns = fdns
-			})
-			return h.Init(config.(*Config), dnsClient, policyManager)
-		}); err != nil {
-			return nil, err
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	instance := runtime.MustFromContext(ctx)
+	h := &Handler{
+		parent: proxyman.FromContext(ctx),
+		fdns:   instance.FakeDNS,
+	}
+	if err := h.Init(config, instance.DNS, instance.Policy); err != nil {
+		return nil, err
+	}
+	// Elarni: a router that holds the rules of several tunnels tells which is in use
+	// for each query, and the tunnel of any of them may ask for the IPv6 check
+	// (rule_sets.go).
+	if router, handlers := instance.Router, instance.Outbound; router != nil && handlers != nil {
+		h.router, h.pinner, h.handlers = router, router, handlers
+		h.newIPv6 = func() *ipv6Check {
+			return newIPv6Check(dialThrough(instance), routeThrough(router, handlers), ownRouteThrough(router, handlers, net.FindProcess), publicIPv6Services())
 		}
-		if instance := core.FromContext(ctx); instance != nil {
-			if err := core.RequireFeatures(ctx, func(router routing.Router, handlers outbound.Manager) error {
-				// Elarni: a router that holds the rules of several tunnels tells which is in use
-				// for each query, and the tunnel of any of them may ask for the IPv6 check
-				// (rule_sets.go).
-				h.router = router
-				h.handlers = handlers
-				h.pinner, _ = router.(routing.Pinner)
-				h.newIPv6 = func() *ipv6Check {
-					return newIPv6Check(dialThrough(instance), routeThrough(router, handlers), ownRouteThrough(router, handlers, net.FindProcess), publicIPv6Services())
-				}
-				if config.(*Config).CheckIpv6 {
-					h.ipv6 = h.newIPv6()
-				}
-				return nil
-			}); err != nil {
-				return nil, err
-			}
+		if config.CheckIpv6 {
+			h.ipv6 = h.newIPv6()
 		}
-		return h, nil
-	}))
+	}
+	return h, nil
 }
 
 type DNSRule struct {
@@ -100,6 +90,7 @@ type ownLinkVerifier interface {
 }
 
 type Handler struct {
+	parent          *proxyman.Handler
 	client          dns.Client
 	fdns            dns.FakeDNSEngine
 	ownLinkVerifier ownLinkVerifier
@@ -111,7 +102,7 @@ type Handler struct {
 	// Elarni: the router, where it holds the rules of several tunnels, and what the tunnels of
 	// the other rule sets set for this outbound, by the set's name (rule_sets.go). The IPv6 check
 	// is made for a set that asks for it also when the tunnel's own settings do not.
-	router       routing.Router
+	router       routePicker
 	handlers     outbound.Manager
 	pinner       routing.Pinner
 	setsMu       sync.Mutex
@@ -135,7 +126,7 @@ func (h *Handler) upstreamLimit(scoped bool, hasPolicies bool) int {
 	return defaultMaxUpstreams
 }
 
-func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
+func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager *policy.Instance) error {
 	h.client = dnsClient
 	h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
 
@@ -230,7 +221,7 @@ func udpAnswerLimit(ednsSize uint16) int {
 }
 
 // Process implements proxy.Outbound.
-func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -257,8 +248,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server, owner: inbound.Owner}
 	}
 
-	// Elarni: the flow as it came, for what each query is handled by (rule_sets.go); ctx may
-	// become one that only times out.
+	// Elarni: the flow as it came, for what each query is handled by (rule_sets.go); ctx becomes
+	// one that also ends when the link is idle.
 	flow := ctx
 
 	var reader dns_proto.MessageReader
@@ -277,10 +268,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	if session.TimeoutOnlyFromContext(ctx) {
-		ctx = context.Background()
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
 	hasPolicies := false
 	if pp, ok := h.pinner.(routing.PolicyPinner); ok {
@@ -296,7 +283,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	sent := &upstreams{
 		target:      ob.Target,
 		srcNetwork:  srcNetwork,
-		dialer:      d,
+		dialer:      h.parent,
 		hasPolicies: hasPolicies,
 		limit:       h.upstreamLimit(false, hasPolicies),
 		failReply: func(q pendingQuery) {
@@ -461,7 +448,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			upstream := &scopedUpstream{upstream: upstream{
 				conn: &outboundConn{
 					dialer: func() (stat.Connection, error) {
-						return d.Dial(dialCtx, server)
+						return h.parent.Dial(dialCtx, server)
 					},
 					connReady: make(chan struct{}, 1),
 				},
@@ -765,16 +752,15 @@ func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsm
 		client, set := h.resolver(now), h.settingsOf(now)
 		dnsKey, useCtx := h.dnsContextFor(now, inboundTag, domain)
 		runLookup := func(opt dns.IPOption) ([]net.IP, uint32, error) {
-			if useCtx {
-				if cc, ok := client.(dns.ContextClient); ok {
-					qctx := routing.ContextWithDNSContext(now, dnsKey)
-					if !dnsKey.Owner.IsZero() {
-						qctx = routing.ContextWithFlowOwner(qctx, dnsKey.Owner)
-					}
-					return cc.LookupIPContext(qctx, domain, opt)
-				}
+			if !useCtx {
+				// The base view: the owner of the asker's flow would take the lookup to an isolated one.
+				return client.LookupIP(routing.ContextWithFlowOwner(now, routing.FlowOwnerKey{}), domain, opt)
 			}
-			return client.LookupIP(domain, opt)
+			qctx := routing.ContextWithDNSContext(now, dnsKey)
+			if !dnsKey.Owner.IsZero() {
+				qctx = routing.ContextWithFlowOwner(qctx, dnsKey.Owner)
+			}
+			return client.LookupIP(qctx, domain, opt)
 		}
 		memberPref := h.memberIPStrategy(dnsKey.Member)
 		switch qType {
@@ -823,7 +809,7 @@ func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsm
 	rCode := dns.RCodeFromError(err)
 	if failed() {
 		// Elarni: answer a failed lookup (timeout, no server) so the app's stub fails over now instead of waiting out its own timeout.
-		errors.LogInfoInner(context.Background(), err, "ip query")
+		errors.LogInfoInner(now, err, "ip query")
 		rCode = uint16(dnsmessage.RCodeServerFailure)
 	}
 

@@ -10,20 +10,18 @@ import (
 	"testing"
 	"time"
 
-	app_policy "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
 	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	_ "github.com/xtls/xray-core/transport/internet/raw"
 	xtls "github.com/xtls/xray-core/transport/internet/tls"
 	"golang.org/x/net/http2"
 )
@@ -66,7 +64,7 @@ func (c *closeTrackingConn) Close() error {
 	return c.Conn.Close()
 }
 
-func (d *h2TestDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+func (d *h2TestDialer) Dial(ctx context.Context, dest net.Destination) (net.Conn, error) {
 	d.dials.Add(1)
 	raw, err := (&stdnet.Dialer{}).DialContext(ctx, "tcp", dest.NetAddr())
 	if err != nil {
@@ -74,19 +72,21 @@ func (d *h2TestDialer) Dial(ctx context.Context, dest net.Destination) (stat.Con
 	}
 	tracked := &closeTrackingConn{Conn: raw}
 	d.last = tracked
-	// Mirror outbound.Health.watch: probe connections close when their context ends.
-	if session.IsProbe(ctx) {
-		stop := context.AfterFunc(ctx, func() { _ = tracked.Close() })
-		return &stat.CounterConnection{
-			Connection: xtls.Client(tracked, d.tlsConfig),
-			Closed:     func() { stop() },
-		}, nil
-	}
 	return xtls.Client(tracked, d.tlsConfig), nil
 }
 
-func (d *h2TestDialer) DestIpAddress() net.IP { return nil }
-func (d *h2TestDialer) SetOutboundGateway(ctx context.Context, ob *session.Outbound) {
+// newHandler makes an outbound whose HTTP client has its server at dest.
+func newHandler(t *testing.T, dest net.Destination, settings outboundtest.Outbound) *proxyman_outbound.Handler {
+	t.Helper()
+	return outboundtest.New(t, settings, func(ctx context.Context) (proxy.Outbound, error) {
+		return NewClient(ctx, &ClientConfig{Server: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(dest.Address), Port: uint32(dest.Port)}})
+	})
+}
+
+// client makes the HTTP client of an outbound that dials with d.
+func (d *h2TestDialer) client(t *testing.T, dest net.Destination) *Client {
+	t.Helper()
+	return newHandler(t, dest, outboundtest.Outbound{Dial: d.Dial}).Proxy.(*Client)
 }
 
 func testCertificate(t *testing.T) tls.Certificate {
@@ -131,15 +131,15 @@ func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
 		}
 		echoConnect(w, r)
 	})
-	client := &Client{server: protocol.NewServerSpec(dest, nil)}
-	t.Cleanup(func() { _ = client.Close() })
 	dialer := &h2TestDialer{
 		tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}},
 	}
+	client := dialer.client(t, dest)
+	t.Cleanup(func() { _ = client.Close() })
 
 	// 1. A probe completes first: it must NOT publish its connection into client.cachedH2Conns.
 	probeCtx1, probeCancel1 := context.WithCancel(session.ContextWithProbe(context.Background()))
-	probeConn1, err := client.setUpHTTPTunnel(probeCtx1, dest, "ok.test:443", nil, dialer, nil, nil)
+	probeConn1, err := client.setUpHTTPTunnel(probeCtx1, dest, "ok.test:443", nil, nil, nil)
 	if err != nil {
 		probeCancel1()
 		t.Fatalf("probe 1 failed: %v", err)
@@ -154,7 +154,7 @@ func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
 	probeCancel1()
 
 	// 2. App traffic opens a live H2 CONNECT stream (populating client.cachedH2Conns).
-	appConn, err := client.setUpHTTPTunnel(context.Background(), dest, "app.test:443", nil, dialer, nil, nil)
+	appConn, err := client.setUpHTTPTunnel(context.Background(), dest, "app.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("app CONNECT failed: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
 	defer probeCancel2()
 	done := make(chan error, 1)
 	go func() {
-		c, err := client.setUpHTTPTunnel(probeCtx2, dest, "stall.test:443", nil, dialer, nil, nil)
+		c, err := client.setUpHTTPTunnel(probeCtx2, dest, "stall.test:443", nil, nil, nil)
 		if c != nil {
 			_ = c.Close()
 		}
@@ -251,20 +251,19 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 
 	dialerA := &h2TestDialer{tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}}
 	dialerB := &h2TestDialer{tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}}
-	clientA := &Client{server: protocol.NewServerSpec(dest, nil)}
-	clientB := &Client{server: protocol.NewServerSpec(dest, nil)}
+	clientA, clientB := dialerA.client(t, dest), dialerB.client(t, dest)
 	t.Cleanup(func() {
 		_ = clientA.Close()
 		_ = clientB.Close()
 	})
 
 	// 1. Two distinct Clients pointing at the same destination do not share H2 connections.
-	connA1, err := clientA.setUpHTTPTunnel(context.Background(), dest, "a1.test:443", nil, dialerA, nil, nil)
+	connA1, err := clientA.setUpHTTPTunnel(context.Background(), dest, "a1.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("clientA dial 1 failed: %v", err)
 	}
 	defer connA1.Close()
-	connB1, err := clientB.setUpHTTPTunnel(context.Background(), dest, "b1.test:443", nil, dialerB, nil, nil)
+	connB1, err := clientB.setUpHTTPTunnel(context.Background(), dest, "b1.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("clientB dial 1 failed: %v", err)
 	}
@@ -274,7 +273,7 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 	}
 
 	// Second request on clientA reuses its own cached H2 connection.
-	connA2, err := clientA.setUpHTTPTunnel(context.Background(), dest, "a2.test:443", nil, dialerA, nil, nil)
+	connA2, err := clientA.setUpHTTPTunnel(context.Background(), dest, "a2.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("clientA dial 2 failed: %v", err)
 	}
@@ -286,17 +285,17 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 	// 2a. A non-200 HTTP status (e.g., 502) or caller context cancellation must NOT evict the
 	// healthy cached H2 connection.
 	failFirst.Store(true)
-	if c, err := clientA.setUpHTTPTunnel(context.Background(), dest, "fail.test:443", nil, dialerA, nil, nil); err == nil {
+	if c, err := clientA.setUpHTTPTunnel(context.Background(), dest, "fail.test:443", nil, nil, nil); err == nil {
 		_ = c.Close()
 		t.Fatal("expected fail.test CONNECT to fail")
 	}
 	canceledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	if c, err := clientA.setUpHTTPTunnel(canceledCtx, dest, "canceled.test:443", nil, dialerA, nil, nil); err == nil {
+	if c, err := clientA.setUpHTTPTunnel(canceledCtx, dest, "canceled.test:443", nil, nil, nil); err == nil {
 		_ = c.Close()
 		t.Fatal("expected canceled CONNECT to fail")
 	}
-	connA2b, err := clientA.setUpHTTPTunnel(context.Background(), dest, "fail.test:443", nil, dialerA, nil, nil)
+	connA2b, err := clientA.setUpHTTPTunnel(context.Background(), dest, "fail.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("clientA follow-up after 502/cancel failed: %v", err)
 	}
@@ -313,10 +312,10 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 	_ = deadRaw.Close()
 	// Either this call fails on the dead conn and evicts it (then the next call dials fresh), or
 	// CanTakeNewRequest() already noticed the closed conn and dialed fresh immediately.
-	if c, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-drop.test:443", nil, dialerA, nil, nil); err == nil {
+	if c, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-drop.test:443", nil, nil, nil); err == nil {
 		_ = c.Close()
 	}
-	connA3, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-drop-ok.test:443", nil, dialerA, nil, nil)
+	connA3, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-drop-ok.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("clientA retry after dead H2 eviction failed: %v", err)
 	}
@@ -327,7 +326,7 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 
 	// 3. SocketPathChanged retires cached H2 connections so subsequent requests dial fresh.
 	internet.SocketPathChanged()
-	connA4, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-move.test:443", nil, dialerA, nil, nil)
+	connA4, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-move.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("clientA dial after SocketPathChanged failed: %v", err)
 	}
@@ -342,43 +341,21 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 func TestHTTP2OwnerIsolationOnOwnerScopedHealthReap(t *testing.T) {
 	dest := startTestH2ProxyServer(t, echoConnect)
 
-	instance, err := core.New(&core.Config{
-		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(&app_policy.Config{}),
-			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
-		},
-		Outbound: []*core.OutboundHandlerConfig{
-			{
-				Tag: "shared-h2",
-				SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
-					StreamSettings: &internet.StreamConfig{
-						ProtocolName: "tcp",
-						SecurityType: serial.GetMessageType(&xtls.Config{}),
-						SecuritySettings: []*serial.TypedMessage{
-							serial.ToTypedMessage(&xtls.Config{
-								AllowInsecure: true,
-								NextProtocol:  []string{"h2"},
-							}),
-						},
-					},
-				}),
-				ProxySettings: serial.ToTypedMessage(&ClientConfig{
-					Server: &protocol.ServerEndpoint{
-						Address: net.NewIPOrDomain(dest.Address),
-						Port:    uint32(dest.Port),
-					},
+	handler := newHandler(t, dest, outboundtest.Outbound{Settings: &proxyman.SenderConfig{
+		StreamSettings: &internet.StreamConfig{
+			ProtocolName: "tcp",
+			SecurityType: serial.GetMessageType(&xtls.Config{}),
+			SecuritySettings: []*serial.TypedMessage{
+				serial.ToTypedMessage(&xtls.Config{
+					AllowInsecure: true,
+					NextProtocol:  []string{"h2"},
 				}),
 			},
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = instance.Close() })
-	handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("shared-h2").(*proxyman_outbound.Handler)
+	}})
 	health := handler.Health()
 
-	client := &Client{server: protocol.NewServerSpec(dest, nil)}
+	client := handler.Proxy.(*Client)
 	t.Cleanup(func() { _ = client.Close() })
 
 	g1Owner := proxyman_outbound.PolicyGroupHealthOwner("elarni-policy-g1")
@@ -387,7 +364,7 @@ func TestHTTP2OwnerIsolationOnOwnerScopedHealthReap(t *testing.T) {
 	g2Ctx := routing.ContextWithFlowOwner(context.Background(), g2Owner)
 
 	// G1 opens and finishes a stream, leaving its cached H2 carrier idle.
-	g1Conn, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1.test:443", nil, handler, nil, nil)
+	g1Conn, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("G1 H2 CONNECT failed: %v", err)
 	}
@@ -401,7 +378,7 @@ func TestHTTP2OwnerIsolationOnOwnerScopedHealthReap(t *testing.T) {
 	_ = g1Conn.Close()
 
 	// G2 opens a long-lived echo stream through the exact same HTTP/2 proxy handler.
-	g2Conn, err := client.setUpHTTPTunnel(g2Ctx, dest, "g2.test:443", nil, handler, nil, nil)
+	g2Conn, err := client.setUpHTTPTunnel(g2Ctx, dest, "g2.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("G2 H2 CONNECT failed: %v", err)
 	}
@@ -426,10 +403,10 @@ func TestHTTP2OwnerIsolationOnOwnerScopedHealthReap(t *testing.T) {
 	}
 
 	// G1 can cleanly dial a fresh H2 carrier after its old carrier was evicted.
-	if c, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1-retry.test:443", nil, handler, nil, nil); err == nil {
+	if c, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1-retry.test:443", nil, nil, nil); err == nil {
 		_ = c.Close()
 	}
-	g1Next, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1-next.test:443", nil, handler, nil, nil)
+	g1Next, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1-next.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("G1 reconnect after reap failed: %v", err)
 	}
@@ -465,13 +442,13 @@ func TestHTTPClientClosesConnOnUnsupportedALPN(t *testing.T) {
 
 	addr := ln.Addr().(*stdnet.TCPAddr)
 	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
-	client := &Client{server: protocol.NewServerSpec(dest, nil)}
-	t.Cleanup(func() { _ = client.Close() })
 	dialer := &h2TestDialer{
 		tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"spdy/3"}},
 	}
+	client := dialer.client(t, dest)
+	t.Cleanup(func() { _ = client.Close() })
 
-	if conn, err := client.setUpHTTPTunnel(context.Background(), dest, "example.test:443", nil, dialer, nil, nil); err == nil {
+	if conn, err := client.setUpHTTPTunnel(context.Background(), dest, "example.test:443", nil, nil, nil); err == nil {
 		_ = conn.Close()
 		t.Fatal("expected unsupported ALPN error")
 	}
@@ -490,14 +467,14 @@ func TestHTTP2StreamErrorDoesNotEvictCachedConn(t *testing.T) {
 		}
 		echoConnect(w, r)
 	})
-	client := &Client{server: protocol.NewServerSpec(dest, nil)}
-	t.Cleanup(func() { _ = client.Close() })
 	dialer := &h2TestDialer{
 		tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}},
 	}
+	client := dialer.client(t, dest)
+	t.Cleanup(func() { _ = client.Close() })
 
 	// Establish and cache the shared H2 connection.
-	conn1, err := client.setUpHTTPTunnel(context.Background(), dest, "ok.test:443", nil, dialer, nil, nil)
+	conn1, err := client.setUpHTTPTunnel(context.Background(), dest, "ok.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("initial CONNECT failed: %v", err)
 	}
@@ -507,13 +484,13 @@ func TestHTTP2StreamErrorDoesNotEvictCachedConn(t *testing.T) {
 	}
 
 	// A single stream receiving RST_STREAM fails this flow but must keep the cached H2 connection.
-	if bad, err := client.setUpHTTPTunnel(context.Background(), dest, "reset.test:443", nil, dialer, nil, nil); err == nil {
+	if bad, err := client.setUpHTTPTunnel(context.Background(), dest, "reset.test:443", nil, nil, nil); err == nil {
 		_ = bad.Close()
 		t.Fatal("expected stream reset error")
 	}
 
 	// The next healthy CONNECT must reuse the cached H2 connection without redialing TLS.
-	conn2, err := client.setUpHTTPTunnel(context.Background(), dest, "ok2.test:443", nil, dialer, nil, nil)
+	conn2, err := client.setUpHTTPTunnel(context.Background(), dest, "ok2.test:443", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("subsequent CONNECT failed: %v", err)
 	}

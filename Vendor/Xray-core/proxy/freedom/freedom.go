@@ -1,14 +1,20 @@
 package freedom
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"io"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/pires/go-proxyproto"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/crypto"
@@ -22,13 +28,8 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -36,9 +37,19 @@ import (
 var (
 	useSplice               atomic.Bool
 	allNetworks             [8]bool
-	defaultBlockPrivateRule *FinalRule
-	defaultBlockAllRule     *FinalRule
+	defaultBlockPrivateRule *Firewall
+	defaultBlockAllRule     *Firewall
 )
+
+var http403response = http.Response{
+	StatusCode: 403,
+	ProtoMajor: 1,
+	ProtoMinor: 1,
+	Header: http.Header{
+		"Connection":    {"close"},
+		"Cache-Control": {"max-age=3600, public"},
+	},
+}
 
 func reloadEnvSettings() error {
 	const defaultFlagValue = "NOT_DEFINED_AT_ALL"
@@ -52,64 +63,81 @@ func reloadEnvSettings() error {
 	return nil
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		h := &Handler{}
-		if streamSettings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok && streamSettings.SocketSettings != nil {
-			h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
-			h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
-		}
-		if err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
-			return h.Init(config.(*Config), pm)
-		}); err != nil {
-			return nil, err
-		}
-		return h, nil
-	}))
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	streamSettings := parent.StreamSettings
+	h := &Handler{parent: parent}
+	if streamSettings != nil && streamSettings.SocketSettings != nil {
+		h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
+		h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
+	}
+	if err := h.Init(config, instance.Policy); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
 
+func init() {
 	platform.RegisterEnvReload(reloadEnvSettings)
 
 	for i := range allNetworks {
 		allNetworks[i] = true
 	}
 
-	defaultBlockPrivateRule = &FinalRule{
+	defaultBlockPrivateRule = &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		ip:       geodata.GetPrivateIPMatcher(),
 		logLevel: log.Severity_Warning.Enum(),
 	}
 
-	defaultBlockAllRule = &FinalRule{
+	defaultBlockAllRule = &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		logLevel: log.Severity_Warning.Enum(),
 	}
 }
 
-type FinalRule struct {
+type Firewall struct {
 	action   RuleAction
 	network  [8]bool
 	port     net.MemoryPortList
 	ip       geodata.IPMatcher
 	delay    *Range
 	logLevel *log.Severity
+	reply    []byte
 }
 
 // Handler handles Freedom connections.
 type Handler struct {
-	policyManager   policy.Manager
+	parent          *proxyman.Handler
+	policyManager   *policy.Instance
 	config          *Config
-	finalRules      []*FinalRule
+	firewall        []*Firewall
 	resolveStrategy internet.DomainStrategy
 	usesDialerProxy bool
 }
 
-func buildFinalRule(config *FinalRuleConfig) (*FinalRule, error) {
-	rule := &FinalRule{
+func buildRule(config *FirewallConfig) (*Firewall, error) {
+	rule := &Firewall{
 		action:   config.GetAction(),
 		delay:    config.GetDelay(),
 		logLevel: config.LogLevel,
+	}
+
+	if config.Reply != nil {
+		switch config.Reply.Type {
+		case "", "none":
+		case "http":
+			var data bytes.Buffer
+			common.Must(http403response.Write(&data))
+			rule.reply = data.Bytes()
+		case "custom":
+			rule.reply = config.Reply.CustomResponseData
+		default:
+			return nil, errors.New("unknown firewall reply: " + config.Reply.Type)
+		}
 	}
 
 	if len(config.Networks) == 0 {
@@ -135,25 +163,25 @@ func buildFinalRule(config *FinalRuleConfig) (*FinalRule, error) {
 	return rule, nil
 }
 
-func (r *FinalRule) matchNetwork(network net.Network) bool {
+func (r *Firewall) matchNetwork(network net.Network) bool {
 	return r.network[int(network)]
 }
 
-func (r *FinalRule) matchPort(port net.Port) bool {
+func (r *Firewall) matchPort(port net.Port) bool {
 	if len(r.port) == 0 {
 		return true
 	}
 	return r.port.Contains(port)
 }
 
-func (r *FinalRule) matchIP(addr net.Address) bool {
+func (r *Firewall) matchIP(addr net.Address) bool {
 	if r.ip == nil {
 		return true
 	}
 	return addr != nil && addr.Family().IsIP() && r.ip.Match(addr.IP())
 }
 
-func (r *FinalRule) Apply(network net.Network, address net.Address, port net.Port) bool {
+func (r *Firewall) Apply(network net.Network, address net.Address, port net.Port) bool {
 	if !r.matchNetwork(network) {
 		return false
 	}
@@ -163,7 +191,7 @@ func (r *FinalRule) Apply(network net.Network, address net.Address, port net.Por
 	return r.matchIP(address)
 }
 
-func getDefaultFinalRule(inbound *session.Inbound) *FinalRule {
+func getDefaultRule(inbound *session.Inbound) *Firewall {
 	if inbound == nil {
 		return nil
 	}
@@ -180,8 +208,8 @@ func getDefaultFinalRule(inbound *session.Inbound) *FinalRule {
 	return nil
 }
 
-func (h *Handler) matchFinalRule(network net.Network, address net.Address, port net.Port, defaultRule *FinalRule) *FinalRule {
-	for _, rule := range h.finalRules {
+func (h *Handler) matchRule(network net.Network, address net.Address, port net.Port, defaultRule *Firewall) *Firewall {
+	for _, rule := range h.firewall {
 		if rule.Apply(network, address, port) {
 			return rule
 		}
@@ -193,24 +221,34 @@ func (h *Handler) matchFinalRule(network net.Network, address net.Address, port 
 }
 
 // Init initializes the Handler with necessary parameters.
-func (h *Handler) Init(config *Config, pm policy.Manager) error {
+func (h *Handler) Init(config *Config, pm *policy.Instance) error {
 	h.config = config
 	h.policyManager = pm
-	if h.usesDialerProxy { // freedom is not the final outbound, final rules do not apply
-		if len(config.FinalRules) > 0 {
-			errors.LogWarning(context.Background(), `The "finalRules" setting is ignored when "sockopt.dialerProxy" is set, since freedom is not the final outbound.`)
+	if h.usesDialerProxy { // freedom is not the final outbound, firewall does not apply
+		if len(config.Firewall) > 0 {
+			errors.LogWarning(context.Background(), `The "firewall" setting is ignored when "sockopt.dialerProxy" is set, since freedom is not the final outbound.`)
 		}
 		return nil
 	}
-	h.finalRules = make([]*FinalRule, 0, len(config.FinalRules))
-	for _, rc := range config.FinalRules {
-		rule, err := buildFinalRule(rc)
+	h.firewall = make([]*Firewall, 0, len(config.Firewall))
+	for _, rc := range config.Firewall {
+		rule, err := buildRule(rc)
 		if err != nil {
-			return errors.New("failed to build final rule").Base(err)
+			return errors.New("failed to build firewall rule").Base(err)
 		}
-		h.finalRules = append(h.finalRules, rule)
+		h.firewall = append(h.firewall, rule)
 	}
 	return nil
+}
+
+// Blocks reports whether the first firewall rule blocks everything (Elarni): nothing leaves then, as with the
+// blackhole outbound, which is this since upstream merged the two.
+func (h *Handler) Blocks() bool {
+	if h.usesDialerProxy || len(h.firewall) == 0 {
+		return false
+	}
+	rule := h.firewall[0]
+	return rule.action == RuleAction_Block && rule.network == allNetworks && len(rule.port) == 0 && rule.ip == nil
 }
 
 func (h *Handler) policy() policy.Session {
@@ -218,7 +256,7 @@ func (h *Handler) policy() policy.Session {
 	return p
 }
 
-func (r *FinalRule) blockDuration() time.Duration {
+func (r *Firewall) blockDuration() time.Duration {
 	min := uint64(30)
 	max := uint64(90)
 	if r.delay != nil {
@@ -241,7 +279,7 @@ func hostsAddress(ctx context.Context, domain string) net.Address {
 	return nil
 }
 
-func (r *FinalRule) log(ctx context.Context, msg ...interface{}) {
+func (r *Firewall) log(ctx context.Context, msg ...interface{}) {
 	level := log.Severity_Info
 	if r.logLevel != nil {
 		level = *r.logLevel
@@ -258,10 +296,39 @@ func (r *FinalRule) log(ctx context.Context, msg ...interface{}) {
 	}
 }
 
-func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Writer, rule *FinalRule, dest *net.Destination) error {
+// replyDelay lets a configured reply flush before the connection ends. A var so tests can shorten it.
+var replyDelay = time.Second
+
+func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Writer, rule *Firewall, dest *net.Destination) error {
 	delay := rule.blockDuration()
-	rule.log(ctx, "target blocked by a finalrule: ", *dest, ", blackholing connection for ", delay)
+	rule.log(ctx, "target blocked by a firewall rule: ", *dest, ", blackholing connection for ", delay)
 	defer common.Close(output)
+	if len(rule.reply) > 0 {
+		mbc := buf.MultiBufferContainer{}
+		common.Must2(mbc.Write(rule.reply))
+		output.WriteMultiBuffer(mbc.MultiBuffer)
+		// Wait a little here to make sure the reply is sent to client.
+		select {
+		case <-ctx.Done():
+		case <-time.After(replyDelay):
+		}
+	}
+	// Elarni: without a delay an outbound that only blocks does what the blackhole outbound did. The connection ends
+	// at once and cleanly, and a UDP flow is swallowed until it falls silent: ended at once, it would start again
+	// with each datagram.
+	sink := delay == 0 && h.Blocks()
+	if sink && dest.Network == net.Network_UDP {
+		silent, cancel := context.WithCancel(ctx)
+		timer := signal.CancelAfterInactivity(silent, cancel, time.Duration(30+dice.Roll(61))*time.Second)
+		defer timer.SetTimeout(0)
+		go func() {
+			defer cancel()
+			_ = buf.Copy(input, buf.Discard, buf.UpdateActivity(timer))
+		}()
+		<-silent.Done()
+		common.Interrupt(input)
+		return nil
+	}
 	done := make(chan struct{})
 	go func() { // a DispatchLink inbound's reader ignores Interrupt, so don't wait for this copy
 		_ = buf.Copy(input, buf.Discard)
@@ -276,7 +343,9 @@ func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Wr
 		common.Interrupt(output)
 	case <-timer.C:
 		common.Interrupt(input)
-		common.Interrupt(output)
+		if !sink && len(rule.reply) == 0 { // Elarni: a reply came whole, so it ends with a FIN, not a reset
+			common.Interrupt(output)
+		}
 		rule.log(ctx, "closed blackholed connection to blocked target: ", *dest)
 	}
 	return nil
@@ -291,11 +360,11 @@ func isValidAddress(addr *net.IPOrDomain) bool {
 	return a != net.AnyIP && a != net.AnyIPv6
 }
 
-// Process implements proxy.Outbound.
 // CarriesLargePackets implements proxy.LargePacketCarrier.
 func (h *Handler) CarriesLargePackets() {}
 
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+// Process implements proxy.Outbound.
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -303,10 +372,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 	ob.Name = "freedom"
 	ob.CanSpliceCopy = 1
+
+	if h.Blocks() {
+		return h.blackhole(ctx, link.Reader, link.Writer, h.firewall[0], &ob.Target)
+	}
 	inbound := session.InboundFromContext(ctx)
-	var defaultRule *FinalRule
-	if !h.usesDialerProxy { // freedom is not the final outbound, final rules do not apply (and the domain is not resolved)
-		defaultRule = getDefaultFinalRule(inbound)
+	var defaultRule *Firewall
+	if !h.usesDialerProxy { // freedom is not the final outbound, firewall does not apply (and the domain is not resolved)
+		defaultRule = getDefaultRule(inbound)
 	}
 
 	destination := ob.Target
@@ -314,7 +387,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if origTargetAddr == nil {
 		origTargetAddr = ob.Target.Address
 	}
-	dialer.SetOutboundGateway(ctx, ob)
 	outGateway := ob.Gateway
 	UDPOverride := net.UDPDestination(nil, 0)
 	if h.config.DestinationOverride != nil {
@@ -333,13 +405,16 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if destination.Address.Family().IsDomain() && destination.Address.Domain() == "" {
 		return errors.New("target has an empty name")
 	}
+	if h.resolveStrategy.HasStrategy() && session.SkipDNSResolveFromContext(ctx) {
+		errors.LogInfo(ctx, "DNS-origin connection to ", destination, " may recursively resolve with sockopt.domainStrategy ", h.resolveStrategy)
+	}
 
 	input := link.Reader
 	output := link.Writer
 
 	var conn stat.Connection
 	var blockedDest *net.Destination
-	var blockedRule *FinalRule
+	var blockedRule *Firewall
 	err := retry.ExponentialBackoff(5, 100).OnContext(ctx, func() error {
 		dialDest := destination
 		if !h.resolveStrategy.HasStrategy() && !h.usesDialerProxy && dialDest.Address.Family().IsDomain() {
@@ -349,9 +424,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 		if dialDest.Address.Family().IsDomain() {
-			if defaultRule != nil || len(h.finalRules) > 0 {
+			if defaultRule != nil || len(h.firewall) > 0 {
 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
-					ips, err := internet.LookupForIPContext(ctx, dialDest.Address.Domain(), strategy, outGateway)
+					ips, err := internet.LookupForIP(ctx, dialDest.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
 						if dns.IsTerminalContextError(err) {
@@ -363,7 +438,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 					}
 					for _, ip := range ips {
 						if addr := net.IPAddress(ip); addr != nil {
-							if rule := h.matchFinalRule(dialDest.Network, addr, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+							if rule := h.matchRule(dialDest.Network, addr, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
 								d := dialDest
 								d.Address = addr
 								blockedDest = &d
@@ -379,7 +454,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 					}
 					for _, addr := range addrs {
 						if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
-							if rule := h.matchFinalRule(dialDest.Network, ipAddr, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+							if rule := h.matchRule(dialDest.Network, ipAddr, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
 								d := dialDest
 								d.Address = ipAddr
 								blockedDest = &d
@@ -391,7 +466,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				}
 			}
 		} else {
-			if rule := h.matchFinalRule(dialDest.Network, dialDest.Address, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+			if rule := h.matchRule(dialDest.Network, dialDest.Address, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
 				d := dialDest
 				blockedDest = &d
 				blockedRule = rule
@@ -399,7 +474,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
-		rawConn, err := dialer.Dial(ctx, dialDest)
+		rawConn, err := h.parent.Dial(ctx, dialDest)
 		if err != nil {
 			if dns.IsTerminalContextError(err) {
 				return err
@@ -413,7 +488,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			// A redirect's address (UDPOverride's too) stays the only destination.
 			if dialDest.Network == net.Network_TCP && dialDest.Address.Family().IsIPv6() && UDPOverride.Address == nil && ob.RouteTarget.Address != nil && ob.RouteTarget.Address.Family().IsDomain() &&
 				internet.SniffedNameIs(ctx, ob.RouteTarget.Address.Domain(), dialDest.Address.IP()) {
-				if ips, lookupErr := internet.LookupForIPContext(ctx, ob.RouteTarget.Address.Domain(), internet.DomainStrategy_USE_IP4, outGateway); lookupErr == nil {
+				if ips, lookupErr := internet.LookupForIP(ctx, ob.RouteTarget.Address.Domain(), internet.DomainStrategy_USE_IP4, outGateway); lookupErr == nil {
 					destination.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 					errors.LogInfo(ctx, "IPv6 dial failed, retrying ", ob.RouteTarget.Address, " at ", destination.Address)
 					return retry.Again(err) // even a timed-out or refused IPv6 dial
@@ -433,52 +508,23 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if blockedDest != nil {
 		return h.blackhole(ctx, input, output, blockedRule, blockedDest)
 	}
-	if destination.Address.Family().IsDomain() && (defaultRule != nil || len(h.finalRules) > 0) {
+	if destination.Address.Family().IsDomain() && (defaultRule != nil || len(h.firewall) > 0) {
 		// pre-check may fail or dialer may select another IP
 		remoteDest := net.DestinationFromAddr(conn.RemoteAddr())
-		if rule := h.matchFinalRule(remoteDest.Network, remoteDest.Address, remoteDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+		if rule := h.matchRule(remoteDest.Network, remoteDest.Address, remoteDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
 			conn.Close()
 			return h.blackhole(ctx, input, output, rule, &remoteDest)
 		}
 	}
 
-	if h.config.ProxyProtocol > 0 && h.config.ProxyProtocol <= 2 {
-		if inbound == nil || !inbound.Source.IsValid() {
-			conn.Close()
-			return errors.New("PROXY protocol requires inbound source metadata")
-		}
-		version := byte(h.config.ProxyProtocol)
-		srcAddr := inbound.Source.RawNetAddr()
-		if srcAddr == nil {
-			conn.Close()
-			return errors.New("PROXY protocol requires valid inbound source address")
-		}
-		dstAddr := conn.RemoteAddr()
-		header := proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr)
-		if _, err = header.WriteTo(conn); err != nil {
-			conn.Close()
-			return errors.New("failed to set PROXY protocol v", version).Base(err)
-		}
-	}
 	defer conn.Close()
 	errors.LogInfo(ctx, "connection opened to ", destination, ", local endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
-	}
-
 	plcy := h.policy()
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, plcy.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, plcy.Timeouts.ConnectionIdle)
 
-	exchange := proxy.NewExchange(ctx, timer, plcy.Timeouts, ob.Target) // Elarni: not where a redirect sends it
+	exchange := proxy.NewExchange(ctx, timer, plcy.Timeouts, ob.Target)
 	requestDone := func() error {
 		var writer buf.Writer
 		if destination.Network == net.Network_TCP {
@@ -513,8 +559,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return nil
 	}
 
-	// Elarni: read before ctx may become newCtx, which does not carry the values of Process's.
-	flow := routing_session.FlowRouteFromContext(ctx)
+	flow := routing.FlowRouteFromContext(ctx)
 	responseDone := func() error {
 		if destination.Network == net.Network_TCP && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
 			var writeConn net.Conn
@@ -544,10 +589,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return nil
 	}
 
-	if newCtx != nil {
-		ctx = newCtx
-	}
-
 	if err := exchange.Run(ctx, output, requestDone, responseDone); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
@@ -555,7 +596,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	return nil
 }
 
-func NewPacketReader(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverride net.Destination, DialDest net.Destination) buf.Reader {
+func NewPacketReader(conn net.Conn, h *Handler, defaultRule *Firewall, UDPOverride net.Destination, DialDest net.Destination) buf.Reader {
 	iConn := conn
 	statConn, ok := iConn.(*stat.CounterConnection)
 	if ok {
@@ -588,7 +629,7 @@ type PacketReader struct {
 	*net.PacketConnWrapper
 	stats.Counter
 	Handler           *Handler
-	DefaultRule       *FinalRule
+	DefaultRule       *Firewall
 	IsOverridden      bool
 	InitUnchangedAddr net.Address
 	InitChangedAddr   net.Address
@@ -606,7 +647,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		n := b.Len()
 		udpAddr := d.(*net.UDPAddr)
 		sourceAddr := net.IPAddress(udpAddr.IP)
-		if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
+		if rule := r.Handler.matchRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
 			b.Release()
 			continue
 		}
@@ -631,7 +672,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 // DialDest means the dial target used in the dialer when creating conn
-func NewPacketWriter(ctx context.Context, conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
+func NewPacketWriter(ctx context.Context, conn net.Conn, h *Handler, defaultRule *Firewall, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
 	iConn := conn
 	statConn, ok := iConn.(*stat.CounterConnection)
 	if ok {
@@ -644,7 +685,7 @@ func NewPacketWriter(ctx context.Context, conn net.Conn, h *Handler, defaultRule
 	if c, ok := iConn.(*net.PacketConnWrapper); ok {
 		// If DialDest is a domain, it will be resolved in dialer
 		// check this behavior and add it to map
-		resolvedUDPAddr := utils.NewTypedSyncMap[string, net.Address]()
+		resolvedUDPAddr := &utils.TypedSyncMap[string, net.Address]{}
 		if DialDest.Address.Family().IsDomain() {
 			resolvedUDPAddr.Store(DialDest.Address.Domain(), net.DestinationFromAddr(conn.RemoteAddr()).Address)
 		}
@@ -667,7 +708,7 @@ type PacketWriter struct {
 	*net.PacketConnWrapper
 	stats.Counter
 	*Handler
-	DefaultRule *FinalRule
+	DefaultRule *Firewall
 	UDPOverride net.Destination
 
 	// Dest of udp packets might be a domain, we will resolve them to IP
@@ -700,7 +741,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				} else {
 					shouldUseSystemResolver := true
 					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
-						ips, err := internet.LookupForIPContext(w.ctx, b.UDP.Address.Domain(), strategy, w.OutGateway)
+						ips, err := internet.LookupForIP(w.ctx, b.UDP.Address.Domain(), strategy, w.OutGateway)
 						if err != nil {
 							// drop packet if resolve failed when forceIP or on terminal F5 context error
 							if strategy.ForceIP() || dns.IsTerminalContextError(err) {
@@ -730,7 +771,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					}
 				}
 			}
-			if rule := w.matchFinalRule(net.Network_UDP, b.UDP.Address, b.UDP.Port, w.DefaultRule); rule != nil && rule.action == RuleAction_Block {
+			if rule := w.matchRule(net.Network_UDP, b.UDP.Address, b.UDP.Port, w.DefaultRule); rule != nil && rule.action == RuleAction_Block {
 				b.Release()
 				continue
 			}

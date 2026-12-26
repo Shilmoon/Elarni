@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -28,7 +27,7 @@ func TestH3StalledDownloadsLeaveTheConnectionUsable(t *testing.T) {
 	client := xhttpClient(t, true, `{"path":"/x","mode":"stream-one","xmux":{"maxConcurrency":16}}`)
 	dest := destination(t, server)
 	for range 3 {
-		stalled, err := splithttp.Dial(context.Background(), dest, client)
+		stalled, err := client.Dial(context.Background(), dest)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -36,7 +35,7 @@ func TestH3StalledDownloadsLeaveTheConnectionUsable(t *testing.T) {
 		stalled.Write([]byte{1})
 	}
 	time.Sleep(time.Second) // the server fills what the stalled downloads may hold
-	fresh, err := splithttp.Dial(context.Background(), dest, client)
+	fresh, err := client.Dial(context.Background(), dest)
 	if err != nil {
 		t.Fatal(err)
 	}

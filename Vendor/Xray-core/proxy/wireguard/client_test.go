@@ -14,25 +14,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 // offlineDNS resolves every name to loopback unless offline is set.
 type offlineDNS struct{ offline *atomic.Bool }
 
-func (offlineDNS) Type() any    { return dns.ClientType() }
 func (offlineDNS) Start() error { return nil }
 func (offlineDNS) Close() error { return nil }
-func (d offlineDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d offlineDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	if d.offline.Load() {
 		return nil, 0, errors.New("offline")
 	}
@@ -326,7 +325,7 @@ func (w *toldWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 // is left for it (policy's UplinkOnly), and then its end.
 func TestWireGuardLeavesTheReplyToBeRead(t *testing.T) {
 	f := newTunnelFixture(t, fixtureOptions{})
-	f.handler.policyManager = policy.DefaultManager{}
+	f.handler.policyManager = new(policy.Instance)
 	for i, tc := range []struct {
 		name   string
 		unread int // of the upload, when the server closes: a reset
@@ -359,7 +358,7 @@ func TestWireGuardLeavesTheReplyToBeRead(t *testing.T) {
 		output := &toldWriter{Writer: w, wrote: make(chan struct{}, 8)}
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), xnet.Port(port))}})
 		ended := make(chan error, 1)
-		go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: output}, nil) }()
+		go func() { ended <- f.handler.Process(ctx, &buf.Link{Reader: uplink, Writer: output}) }()
 		if err := upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))); err != nil {
 			t.Fatal(err)
 		}
@@ -408,10 +407,10 @@ func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
 		}
 	}()
 	for _, drains := range []bool{false, true} {
-		f.handler.policyManager = refusaltest.UplinkOnly{Duration: 0}
+		f.handler.policyManager = refusaltest.UplinkOnly(0)
 		want := io.EOF
 		if drains {
-			f.handler.policyManager, want = refusaltest.UplinkOnly{Duration: 50 * time.Millisecond}, io.ErrClosedPipe
+			f.handler.policyManager, want = refusaltest.UplinkOnly(1), io.ErrClosedPipe
 		}
 		uplink, upload := pipe.New()
 		reply, output := pipe.New()
@@ -421,7 +420,7 @@ func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), 18191)}})
 		ended := make(chan error, 1)
 		go func() {
-			ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: &refusaltest.LateClose{Writer: output, Drains: drains, Failed: make(chan struct{})}}, nil)
+			ended <- f.handler.Process(ctx, &buf.Link{Reader: uplink, Writer: &refusaltest.LateClose{Writer: output, Drains: drains, Failed: make(chan struct{})}})
 		}()
 		select {
 		case <-ended:
@@ -462,7 +461,7 @@ func silentResolver(t *testing.T, f *tunnelFixture) chan struct{} {
 // The app closes its connection while the tunnel's DNS server is asked for its name. The flow ends with it.
 func TestWireGuardFlowEndsWithItsConnectionWhileItsNameIsLookedUp(t *testing.T) {
 	f := newTunnelFixture(t, fixtureOptions{})
-	f.handler.policyManager = policy.DefaultManager{}
+	f.handler.policyManager = new(policy.Instance)
 	asked := silentResolver(t, f)
 	uplink, _ := pipe.New()
 	_, reply := pipe.New()
@@ -470,7 +469,7 @@ func TestWireGuardFlowEndsWithItsConnectionWhileItsNameIsLookedUp(t *testing.T) 
 	defer closeConnection()
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("site.test"), 443)}})
 	ended := make(chan error, 1)
-	go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: reply}, nil) }()
+	go func() { ended <- f.handler.Process(ctx, &buf.Link{Reader: uplink, Writer: reply}) }()
 	select {
 	case <-asked:
 	case err := <-ended:
@@ -489,7 +488,7 @@ func TestWireGuardFlowEndsWithItsConnectionWhileItsNameIsLookedUp(t *testing.T) 
 // An XUDP flow goes on when the connection that began it has ended, and so do the lookups of its datagrams' names.
 func TestWireGuardLooksUpNamesOfAFlowThatOutlivesItsConnection(t *testing.T) {
 	f := newTunnelFixture(t, fixtureOptions{})
-	f.handler.policyManager = policy.DefaultManager{}
+	f.handler.policyManager = new(policy.Instance)
 	asked := silentResolver(t, f)
 	uplink, upload := pipe.New()
 	_, reply := pipe.New()
@@ -497,7 +496,7 @@ func TestWireGuardLooksUpNamesOfAFlowThatOutlivesItsConnection(t *testing.T) {
 	defer closeConnection()
 	resolver := xnet.UDPDestination(xnet.ParseAddress("10.29.0.1"), 53)
 	ctx = session.ContextWithTimeoutOnly(session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: resolver}}), true)
-	go f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: reply}, nil)
+	go f.outbound(t).Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
 	defer upload.Interrupt()
 	for _, target := range []xnet.Destination{resolver, xnet.UDPDestination(xnet.ParseAddress("site.test"), 9)} {
 		datagram := buf.FromBytes([]byte("datagram"))
@@ -517,7 +516,7 @@ func TestWireGuardLooksUpNamesOfAFlowThatOutlivesItsConnection(t *testing.T) {
 // The name an XUDP flow begins with is looked up for the flow as well, not for the connection that began it.
 func TestWireGuardAnswersTheFirstNameOfAFlowWhoseConnectionEnded(t *testing.T) {
 	f := newTunnelFixture(t, fixtureOptions{})
-	f.handler.policyManager = policy.DefaultManager{}
+	f.handler.policyManager = new(policy.Instance)
 	asked := silentResolver(t, f)
 	uplink, _ := pipe.New()
 	_, reply := pipe.New()
@@ -525,8 +524,12 @@ func TestWireGuardAnswersTheFirstNameOfAFlowWhoseConnectionEnded(t *testing.T) {
 	defer closeConnection()
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: xnet.UDPDestination(xnet.ParseAddress("site.test"), 9)}})
 	ctx = session.ContextWithTimeoutOnly(ctx, true)
-	ended := make(chan error, 1)
-	go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: reply}, nil) }()
+	outbound := f.outbound(t)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		outbound.Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
+	}()
 	select {
 	case <-asked:
 	case <-time.After(5 * time.Second):
@@ -534,8 +537,65 @@ func TestWireGuardAnswersTheFirstNameOfAFlowWhoseConnectionEnded(t *testing.T) {
 	}
 	closeConnection()
 	select {
-	case err := <-ended:
-		t.Fatalf("the flow ended with the connection that began it: %v", err)
+	case <-ended:
+		t.Fatal("the flow ended with the connection that began it")
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// lookupContext notes the context of the lookup of the server's name.
+type lookupContext struct{ last chan context.Context }
+
+func (d lookupContext) LookupIP(ctx context.Context, _ string, _ dns.IPOption) ([]net.IP, uint32, error) {
+	d.last <- ctx
+	return []net.IP{net.IPv4(127, 0, 0, 1)}, 0, nil
+}
+
+// socketContext is a mask that notes the context the device's socket is opened with.
+type socketContext struct {
+	noopUDPMask
+	last chan context.Context
+}
+
+func (m socketContext) WrapPacketConnClient(ctx context.Context, raw net.PacketConn, dest *xnet.Destination, dialer *internet.MaskDialer) (net.PacketConn, error) {
+	m.last <- ctx
+	return m.noopUDPMask.WrapPacketConnClient(ctx, raw, dest, dialer)
+}
+
+// The device outlives the flow that starts it and ends with the outbound. Its server's name is not looked up for that
+// flow: the DNS would ask by the outbound the flow goes to, and that is this one, which waits for the answer.
+func TestWireGuardDeviceEndsWithItsOutboundAndNotItsFirstFlow(t *testing.T) {
+	lookup, socket := lookupContext{make(chan context.Context, 1)}, socketContext{last: make(chan context.Context, 1)}
+	f := newTunnelFixture(t, fixtureOptions{dns: lookup})
+	_, port, err := net.SplitHostPort(f.handler.conf.Peers[0].Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.handler.conf.Peers[0].Endpoint = "localhost:" + port
+	f.handler.streamSettings.FinalMask = internet.NewFinalMask(nil, []internet.UDPMask{socket}, nil)
+	outbound := f.outbound(t)
+
+	flow, endFlow := context.WithCancel(routing.ContextWithFlowOwner(context.Background(), routing.FlowOwnerKey{Role: routing.FlowOwnerFixed}))
+	if err := f.handler.init(flow); err != nil {
+		t.Fatal(err)
+	}
+	endFlow()
+	if _, owned := routing.FlowOwnerFromContext(<-lookup.last); owned {
+		t.Error("the server's name was looked up for the flow that started the device")
+	}
+	device := <-socket.last
+	if _, owned := routing.FlowOwnerFromContext(device); !owned {
+		t.Error("the device's socket has lost what its first flow said of it")
+	}
+	if err := device.Err(); err != nil {
+		t.Errorf("the device's socket ended with its first flow: %v", err)
+	}
+	if err := outbound.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-device.Done():
+	case <-time.After(5 * time.Second):
+		t.Error("the device's socket outlived its outbound")
 	}
 }

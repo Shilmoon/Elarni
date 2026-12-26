@@ -13,10 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 func init() {
@@ -115,7 +111,7 @@ func TestPolicyCapabilitiesAndReadPolicyGroupsLiveAvailability(t *testing.T) {
 	// If the active member's outbound handler disappears, ReadPolicyGroups must reflect live
 	// handler unavailability (blocked, active=nil) rather than reporting stale active.
 	coreServerMu.Lock()
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	coreServerMu.Unlock()
 	if err := manager.RemoveHandler(context.Background(), "elarni-policy-client-a"); err != nil {
 		t.Fatalf("RemoveHandler failed: %v", err)
@@ -219,7 +215,7 @@ func TestSelectPolicyMemberLiveSwitchReplayEvictionAndRejections(t *testing.T) {
 		t.Fatalf("manual policy switch spuriously fired coreListener %d times", coreTold.Load())
 	}
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	coreServerMu.Unlock()
 	if routes.Moves() != 0 {
 		t.Fatalf("manual policy switch advanced recoverySequence to %d", routes.Moves())

@@ -216,7 +216,9 @@ func (w *ReceivingWorker) readMultiBufferLocked() buf.MultiBuffer {
 			break
 		}
 		w.nextNumber++
-		mb = append(mb, seg.Detach())
+		if !seg.Data().IsEmpty() {
+			mb = append(mb, seg.Detach())
+		}
 		seg.Release()
 	}
 

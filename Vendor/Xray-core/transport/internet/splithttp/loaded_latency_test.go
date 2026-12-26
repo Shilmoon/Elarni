@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/grpc"
@@ -43,20 +44,24 @@ func grpcTransport(t *testing.T, l *line) transport {
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{Certificate: []*tls.Certificate{certificate()}},
 	}
-	ln, err := grpc.Listen(context.Background(), net.LocalHostIP, freePort(t), server, func(conn stat.Connection) { go serveApp(conn) })
+	ln, err := grpc.Listen(context.Background(), net.LocalHostIP, freePort(t), server, func(_ context.Context, conn stat.Connection) { go serveApp(conn) })
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
 	dest := destination(t, l.relay(t, ln.Addr().String()))
-	client := &internet.MemoryStreamConfig{
+	client, err := grpc.NewDialer(t.Context(), &internet.MemoryStreamConfig{
 		ProtocolName:     "grpc",
 		ProtocolSettings: &grpc.Config{ServiceName: "x"},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{ServerName: "localhost", AllowInsecure: true},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { common.Close(client) })
 	return transport{name: "grpc (one shared connection)", dial: func(ctx context.Context) (gonet.Conn, error) {
-		return grpc.Dial(ctx, dest, client)
+		return client.Dial(ctx, dest)
 	}}
 }
 

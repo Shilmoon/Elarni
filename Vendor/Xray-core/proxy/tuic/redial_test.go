@@ -14,9 +14,9 @@ import (
 	quicgo "github.com/sagernet/quic-go"
 	quic "github.com/sagernet/sing-quic/tuic"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/internal/udptest"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -43,7 +43,7 @@ func comingClient(t *testing.T, l *udptest.DialLog) (c *Client, names *switchabl
 func redialFlowIn(base context.Context, c *Client, within time.Duration) error {
 	ctx, cancel := context.WithTimeout(base, within)
 	defer cancel()
-	conn, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	conn, err := c.dialTCP(ctx, xnet.TCPDestination(xnet.LocalHostIP, 80))
 	if err != nil {
 		return err
 	}
@@ -198,7 +198,7 @@ func TestFlowsDuringTheHandshakeWaitTakeTheRetiredConnectionAtOnce(t *testing.T)
 	for _, within := range []time.Duration{3 * time.Second, 100 * time.Millisecond} {
 		ctx, cancel := context.WithTimeout(context.Background(), within)
 		started := time.Now()
-		fresh, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+		fresh, err := c.dialTCP(ctx, xnet.TCPDestination(xnet.LocalHostIP, 80))
 		took := time.Since(started)
 		cancel()
 		if err != nil {
@@ -333,7 +333,7 @@ func TestStepEndInterruptsTheFallbackWait(t *testing.T) {
 	c, names, base := comingClient(t, log)
 	ctx, cancel := context.WithTimeout(base, 3*time.Second)
 	defer cancel()
-	flow, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	flow, err := c.dialTCP(ctx, xnet.TCPDestination(xnet.LocalHostIP, 80))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func TestAFlowThatGaveUpStartsNoHandshake(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	started := false
-	err := c.open(ctx, noGateway{}, func(context.Context, *quic.Client) error { started = true; return nil })
+	err := c.open(ctx, func(context.Context, *quic.Client) error { started = true; return nil })
 	if !errors.Is(err, context.Canceled) || started {
 		t.Fatalf("a flow that gave up gave %v and started a handshake: %v", err, started)
 	}
@@ -502,7 +502,7 @@ func TestARefusalPublishedAfterTheReplacementCounts(t *testing.T) {
 	}
 	signalMove(t, c)
 	waitAnswered(t, old)
-	u, err := c.initialize(context.Background(), noGateway{})
+	u, err := c.initialize(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +520,7 @@ func TestARefusalPublishedAfterTheReplacementCounts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	took := false
-	if err := c.open(ctx, noGateway{}, func(context.Context, *quic.Client) error { took = true; return nil }); err == nil || took {
+	if err := c.open(ctx, func(context.Context, *quic.Client) error { took = true; return nil }); err == nil || took {
 		t.Error("a flow after the refusal took the retired connection")
 	}
 
@@ -550,10 +550,9 @@ type switchableNames struct {
 	asked atomic.Int32
 }
 
-func (*switchableNames) Type() interface{} { return dns.ClientType() }
-func (*switchableNames) Start() error      { return nil }
-func (*switchableNames) Close() error      { return nil }
-func (n *switchableNames) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (*switchableNames) Start() error { return nil }
+func (*switchableNames) Close() error { return nil }
+func (n *switchableNames) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	n.asked.Add(1)
 	if n.fail.Load() {
 		return nil, 0, errors.New("no such name")
@@ -581,7 +580,7 @@ func TestStepEndInterruptsRetiredPendingHandshakeOffer(t *testing.T) {
 			pendingDone := make(chan struct{})
 			go func() {
 				defer close(pendingDone)
-				conn, err := c.dialTCP(pendingCtx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+				conn, err := c.dialTCP(pendingCtx, xnet.TCPDestination(xnet.LocalHostIP, 80))
 				if err == nil {
 					conn.Close()
 				}
@@ -628,7 +627,7 @@ func TestStepEndInterruptsRetiredPendingHandshakeOffer(t *testing.T) {
 			ctx, cancel := context.WithTimeout(base, 500*time.Millisecond)
 			defer cancel()
 			if kind == "tcp" {
-				conn, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+				conn, err := c.dialTCP(ctx, xnet.TCPDestination(xnet.LocalHostIP, 80))
 				if err != nil {
 					t.Fatalf("TCP flow during the step did not fall through to the fresh upstream: %v", err)
 				}
@@ -637,7 +636,7 @@ func TestStepEndInterruptsRetiredPendingHandshakeOffer(t *testing.T) {
 					t.Fatalf("fresh TCP flow broke: %v", err)
 				}
 			} else {
-				conn, err := c.listenUDP(ctx, noGateway{})
+				conn, err := c.listenUDP(ctx)
 				if err != nil {
 					t.Fatalf("UDP flow during the step did not fall through to the fresh upstream: %v", err)
 				}
@@ -726,7 +725,7 @@ func TestCallerContextErrorDoesNotSettleAsServerFailure(t *testing.T) {
 	// is running, it retries and starts its own handshake on the live server.
 	r := newRelay(t, startService(t, echo{}))
 	c := tuicClient(t, r)
-	u, err := c.initialize(context.Background(), noGateway{})
+	u, err := c.initialize(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,7 +737,7 @@ func TestCallerContextErrorDoesNotSettleAsServerFailure(t *testing.T) {
 	var gotConn net.Conn
 	ctx, cancelLive := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelLive()
-	err = c.open(ctx, noGateway{}, func(ctx context.Context, client *quic.Client) error {
+	err = c.open(ctx, func(ctx context.Context, client *quic.Client) error {
 		attempts++
 		if attempts == 1 {
 			return errRedialWait

@@ -1889,34 +1889,6 @@ extension _HomeEditors on _ElarniHomeState {
     ),
   );
 
-  /// Why a server's config in [group] is neither shown nor changed; [failure]
-  /// for an unknown reason.
-  String _configRefused(
-    Object error,
-    SubscriptionGroup group,
-    String failure,
-  ) => switch (error) {
-    PlatformException(code: 'sharing_disabled') => l10n.providerHidesConfig,
-    PlatformException(code: 'sharing_refresh_required') =>
-      l10n.refreshToShowConfig(group.name),
-    _ => failure,
-  };
-
-  Future<void> _turnTrojanMuxOff(SubscriptionNode node) async {
-    await _saveSubscription(
-      () => widget.tunnelControl.turnTrojanMuxOff(node.id),
-      l10n.settingNotAppliedCheck,
-      why: (error) async => _configRefused(
-        error,
-        _subscriptions.subscriptions.firstWhere(
-          (group) => group.nodes.any((other) => other.id == node.id),
-        ),
-        l10n.settingNotAppliedCheck,
-      ),
-    );
-    await _refreshState(queue: true);
-  }
-
   Future<void> _editNodeConfig(
     SubscriptionNode node,
     SubscriptionGroup group,
@@ -1930,11 +1902,13 @@ extension _HomeEditors on _ElarniHomeState {
       config = await widget.tunnelControl.nodeConfig(node.id);
     } on Object catch (error) {
         _set(
-          () => _message = _configRefused(
-            error,
-            group,
-            l10n.serverConfigUnavailable,
-          ),
+          () => _message = switch (error) {
+            PlatformException(code: 'sharing_disabled') =>
+              l10n.providerHidesConfig,
+            PlatformException(code: 'sharing_refresh_required') =>
+              l10n.refreshToShowConfig(group.name),
+            _ => l10n.serverConfigUnavailable,
+          },
         );
       return;
     } finally {

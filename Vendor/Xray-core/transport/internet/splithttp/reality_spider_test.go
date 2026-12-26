@@ -20,7 +20,7 @@ import (
 
 	"golang.org/x/net/http2"
 
-	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 )
 
@@ -83,14 +83,14 @@ func TestXHTTPCrawlsTheCoverSiteThatAnsweredForREALITY(t *testing.T) {
 		(&http2.Server{}).ServeConn(secured, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { page <- struct{}{} })})
 	}()
 
-	settings := xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "reality", "realitySettings": map[string]any{
+	client := splithttp.OpenDialer(t, xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "reality", "realitySettings": map[string]any{
 		// a name of its own for each run: a crawl holds its name while its connection is open
 		"serverName": fmt.Sprintf("site%d.cover.test", coverSites.Add(1)), "fingerprint": "chrome", "shortId": "0123456789abcdef",
 		"publicKey": base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()),
-	}})
+	}}))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if conn, err := splithttp.Dial(ctx, xhttpFixtureDest(listener), settings); err == nil {
+	if conn, err := client.Dial(ctx, xhttpFixtureDest(listener)); err == nil {
 		conn.Close()
 		t.Fatal("connected through the cover site")
 	}
@@ -106,7 +106,7 @@ func TestXHTTPCrawlsTheCoverSiteThatAnsweredForREALITY(t *testing.T) {
 		t.Fatal("the connection was closed after the first page")
 	case <-time.After(100 * time.Millisecond):
 	}
-	internet.ReleaseTransport(settings)
+	common.Close(client)
 	select {
 	case <-ended:
 	case <-time.After(5 * time.Second):

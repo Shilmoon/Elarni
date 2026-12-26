@@ -14,23 +14,19 @@ import (
 
 	quicgo "github.com/sagernet/quic-go"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/internal/udptest"
 	"github.com/xtls/xray-core/transport/internet"
-	xTLS "github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // nameClient is an outbound of its own, so each flow opens a new connection, whose server is
 // a name the core's DNS resolves.
 func nameClient(t *testing.T, name string, port int) *Client {
-	c := &Client{config: &ClientConfig{Address: xnet.NewIPOrDomain(xnet.DomainAddress(name)), Port: uint32(port), Uuid: userID[:], Password: "p", Heartbeat: int64(10 * time.Second)},
-		stream: &internet.MemoryStreamConfig{SecuritySettings: &xTLS.Config{ServerName: "localhost", AllowInsecure: true},
-			SocketSettings: &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_USE_IP}}}
-	t.Cleanup(func() { c.Close() })
-	return c
+	return clientOf(t, &ClientConfig{Address: xnet.NewIPOrDomain(xnet.DomainAddress(name)), Port: uint32(port)},
+		&internet.SocketConfig{DomainStrategy: internet.DomainStrategy_USE_IP})
 }
 
 // ipv6First has c try a name's IPv6 addresses first, as happyEyeballs' prioritizeIPv6 does.
@@ -43,7 +39,7 @@ func ipv6First(c *Client) *Client {
 func nameFlow(c *Client) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(udptest.LoopbackNamesContext(), 2*handshakeTimeout)
 	defer cancel()
-	client, err := c.initialize(ctx, noGateway{})
+	client, err := c.initialize(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -153,13 +149,13 @@ type heldNames struct {
 	release chan struct{}
 }
 
-func (n *heldNames) LookupIP(host string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (n *heldNames) LookupIP(ctx context.Context, host string, option dns.IPOption) ([]net.IP, uint32, error) {
 	n.asked.Add(1)
 	if n.held.Load() {
 		n.entered <- struct{}{}
 		<-n.release
 	}
-	return n.LoopbackNames.LookupIP(host, option)
+	return n.LoopbackNames.LookupIP(ctx, host, option)
 }
 
 // The lookup of the server name is probe work, as the socket after it is: a sealed probe starts

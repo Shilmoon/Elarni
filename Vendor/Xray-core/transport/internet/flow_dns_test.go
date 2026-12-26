@@ -10,20 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 // flowDNS answers every name with one address, records "pinned.test" in its hosts and has given
 // "sniffed.test" its address.
 type flowDNS struct{ answer string }
 
-func (*flowDNS) Type() interface{} { return dns.ClientType() }
-func (*flowDNS) Start() error      { return nil }
-func (*flowDNS) Close() error      { return nil }
-func (d *flowDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d *flowDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return []net.IP{net.ParseIP(d.answer)}, 60, nil
 }
 func (d *flowDNS) LookupHosts(string) []net.IP { return []net.IP{net.ParseIP(d.answer)} }
@@ -32,7 +29,7 @@ func (d *flowDNS) Answered(name string, ip net.IP) bool {
 }
 func (d *flowDNS) PinsHost(domain string) bool { return domain == "pinned.test" }
 
-// Elarni: a flow keeps the DNS it began with (features/dns/flow.go). What its outbound looks up
+// Elarni: a flow keeps the DNS it began with (app/dns/types/flow.go). What its outbound looks up
 // when it dials, long after the flow was routed, is asked there and not in the DNS the core's
 // tunnel has moved to since: the name's address, the static hosts, and whether a sniffed name is
 // a name of the address the app dialed.
@@ -45,7 +42,7 @@ func TestTheLookupsOfADialAskTheDNSTheFlowBeganWith(t *testing.T) {
 		ctx  context.Context
 		want string
 	}{{"a flow that began under another DNS", flow, "10.0.0.1"}, {"a flow that was given none", core, "192.0.2.1"}} {
-		ips, err := LookupForIPContext(c.ctx, "site.test", DomainStrategy_USE_IP4, nil)
+		ips, err := LookupForIP(c.ctx, "site.test", DomainStrategy_USE_IP4, nil)
 		if err != nil || len(ips) != 1 || ips[0].String() != c.want {
 			t.Errorf("%s: the name resolved to %v (%v), its DNS gives %s", c.name, ips, err, c.want)
 		}
@@ -66,10 +63,7 @@ func TestTheLookupsOfADialAskTheDNSTheFlowBeganWith(t *testing.T) {
 
 type multiIPDNS struct{ answers []net.IP }
 
-func (*multiIPDNS) Type() interface{} { return dns.ClientType() }
-func (*multiIPDNS) Start() error      { return nil }
-func (*multiIPDNS) Close() error      { return nil }
-func (d *multiIPDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d *multiIPDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return d.answers, 60, nil
 }
 
@@ -353,13 +347,7 @@ type failingContextDNS struct {
 	err error
 }
 
-func (*failingContextDNS) Type() interface{} { return dns.ClientType() }
-func (*failingContextDNS) Start() error      { return nil }
-func (*failingContextDNS) Close() error      { return nil }
-func (d *failingContextDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
-	return nil, 0, d.err
-}
-func (d *failingContextDNS) LookupIPContext(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d *failingContextDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return nil, 0, d.err
 }
 

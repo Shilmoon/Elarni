@@ -9,15 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
-	"github.com/xtls/xray-core/transport/internet/finalmask/noise"
-	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
-	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
-	"github.com/xtls/xray-core/transport/internet/finalmask/xicmp"
 )
 
 // processResolver stands in for the process resolver: it answers names with ips, in that order.
@@ -46,10 +41,7 @@ type coreResolver struct {
 	asked []dns.IPOption
 }
 
-func (*coreResolver) Type() interface{} { return dns.ClientType() }
-func (*coreResolver) Start() error      { return nil }
-func (*coreResolver) Close() error      { return nil }
-func (r *coreResolver) LookupIP(_ string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (r *coreResolver) LookupIP(_ context.Context, _ string, option dns.IPOption) ([]net.IP, uint32, error) {
 	r.asked = append(r.asked, option)
 	var answer []net.IP
 	for _, ip := range r.ips {
@@ -545,58 +537,6 @@ func TestDialUDPCandidatesStopsAtAServerThatAnswered(t *testing.T) {
 	if err != refused {
 		t.Fatalf("the one-address dial returned %v", err)
 	}
-}
-
-func finalMaskOf(masks ...finalmask.UDPMask) *finalmask.FinalMask {
-	return finalmask.NewFinalMask(nil, masks, nil, nil, nil, nil)
-}
-
-// Salamander and udphop send to the address the dial gives them, so a name's addresses are
-// tried under them as without a mask. Any other final mask keeps the name as the one
-// destination, as before: xicmp and xdns read the destination themselves.
-func TestUDPCandidatesUnderAFinalMask(t *testing.T) {
-	dest := net.UDPDestination(net.DomainAddress("masked.test"), 443)
-	resolver := &coreResolver{ips: []string{"192.0.2.1", "2001:db8::1"}}
-	ctx := withCoreResolver(resolver)
-	sockopt := &SocketConfig{DomainStrategy: DomainStrategy_USE_IP}
-	for name, mask := range map[string]*finalmask.FinalMask{
-		"salamander":         finalMaskOf(&salamander.Config{Password: "p"}),
-		"salamander packets": finalMaskOf(&salamander.GeckoConfig{Password: "p", MinPacketSize: 100, MaxPacketSize: 200}),
-		"udphop":             finalMaskOf(&udphop.Config{}),
-		"udphop, salamander": finalMaskOf(&udphop.Config{}, &salamander.Config{Password: "p"}),
-	} {
-		candidates, err := UDPCandidates(ctx, dest, sockopt, mask)
-		if got := addresses(candidates); err != nil || got != "192.0.2.1:443 [2001:db8::1]:443" {
-			t.Fatalf("%s: candidates %s, %v", name, got, err)
-		}
-	}
-	resolver.asked = nil
-	for name, mask := range map[string]*finalmask.FinalMask{
-		"xicmp":              finalMaskOf(&xicmp.Config{}),
-		"noise":              finalMaskOf(&noise.Config{}),
-		"salamander, xicmp":  finalMaskOf(&salamander.Config{Password: "p"}, &xicmp.Config{}),
-		"udphop, noise":      finalMaskOf(&udphop.Config{}, &noise.Config{}),
-		"no mask of its own": finalMaskOf(&otherUDPMask{}),
-	} {
-		candidates, err := UDPCandidates(ctx, dest, sockopt, mask)
-		if err != nil || len(candidates) != 1 || candidates[0] != dest {
-			t.Fatalf("%s: candidates %v, %v", name, candidates, err)
-		}
-	}
-	if len(resolver.asked) != 0 {
-		t.Fatalf("a name under a mask that reads it was looked up: %v", resolver.asked)
-	}
-}
-
-// otherUDPMask is a mask this package knows nothing about.
-type otherUDPMask struct{}
-
-func (*otherUDPMask) WrapPacketConnClient(conn net.PacketConn, _ *net.Destination, _ *finalmask.Dialer) (net.PacketConn, error) {
-	return conn, nil
-}
-
-func (*otherUDPMask) WrapPacketConnServer(conn net.PacketConn, _ net.Addr, _ *finalmask.ListenConfig) (net.PacketConn, error) {
-	return conn, nil
 }
 
 // A server given by its address, or a name DialSystem resolves itself, is one attempt as

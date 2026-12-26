@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
+	dns_feature "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/common/task"
-	dns_feature "github.com/xtls/xray-core/features/dns"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sync/singleflight"
@@ -77,14 +77,6 @@ func (c *CacheController) Close() error {
 
 	c.cancel()
 	return c.cacheCleanup.Close()
-}
-
-func (c *CacheController) context() context.Context {
-	return c.ctx
-}
-
-func (c *CacheController) done() <-chan struct{} {
-	return c.ctx.Done()
 }
 
 // CacheCleanup clears expired items from cache
@@ -345,9 +337,15 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
 	if !c.serveStale || c.serveExpiredTTL != 0 {
-		// Cleanup.Start returns a benign "nothing to do. stopping..." error if Close()
-		// concurrently closed/emptied the controller before the task ran; never panic.
 		_ = c.cacheCleanup.Start()
+		// Start only sets the timer: one set behind a concurrent Close would hold the controller
+		// until it fires.
+		c.RLock()
+		closed := c.closed
+		c.RUnlock()
+		if closed {
+			_ = c.cacheCleanup.Close()
+		}
 	}
 }
 

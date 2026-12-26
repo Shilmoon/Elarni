@@ -8,16 +8,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -146,9 +146,14 @@ func (h *Handler) handlerIncarnation(tag string) uint64 {
 	return 0
 }
 
+// routePicker is what this outbound asks of the router: *router.Router, or a test's own.
+type routePicker interface {
+	PickRoute(ctx routing.Context) (routing.Route, error)
+}
+
 // matchRoute is the route router gives ctx under its pinned snapshot, without firing the rule's
 // webhook where router can.
-func matchRoute(router routing.Router, ctx routing.Context) (routing.Route, error) {
+func matchRoute(router routePicker, ctx routing.Context) (routing.Route, error) {
 	if matcher, ok := router.(interface {
 		MatchPinnedRoute(routing.Context) (routing.Route, error)
 	}); ok {
@@ -202,7 +207,7 @@ func (h *Handler) matchDomainRoute(pinned any, inboundTag, domain string) (routi
 
 // dnsContextFor derives the compact comparable F5 routing.DNSContextKey for one DNS query
 // without ever keying by the full routing.Pinned snapshot pointer. useContext reports whether
-// internal DNS lookups should run through LookupIPContext.
+// internal DNS lookups should run in the isolated context of the key.
 func (h *Handler) dnsContextFor(now context.Context, inboundTag, domain string) (routing.DNSContextKey, bool) {
 	if explicit, ok := routing.DNSContextFromContext(now); ok {
 		return explicit, true

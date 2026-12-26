@@ -253,10 +253,6 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// The edit must still parse as one Xray server.
   Future<SubscriptionSnapshot> updateNodeConfig(String nodeId, String content);
-
-  /// Turns Mux off in the configuration of [trojanMux]'s server, and changes
-  /// nothing else there.
-  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId);
   Future<SubscriptionOperationResult> importClientProfiles({
     String source = 'text',
     String? content,
@@ -336,11 +332,6 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// of the last [state]: unused when it does, chosen when the user chose
   /// that, or null when some traffic goes to a server.
   String? get serverUse;
-
-  /// The server in use as of the last [state], when nothing passes through it
-  /// and it is Trojan with Mux on, which newer Xray servers refuse; `hidden`
-  /// when its provider hides the configuration, so the app may not change it.
-  ({String nodeId, bool hidden})? get trojanMux;
   Future<PingResult> pingNode(
     String nodeId, {
     required String protocol,
@@ -876,12 +867,6 @@ final class NativeTunnelControl
   );
 
   @override
-  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId) async =>
-      SubscriptionSnapshot.fromMap(
-        await _mapResult('turnTrojanMuxOff', {'nodeId': nodeId}),
-      );
-
-  @override
   Future<SubscriptionOperationResult> importClientProfiles({
     String source = 'text',
     String? content,
@@ -1292,13 +1277,6 @@ final class NativeTunnelControl
     final value = await _mapResult('state');
     _liveness = value['liveness'] as String?;
     _serverUse = value['serverUse'] as String?;
-    _trojanMux = switch (value['trojanMux']) {
-      {'nodeId': final String nodeId, 'hidden': final bool hidden} => (
-        nodeId: nodeId,
-        hidden: hidden,
-      ),
-      _ => null,
-    };
     return value['state'] as String? ?? 'failed';
   }
 
@@ -1309,10 +1287,6 @@ final class NativeTunnelControl
   String? _serverUse;
   @override
   String? get serverUse => _serverUse;
-
-  ({String nodeId, bool hidden})? _trojanMux;
-  @override
-  ({String nodeId, bool hidden})? get trojanMux => _trojanMux;
 
   @override
   Future<PingResult> pingNode(

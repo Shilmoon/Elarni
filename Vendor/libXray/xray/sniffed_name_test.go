@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
@@ -12,17 +13,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/proxy"
 )
 
 // appLooksUp asks instance's DNS for names, as an app does through the tunnel before it connects.
 func appLooksUp(t *testing.T, instance *core.Instance, names ...string) {
 	t.Helper()
-	client := instance.GetFeature(dns.ClientType()).(dns.Client)
+	client := instance.DNS
 	for _, name := range names {
-		if _, _, err := client.LookupIP(name, dns.IPOption{IPv4Enable: true, IPv6Enable: true}); err != nil {
+		if _, _, err := client.LookupIP(context.Background(), name, dns.IPOption{IPv4Enable: true, IPv6Enable: true}); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}

@@ -239,6 +239,12 @@ func TestR2FinalMaskXDNSAndRangesAndDebugEnv(t *testing.T) {
 		t.Fatal("expected XDNS with 1000 workers to fail Build()")
 	}
 
+	// The HTTP/3 of XHTTP panicked with it at the first dial.
+	xhttp := TransportProtocol("xhttp")
+	if _, err := (&StreamConfig{Network: &xhttp, FinalMask: &FinalMask{QuicParams: &QuicParamsConfig{Congestion: "brutal"}}}).Build(); err == nil {
+		t.Fatal("expected XHTTP with brutal congestion to fail Build()")
+	}
+
 	// Hysteria QuicParams brutal congestion remains valid, and debug: true must NOT call os.Setenv.
 	t.Setenv("HYSTERIA_BBR_DEBUG", "")
 	t.Setenv("HYSTERIA_BRUTAL_DEBUG", "")

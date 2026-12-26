@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/tagged"
 )
 
@@ -72,9 +72,9 @@ func TestProbeToAStalledTLSServerLeavesNothingBehind(t *testing.T) {
 	defer func() { tagged.Dialer = saved }()
 
 	const timeout = 200 * time.Millisecond
-	client := newPingClient(context.Background(), nil, "https://"+ln.Addr().String()+"/", timeout, "proxy")
+	client := newPingClient(nil, "https://"+ln.Addr().String()+"/", timeout, "proxy")
 	start := time.Now()
-	if _, err := client.MeasureDelay("HEAD"); err == nil {
+	if _, err := client.MeasureDelay(context.Background(), "HEAD"); err == nil {
 		t.Fatal("a probe to a server that never answers succeeded")
 	}
 	if elapsed := time.Since(start); elapsed > 5*timeout {

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 func TestCheckAddressPortStrategyGuardsInvalidSRVEmptyAndContextCancel(t *testing.T) {
@@ -118,10 +118,7 @@ type stubServerLookupDNS struct {
 	server net.Destination
 }
 
-func (stubServerLookupDNS) Type() any    { return dns.ClientType() }
-func (stubServerLookupDNS) Start() error { return nil }
-func (stubServerLookupDNS) Close() error { return nil }
-func (stubServerLookupDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (stubServerLookupDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return nil, 0, dns.ErrEmptyResponse
 }
 func (s stubServerLookupDNS) ServerFor(string) (net.Destination, bool) {

@@ -44,7 +44,7 @@ func TestXDNSStreamOwnsItsCountsAndHidesItsServer(t *testing.T) {
 		return c
 	}
 	dialed, other := xdnsStream(t, "t.example.com", resolver), xdnsStream(t, "t.example.com", resolver)
-	conn, err := dialXDNS(dialed)
+	conn, err := dialXDNS(newDialer(dialed))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestXDNSStreamOwnsItsCountsAndHidesItsServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := DialKCP(context.Background(), net.DestinationFromAddr(ordinary.LocalAddr()), unmasked)
+	plain, err := newDialer(unmasked).Dial(context.Background(), net.DestinationFromAddr(ordinary.LocalAddr()))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,12 +3,12 @@ package conf
 import (
 	"encoding/base64"
 	"encoding/hex"
-	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 
+	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -197,13 +197,14 @@ func (c *WireGuardConfig) Build() (proto.Message, error) {
 		return nil, errors.New("unsupported domain strategy: ", c.DomainStrategy)
 	}
 
-	config.IsClient = c.IsClient
-	config.NoKernelTun = c.NoKernelTun
-	for _, server := range c.DNS {
-		if _, err := netip.ParseAddr(server); err != nil {
-			return nil, errors.New("WireGuard DNS must be an IP address")
+	for _, s := range c.DNS {
+		if _, err := netip.ParseAddr(s); err != nil {
+			return nil, errors.New(`WireGuard: invalid "dns" `, s).Base(err)
 		}
 	}
+
+	config.IsClient = c.IsClient
+	config.NoKernelTun = c.NoKernelTun
 	config.DnsServers = c.DNS
 
 	return config, nil

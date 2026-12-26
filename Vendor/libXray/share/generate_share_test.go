@@ -241,6 +241,10 @@ func TestShareLinkThatWouldLoseSettingsIsNotWritten(t *testing.T) {
 		{"socket options", vless("", `"security":"tls","sockopt":{"mark":255}`), vless("", `"security":"tls","sockopt":{}`)},
 		{"VLESS reverse", user("vless", `"address":"203.0.113.7","port":443,"id":"`+id+`","encryption":"none","reverse":{"tag":"r"}`),
 			user("vless", `"address":"203.0.113.7","port":443,"id":"`+id+`","encryption":"none","reverse":null`)},
+		{"VLESS multiplex", user("vless", `"address":"203.0.113.7","port":443,"id":"`+id+`","encryption":"none","multiplex":{"concurrency":8}`),
+			user("vless", `"address":"203.0.113.7","port":443,"id":"`+id+`","encryption":"none","multiplex":null`)},
+		{"VMess multiplex", user("vmess", `"address":"203.0.113.7","port":443,"id":"`+id+`","multiplex":{"concurrency":8}`),
+			user("vmess", `"address":"203.0.113.7","port":443,"id":"`+id+`","multiplex":null`)},
 		{"VLESS user pre-connections", user("vless", vlessUser(`,"testpre":2`)), user("vless", vlessUser(`,"testpre":0`))},
 		{"VLESS padding seeds", user("vless", `"address":"203.0.113.7","port":443,"id":"`+id+`","encryption":"none","testseed":[900,500,900,256]`),
 			user("vless", `"address":"203.0.113.7","port":443,"id":"`+id+`","encryption":"none","testseed":[]`)},
@@ -563,7 +567,7 @@ func builtOutbound(t *testing.T, raw []byte) builtEndpoint {
 	stream := sender.(*proxyman.SenderConfig).StreamSettings
 	if stream == nil {
 		// A link always names its transport; no stream settings mean plain TCP.
-		stream = &internet.StreamConfig{ProtocolName: "tcp"}
+		stream = &internet.StreamConfig{ProtocolName: "raw"}
 	}
 	return builtEndpoint{proxy, stream}
 }

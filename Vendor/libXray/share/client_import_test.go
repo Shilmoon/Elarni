@@ -1678,3 +1678,52 @@ func TestClashModeInAnyLetterCase(t *testing.T) {
 		})
 	}
 }
+
+// The app recognizes a server after a refresh, and in a routing policy, by its whole JSON (elarni-domain,
+// catalog.rs), unset keys included: a key that comes or goes makes it another server.
+func TestImportedServersKeepTheirSettingsKeys(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	vless := `{"address":"192.0.2.1","port":443,"level":0,"email":"","id":"` + id + `","flow":"","seed":"","encryption":"none","reverse":null,"testpre":0,"testseed":null,"vnext":null}`
+	vmess := `{"address":"192.0.2.1","port":443,"level":0,"email":"","id":"` + id + `","security":"auto","experiments":"","vnext":null}`
+	trojan := `{"address":"192.0.2.1","port":443,"level":0,"email":"","password":"pw","flow":"","servers":null}`
+	shadowsocks := `{"address":"192.0.2.1","port":443,"level":0,"email":"","method":"aes-256-gcm","password":"pw","servers":null}`
+	socks := `{"address":"192.0.2.1","port":443,"level":0,"email":"","user":"u","pass":"p","servers":null}`
+	http := `{"address":"192.0.2.1","port":443,"level":0,"email":"","user":"u","pass":"p","headers":null,"servers":null}`
+	hysteria := `{"version":2,"address":"192.0.2.1","port":443}`
+	clash := func(fields string) string {
+		return "proxies:\n  - {name: fixture, server: 192.0.2.1, port: 443, " + fields + "}\n"
+	}
+	for _, test := range []struct{ name, source, settings string }{
+		{"VLESS link", "vless://" + id + "@192.0.2.1:443?security=tls&sni=example.com", vless},
+		{"VLESS in Clash", clash("type: vless, uuid: " + id + ", tls: true, servername: example.com"), vless},
+		{"VMess link", "vmess://" + id + "@192.0.2.1:443?encryption=auto", vmess},
+		{"VMess QR link", "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"add":"192.0.2.1","port":443,"id":"`+id+`","scy":"auto"}`)), vmess},
+		{"VMess in Clash", clash("type: vmess, alterId: 0, cipher: auto, uuid: " + id), vmess},
+		{"Trojan link", "trojan://pw@192.0.2.1:443?sni=example.com", trojan},
+		{"Trojan in Clash", clash("type: trojan, password: pw, sni: example.com"), trojan},
+		{"Shadowsocks link", "ss://YWVzLTI1Ni1nY206cHc@192.0.2.1:443", shadowsocks},
+		{"Shadowsocks in Clash", clash("type: ss, cipher: aes-256-gcm, password: pw"), shadowsocks},
+		{"SOCKS link", "socks://u:p@192.0.2.1:443", socks},
+		{"SOCKS in Clash", clash("type: socks5, username: u, password: p"), socks},
+		{"HTTP link", "http://u:p@192.0.2.1:443", http},
+		{"Hysteria2 link", "hy2://pw@192.0.2.1:443?sni=example.com", hysteria},
+		{"Hysteria2 in Clash", clash("type: hysteria2, password: pw, sni: example.com"), hysteria},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			imported, err := ImportClientProfiles(test.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var root struct {
+				Outbounds []struct{ Settings map[string]any }
+			}
+			var want map[string]any
+			if err := errors.Join(json.Unmarshal(imported.Profiles[0].Config, &root), json.Unmarshal([]byte(test.settings), &want)); err != nil {
+				t.Fatal(err)
+			}
+			if got := root.Outbounds[0].Settings; !reflect.DeepEqual(got, want) {
+				t.Errorf("settings %v, want %v", got, want)
+			}
+		})
+	}
+}

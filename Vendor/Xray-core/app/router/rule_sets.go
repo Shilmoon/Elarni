@@ -6,9 +6,9 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // Elarni: failover in the core moves to a server whose tunnel would run under other rules, with
@@ -320,7 +320,10 @@ func (r *Router) resolveTag(chosen *selection, rule *Rule) (tag, policyGroup str
 // balancersOf is the balancers of the rule set, the router's own for nil.
 func (r *Router) balancersOf(set *ruleSet) map[string]*Balancer {
 	if set == nil {
-		return *r.balancers.Load()
+		if own := r.balancers.Load(); own != nil { // nil: a router without a configuration
+			return *own
+		}
+		return nil
 	}
 	return *set.balancers.Load()
 }

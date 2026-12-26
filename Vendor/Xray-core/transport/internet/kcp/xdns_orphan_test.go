@@ -28,6 +28,11 @@ func silentResolver(t *testing.T) gonet.PacketConn {
 	return resolver
 }
 
+// The table of transports is the core's, which these tests do not import.
+func init() {
+	internet.Transports[ProtocolName] = internet.Transport{NewConfig: NewConfig}
+}
+
 func xdnsStream(t *testing.T, domain string, resolver gonet.PacketConn) *internet.MemoryStreamConfig {
 	t.Helper()
 	settings, err := internet.ToMemoryStreamConfig(&internet.StreamConfig{ProtocolName: ProtocolName, Udpmasks: []*serial.TypedMessage{
@@ -42,15 +47,21 @@ func xdnsStream(t *testing.T, domain string, resolver gonet.PacketConn) *interne
 	return settings
 }
 
-func dialXDNS(settings *internet.MemoryStreamConfig) (stat.Connection, error) {
-	return DialKCP(context.Background(), net.TCPDestination(net.DomainAddress("vpn.invalid"), 443), settings)
+// newDialer returns the dialer of an outbound with settings.
+func newDialer(settings *internet.MemoryStreamConfig) *dialer {
+	d, _ := NewDialer(context.Background(), settings)
+	return d.(*dialer)
+}
+
+func dialXDNS(d *dialer) (stat.Connection, error) {
+	return d.Dial(context.Background(), net.TCPDestination(net.DomainAddress("vpn.invalid"), 443))
 }
 
 // dialOnceFree dials as soon as there is a place: a connection gives its own back a moment after it ends.
-func dialOnceFree(t *testing.T, settings *internet.MemoryStreamConfig) stat.Connection {
+func dialOnceFree(t *testing.T, d *dialer) stat.Connection {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		conn, err := dialXDNS(settings)
+		conn, err := dialXDNS(d)
 		if err == nil {
 			return conn
 		}
@@ -61,22 +72,22 @@ func dialOnceFree(t *testing.T, settings *internet.MemoryStreamConfig) stat.Conn
 }
 
 // How the outbound of a connection, which still writes, and the connection itself come to be closed.
-var xdnsEnds = map[string]func(t *testing.T, silent *internet.MemoryStreamConfig, resolver gonet.PacketConn) (end func()){
-	"the connection first": func(t *testing.T, silent *internet.MemoryStreamConfig, _ gonet.PacketConn) func() {
+var xdnsEnds = map[string]func(t *testing.T, silent *dialer, resolver gonet.PacketConn) (end func()){
+	"the connection first": func(t *testing.T, silent *dialer, _ gonet.PacketConn) func() {
 		conn := dialOnceFree(t, silent)
 		writeXDNS(t, conn)
-		return func() { conn.Close(); internet.ReleaseTransport(silent) }
+		return func() { conn.Close(); silent.Close() }
 	},
-	"the outbound first": func(t *testing.T, silent *internet.MemoryStreamConfig, _ gonet.PacketConn) func() {
+	"the outbound first": func(t *testing.T, silent *dialer, _ gonet.PacketConn) func() {
 		conn := dialOnceFree(t, silent)
 		writeXDNS(t, conn)
 		return func() {
-			internet.ReleaseTransport(silent)
+			silent.Close()
 			writeXDNS(t, conn) // still in use
 			conn.Close()
 		}
 	},
-	"the outbound during the dial": func(t *testing.T, silent *internet.MemoryStreamConfig, resolver gonet.PacketConn) func() {
+	"the outbound during the dial": func(t *testing.T, silent *dialer, resolver gonet.PacketConn) func() {
 		// The dial has its place and stops at the socket to its resolver.
 		dialing, goOn, dialed := make(chan struct{}), make(chan struct{}), make(chan stat.Connection, 1)
 		var held atomic.Bool
@@ -104,7 +115,7 @@ var xdnsEnds = map[string]func(t *testing.T, silent *internet.MemoryStreamConfig
 		case <-dialed:
 			t.FailNow()
 		}
-		internet.ReleaseTransport(silent)
+		silent.Close()
 		close(goOn)
 		conn := <-dialed
 		if conn == nil {
@@ -131,11 +142,11 @@ func TestAClosedOutboundLeavesXDNSToTheNextOne(t *testing.T) {
 			// The clients of other tests may still close: the places are taken up to the last one here.
 			roomForClosingClients(t)
 			resolver := silentResolver(t)
-			end := start(t, xdnsStream(t, "t.example.com", resolver), resolver)
+			end := start(t, newDialer(xdnsStream(t, "t.example.com", resolver)), resolver)
 			var taken []stat.Connection
-			full := xdnsStream(t, "n.example.com", resolver)
+			full := newDialer(xdnsStream(t, "n.example.com", resolver))
 			t.Cleanup(func() {
-				internet.ReleaseTransport(full)
+				full.Close()
 				for _, conn := range taken {
 					conn.Close()
 				}
@@ -164,7 +175,7 @@ func TestAClosedOutboundLeavesItsXDNSQuestionsToTheNextOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			resolver := silentResolver(t)
-			end := start(t, xdnsStream(t, "t.example.com", resolver), resolver)
+			end := start(t, newDialer(xdnsStream(t, "t.example.com", resolver)), resolver)
 			question := make([]byte, 2048)
 			resolver.SetReadDeadline(time.Now().Add(20 * time.Second))
 			for n := range limits.EndpointInFlight { // the connection takes them all
@@ -173,9 +184,9 @@ func TestAClosedOutboundLeavesItsXDNSQuestionsToTheNextOne(t *testing.T) {
 				}
 			}
 			end()
-			next := xdnsStream(t, "n.example.com", resolver)
+			next := newDialer(xdnsStream(t, "n.example.com", resolver))
 			conn := dialOnceFree(t, next)
-			defer func() { internet.ReleaseTransport(next); conn.Close() }()
+			defer func() { next.Close(); conn.Close() }()
 			writeXDNS(t, conn)
 			resolver.SetReadDeadline(time.Now().Add(5 * time.Second))
 			for asked := false; !asked; {

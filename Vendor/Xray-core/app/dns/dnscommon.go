@@ -8,16 +8,14 @@ import (
 	"strings"
 	"time"
 
+	dns_feature "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	dns_feature "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -287,16 +285,17 @@ func forcedDNSOutboundFromContext(ctx context.Context) string {
 	return session.GetForcedOutboundTagFromContext(ctx)
 }
 
-// toDnsContext create a new background context with parent inbound, session and dns log
+// Shared DNS links outlive individual queries but retain their routing metadata.
 func toDnsContext(ctx context.Context, addr string) context.Context {
-	dnsCtx := probe.DNSContext(core.ToBackgroundDetachedContext(ctx), ctx)
-	// Elarni: the query is routed by the rule set of the DNS that sends it (views.go), and carries
-	// its originating DNS instance so IsOwnLink recognizes it without tag matching.
+	dnsCtx := context.Background()
+	if server, ok := ctx.Value(dnsKey{}).(*DNS); ok {
+		dnsCtx = server.ctx
+	}
+	dnsCtx = probe.DNSContext(dnsCtx, ctx)
+	// Elarni: the query is routed by the rule set of the DNS that sends it, which is in server.ctx, and in the
+	// F5 context it is made for (views.go).
 	if set, bound := routing.RuleSetFromContext(ctx); bound {
 		dnsCtx = routing.ContextWithRuleSet(dnsCtx, set)
-	}
-	if origin, ok := ctx.Value(ownLinkKey{}).(*DNS); ok && origin != nil {
-		dnsCtx = context.WithValue(dnsCtx, ownLinkKey{}, origin)
 	}
 	if key, ok := routing.DNSContextFromContext(ctx); ok {
 		dnsCtx = routing.ContextWithDNSContext(dnsCtx, key)

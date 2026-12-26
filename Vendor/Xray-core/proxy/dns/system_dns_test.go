@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -218,14 +218,14 @@ func TestInvalidHijackedAddressQuestionsAreRejectedBeforeLookup(t *testing.T) {
 // A static alias can be outside the scope even though its target uses System DNS.
 type aliasSystemClient struct{ *systemClient }
 
-func (c aliasSystemClient) LookupIP(name string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (c aliasSystemClient) LookupIP(ctx context.Context, name string, option dns.IPOption) ([]net.IP, uint32, error) {
 	if strings.TrimSuffix(name, ".") == "alias.example" {
 		name = "git.internal.lan."
 	}
 	if c.UsesSystemDNS(name) {
-		c.SystemExchange(context.Background(), name, namedQuery(10, name, dnsmessage.TypeA))
+		c.SystemExchange(ctx, name, namedQuery(10, name, dnsmessage.TypeA))
 	}
-	return c.staticClient.LookupIP(name, option)
+	return c.staticClient.LookupIP(ctx, name, option)
 }
 
 func TestMalformedAliasDoesNotReachSystemDNS(t *testing.T) {

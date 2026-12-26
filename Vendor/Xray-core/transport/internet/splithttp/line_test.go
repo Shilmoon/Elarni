@@ -298,7 +298,7 @@ func xhttpTransport(t *testing.T, l *line, name, settings string) transport {
 	client := xhttpClient(t, false, settings)
 	dest := destination(t, relayAddr)
 	return transport{name: name, dial: func(ctx context.Context) (gonet.Conn, error) {
-		return splithttp.Dial(ctx, dest, client)
+		return client.Dial(ctx, dest)
 	}}
 }
 

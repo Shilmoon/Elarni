@@ -1,6 +1,7 @@
 package xdns
 
 import (
+	"context"
 	"io"
 	gonet "net"
 	"net/http"
@@ -13,13 +14,12 @@ import (
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 func TestNewDOHResolverRejectsUnsupportedCongestionAndExcessWorkers(t *testing.T) {
 	// Unsupported congestion ("brutal" instead of "force-brutal") must return error, never panic.
-	if _, err := NewDOHResolver(&ResolverProto{
+	if _, err := NewDOHResolver(context.Background(), &ResolverProto{
 		Worker:    1,
 		TlsConfig: &tls.Config{NextProtocol: []string{"h3"}},
 		QuicConfig: &internet.QuicParams{
@@ -30,7 +30,7 @@ func TestNewDOHResolverRejectsUnsupportedCongestionAndExcessWorkers(t *testing.T
 	}
 
 	// Excess worker count must be rejected before spawning goroutines.
-	if _, err := NewDOHResolver(&ResolverProto{
+	if _, err := NewDOHResolver(context.Background(), &ResolverProto{
 		Worker:    maxResolverWorkers + 1,
 		TlsConfig: &tls.Config{},
 	}, nil); err == nil {
@@ -39,7 +39,7 @@ func TestNewDOHResolverRejectsUnsupportedCongestionAndExcessWorkers(t *testing.T
 }
 
 func TestNewTCPResolverRejectsExcessWorkers(t *testing.T) {
-	if _, err := NewTCPResolver(&ResolverProto{
+	if _, err := NewTCPResolver(context.Background(), &ResolverProto{
 		Worker: maxResolverWorkers + 1,
 	}, nil); err == nil {
 		t.Fatal("expected excessive TCP worker count to fail")
@@ -68,11 +68,11 @@ func TestUDPResolverTakesDatagramsFromItsResolverOnly(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var local gonet.PacketConn
-			dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+			dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 				local = listen()
-				return &net.PacketConnWrapper{PacketConn: local, Dest: tc.dest}, nil
+				return local, tc.dest, nil
 			}}
-			resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: server.LocalAddr().String()}, dialer)
+			resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: server.LocalAddr().String()}, dialer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -181,26 +181,26 @@ func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan stru
 // fail do not use up the room of a resolver.
 func TestQuestionThatDidNotLeaveReturnsItsCredit(t *testing.T) {
 	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
-	for name, dialer := range map[string]func(t *testing.T) (*finalmask.Dialer, func()){
-		"after a redial that failed": func(t *testing.T) (*finalmask.Dialer, func()) {
+	for name, dialer := range map[string]func(t *testing.T) (*internet.MaskDialer, func()){
+		"after a redial that failed": func(t *testing.T) (*internet.MaskDialer, func()) {
 			first := newNotedPacketConn()
 			var dials atomic.Int32
-			return &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+			return &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 				if dials.Add(1) == 1 {
-					return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+					return first, dest, nil
 				}
-				return nil, io.ErrUnexpectedEOF
+				return nil, nil, io.ErrUnexpectedEOF
 			}}, func() { first.die(t) }
 		},
-		"after a write that failed": func(*testing.T) (*finalmask.Dialer, func()) {
-			return &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-				return &net.PacketConnWrapper{PacketConn: &refusingPacketConn{closed: make(chan struct{})}, Dest: dest}, nil
+		"after a write that failed": func(*testing.T) (*internet.MaskDialer, func()) {
+			return &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
+				return &refusingPacketConn{closed: make(chan struct{})}, dest, nil
 			}}, func() {}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dialer, breakSocket := dialer(t)
-			resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
+			resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -235,7 +235,7 @@ func TestQuestionThatDidNotLeaveReturnsItsCredit(t *testing.T) {
 var busyResolvers = map[string]func(t *testing.T) (Resolver, <-chan struct{}){
 	"TCP": func(t *testing.T) (Resolver, <-chan struct{}) {
 		server := newSilentDNSOverTCP(t, func(int) bool { return false })
-		resolver, err := newTCPResolver(&ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer(), time.Minute)
+		resolver, err := newTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer(), time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +249,7 @@ var busyResolvers = map[string]func(t *testing.T) (Resolver, <-chan struct{}){
 		}))
 		t.Cleanup(server.Close)
 		t.Cleanup(func() { close(release) })
-		resolver, err := NewDOHResolver(&ResolverProto{
+		resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 			Type:      "https",
 			Addr:      server.URL + "/dns-query",
 			Worker:    1,
@@ -312,17 +312,17 @@ func TestUDPResolverTellsOfAQueryThatDidNotLeave(t *testing.T) {
 	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
 	release := make(chan struct{})
 	var dials atomic.Int32
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 		switch dials.Add(1) {
 		case 1:
-			return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+			return first, dest, nil
 		case 2:
-			return nil, io.ErrUnexpectedEOF
+			return nil, nil, io.ErrUnexpectedEOF
 		}
 		<-release
-		return &net.PacketConnWrapper{PacketConn: &refusingPacketConn{closed: make(chan struct{})}, Dest: dest}, nil
+		return &refusingPacketConn{closed: make(chan struct{})}, dest, nil
 	}}
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,15 +401,15 @@ func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
 			free := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(free)
 			var dials atomic.Int32
-			dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+			dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 				if dials.Add(1) == 1 {
-					return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+					return first, dest, nil
 				}
 				close(dialing)
 				<-release
-				return &net.PacketConnWrapper{PacketConn: second, Dest: dest}, nil
+				return second, dest, nil
 			}}
-			resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
+			resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -447,13 +447,13 @@ func TestUDPResolverRedialsADeadSocket(t *testing.T) {
 	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
 	moved := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 54), Port: 53}
 	var dials atomic.Int32
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 		if dials.Add(1) == 1 {
-			return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+			return first, dest, nil
 		}
-		return &net.PacketConnWrapper{PacketConn: second, Dest: moved}, nil
+		return second, moved, nil
 	}}
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,10 +539,10 @@ func (c *heldPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 func TestUDPResolverEndsAWriteHeldPastItsDeadline(t *testing.T) {
 	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
 	conns := make(chan *heldPacketConn, 4)
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 		c := newHeldPacketConn()
 		conns <- c
-		return &net.PacketConnWrapper{PacketConn: c, Dest: dest}, nil
+		return c, dest, nil
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -604,8 +604,8 @@ func TestWriteHeldPastItsDeadlineReturnsItsCreditOnce(t *testing.T) {
 	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
 	conn := newHeldPacketConn()
 	defer close(conn.release)
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-		return &net.PacketConnWrapper{PacketConn: conn, Dest: dest}, nil
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
+		return conn, dest, nil
 	}})
 	if err != nil {
 		t.Fatal(err)

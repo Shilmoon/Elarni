@@ -9,20 +9,15 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // enterSniffed sends payload from inbound to target as one connection, with these sniffers on, and returns what the
 // session keeps of its outbound.
 func enterSniffed(d *DefaultDispatcher, inbound session.Inbound, target net.Destination, sniff []string, payload []byte) *session.Outbound {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	outbound := &session.Outbound{}
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	ctx = session.ContextWithInbound(ctx, &inbound)
+	ctx := session.ContextWithInbound(context.Background(), &inbound)
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{outbound})
 	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
 		Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: sniff,
@@ -30,7 +25,7 @@ func enterSniffed(d *DefaultDispatcher, inbound session.Inbound, target net.Dest
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, payload)))
 	_, downlink := pipe.New(pipe.WithoutSizeLimit())
-	common.Must(d.DispatchLink(ctx, target, &transport.Link{Reader: reader, Writer: downlink}))
+	common.Must(d.DispatchLink(ctx, target, &buf.Link{Reader: reader, Writer: downlink}))
 	return outbound
 }
 

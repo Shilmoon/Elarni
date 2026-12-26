@@ -2590,7 +2590,7 @@ func linuxXDNSDial(t *testing.T, resolver string) func() (net.Conn, error) {
 		t.Fatal(err)
 	}
 	settings, err := internet.ToMemoryStreamConfig(built)
-	if err != nil || settings.FinalMask == nil {
+	if err != nil || !settings.FinalMask.HasMasks() {
 		t.Fatal("no XDNS mask: ", err)
 	}
 	return func() (net.Conn, error) {

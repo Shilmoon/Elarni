@@ -10,38 +10,35 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
-// maskedDialer is a handler's dialer with the UDP masks of its stream; its connection's server has gone.
-type maskedDialer struct {
-	masks []finalmask.UDPMask
-	conn  func() stat.Connection
+// processMasked sends a request, whose app has closed its side, through an outbound to server with the UDP masks of
+// its stream. conn is its connection; nil: one whose server has gone.
+func processMasked(t *testing.T, server string, masks []internet.UDPMask, conn func() net.Conn) error {
+	t.Helper()
+	h := newOutbound(t, net.TCPDestination(net.DomainAddress(server), 443), &vless.Account{}, func(context.Context, net.Destination) (net.Conn, error) {
+		if conn != nil {
+			return conn(), nil
+		}
+		conn, server := gonet.Pipe()
+		_ = server.Close()
+		return conn, nil
+	})
+	h.StreamSettings.FinalMask = internet.NewFinalMask(nil, masks, nil)
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("app.invalid"), 80)}})
+	reader, writer := pipe.New()
+	writer.Close()
+	return h.Proxy.Process(ctx, &buf.Link{Reader: reader, Writer: writer})
 }
-
-func (d *maskedDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
-	if d.conn != nil {
-		return d.conn(), nil
-	}
-	conn, server := gonet.Pipe()
-	_ = server.Close()
-	return conn, nil
-}
-func (d *maskedDialer) DestIpAddress() net.IP                                 { return nil }
-func (d *maskedDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
-func (d *maskedDialer) UDPMasks() []finalmask.UDPMask                         { return d.masks }
 
 type failingConn struct {
 	gonet.Conn
@@ -72,19 +69,11 @@ func TestTunnelingLogLeavesOutALogicalServer(t *testing.T) {
 		lines = append(lines, m.String())
 	}, func() log.Severity { return log.Severity_Debug })
 	t.Cleanup(func() { log.SetTap(nil, nil) })
-	id := uuid.New()
-	for server, masks := range map[string][]finalmask.UDPMask{
+	for server, masks := range map[string][]internet.UDPMask{
 		"logical-server.invalid":  {(&xdns.Config{}).Owned()},
 		"ordinary-server.invalid": nil,
 	} {
-		h := &Handler{policyManager: policy.DefaultManager{}, server: &protocol.ServerSpec{
-			Destination: net.TCPDestination(net.DomainAddress(server), 443),
-			User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(id)}},
-		}}
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("app.invalid"), 80)}})
-		reader, writer := pipe.New()
-		writer.Close()
-		if err := h.Process(ctx, &transport.Link{Reader: reader, Writer: writer}, &maskedDialer{masks: masks}); err == nil {
+		if err := processMasked(t, server, masks, nil); err == nil {
 			t.Fatalf("a request to %s went through a server that has gone", server)
 		}
 	}
@@ -99,23 +88,15 @@ func TestTunnelingLogLeavesOutALogicalServer(t *testing.T) {
 // Elarni: a lazy TLS failure on a logical-destination stream hides requested and certificate names from
 // error text while keeping Unwrap, errors.Cause and cancellation; ordinary VLESS keeps its full error text.
 func TestLogicalServerHidesFailureNamesAndKeepsUnwrap(t *testing.T) {
-	id := uuid.New()
 	hostErr := x509.HostnameError{Host: "requested-sni.invalid", Certificate: &x509.Certificate{DNSNames: []string{"cert-host.invalid"}}}
-	run := func(masks []finalmask.UDPMask, readErr, writeErr error) error {
-		h := &Handler{policyManager: policy.DefaultManager{}, server: &protocol.ServerSpec{
-			Destination: net.TCPDestination(net.DomainAddress("logical-server.invalid"), 443),
-			User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(id)}},
-		}}
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("app.invalid"), 80)}})
-		reader, writer := pipe.New()
-		writer.Close()
-		return h.Process(ctx, &transport.Link{Reader: reader, Writer: writer}, &maskedDialer{masks: masks, conn: func() stat.Connection {
+	run := func(masks []internet.UDPMask, readErr, writeErr error) error {
+		return processMasked(t, "logical-server.invalid", masks, func() net.Conn {
 			c, s := gonet.Pipe()
 			t.Cleanup(func() { _ = s.Close() })
 			return &failingConn{Conn: c, readErr: readErr, writeErr: writeErr}
-		}})
+		})
 	}
-	logicalMasks := []finalmask.UDPMask{(&xdns.Config{}).Owned()}
+	logicalMasks := []internet.UDPMask{(&xdns.Config{}).Owned()}
 	for name, pair := range map[string][2]error{"first write": {nil, hostErr}, "first read": {hostErr, nil}} {
 		err := run(logicalMasks, pair[0], pair[1])
 		var got x509.HostnameError

@@ -51,7 +51,7 @@ func TestAFlowWhoseDialFailedLeavesAFullOldConnection(t *testing.T) {
 			old, log, flow, left, err := flowOfAFailingDial(t, 1, func(*client, *connection) {}, func(c *client) {
 				if moves {
 					internet.SocketPathChanged()
-					c.moved() // now: the manager's own call comes up to probeBound after the last one
+					c.moved() // now: the dialer's own call comes up to probeBound after the last one
 				}
 			})
 			if err == nil {

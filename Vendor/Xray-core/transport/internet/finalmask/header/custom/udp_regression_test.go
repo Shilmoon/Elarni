@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type stubPacketConn struct {
@@ -74,7 +74,7 @@ func TestUDPCustomWriteToDropsOversizedPacketWithoutErrorOrPanic(t *testing.T) {
 		Server: []*UDPItem{{Packet: []byte{0x11, 0x22, 0x33, 0x44}}},
 	}
 	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
-	oversized := make([]byte, finalmask.UDPSize)
+	oversized := make([]byte, internet.UDPSize)
 
 	for side, wrap := range map[string]func(*UDPConfig, net.PacketConn) (net.PacketConn, error){"client": NewConnClientUDP, "server": NewConnServerUDP} {
 		raw := newStubPacketConn()

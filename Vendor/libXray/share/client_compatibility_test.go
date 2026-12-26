@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/xtls/xray-core/app/outbound"
 	manager "github.com/xtls/xray-core/app/proxyman/outbound"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
@@ -359,7 +359,9 @@ func TestNullEntriesAreRefusedBeforeXrayBuildsThem(t *testing.T) {
 		"dns": conf.DNSOutboundConfig{}, "wireguard": conf.WireGuardConfig{}, "amneziawg": conf.WireGuardConfig{},
 	} {
 		for _, field := range reflect.VisibleFields(reflect.TypeOf(settings)) {
-			if field.Type.Kind() != reflect.Slice || field.Type.Elem().Kind() != reflect.Pointer {
+			// Xray keeps the nested "vnext" and "servers" as raw JSON and decodes them when it builds.
+			nested := strings.HasPrefix(field.Name, "Legacy")
+			if !nested && (field.Type.Kind() != reflect.Slice || field.Type.Elem().Kind() != reflect.Pointer) {
 				continue
 			}
 			lists++
@@ -373,7 +375,7 @@ func TestNullEntriesAreRefusedBeforeXrayBuildsThem(t *testing.T) {
 			}
 		}
 	}
-	if lists < 13 {
+	if lists < 15 {
 		t.Fatalf("found %d lists", lists)
 	}
 	for _, settings := range []string{`{"protocol":"vless","settings":{"servers":0,"rules":"","vnext":[null]}}`,

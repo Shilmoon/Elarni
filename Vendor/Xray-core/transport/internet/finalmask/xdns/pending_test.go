@@ -1,6 +1,7 @@
 package xdns
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"runtime"
@@ -124,7 +125,7 @@ func roomy() Limits {
 
 func testDomain(t *testing.T) *Domain {
 	t.Helper()
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +177,7 @@ func newClientHarness(t *testing.T, resolvers int, types ...uint16) *clientHarne
 // newHarnessOn is a harness whose client is of the account a, which has the clock.
 func newHarnessOn(t *testing.T, a *account, clock *testClock, extraPoll int32, resolvers int, types ...uint16) *clientHarness {
 	t.Helper()
-	domain, err := NewDomain("t.example.com", 255, 63, types, 0)
+	domain, err := NewDomain("t.example.com", 255, 63, types, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +509,8 @@ func TestClientMatchesAnswersOutOfOrderAndInAnotherCase(t *testing.T) {
 	// a recursive resolver may change the case of the question (0x20) and keep the case of the record
 	i, query := h.write("three")
 	h.resolvers[i].answer(t, h.answer(query, "third", func(m *dnsmessage.Message) {
-		ToUpper(m.Questions[0].Name.Data[:m.Questions[0].Name.Length])
+		name := m.Questions[0].Name.Data[:m.Questions[0].Name.Length]
+		copy(name, bytes.ToUpper(name))
 	}))
 	h.expect("third")
 }

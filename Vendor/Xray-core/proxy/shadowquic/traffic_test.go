@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/internal/coretest"
-	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy/shadowquic"
 )
 

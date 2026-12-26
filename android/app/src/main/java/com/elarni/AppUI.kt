@@ -922,10 +922,6 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
         val serverUnused = state.connection == "connected" && state.trafficState == "serverUnused"
         val warned = serverUnused || noTraffic || stalled
-        remember(catalog, state.activeNode, noTraffic, state.usingPreviousConfig) { state.trojanMux(catalog) }?.let { running ->
-            if (catalog.configRefusal(running) == "sharing_disabled") HomeNotice(tr(R.string.mux_may_be_the_cause_provider), null)
-            else HomeNotice(tr(R.string.mux_may_be_the_cause), null, tr(R.string.turn_mux_off) to { activity.run("turnTrojanMuxOff", obj("id" to running)) })
-        }
         val warning = Palette.warning.current
         ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (warned) warning else null)
         Text(when (state.connection) { "connected" -> if (serverUnused) tr(R.string.connected_server_not_used) else if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,

@@ -10,14 +10,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -164,23 +163,45 @@ type Client struct {
 	endpoint net.Destination
 	// Elarni F5: factory for creating an isolated per-context Server sharing immutable settings
 	// (expectedIPs, unexpectedIPs, policyID, endpoint, and the single shared FakeDNS pool).
-	newServer  func(ctx context.Context) (Server, error)
+	newServer  func() (Server, error)
 	ownsServer bool
 }
 
-// NewServer creates a name server object according to the network destination url.
-func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dispatcher, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) (Server, error) {
-	if address := dest.Address; address.Family().IsDomain() {
-		u, err := url.Parse(address.Domain())
-		if err != nil {
-			return nil, err
-		}
+func nameServerURL(dest net.Destination) (*url.URL, error) {
+	if dest.Address.Family().IsDomain() {
+		return url.Parse(dest.Address.Domain())
+	}
+	return nil, nil
+}
+
+func isLocalNameServerURL(u *url.URL) bool {
+	return u != nil && strings.EqualFold(u.String(), "localhost")
+}
+
+// NewServer creates a name server for the destination.
+func NewServer(dest net.Destination, dispatcher routing.Dispatcher, fakeDNS dns.FakeDNSEngine, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) (Server, error) {
+	u, err := nameServerURL(dest)
+	if err != nil {
+		return nil, err
+	}
+	return newServer(dest, u, dispatcher, fakeDNS, disableCache, serveStale, serveExpiredTTL, clientIP)
+}
+
+// newServer creates a name server for the destination.
+func newServer(dest net.Destination, u *url.URL, dispatcher routing.Dispatcher, fakeDNS dns.FakeDNSEngine, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) (Server, error) {
+	if u != nil {
 		switch {
-		case strings.EqualFold(u.String(), "localhost"):
+		case isLocalNameServerURL(u):
 			return NewLocalNameServer(), nil
 		case strings.EqualFold(u.Scheme, "https"): // DNS-over-HTTPS Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
+			}
 			return NewDoHNameServer(u, dispatcher, false, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 		case strings.EqualFold(u.Scheme, "h2c"): // DNS-over-HTTPS h2c Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
+			}
 			return NewDoHNameServer(u, dispatcher, true, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 		case strings.EqualFold(u.Scheme, "https+local"): // DNS-over-HTTPS Local mode
 			return NewDoHNameServer(u, nil, false, disableCache, serveStale, serveExpiredTTL, clientIP), nil
@@ -189,24 +210,33 @@ func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dis
 		case strings.EqualFold(u.Scheme, "quic+local"): // DNS-over-QUIC Local mode
 			return NewQUICNameServer(u, disableCache, serveStale, serveExpiredTTL, clientIP)
 		case strings.EqualFold(u.Scheme, "tcp"): // DNS-over-TCP Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
+			}
 			return NewTCPNameServer(u, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
 		case strings.EqualFold(u.Scheme, "tcp+local"): // DNS-over-TCP Local mode
 			return NewTCPLocalNameServer(u, disableCache, serveStale, serveExpiredTTL, clientIP)
-		case strings.EqualFold(u.String(), "fakedns"):
-			var fd dns.FakeDNSEngine
-			err = core.RequireFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				fd = fdns
-			})
-			if err != nil {
-				return nil, err
+		case strings.EqualFold(u.Scheme, "udp"): // UDP DNS Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
 			}
-			return NewFakeDNSServer(fd), nil
+			return NewUDPNameServer(u, dispatcher, false, disableCache, serveStale, serveExpiredTTL, clientIP)
+		case strings.EqualFold(u.Scheme, "udp+local"): // UDP DNS Local mode
+			return NewUDPNameServer(u, dispatcher, true, disableCache, serveStale, serveExpiredTTL, clientIP)
+		case strings.EqualFold(u.String(), "fakedns"):
+			if fakeDNS == nil {
+				return nil, errors.New("fakedns nameserver requires a FakeDNS engine")
+			}
+			return NewFakeDNSServer(fakeDNS), nil
 		}
 	}
 	if dest.Network == net.Network_Unknown {
 		dest.Network = net.Network_UDP
 	}
 	if dest.Network == net.Network_UDP { // UDP classic DNS mode
+		if dispatcher == nil {
+			return nil, errors.New("remote DNS server requires a dispatcher")
+		}
 		return NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 	}
 	return nil, errors.New("No available name server could be created from ", dest)
@@ -253,6 +283,8 @@ func plainEndpoint(dest net.Destination) net.Destination {
 // NewClient creates a DNS client managing a name server with client IP, domain rules and expected IPs.
 func NewClient(
 	ctx context.Context,
+	dispatcher routing.Dispatcher,
+	fakeDNS dns.FakeDNSEngine,
 	ns *NameServer,
 	clientIP net.IP,
 	disableCache bool, serveStale bool, serveExpiredTTL uint32,
@@ -260,85 +292,87 @@ func NewClient(
 	ipOption dns.IPOption,
 	updateRules func(bool),
 ) (*Client, error) {
+	dest := ns.Address.AsDestination()
+	u, err := nameServerURL(dest)
+	if err != nil {
+		return nil, errors.New("failed to create nameserver").Base(err)
+	}
+	updateRules(isLocalNameServerURL(u))
+
 	client := &Client{id: ns.Id}
-	err := core.RequireFeatures(ctx, func(dispatcher routing.Dispatcher) error {
-		dest := ns.Address.AsDestination()
-		// Create a new server for each client for now
-		server, err := NewServer(ctx, dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
+	// Create a new server for each client for now
+	server, err := newServer(dest, u, dispatcher, fakeDNS, disableCache, serveStale, serveExpiredTTL, clientIP)
+	if err != nil {
+		return nil, errors.New("failed to create nameserver").Base(err)
+	}
+
+	// Establish expected IPs
+	var expectedMatcher geodata.IPMatcher
+	if len(ns.ExpectedIp) > 0 {
+		expectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.ExpectedIp)
 		if err != nil {
-			return errors.New("failed to create nameserver").Base(err)
+			return nil, errors.New("failed to create expected ip matcher").Base(err)
 		}
+	}
 
-		_, isLocalDNS := server.(*LocalNameServer)
-		_, isFakeDNS := server.(*FakeDNSServer)
-		updateRules(isLocalDNS)
-
-		// Establish expected IPs
-		var expectedMatcher geodata.IPMatcher
-		if len(ns.ExpectedIp) > 0 {
-			expectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.ExpectedIp)
-			if err != nil {
-				return errors.New("failed to create expected ip matcher").Base(err)
-			}
+	// Establish unexpected IPs
+	var unexpectedMatcher geodata.IPMatcher
+	if len(ns.UnexpectedIp) > 0 {
+		unexpectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.UnexpectedIp)
+		if err != nil {
+			return nil, errors.New("failed to create unexpected ip matcher").Base(err)
 		}
+	}
 
-		// Establish unexpected IPs
-		var unexpectedMatcher geodata.IPMatcher
-		if len(ns.UnexpectedIp) > 0 {
-			unexpectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.UnexpectedIp)
-			if err != nil {
-				return errors.New("failed to create unexpected ip matcher").Base(err)
-			}
+	if len(clientIP) > 0 {
+		switch ns.Address.Address.GetAddress().(type) {
+		case *net.IPOrDomain_Domain:
+			errors.LogInfo(ctx, "DNS: client ", ns.Address.Address.GetDomain(), " uses clientIP ", clientIP.String())
+		case *net.IPOrDomain_Ip:
+			errors.LogInfo(ctx, "DNS: client ", net.IP(ns.Address.Address.GetIp()), " uses clientIP ", clientIP.String())
 		}
+	}
 
-		if len(clientIP) > 0 {
-			switch ns.Address.Address.GetAddress().(type) {
-			case *net.IPOrDomain_Domain:
-				errors.LogInfo(ctx, "DNS: client ", ns.Address.Address.GetDomain(), " uses clientIP ", clientIP.String())
-			case *net.IPOrDomain_Ip:
-				errors.LogInfo(ctx, "DNS: client ", net.IP(ns.Address.Address.GetIp()), " uses clientIP ", clientIP.String())
-			}
+	timeoutMs := 4000 * time.Millisecond
+	if ns.TimeoutMs > 0 {
+		timeoutMs = time.Duration(ns.TimeoutMs) * time.Millisecond
+	}
+
+	checkSystem := ns.QueryStrategy == QueryStrategy_USE_SYS
+
+	client.server = server
+	client.skipFallback = ns.SkipFallback
+	client.expectedIPs = expectedMatcher
+	client.unexpectedIPs = unexpectedMatcher
+	client.actPrior = ns.ActPrior
+	client.actUnprior = ns.ActUnprior
+	client.tag = tag
+	client.timeoutMs = timeoutMs
+	client.finalQuery = ns.FinalQuery
+	client.ipOption = &ipOption
+	client.checkSystem = checkSystem
+	client.policyID = ns.PolicyID
+	client.endpoint = plainEndpoint(dest)
+	// Elarni: the single FakeDNSEngine pool (and stateless localhost resolver) is shared across all
+	// isolated F5 contexts instead of duplicating pools.
+	_, isLocalDNS := server.(*LocalNameServer)
+	_, isFakeDNS := server.(*FakeDNSServer)
+	if !isFakeDNS && !isLocalDNS {
+		client.newServer = func() (Server, error) {
+			// not newServer: u is no longer as it was parsed, a DoH server writes its scheme into it
+			return NewServer(dest, dispatcher, fakeDNS, disableCache, serveStale, serveExpiredTTL, clientIP)
 		}
-
-		timeoutMs := 4000 * time.Millisecond
-		if ns.TimeoutMs > 0 {
-			timeoutMs = time.Duration(ns.TimeoutMs) * time.Millisecond
-		}
-
-		checkSystem := ns.QueryStrategy == QueryStrategy_USE_SYS
-
-		client.server = server
-		client.skipFallback = ns.SkipFallback
-		client.expectedIPs = expectedMatcher
-		client.unexpectedIPs = unexpectedMatcher
-		client.actPrior = ns.ActPrior
-		client.actUnprior = ns.ActUnprior
-		client.tag = tag
-		client.timeoutMs = timeoutMs
-		client.finalQuery = ns.FinalQuery
-		client.ipOption = &ipOption
-		client.checkSystem = checkSystem
-		client.policyID = ns.PolicyID
-		client.endpoint = plainEndpoint(dest)
-		// The single FakeDNSEngine pool (and stateless localhost resolver) is shared across all
-		// isolated F5 contexts instead of duplicating pools.
-		if !isFakeDNS && !isLocalDNS {
-			client.newServer = func(callCtx context.Context) (Server, error) {
-				return NewServer(callCtx, dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
-			}
-		}
-		return nil
-	})
-	return client, err
+	}
+	return client, nil
 }
 
 // cloneForContext creates a lightweight Client for an isolated F5 DNS context, sharing immutable
 // matchers, timeouts, and FakeDNS pools while giving remote/cached resolvers isolated caches and
 // transports (Elarni F5).
-func (c *Client) cloneForContext(ctx context.Context) (*Client, error) {
+func (c *Client) cloneForContext() (*Client, error) {
 	cloned := *c
 	if c.newServer != nil {
-		server, err := c.newServer(ctx)
+		server, err := c.newServer()
 		if err != nil {
 			return nil, err
 		}

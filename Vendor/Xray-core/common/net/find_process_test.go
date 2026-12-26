@@ -15,17 +15,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/router"
+	routingsession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/common/geodata"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	routingdns "github.com/xtls/xray-core/features/routing/dns"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 type processTestDNS struct{ dns.Client }
 
-func (processTestDNS) LookupIP(string, dns.IPOption) ([]xnet.IP, uint32, error) {
+func (processTestDNS) LookupIP(context.Context, string, dns.IPOption) ([]xnet.IP, uint32, error) {
 	return []xnet.IP{xnet.ParseIP("192.0.2.123")}, 60, nil
 }
 
@@ -118,9 +118,22 @@ func TestFindProcessAttributesForeignTCPAndUDP(t *testing.T) {
 					Inbound:  &session.Inbound{Source: origin},
 					Outbound: &session.Outbound{Target: target, OriginalTarget: original},
 				}
-				resolved := routingdns.ContextWithDNSClient(routingContext, processTestDNS{})
-				if !router.NewProcessNameMatcher([]string{path}).Apply(resolved) {
-					t.Fatalf("%s sniffing/DNS lost the originating process", network)
+				// The rule's address is the one the lookup gives, so the process is asked after it.
+				resolved, err := geodata.ParseIPRules([]string{"192.0.2.123"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rules := new(router.Router)
+				if err := rules.Init(context.Background(), &router.Config{DomainStrategy: router.Config_IpOnDemand, Rule: []*router.RoutingRule{
+					{Ip: resolved, Process: []string{path}, TargetTag: &router.RoutingRule_Tag{Tag: "child"}},
+				}}, processTestDNS{}, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				if route, err := rules.PickRoute(routingContext); err != nil || route.GetOutboundTag() != "child" {
+					t.Fatalf("%s sniffing/DNS lost the originating process: %v", network, err)
+				}
+				if !router.NewProcessNameMatcher([]string{path}).Apply(routingContext) {
+					t.Fatalf("%s sniffing lost the originating process", network)
 				}
 			}
 		})

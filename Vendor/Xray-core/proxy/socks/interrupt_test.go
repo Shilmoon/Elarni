@@ -9,23 +9,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 // cutMidReply sends part of a reply and, once the client has it, ends the outbound the way end says.
 type cutMidReply struct {
 	routing.Dispatcher
 	read chan struct{}
-	end  func(link *transport.Link)
+	end  func(link *buf.Link)
 }
 
-func (d cutMidReply) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d cutMidReply) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("part"))}); err != nil {
 		return err
 	}
@@ -56,7 +55,7 @@ func greeted(t *testing.T, dispatcher routing.Dispatcher) stdnet.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{config: &ServerConfig{AuthType: AuthType_NO_AUTH}, policyManager: policy.DefaultManager{}}
+	server := &Server{config: &ServerConfig{AuthType: AuthType_NO_AUTH}, policyManager: new(policy.Instance)}
 	port := listener.Addr().(*stdnet.TCPAddr).Port
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Gateway: net.TCPDestination(net.LocalHostIP, net.Port(port))})
 	go func() {
@@ -75,7 +74,7 @@ func greeted(t *testing.T, dispatcher routing.Dispatcher) stdnet.Conn {
 
 // readAfterCut connects through the SOCKS server, reads the part the outbound sent, lets it end, and returns
 // how the connection ended.
-func readAfterCut(t *testing.T, end func(link *transport.Link)) error {
+func readAfterCut(t *testing.T, end func(link *buf.Link)) error {
 	t.Helper()
 	read := make(chan struct{})
 	client := greeted(t, cutMidReply{read: read, end: end})
@@ -106,7 +105,7 @@ func isReset(err error) bool {
 // ended) interrupts the link: the SOCKS client, the packet bridge, gets a reset to pass on to the app,
 // not the FIN of a finished reply.
 func TestOutboundInterruptResetsTheClient(t *testing.T) {
-	err := readAfterCut(t, func(link *transport.Link) { common.Interrupt(link.Writer) })
+	err := readAfterCut(t, func(link *buf.Link) { common.Interrupt(link.Writer) })
 	if !isReset(err) {
 		t.Fatalf("the interrupted connection ended with %v; want a reset", err)
 	}
@@ -114,7 +113,7 @@ func TestOutboundInterruptResetsTheClient(t *testing.T) {
 
 // A reply that ended keeps its FIN, also when the outbound fails afterwards.
 func TestFinishedReplyKeepsItsEnd(t *testing.T) {
-	err := readAfterCut(t, func(link *transport.Link) {
+	err := readAfterCut(t, func(link *buf.Link) {
 		common.Close(link.Writer)
 		common.Interrupt(link.Writer)
 	})
@@ -130,7 +129,7 @@ type earlyReplyDispatcher struct {
 	reply []byte
 }
 
-func (d earlyReplyDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d earlyReplyDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(d.reply)}); err != nil {
 		return err
 	}

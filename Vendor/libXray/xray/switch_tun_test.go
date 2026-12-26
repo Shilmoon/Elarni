@@ -13,7 +13,6 @@ import (
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // The running core's tun outlives a switch: it keeps its addresses and routes at every moment of it, and the new
@@ -64,7 +63,7 @@ func TestSwitchKeepsTheTun(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		d := runningCore().(*core.Instance).GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+		d := runningCore().(*core.Instance).Dispatcher.(*dispatcher.DefaultDispatcher)
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			_, _ = conn.Write([]byte("probe"))
 			_, _, entries := d.RecentConnections(0)

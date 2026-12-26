@@ -12,16 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
 )
 
 // testHandler is an outbound handler, which answers LoopbackServer for its proxy as the
@@ -36,7 +36,7 @@ type testHandler struct {
 func (testHandler) Start() error                              { return nil }
 func (testHandler) Close() error                              { return nil }
 func (h testHandler) Tag() string                             { return h.tag }
-func (testHandler) Dispatch(context.Context, *transport.Link) {}
+func (testHandler) Dispatch(context.Context, *buf.Link)       {}
 func (testHandler) SenderSettings() *serial.TypedMessage      { return nil }
 func (testHandler) ProxySettings() *serial.TypedMessage       { return nil }
 func (h testHandler) LoopbackServer() (net.Destination, bool) { return h.server, h.loopback }
@@ -44,9 +44,6 @@ func (h testHandler) LoopbackServer() (net.Destination, bool) { return h.server,
 // testHandlers is an outbound manager; it selects for balancers what their selectors name.
 type testHandlers map[string]outbound.Handler
 
-func (testHandlers) Type() interface{}                                  { return outbound.ManagerType() }
-func (testHandlers) Start() error                                       { return nil }
-func (testHandlers) Close() error                                       { return nil }
 func (m testHandlers) GetHandler(tag string) outbound.Handler           { return m[tag] }
 func (testHandlers) GetDefaultHandler() outbound.Handler                { return nil }
 func (testHandlers) AddHandler(context.Context, outbound.Handler) error { return nil }

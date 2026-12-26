@@ -9151,6 +9151,49 @@ mod backup_v2_tests {
         }
     }
 
+    /// A backup is refused as a whole when the key table lacks a key that a server of it has.
+    #[test]
+    fn a_server_with_the_cores_newest_settings_can_be_backed_up() {
+        let server = |protocol: &str, multiplex: Value, stream: Value| {
+            json!({
+                "tag": "proxy", "protocol": protocol, "streamSettings": stream,
+                "settings": {"address": "a.invalid", "port": 443,
+                    "id": "11111111-1111-1111-1111-111111111111", "multiplex": multiplex},
+            })
+        };
+        let configs = [
+            json!({"outbounds": [server("vless",
+                json!({"maxInnerConns": 8, "maxReuseTimes": 64, "xudpMaxInnerConns": 16,
+                    "xudpMaxReuseTimes": 64, "xudpProxyUDP443": "reject"}),
+                json!({"network": "raw"}))]}),
+            json!({"outbounds": [
+                server("vmess", json!({"concurrency": 8, "xudpConcurrency": 16}), json!({"network": "raw"})),
+                {"tag": "block", "protocol": "freedom", "settings": {"firewall": [{
+                    "action": "block", "network": "tcp,udp", "port": "25,465", "ip": ["192.0.2.0/24"], "delay": "1-5",
+                    "logLevel": "none", "reply": {"type": "custom", "customResponseData": "AA=="}, "blockDelay": "1-5"}]}},
+            ]}),
+            json!({"outbounds": [server("vless", json!({}), json!({"network": "raw", "finalmask": {"tcp": [{
+                "type": "xmc", "settings": {"hostname": "a.invalid", "password": "fixture", "noPadding": false,
+                    "paddings": [{"length": "10-20", "direction": "c2s", "delay": "1-2"}],
+                    "dataChannel": "a:data", "paddingChannel": "a:pad", "protocolVersion": 777}}]}}))]}),
+        ];
+        for config in configs {
+            let catalog = json!({
+                "version": 2,
+                "subscriptions": [{"id": "s1", "name": "S", "nodes": [
+                    {"id": "n1", "name": "N", "format": "xrayProfile", "config": config}]}],
+                "routes": [], "assignments": {}, "policyGroups": [],
+            });
+            let sanitized = sanitize(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+            let sealed = serde_json::to_value(&sanitized.catalog).unwrap();
+            assert_eq!(
+                sealed["subscriptions"][0]["nodes"][0]["config"],
+                catalog["subscriptions"][0]["nodes"][0]["config"]
+            );
+            assert!(validate(&serde_json::to_vec(&sealed).unwrap(), 0).is_ok());
+        }
+    }
+
     #[test]
     fn a_host_the_subscription_settings_accept_can_be_backed_up() {
         for (host, valid) in [

@@ -15,7 +15,7 @@ import (
 // nameClient is an XHTTP/3 client of its own, so each dial opens a new connection, that has the
 // core's DNS resolve the server name.
 func nameClient(t *testing.T) *internet.MemoryStreamConfig {
-	client := xhttpClient(t, true, `{"path":"/x","mode":"stream-one"}`)
+	client := xhttpClientConfig(t, true, `{"path":"/x","mode":"stream-one"}`)
 	client.SocketSettings = &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_USE_IP}
 	return client
 }
@@ -45,7 +45,7 @@ func TestXHTTP3ReachesTheNextAddressOfTheServerName(t *testing.T) {
 	dial := func() time.Duration {
 		t.Helper()
 		started := time.Now()
-		conn := dialXHTTP(t, udptest.LoopbackNamesContext(), dest, ipv6First(nameClient(t)))
+		conn := dialXHTTP(t, udptest.LoopbackNamesContext(), dest, splithttp.OpenDialer(t, ipv6First(nameClient(t))))
 		if err := echo(conn, 1); err != nil {
 			t.Fatal(err)
 		}
@@ -92,7 +92,7 @@ func TestXHTTP3NamesEachSilentAddressOfTheServerName(t *testing.T) {
 	port := net.Port(v6.LocalAddr().(*gonet.UDPAddr).Port)
 	dest := net.TCPDestination(net.DomainAddress("xhttp-silent.test"), port)
 	started := time.Now()
-	conn, err := splithttp.Dial(udptest.LoopbackNamesContext(), dest, nameClient(t))
+	conn, err := splithttp.OpenDialer(t, nameClient(t)).Dial(udptest.LoopbackNamesContext(), dest)
 	if took := time.Since(started); took > budget+500*time.Millisecond {
 		t.Fatalf("the session failed after %v, budget %v", took, budget)
 	}

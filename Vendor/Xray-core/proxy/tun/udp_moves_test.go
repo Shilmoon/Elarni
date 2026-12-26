@@ -11,16 +11,12 @@ import (
 	dnsapp "github.com/xtls/xray-core/app/dns"
 	apppolicy "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -51,7 +47,7 @@ func newMovingFlows(t *testing.T) *movingFlows {
 		move := f.move.Load()
 		return context.WithValue(context.Background(), moveKey{}, move), move
 	}
-	f.alike = func(ctx context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
+	f.alike = func(ctx context.Context, _ *routing.FlowRoute, dst net.Destination) bool {
 		f.asked <- dst.NetAddr() + " under " + string('0'+rune(ctx.Value(moveKey{}).(uint64)))
 		return <-f.answers
 	}
@@ -246,11 +242,11 @@ func newTwoSetCore(t *testing.T, hosts, otherHosts map[string]string, other ...*
 		}
 		records = append(records, &dnsapp.Config_HostMapping{Domain: rule, Ip: [][]byte{stdnet.ParseIP(address).To4()}})
 	}
-	view, err := f.instance.GetFeature(featuredns.ClientType()).(*dnsapp.DNS).NewView("other", &dnsapp.Config{StaticHosts: records})
+	view, err := f.instance.DNS.(*dnsapp.DNS).NewView("other", &dnsapp.Config{StaticHosts: records})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rules := f.instance.GetFeature(routing.RouterType()).(*router.Router)
+	rules := f.instance.Router
 	if err := rules.InstallRuleSet("other", &router.Config{Rule: append(other, never), BalancingRule: []*router.BalancingRule{servers}}, view); err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +398,7 @@ func TestSettleRechecksStaleUnderLockBeforeEvictingConfirmedFlow(t *testing.T) {
 			return context.Background(), 2
 		},
 		moves: func() uint64 { return 2 },
-		alike: func(_ context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
+		alike: func(_ context.Context, _ *routing.FlowRoute, dst net.Destination) bool {
 			if dst == peerB {
 				close(peerBInAlike)
 				<-releasePeerB
@@ -418,7 +414,7 @@ func TestSettleRechecksStaleUnderLockBeforeEvictingConfirmedFlow(t *testing.T) {
 		key:     key,
 		src:     src,
 		dst:     firstDst,
-		route:   &routing_session.FlowRoute{},
+		route:   &routing.FlowRoute{},
 		queue:   newPacketQueue(16),
 	}
 	c.confirmed.Store(1)
@@ -480,7 +476,7 @@ func TestSettleConfirmAndEvictNeverLeaveConfirmedFlowEvicted(t *testing.T) {
 			handleConnection: func(_ net.Conn, _ net.Destination) {},
 			inUse:            func() (context.Context, uint64) { return context.Background(), 2 },
 			moves:            func() uint64 { return 2 },
-			alike: func(_ context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
+			alike: func(_ context.Context, _ *routing.FlowRoute, dst net.Destination) bool {
 				return dst == peerA
 			},
 		}
@@ -490,7 +486,7 @@ func TestSettleConfirmAndEvictNeverLeaveConfirmedFlowEvicted(t *testing.T) {
 			key:     key,
 			src:     src,
 			dst:     firstDst,
-			route:   &routing_session.FlowRoute{},
+			route:   &routing.FlowRoute{},
 			queue:   newPacketQueue(16),
 		}
 		c.confirmed.Store(1)
@@ -553,7 +549,7 @@ func TestSettleNonStalePeerDoesNotEvictFlowConfirmedForNewerMove(t *testing.T) {
 		checkPeers:       true,
 		inUse:            func() (context.Context, uint64) { return context.Background(), 2 },
 		moves:            func() uint64 { return 3 },
-		alike: func(_ context.Context, _ *routing_session.FlowRoute, _ net.Destination) bool {
+		alike: func(_ context.Context, _ *routing.FlowRoute, _ net.Destination) bool {
 			// While peer Y is checking alike() for move 2, the tunnel advances to move 3
 			// and peer X confirms c for move 3 before Y takes the table lock.
 			c.confirm(3)
@@ -566,7 +562,7 @@ func TestSettleNonStalePeerDoesNotEvictFlowConfirmedForNewerMove(t *testing.T) {
 		key:     key,
 		src:     src,
 		dst:     firstDst,
-		route:   &routing_session.FlowRoute{},
+		route:   &routing.FlowRoute{},
 		queue:   newPacketQueue(16),
 	}
 	c.confirmed.Store(2)
@@ -602,7 +598,7 @@ func TestSettleNonStalePeerDoesNotEvictFlowConfirmedForNewerMove(t *testing.T) {
 type policyTUNCore struct {
 	*fakeNameCore
 	router   *router.Router
-	stats    stats.Manager
+	stats    *appstats.Instance
 	answered int64 // bytes of the datagrams that came to an ask
 }
 
@@ -616,15 +612,13 @@ func newPolicyTUNCore(t *testing.T, hosts map[string]string, rules []*router.Rou
 		serial.ToTypedMessage(&appstats.Config{}),
 		serial.ToTypedMessage(&apppolicy.Config{System: &apppolicy.SystemPolicy{Stats: &apppolicy.SystemPolicy_Stats{OutboundUplink: true}}}))
 	for _, exit := range []string{"exit-a", "exit-b"} {
-		if err := core.AddOutboundHandler(f.instance, directOutbound(exit, internet.DomainStrategy_FORCE_IP4)); err != nil {
-			t.Fatal(err)
-		}
+		addOutbound(t, f.instance, directOutbound(exit, internet.DomainStrategy_FORCE_IP4))
 	}
-	r := f.instance.GetFeature(routing.RouterType()).(*router.Router)
+	r := f.instance.Router
 	if _, err := r.InstallPolicyGroups(router.PolicyConfig{Revision: 1, BlockTag: "block", Groups: groups}); err != nil {
 		t.Fatal(err)
 	}
-	return &policyTUNCore{fakeNameCore: f, router: r, stats: f.instance.GetFeature(stats.ManagerType()).(stats.Manager)}
+	return &policyTUNCore{fakeNameCore: f, router: r, stats: f.instance.Stats}
 }
 
 // uplinkBytes is what the exit tag has sent. An answer can come before its datagram is counted, so it

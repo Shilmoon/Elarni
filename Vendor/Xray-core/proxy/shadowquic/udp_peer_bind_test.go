@@ -11,11 +11,10 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/socks"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Exercises the real Go-to-Rust SOCKS5 UDP ASSOCIATE path with two loopback source ports:
@@ -224,7 +223,7 @@ func TestShadowQUICClientProcessAdvertisesPreBoundUDPPortAndFiltersPeer(t *testi
 
 	procDone := make(chan error, 1)
 	go func() {
-		procDone <- c.Process(ctx, &transport.Link{Reader: upR, Writer: downW}, nil)
+		procDone <- c.Process(ctx, &buf.Link{Reader: upR, Writer: downW})
 	}()
 
 	outBuf := buf.New()

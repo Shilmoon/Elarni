@@ -1,4 +1,4 @@
-// Package dns is an implementation of core.DNS feature.
+// Package dns implements Xray's DNS client.
 package dns
 
 import (
@@ -11,6 +11,9 @@ import (
 	"sync"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/flightrecorder"
@@ -19,13 +22,14 @@ import (
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport/internet"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
-// DNS is a DNS rely server.
+// dnsKey is what the queries of a DNS, or of one of its rule-set views (Elarni), carry it by.
+type dnsKey struct{}
+
+// DNS resolves queries using the configured name servers.
 type DNS struct {
 	sync.Mutex
 	disableFallback        bool
@@ -35,6 +39,7 @@ type DNS struct {
 	hosts                  *StaticHosts
 	clients                []*Client
 	ctx                    context.Context
+	cancel                 context.CancelFunc
 	domainMatcher          geodata.DomainMatcher
 	matcherInfos           []*DomainMatcherInfo
 	tag                    string
@@ -45,12 +50,15 @@ type DNS struct {
 	system *systemLookup
 	// Elarni: the DNS of the other rule sets by name, held by the DNS of the tunnel's own rules,
 	// which is their parent (views.go). Under the mutex, with started and closed.
-	views   map[string]*DNS
-	parent  *DNS
-	pool    *contextPool
-	ohm     outbound.Manager
-	started bool
-	closed  bool
+	views  map[string]*DNS
+	parent *DNS
+	pool   *contextPool
+	ohm    outbound.Manager
+	// Elarni: what the DNS of another rule set is made with too.
+	dispatcher routing.Dispatcher
+	fakeDNS    dns.FakeDNSEngine
+	started    bool
+	closed     bool
 }
 
 // DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
@@ -60,7 +68,7 @@ type DomainMatcherInfo struct {
 }
 
 // New creates a new DNS server with given configuration.
-func New(ctx context.Context, config *Config) (*DNS, error) {
+func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fakeDNS dns.FakeDNSEngine) (*DNS, error) {
 	// Elarni: what this DNS sends is routed by its own rule set also while another is in use;
 	// made without one it is the DNS of the tunnel's own rules (views.go).
 	if unbound(ctx) {
@@ -179,7 +187,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 			return nil, errors.New("no QueryStrategy available for ", ns.Address)
 		}
 
-		client, err := NewClient(ctx, ns, myClientIP, disableCache, serveStale, serveExpiredTTL, tag, clientIPOption, updateRules)
+		client, err := NewClient(ctx, dispatcher, fakeDNS, ns, myClientIP, disableCache, serveStale, serveExpiredTTL, tag, clientIPOption, updateRules)
 		if err != nil {
 			return nil, errors.New("failed to create client").Base(err)
 		}
@@ -209,11 +217,10 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 	// Elarni: marks queries originated by this DNS instance (or one of its rule-set views) so
 	// IsOwnLink identifies internal DNS traffic by context origin instead of matching inbound tags
 	// across standby views.
-	server := &DNS{
+	s := &DNS{
 		hosts:                  hosts,
 		ipOption:               &ipOption,
 		clients:                clients,
-		ctx:                    ctx,
 		domainMatcher:          domainMatcher,
 		matcherInfos:           matcherInfos,
 		tag:                    defaultTag,
@@ -224,21 +231,14 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		script:                 script,
 		system:                 system,
 		pool:                   newContextPool(),
+		dispatcher:             dispatcher,
+		fakeDNS:                fakeDNS,
 	}
-	server.ctx = context.WithValue(ctx, ownLinkKey{}, server)
-	if core.FromContext(ctx) != nil {
-		_ = core.RequireFeatures(ctx, func(ohm outbound.Manager) {
-			server.Lock()
-			server.ohm = ohm
-			server.Unlock()
-		})
+	s.ctx, s.cancel = context.WithCancel(context.WithValue(ctx, dnsKey{}, s))
+	if features := internet.SystemDialerFeatures(ctx); features != nil {
+		_, s.ohm = features()
 	}
-	return server, nil
-}
-
-// Type implements common.HasType.
-func (*DNS) Type() interface{} {
-	return dns.ClientType()
+	return s, nil
 }
 
 // Start implements common.Runnable.
@@ -271,6 +271,7 @@ func (s *DNS) Start() error {
 
 // Close implements common.Closable.
 func (s *DNS) Close() error {
+	s.cancel()
 	// Elarni: with the DNS of every other rule set and every isolated F5 context.
 	s.Lock()
 	views := s.views
@@ -289,23 +290,20 @@ func (s *DNS) Close() error {
 		s.stopRetiring()
 	}
 	s.system.close()
+	for _, client := range s.clients {
+		_ = common.Close(client.server)
+	}
 	if s.script != nil {
 		s.script.close()
 	}
-	for _, client := range s.clients {
-		common.Close(client.server)
-	}
 	return nil
 }
-
-// ownLinkKey identifies a query originated by a DNS instance (or one of its rule-set views).
-type ownLinkKey struct{}
 
 // IsOwnLink implements proxy.dns.ownLinkVerifier
 func (s *DNS) IsOwnLink(ctx context.Context) bool {
 	// Elarni: identify internal DNS traffic by the originating DNS instance in ctx, never by
 	// matching an inbound tag against standby views (whose tag could collide with a real listener).
-	if origin, ok := ctx.Value(ownLinkKey{}).(*DNS); ok && origin != nil {
+	if origin, ok := ctx.Value(dnsKey{}).(*DNS); ok && origin != nil {
 		return slices.Contains(s.every(), origin)
 	}
 	return false
@@ -337,19 +335,36 @@ func (s *DNS) MayUseSystemResolver() bool {
 }
 
 // LookupIP implements dns.Client.
-func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	return s.lookupIP(domain, option, true)
+//
+// Elarni: the lookup is made in the isolated F5 DNS context that ctx carries (views.go), in the base view when it
+// carries none; ctx is otherwise only its caller, whose end ends the wait.
+func (s *DNS) LookupIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	return s.lookupIP(ctx, domain, option, true)
 }
 
 // lookupIP is LookupIP; an answer that no app is given is not recorded as one (Elarni: Standby).
-func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result []net.IP, ttl uint32, lookupErr error) {
-	return s.lookupIPWith(s.ctx, s.clients, domain, option, record)
+func (s *DNS) lookupIP(ctx context.Context, domain string, option dns.IPOption, record bool) ([]net.IP, uint32, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, ctx.Err()
+	}
+	base, clients := s.ctx, s.clients
+	// A bootstrap lookup made while an isolated resolver dials stays out of its context, or it would wait for itself.
+	if s.script == nil && (ctx == nil || ctx.Value(dnsKey{}) == nil) {
+		if key, ok := s.dnsContextKeyFromLookup(ctx); ok {
+			dc, isolated, err := s.pool.acquire(s, ctx, key)
+			if err != nil {
+				return nil, 0, err
+			}
+			defer dc.release()
+			base, clients = dc.ctx, isolated
+		}
+	}
+	ctx, cancel := mergeLookupContext(base, ctx)
+	defer cancel()
+	return s.lookupIPWith(ctx, clients, domain, option, record)
 }
 
 func (s *DNS) lookupIPWith(ctx context.Context, clients []*Client, domain string, option dns.IPOption, record bool) (result []net.IP, ttl uint32, lookupErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if flightrecorder.Enabled() {
 		id, started := flightrecorder.NextID(), time.Now()
 		flightrecorder.Record(flightrecorder.Event{Name: "dns_start", Connection: id})
@@ -357,6 +372,10 @@ func (s *DNS) lookupIPWith(ctx context.Context, clients []*Client, domain string
 			flightrecorder.Record(flightrecorder.Event{Name: "dns_done", Connection: id, Code: probe.Code(lookupErr), Values: map[string]int64{"elapsed_ms": time.Since(started).Milliseconds(), "answers": int64(len(result))}})
 		}()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+
 	// Normalize the FQDN form query
 	domain = strings.TrimSuffix(domain, ".")
 	// Elarni: under the name as asked, also when the hosts replace it with another name.
@@ -427,12 +446,12 @@ func (s *DNS) lookupIPWith(ctx context.Context, clients []*Client, domain string
 		probe.Emit(ctx, "target_dns_resolver", nil, 0)
 	}
 	if s.script != nil {
-		return s.script.query(domain, option)
+		return s.script.query(ctx, domain, option)
 	}
 	if s.enableParallelQuery {
-		return s.parallelQueryWith(ctx, clients, domain, option)
+		return s.parallelQuery(ctx, clients, domain, option)
 	} else {
-		return s.serialQueryWith(ctx, clients, domain, option)
+		return s.serialQuery(ctx, clients, domain, option)
 	}
 }
 
@@ -509,7 +528,7 @@ func (s *DNS) allowedFamilies(option dns.IPOption) dns.IPOption {
 	return option
 }
 
-func (s *DNS) sortClientsWith(ctx context.Context, allClients []*Client, domain string) []*Client {
+func (s *DNS) sortClients(ctx context.Context, allClients []*Client, domain string) []*Client {
 	clients := make([]*Client, 0, len(allClients))
 	clientUsed := make([]bool, len(allClients))
 	clientNames := make([]string, 0, len(allClients))
@@ -581,33 +600,42 @@ func logDecision(ctx context.Context, domain string, domainRules []string, clien
 	}
 }
 
-func mergeQueryErrors(domain string, errs []error) error {
+func mergeQueryErrors(errs []error) error {
 	if len(errs) == 0 {
 		return dns.ErrEmptyResponse
 	}
-
-	var noRNF error
+	var result error
 	for _, err := range errs {
-		if go_errors.Is(err, errRecordNotFound) {
-			continue // server no response, ignore
-		} else if noRNF == nil {
-			noRNF = err
-		} else if !go_errors.Is(err, noRNF) {
-			return errors.New("returning nil for domain ", domain).Base(errors.Combine(errs...))
+		if err == errRecordNotFound {
+			continue
 		}
+		if go_errors.Is(err, dns.ErrEmptyResponse) { // Elarni: also errAnsweredEmpty
+			err = dns.ErrEmptyResponse
+		}
+		if err != dns.ErrEmptyResponse {
+			if rc, ok := err.(dns.RCodeError); !ok || rc == 0 {
+				// unknown upstream error
+				return dns.RCodeError(dnsmessage.RCodeServerFailure)
+			}
+		}
+		if result != nil && result != err {
+			return dns.RCodeError(dnsmessage.RCodeServerFailure)
+		}
+		result = err
 	}
-	if go_errors.Is(noRNF, dns.ErrEmptyResponse) {
-		return dns.ErrEmptyResponse
+
+	if result == nil {
+		return dns.RCodeError(dnsmessage.RCodeServerFailure)
 	}
-	if noRNF == nil {
-		noRNF = errRecordNotFound
-	}
-	return errors.New("returning nil for domain ", domain).Base(noRNF)
+	return result
 }
 
-func (s *DNS) serialQueryWith(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (s *DNS) serialQuery(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var errs []error
-	for _, client := range s.sortClientsWith(ctx, allClients, domain) {
+	for _, client := range s.sortClients(ctx, allClients, domain) {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		if !option.FakeEnable && strings.EqualFold(client.Name(), "FakeDNS") {
 			errors.LogDebug(ctx, "skip DNS resolution for domain ", domain, " at server ", client.Name())
 			continue
@@ -617,6 +645,9 @@ func (s *DNS) serialQueryWith(ctx context.Context, allClients []*Client, domain 
 
 		if len(ips) > 0 {
 			return ips, ttl, nil
+		}
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
 		}
 
 		errors.LogInfoInner(ctx, err, "failed to lookup ip for domain ", domain, " at server ", client.Name(), " in serial query mode")
@@ -631,14 +662,16 @@ func (s *DNS) serialQueryWith(ctx context.Context, allClients []*Client, domain 
 		}
 		errs = append(errs, err)
 	}
-	return nil, 0, mergeQueryErrors(domain, errs)
+	return nil, 0, mergeQueryErrors(errs)
 }
 
-func (s *DNS) parallelQueryWith(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (s *DNS) parallelQuery(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var errs []error
-	clients := s.sortClientsWith(ctx, allClients, domain)
+	clients := s.sortClients(ctx, allClients, domain)
 
-	resultsChan := asyncQueryAll(domain, option, clients, ctx)
+	queryCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resultsChan := asyncQueryAll(domain, option, clients, queryCtx)
 
 	groups, groupOf := makeGroups( /*s.ctx,*/ clients)
 	results := make([]*queryResult, len(clients))
@@ -649,7 +682,12 @@ func (s *DNS) parallelQueryWith(ctx context.Context, allClients []*Client, domai
 
 	nextGroup := 0
 	for range clients {
-		result := <-resultsChan
+		var result queryResult
+		select {
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case result = <-resultsChan:
+		}
 		results[result.index] = &result
 
 		gi := groupOf[result.index]
@@ -695,7 +733,7 @@ func (s *DNS) parallelQueryWith(ctx context.Context, allClients []*Client, domai
 		}
 	}
 
-	return nil, 0, mergeQueryErrors(domain, errs)
+	return nil, 0, mergeQueryErrors(errs)
 }
 
 type queryResult struct {
@@ -725,7 +763,7 @@ func asyncQueryAll(domain string, option dns.IPOption, clients []*Client, ctx co
 		go func(i int, c *Client) {
 			qctx := ctx
 			if !c.server.IsDisableCache() {
-				nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeoutMs*2)
+				nctx, cancel := context.WithTimeout(ctx, c.timeoutMs*2)
 				qctx = nctx
 				defer cancel()
 			}
@@ -793,10 +831,4 @@ func makeGroups( /*ctx context.Context,*/ clients []*Client) ([]group, []int) {
 	// errors.LogDebug(ctx, b.String())
 
 	return groups, groupOf
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
 }

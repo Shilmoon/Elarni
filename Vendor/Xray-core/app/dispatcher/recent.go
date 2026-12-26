@@ -5,10 +5,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: the connections view lists recent routing decisions with the app that routing found.
@@ -105,8 +105,9 @@ func (r *recentConnections) kind(handler outbound.Handler) string {
 		switch settings.Type {
 		case "xray.proxy.freedom.Config":
 			kind = "direct"
-		case "xray.proxy.blackhole.Config":
-			kind = "block"
+			if blocks(handler) {
+				kind = "block"
+			}
 		case "xray.proxy.loopback.Config":
 			kind = "routing"
 		case "xray.proxy.dns.Config":

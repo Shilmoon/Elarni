@@ -28,6 +28,7 @@ func TestSniffTLSRejectsOversizedRecordLength(t *testing.T) {
 	partial[2] = 0x01
 	binary.BigEndian.PutUint16(partial[3:5], 2048)
 	partial[5] = 0x01
+	partial[9], partial[10] = 0x03, 0x03 // TLS 1.2 handshake version
 	if _, err := SniffTLS(partial); err != protocol.ErrProtoNeedMoreData {
 		t.Fatalf("SniffTLS(partial ClientHello) err = %v, want ErrProtoNeedMoreData", err)
 	}

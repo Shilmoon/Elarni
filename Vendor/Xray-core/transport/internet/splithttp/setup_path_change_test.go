@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -39,7 +40,7 @@ func TestConnectionSetUpAcrossAChangeIsChecked(t *testing.T) {
 			}
 			result := make(chan dialed, 1)
 			go func() {
-				conn, err := splithttp.Dial(context.Background(), dest, client)
+				conn, err := client.Dial(context.Background(), dest)
 				result <- dialed{conn, err}
 			}()
 			for deadline := time.Now().Add(5 * time.Second); connections() == 0; time.Sleep(time.Millisecond) {
@@ -83,7 +84,8 @@ func TestConnectionSetUpAcrossAChangeIsChecked(t *testing.T) {
 func TestH3RegistrationDuringTeardownAndPathChangeDoesNotHang(t *testing.T) {
 	t.Cleanup(splithttp.SetPathChangeTiming(500*time.Millisecond, 50*time.Millisecond))
 	server := echoServer(t, true, nil)
-	client := xhttpClient(t, true, `{"path":"/x","mode":"stream-one","xmux":{"maxConnections":1}}`)
+	settings := xhttpClientConfig(t, true, `{"path":"/x","mode":"stream-one","xmux":{"maxConnections":1}}`)
+	client := splithttp.OpenDialer(t, settings)
 	dest := destination(t, server)
 	paused, resume := make(chan struct{}), make(chan struct{})
 	var first sync.Once
@@ -101,7 +103,7 @@ func TestH3RegistrationDuringTeardownAndPathChangeDoesNotHang(t *testing.T) {
 	dialed := make(chan struct{})
 	go func() {
 		defer close(dialed)
-		if conn, err := splithttp.Dial(ctx, dest, client); err == nil {
+		if conn, err := client.Dial(ctx, dest); err == nil {
 			conn.Close()
 		}
 	}()
@@ -113,7 +115,7 @@ func TestH3RegistrationDuringTeardownAndPathChangeDoesNotHang(t *testing.T) {
 	tornDown := make(chan struct{})
 	go func() {
 		defer close(tornDown)
-		internet.ReleaseTransport(client)
+		common.Close(client)
 	}()
 	time.Sleep(100 * time.Millisecond) // the teardown is waiting for the paused dial
 	notified := make(chan struct{})
@@ -133,8 +135,9 @@ func TestH3RegistrationDuringTeardownAndPathChangeDoesNotHang(t *testing.T) {
 		}
 	}
 	next := make(chan error, 1)
+	client = splithttp.OpenDialer(t, settings) // the next outbound's
 	go func() {
-		conn, err := splithttp.Dial(ctx, dest, client)
+		conn, err := client.Dial(ctx, dest)
 		if err == nil {
 			err = echo(conn, 2)
 			conn.Close()

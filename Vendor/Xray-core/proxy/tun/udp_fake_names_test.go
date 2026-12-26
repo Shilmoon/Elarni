@@ -10,21 +10,19 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	dnsapp "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
 	applog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
-	_ "github.com/xtls/xray-core/app/proxyman/inbound"
-	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/proxy/blackhole"
+	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/loopback"
 	"github.com/xtls/xray-core/transport/internet"
@@ -89,7 +87,7 @@ type fakeNameCore struct {
 	dispatcher *dispatcher.DefaultDispatcher
 	replies    chan fakeNameReply
 	started    chan net.Destination // the first destination of each flow that started
-	instance   *core.Instance
+	instance   *runtime.Instance
 	move       func() // to the server of the second rule set, where the core has one (udp_moves_test.go)
 }
 
@@ -105,8 +103,8 @@ func newFakeNameCoreWithStrategy(t *testing.T, strategy internet.DomainStrategy,
 }
 
 // directOutbound is a direct outbound that takes strategy.
-func directOutbound(tag string, strategy internet.DomainStrategy) *core.OutboundHandlerConfig {
-	return &core.OutboundHandlerConfig{
+func directOutbound(tag string, strategy internet.DomainStrategy) *configpb.OutboundHandlerConfig {
+	return &configpb.OutboundHandlerConfig{
 		Tag:            tag,
 		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: strategy}),
 		ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
@@ -122,7 +120,7 @@ func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map
 		}
 		records = append(records, &dnsapp.Config_HostMapping{Domain: rule, Ip: [][]byte{stdnet.ParseIP(address).To4()}})
 	}
-	config := &core.Config{
+	config := &configpb.Config{
 		App: append([]*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}), // no logs, as in the app
 			serial.ToTypedMessage(&dispatcher.Config{}),
@@ -131,31 +129,20 @@ func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map
 			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
 			serial.ToTypedMessage(rules),
 		}, apps...),
-		Outbound: []*core.OutboundHandlerConfig{directOutbound("direct", strategy), directOutbound("other", strategy),
-			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+		Outbound: []*configpb.OutboundHandlerConfig{directOutbound("direct", strategy), directOutbound("other", strategy),
+			{Tag: "block", ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})},
 			{Tag: "again", ProxySettings: serial.ToTypedMessage(&loopback.Config{InboundTag: "again"})}},
 	}
 	if fakeDNS {
 		config.App = append(config.App, serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}))
 	}
-	instance, err := core.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { instance.Close() })
-	created, err := core.CreateObject(instance, &Config{Name: "test", MTU: 1500})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := created.(*Handler)
+	instance := startCore(t, config)
+	handler := newTUN(t, instance)
 	t.Cleanup(func() { handler.cancel() })
 	handler.sniffingRequest = session.SniffingRequest{Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"fakedns", "http", "tls", "quic"}}
 
 	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8), instance: instance, handler: handler}
-	f.dispatcher = instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	f.dispatcher = instance.Dispatcher.(*dispatcher.DefaultDispatcher)
 	f.udp = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
 		f.started <- dst
 		handler.HandleConnection(conn, dst)
@@ -165,7 +152,7 @@ func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map
 	})
 	handler.attach(f.udp)
 	t.Cleanup(f.udp.Close)
-	f.engine, _ = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	f.engine = instance.FakeDNS
 	return f
 }
 
@@ -465,7 +452,7 @@ func TestUDPLiteralPeerNotedWhenFakeNameTableFull(t *testing.T) {
 		handler: h,
 		src:     net.UDPDestination(net.ParseAddress("198.51.100.254"), 40003),
 		dst:     fakeFirst,
-		route:   routing_session.NewFlowRoute(),
+		route:   routing.NewFlowRoute(),
 	}
 	c.route.Resolve(host)
 
@@ -495,7 +482,7 @@ func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
 		memberA  = "elarni-policy-client-a"
 		memberB  = "elarni-policy-client-b"
 	)
-	inst, err := core.New(&core.Config{
+	inst := startCore(t, &configpb.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}),
 			serial.ToTypedMessage(&dispatcher.Config{}),
@@ -525,21 +512,14 @@ func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
 				}},
 			}),
 		},
-		Outbound: []*core.OutboundHandlerConfig{
-			{Tag: blockTag, ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+		Outbound: []*configpb.OutboundHandlerConfig{
+			{Tag: blockTag, ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})},
 			{Tag: memberA, ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
 			{Tag: memberB, ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := inst.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer inst.Close()
 
-	r := inst.GetFeature(routing.RouterType()).(*router.Router)
+	r := inst.Router
 	if _, err := r.InstallPolicyGroups(router.PolicyConfig{
 		Revision: 1,
 		BlockTag: blockTag,
@@ -551,8 +531,8 @@ func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	dnsClient := inst.GetFeature(featuredns.ClientType()).(featuredns.ContextClient)
-	fakeEngine := inst.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	dnsClient := inst.DNS
+	fakeEngine := inst.FakeDNS
 
 	pickAndLookup := func(wantMember string) (net.IP, net.IP, routing.PolicyPinned) {
 		t.Helper()
@@ -574,11 +554,11 @@ func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
 			Member:          wantMember,
 			OwnerGeneration: gen,
 		})
-		ips4, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", featuredns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
+		ips4, _, err := dnsClient.LookupIP(ctx, "app.policy.test", featuredns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
 		if err != nil || len(ips4) != 1 || ips4[0].To4() == nil {
 			t.Fatalf("v4 FakeDNS lookup under %s = (%v, %v)", wantMember, ips4, err)
 		}
-		ips6, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", featuredns.IPOption{IPv4Enable: false, IPv6Enable: true, FakeEnable: true})
+		ips6, _, err := dnsClient.LookupIP(ctx, "app.policy.test", featuredns.IPOption{IPv4Enable: false, IPv6Enable: true, FakeEnable: true})
 		if err != nil || len(ips6) != 1 || ips6[0].To4() != nil {
 			t.Fatalf("v6 FakeDNS lookup under %s = (%v, %v)", wantMember, ips6, err)
 		}
@@ -606,7 +586,7 @@ func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
 
 	// flowLookupContext propagates the flow's settled F5 policy group ownership and selected member
 	// so real-address lookups for secondary FakeDNS v4/v6 peers stay in the effective F5 context.
-	flow := &udpConn{route: routing_session.NewFlowRoute()}
+	flow := &udpConn{route: routing.NewFlowRoute()}
 	flow.route.SettleWithOwnership(memberB, routing.FlowOwnership{
 		Role:            routing.FlowOwnerPolicyGroup,
 		PolicyGroup:     groupTag,

@@ -106,7 +106,7 @@ func runProbeCore(parent context.Context, configJSON string, limit time.Duration
 			if event.Stage == "target_response" {
 				diagnostic.HTTPStatus = event.Status
 			}
-			if err != nil && event.Stage == "target_dns_done" && event.Code != "ok" {
+			if err != nil && !errors.Is(err, context.Canceled) && event.Stage == "target_dns_done" && event.Code != "ok" {
 				diagnostic.Code = "target_dns_failed"
 				diagnostic.Stage = "target_dns"
 			}
@@ -197,6 +197,10 @@ func runProbeCore(parent context.Context, configJSON string, limit time.Duration
 	diagnostic.Stage = "target_request"
 	probe.Emit(ctx, "request_begin", nil, 0)
 	err = measure(ctx)
+	// The end of ctx closes the core's connections, and the request may see that first.
+	if err != nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	probe.Emit(ctx, "request_end", err, 0)
 	return
 }

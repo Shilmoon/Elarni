@@ -14,13 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // A network change that moves the path to the server keeps the flows on the client they started on, and
@@ -691,17 +690,19 @@ func recordStarts(t testing.TB, start func([]byte) (nativeClient, error)) *start
 
 // shortHandshake limits the flows' handshake, so that one through a client whose server does not answer
 // fails soon.
-type shortHandshake struct{ policy.DefaultManager }
-
-func (shortHandshake) ForLevel(level uint32) policy.Session {
-	p := policy.DefaultManager{}.ForLevel(level)
-	p.Timeouts.Handshake = 3 * time.Second
+func shortHandshake(t testing.TB) *policy.Instance {
+	p, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
+		0: {Timeout: &policy.Policy_Timeout{Handshake: &policy.Second{Value: 3}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return p
 }
 
 func lifecycleClient(t testing.TB, server uint16) *Client {
 	c := testClient(server)
-	c.policy = shortHandshake{}
+	c.policy = shortHandshake(t)
 	t.Cleanup(func() { c.Close() })
 	return c
 }
@@ -746,7 +747,7 @@ func openFlow(t testing.TB, c *Client, network xnet.Network, port uint16) *flow 
 	f := &flow{t: t, udp: network == xnet.Network_UDP, input: input, output: output, cancel: cancel, finished: make(chan struct{})}
 	go func() {
 		defer close(f.finished)
-		_ = c.Process(ctx, &transport.Link{Reader: inputReader, Writer: outputWriter}, nil)
+		_ = c.Process(ctx, &buf.Link{Reader: inputReader, Writer: outputWriter})
 	}()
 	t.Cleanup(f.end)
 	return f

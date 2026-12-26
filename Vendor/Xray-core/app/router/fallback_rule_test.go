@@ -4,12 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 type countingDNS struct {
@@ -17,10 +17,7 @@ type countingDNS struct {
 	lookups int
 }
 
-func (*countingDNS) Type() interface{} { return dns.ClientType() }
-func (*countingDNS) Start() error      { return nil }
-func (*countingDNS) Close() error      { return nil }
-func (d *countingDNS) LookupIP(domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
+func (d *countingDNS) LookupIP(_ context.Context, domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
 	d.lookups++
 	if answer, found := d.answers[domain]; found {
 		return []net.IP{net.ParseIP(answer)}, 60, nil

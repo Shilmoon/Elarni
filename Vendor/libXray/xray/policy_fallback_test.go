@@ -17,8 +17,6 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
-	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -1082,7 +1080,7 @@ func TestPolicyFallbackIsolationReapingAndF5Counters(t *testing.T) {
 		t.Fatalf("unexpected initial failover status: %+v (%v)", foBefore, foRunning)
 	}
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	recSeqBefore := routes.Moves()
 	coreServerMu.Unlock()
 

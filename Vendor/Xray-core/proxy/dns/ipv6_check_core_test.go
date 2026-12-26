@@ -19,10 +19,8 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/internal/coretest"
-	_ "github.com/xtls/xray-core/main/distro/all"
 	dns_proxy "github.com/xtls/xray-core/proxy/dns"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -168,7 +166,7 @@ func TestAAAAAnswersOfACoreFollowTheRouteOfEachName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("dns-out").(*proxyman_outbound.Handler).GetOutbound().(*dns_proxy.Handler)
+	handler := instance.Outbound.GetHandler("dns-out").(*proxyman_outbound.Handler).GetOutbound().(*dns_proxy.Handler)
 	handler.SetIPv6Services(v6, v4, 2*time.Second)
 	if err := instance.Start(); err != nil {
 		t.Fatal(err)
@@ -374,7 +372,7 @@ func TestAListedProgramKeepsTheIPv6ThatItsOwnTargetCarries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("dns-out").(*proxyman_outbound.Handler).GetOutbound().(*dns_proxy.Handler)
+			handler := instance.Outbound.GetHandler("dns-out").(*proxyman_outbound.Handler).GetOutbound().(*dns_proxy.Handler)
 			handler.SetIPv6Services(v6, v4, 2*time.Second)
 			if err := instance.Start(); err != nil {
 				t.Fatal(err)

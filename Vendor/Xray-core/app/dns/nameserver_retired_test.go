@@ -11,11 +11,10 @@ import (
 	"time"
 	"weak"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -75,10 +74,7 @@ func TestWhatANameServerRetiredIsNotHeldByItsStoppedTimer(t *testing.T) {
 // contexts drain for grace.
 func startedF5DNS(t *testing.T, disp routing.Dispatcher, tag, address string, grace time.Duration) *DNS {
 	t.Helper()
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	common.Must(instance.AddFeature(disp))
-	root, err := New(context.WithValue(context.Background(), core.XrayKey(1), instance), makeF5DNSConfig(tag, address, false))
+	root, err := New(context.Background(), makeF5DNSConfig(tag, address, false), disp, nil)
 	common.Must(err)
 	root.pool.drainGrace = grace
 	common.Must(root.Start())
@@ -154,7 +150,7 @@ func TestF5DNSContextRetireDrainsInFlightAndReclaimsResources(t *testing.T) {
 			healthyRes := make(chan string, 1)
 			healthyErr := make(chan error, 1)
 			go func() {
-				ips, _, lerr := root.LookupIPContext(
+				ips, _, lerr := root.LookupIP(
 					routing.ContextWithDNSContext(context.Background(), g1Key("exit-slow", 1)),
 					"healthy.test", dns.IPOption{IPv4Enable: true},
 				)
@@ -198,7 +194,7 @@ func TestF5DNSContextRetireDrainsInFlightAndReclaimsResources(t *testing.T) {
 			// 2. Hung in-flight lookup on G1 gen 3 is forcibly aborted when drain grace elapses.
 			hungDone := make(chan error, 1)
 			go func() {
-				_, _, lerr := root.LookupIPContext(
+				_, _, lerr := root.LookupIP(
 					routing.ContextWithDNSContext(context.Background(), g1Key("exit-hung", 3)),
 					"stalled.test", dns.IPOption{IPv4Enable: true},
 				)
@@ -310,7 +306,7 @@ func TestRetiredF5DNSContextIsNotHeldByStoppedTimer(t *testing.T) {
 	var weakCtx weak.Pointer[dnsContext]
 	done := make(chan error, 1)
 	go func() {
-		_, _, lerr := root.LookupIPContext(routing.ContextWithDNSContext(context.Background(), k1), "gc.test", dns.IPOption{IPv4Enable: true})
+		_, _, lerr := root.LookupIP(routing.ContextWithDNSContext(context.Background(), k1), "gc.test", dns.IPOption{IPv4Enable: true})
 		done <- lerr
 	}()
 	<-entered
@@ -338,13 +334,15 @@ func TestRetiredF5DNSContextIsNotHeldByStoppedTimer(t *testing.T) {
 }
 
 // Regression for Round 1 Finding #1: Close() racing with periodic cleanup Start() in
-// CacheController.updateRecord and ClassicNameServer.addPendingRequest must never panic.
+// CacheController.updateRecord and ClassicNameServer.addPendingRequest must never panic. Start only sets
+// the timer of the first run, so a short interval brings that run on, and Close comes in the middle of it.
 func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 	t.Run("cache_controller_synchronized_close", func(t *testing.T) {
 		cc := NewCacheController("test-cc", false, false, 0)
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var once sync.Once
+		cc.cacheCleanup.Interval = time.Millisecond
 		origExec := cc.cacheCleanup.Execute
 		cc.cacheCleanup.Execute = func() error {
 			once.Do(func() {
@@ -389,6 +387,7 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var once sync.Once
+		udpNS.requestsCleanup.Interval = time.Millisecond
 		origExec := udpNS.requestsCleanup.Execute
 		udpNS.requestsCleanup.Execute = func() error {
 			once.Do(func() {
@@ -399,8 +398,8 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 		}
 
 		panicCh := make(chan any, 1)
-		resCh := make(chan bool, 1)
-		go func() {
+		resCh := make(chan bool, 2)
+		add := func() {
 			defer func() {
 				if r := recover(); r != nil {
 					panicCh <- r
@@ -411,10 +410,14 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 				ctx:        context.Background(),
 			})
 			resCh <- ok
-		}()
-
+		}
+		add()
 		receive(t, entered, "run of requestsCleanup.Execute")
+		if !receive(t, resCh, "end of addPendingRequest") {
+			t.Fatal("addPendingRequest refused a request before Close()")
+		}
 		common.Must(udpNS.Close())
+		go add()
 		close(release)
 
 		select {
@@ -510,7 +513,7 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 		}
 		lookupDone := make(chan error, 1)
 		go func() {
-			_, _, lerr := root.LookupIPContext(routing.ContextWithDNSContext(context.Background(), k1), "silent.test", dns.IPOption{IPv4Enable: true})
+			_, _, lerr := root.LookupIP(routing.ContextWithDNSContext(context.Background(), k1), "silent.test", dns.IPOption{IPv4Enable: true})
 			lookupDone <- lerr
 		}()
 

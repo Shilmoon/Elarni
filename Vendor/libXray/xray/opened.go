@@ -16,7 +16,6 @@ import (
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // Elarni: a listed app that was running before the tunnel started may keep connections that
@@ -441,7 +440,7 @@ func moveOpened(gen TunnelGeneration, tunnel []netip.Prefix, routed, cut func(ne
 	for connection, stays := range keeps {
 		keptOpened[connection] = stays
 	}
-	if recent, ok := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
+	if recent, ok := server.Dispatcher.(*dispatcher.DefaultDispatcher); ok {
 		recent.NoteOpenedBefore(entries)
 	}
 	return reset, kept, outside

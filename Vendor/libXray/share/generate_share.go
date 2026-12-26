@@ -194,57 +194,21 @@ func simpleObfsPlugin(stream *conf.StreamConfig) string {
 	return plugin
 }
 
-// userLoses reports user settings the vless:// and vmess:// links have no parameter for: a VLESS reverse
-// proxy, pre-connections or Vision padding seeds, VMess experiments. A user level or email only picks a
-// local policy and labels statistics in a client, so a link without them imports as the same server.
+// userLoses reports user settings the vless:// and vmess:// links have no parameter for: multiplexing, a
+// VLESS reverse proxy, pre-connections or Vision padding seeds, VMess experiments. A user level or email
+// only picks a local policy and labels statistics in a client, so a link without them imports as the same
+// server.
 func userLoses(outbound *conf.OutboundDetourConfig) bool {
-	vlessSet := func(reverse *conf.VLessReverseConfig, testpre uint32, testseed []uint32) bool {
-		return reverse != nil || testpre != 0 || len(testseed) > 0
-	}
 	switch outbound.Protocol {
 	case "vless":
 		settings, err := decodeOutboundSettings[conf.VLessOutboundConfig](*outbound)
-		if err != nil || vlessSet(settings.Reverse, settings.Testpre, settings.Testseed) {
-			return true
-		}
-		for _, server := range settings.Vnext {
-			if server == nil {
-				continue
-			}
-			for _, raw := range server.Users {
-				// As Xray reads a member of "users".
-				var user struct {
-					Reverse  *conf.VLessReverseConfig `json:"reverse"`
-					Testpre  uint32                   `json:"testpre"`
-					Testseed []uint32                 `json:"testseed"`
-				}
-				if json.Unmarshal(raw, &user) != nil || vlessSet(user.Reverse, user.Testpre, user.Testseed) {
-					return true
-				}
-			}
-		}
+		return err != nil || settings.Multiplex != nil || settings.Reverse != nil || settings.Testpre != 0 || len(settings.Testseed) > 0
 	case "vmess":
 		settings, err := decodeOutboundSettings[conf.VMessOutboundConfig](*outbound)
-		if err != nil || settings.Experiments != "" {
-			return true
-		}
-		for _, server := range settings.Receivers {
-			if server == nil {
-				continue
-			}
-			for _, raw := range server.Users {
-				// As Xray reads a member of "users".
-				var user conf.VMessAccount
-				if json.Unmarshal(raw, &user) != nil || user.Experiments != "" {
-					return true
-				}
-			}
-		}
+		return err != nil || settings.Multiplex != nil || settings.Experiments != ""
 	case "http":
 		settings, err := decodeOutboundSettings[conf.HTTPClientConfig](*outbound)
-		if err != nil || len(settings.Headers) > 0 {
-			return true
-		}
+		return err != nil || len(settings.Headers) > 0
 	}
 	return false
 }
@@ -352,6 +316,8 @@ func transportHost(host string, headers map[string]string) string {
 	return ""
 }
 
+// decodeOutboundSettings reads the settings into the flat fields: Xray JSON written by hand or by a panel
+// names its server in "vnext" or "servers" instead.
 func decodeOutboundSettings[T any](
 	proxy conf.OutboundDetourConfig,
 ) (*T, error) {
@@ -371,35 +337,17 @@ func decodeOutboundSettings[T any](
 			err,
 		)
 	}
+	if nested, ok := any(&settings).(interface{ FlattenLegacy() error }); ok {
+		if err := nested.FlattenLegacy(); err != nil {
+			return nil, fmt.Errorf("invalid %s outbound settings: %w", proxy.Protocol, err)
+		}
+	}
 	return &settings, nil
 }
 
-// shareUser is the one user of a "vnext" or "servers" member, in the fields the links carry.
-type shareUser struct {
-	ID         string `json:"id"`
-	Flow       string `json:"flow"`
-	Encryption string `json:"encryption"`
-	Security   string `json:"security"`
-	Username   string `json:"user"`
-	Password   string `json:"pass"`
-}
-
-// oneShareUser reads the user of a list that Xray allows one member: Xray JSON written by hand or by a
-// panel names its server in "vnext" or "servers" instead of the flat fields.
-func oneShareUser(protocol string, users []json.RawMessage) (*shareUser, error) {
-	if len(users) != 1 {
-		return nil, fmt.Errorf("%s outbound has %d users", protocol, len(users))
-	}
-	var user shareUser
-	if err := json.Unmarshal(users[0], &user); err != nil {
-		return nil, fmt.Errorf("invalid %s user: %w", protocol, err)
-	}
-	return &user, nil
-}
-
 // shareHost is the link's host and port; an outbound without a server has no link.
-func shareHost(protocol string, address *conf.Address, port uint16) (string, error) {
-	if address == nil || address.Address == nil {
+func shareHost(protocol string, address conf.Address, port uint16) (string, error) {
+	if address.Address == nil {
 		return "", fmt.Errorf("%s outbound has no server address", protocol)
 	}
 	return fmt.Sprintf("%s:%d", address, port), nil
@@ -409,10 +357,6 @@ func shadowsocksLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	settings, err := decodeOutboundSettings[conf.ShadowsocksClientConfig](proxy)
 	if err != nil {
 		return err
-	}
-	if settings.Address == nil && len(settings.Servers) == 1 && settings.Servers[0] != nil {
-		server := settings.Servers[0]
-		settings.Address, settings.Port, settings.Cipher, settings.Password = server.Address, server.Port, server.Cipher, server.Password
 	}
 
 	link.Fragment = shareName(proxy)
@@ -455,14 +399,6 @@ func vmessLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	if err != nil {
 		return err
 	}
-	if settings.Address == nil && len(settings.Receivers) == 1 && settings.Receivers[0] != nil {
-		server := settings.Receivers[0]
-		user, err := oneShareUser(proxy.Protocol, server.Users)
-		if err != nil {
-			return err
-		}
-		settings.Address, settings.Port, settings.ID, settings.Security = server.Address, server.Port, user.ID, user.Security
-	}
 
 	link.Fragment = shareName(proxy)
 	link.Scheme = "vmess"
@@ -482,15 +418,6 @@ func vlessLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	settings, err := decodeOutboundSettings[conf.VLessOutboundConfig](proxy)
 	if err != nil {
 		return err
-	}
-	if settings.Address == nil && len(settings.Vnext) == 1 && settings.Vnext[0] != nil {
-		server := settings.Vnext[0]
-		user, err := oneShareUser(proxy.Protocol, server.Users)
-		if err != nil {
-			return err
-		}
-		settings.Address, settings.Port = server.Address, server.Port
-		settings.Id, settings.Flow, settings.Encryption = user.ID, user.Flow, user.Encryption
 	}
 
 	link.Fragment = shareName(proxy)
@@ -514,18 +441,6 @@ func socksLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	settings, err := decodeOutboundSettings[conf.SocksClientConfig](proxy)
 	if err != nil {
 		return err
-	}
-	if settings.Address == nil && len(settings.Servers) == 1 && settings.Servers[0] != nil {
-		server := settings.Servers[0]
-		settings.Address, settings.Port = server.Address, server.Port
-		// A SOCKS server may have no user at all.
-		if len(server.Users) > 0 {
-			user, err := oneShareUser(proxy.Protocol, server.Users)
-			if err != nil {
-				return err
-			}
-			settings.Username, settings.Password = user.Username, user.Password
-		}
 	}
 
 	link.Fragment = shareName(proxy)
@@ -551,17 +466,6 @@ func httpLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	if err != nil {
 		return err
 	}
-	if settings.Address == nil && len(settings.Servers) == 1 && settings.Servers[0] != nil {
-		server := settings.Servers[0]
-		settings.Address, settings.Port = server.Address, server.Port
-		if len(server.Users) > 0 {
-			user, err := oneShareUser(proxy.Protocol, server.Users)
-			if err != nil {
-				return err
-			}
-			settings.Username, settings.Password = user.Username, user.Password
-		}
-	}
 
 	link.Fragment = shareName(proxy)
 	link.Scheme = "http"
@@ -583,10 +487,6 @@ func trojanLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	settings, err := decodeOutboundSettings[conf.TrojanClientConfig](proxy)
 	if err != nil {
 		return err
-	}
-	if settings.Address == nil && len(settings.Servers) == 1 && settings.Servers[0] != nil {
-		server := settings.Servers[0]
-		settings.Address, settings.Port, settings.Password = server.Address, server.Port, server.Password
 	}
 
 	link.Fragment = shareName(proxy)

@@ -9,7 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 const udpStandaloneBufferSize = 4096
@@ -92,9 +92,9 @@ func NewConnClientUDP(c *UDPConfig, raw net.PacketConn) (net.PacketConn, error) 
 
 func (c *udpCustomClientConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	b := p
-	if len(b) < finalmask.UDPSize {
+	if len(b) < internet.UDPSize {
 		buf := buf.New()
-		buf.Resize(0, finalmask.UDPSize)
+		buf.Resize(0, internet.UDPSize)
 		b = buf.Bytes()
 		defer buf.Release()
 	}
@@ -110,14 +110,13 @@ func (c *udpCustomClientConn) ReadFrom(p []byte) (n int, addr net.Addr, err erro
 			continue
 		}
 
-		copied := copy(p, b[c.header.read:n])
-		return copied, addr, nil
+		return copy(p, b[c.header.read:n]), addr, nil
 	}
 }
 
 func (c *udpCustomClientConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	buf := buf.New()
-	buf.Resize(0, finalmask.UDPSize)
+	buf.Resize(0, internet.UDPSize)
 	b := buf.Bytes()
 	defer buf.Release()
 
@@ -136,8 +135,8 @@ func (c *udpCustomClientConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > header size mismatch")
 		return 0, nil
 	}
-	if len(evaluated) > len(b) || len(p) > len(b)-len(evaluated) {
-		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > packet too large")
+	if len(evaluated)+len(p) > len(b) {
+		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p))
 		return 0, nil
 	}
 	c.header.state.set(udpStateKey(addr), ctx.vars)
@@ -230,9 +229,9 @@ func NewConnServerUDP(c *UDPConfig, raw net.PacketConn) (net.PacketConn, error) 
 
 func (c *udpCustomServerConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	b := p
-	if len(b) < finalmask.UDPSize {
+	if len(b) < internet.UDPSize {
 		buf := buf.New()
-		buf.Resize(0, finalmask.UDPSize)
+		buf.Resize(0, internet.UDPSize)
 		b = buf.Bytes()
 		defer buf.Release()
 	}
@@ -248,14 +247,13 @@ func (c *udpCustomServerConn) ReadFrom(p []byte) (n int, addr net.Addr, err erro
 			continue
 		}
 
-		copied := copy(p, b[c.header.read:n])
-		return copied, addr, nil
+		return copy(p, b[c.header.read:n]), addr, nil
 	}
 }
 
 func (c *udpCustomServerConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	buf := buf.New()
-	buf.Resize(0, finalmask.UDPSize)
+	buf.Resize(0, internet.UDPSize)
 	b := buf.Bytes()
 	defer buf.Release()
 
@@ -274,8 +272,8 @@ func (c *udpCustomServerConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > header size mismatch")
 		return 0, nil
 	}
-	if len(evaluated) > len(b) || len(p) > len(b)-len(evaluated) {
-		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > packet too large")
+	if len(evaluated)+len(p) > len(b) {
+		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p))
 		return 0, nil
 	}
 	c.header.state.set(udpStateKey(addr), ctx.vars)
@@ -685,7 +683,7 @@ func (c *udpCustomStandaloneServerConn) ReadFrom(p []byte) (n int, addr net.Addr
 		}
 
 		if copyBack {
-			copy(p, buf[:n])
+			n = copy(p, buf[:n])
 		}
 		return n, addr, nil
 	}

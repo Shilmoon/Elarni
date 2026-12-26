@@ -780,6 +780,9 @@ func platformMain() (bool, int) {
 	if err != nil || !strings.HasPrefix(os.Args[2], vpnPipePrefix) || !assetRevision.MatchString(strings.TrimPrefix(os.Args[2], vpnPipePrefix)) {
 		return true, 1
 	}
+	// Where Windows asks for no consent (User Account Control is off), this process has the standard handles of the
+	// core that started it: a log line on stdout would come among the answers that the app reads there.
+	os.Stdout = os.Stderr
 	return true, vpnChild(os.Args[2], uint32(pid))
 }
 

@@ -1,11 +1,12 @@
 package xdns
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // Counters are what became of the questions and replies of the XDNS clients of one stream config since it was
@@ -50,8 +51,8 @@ type startError struct{ err error }
 func (e startError) Error() string { return "xdns: the client did not start" }
 func (e startError) Unwrap() error { return e.err }
 
-func (m *Mask) WrapPacketConnClient(_ net.PacketConn, _ *net.Destination, dialer *finalmask.Dialer) (net.PacketConn, error) {
-	conn, err := newClientOn(process, m, dialer, m.counts)
+func (m *Mask) WrapPacketConnClient(ctx context.Context, _ net.PacketConn, _ *net.Destination, dialer *internet.MaskDialer) (net.PacketConn, error) {
+	conn, err := newClientOn(ctx, process, m, dialer, m.counts)
 	if err != nil && !errors.Is(err, errTooManyClients) {
 		return nil, startError{err}
 	}
@@ -59,7 +60,7 @@ func (m *Mask) WrapPacketConnClient(_ net.PacketConn, _ *net.Destination, dialer
 }
 
 // AddCounters adds the counts of the XDNS masks among masks to s (Elarni).
-func AddCounters(s *Counters, masks []finalmask.UDPMask) {
+func AddCounters(s *Counters, masks []internet.UDPMask) {
 	for _, mask := range masks {
 		m, ok := mask.(*Mask)
 		if !ok {

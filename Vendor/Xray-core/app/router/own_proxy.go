@@ -8,13 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	routingsession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/routing/dns"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: a per-app rule can send a program to a SOCKS or HTTP proxy on this device. When the
@@ -258,7 +257,7 @@ func routingSession(ctx routing.Context) *routingsession.Context {
 		switch c := ctx.(type) {
 		case *routingsession.Context:
 			return c
-		case *dns.ResolvableContext:
+		case *ResolvableContext:
 			ctx = c.Context
 		case nameOnlyContext:
 			ctx = c.Context

@@ -6,16 +6,16 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
-	"github.com/xtls/xray-core/transport"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 func TestARefusedUploadAndAWholeReply(t *testing.T) {
-	refusaltest.Run(t, func(t *testing.T, given chan struct{}) (xnet.Destination, func(context.Context, *transport.Link) error) {
+	refusaltest.Run(t, func(t *testing.T, given chan struct{}) (xnet.Destination, func(context.Context, *buf.Link) error) {
 		f := newTunnelFixture(t, fixtureOptions{})
-		f.handler.policyManager = refusaltest.Policy{}
+		f.handler.policyManager = refusaltest.UplinkOnly(0)
 		full, family := convertToFullAddr(netip.MustParseAddrPort("10.29.0.1:18190"))
 		listener, err := gonet.ListenTCP(f.serverStack, full, family)
 		if err != nil {
@@ -32,8 +32,6 @@ func TestARefusedUploadAndAWholeReply(t *testing.T) {
 			<-given
 			conn.Close()
 		}()
-		return xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), 18190), func(ctx context.Context, link *transport.Link) error {
-			return f.handler.Process(ctx, link, nil)
-		}
+		return xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), 18190), f.handler.Process
 	})
 }

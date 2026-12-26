@@ -7,19 +7,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Elarni: the server in use, its rules and its DNS belong to a flow from where it enters the
@@ -34,10 +32,7 @@ type viewDNS struct {
 	asked  atomic.Int32
 }
 
-func (*viewDNS) Type() interface{} { return dns.ClientType() }
-func (*viewDNS) Start() error      { return nil }
-func (*viewDNS) Close() error      { return nil }
-func (d *viewDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d *viewDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	d.asked.Add(1)
 	return []net.IP{net.ParseIP(d.answer)}, 60, nil
 }
@@ -54,7 +49,7 @@ type flowHandlers struct {
 	outbound.Manager // nil: nothing asks for its other methods
 
 	arrived chan arrival
-	again   map[string]func(ctx context.Context, link *transport.Link)
+	again   map[string]func(ctx context.Context, link *buf.Link)
 }
 
 type flowHandler struct {
@@ -64,7 +59,7 @@ type flowHandler struct {
 }
 
 func (h flowHandler) Tag() string { return h.tag }
-func (h flowHandler) Dispatch(ctx context.Context, link *transport.Link) {
+func (h flowHandler) Dispatch(ctx context.Context, link *buf.Link) {
 	if again := h.handlers.again[h.tag]; again != nil {
 		again(ctx, link)
 		return
@@ -104,14 +99,12 @@ type flowSets struct {
 // newFlowSets starts on the server "a1" under the tunnel's own rules.
 func newFlowSets(t *testing.T) *flowSets {
 	t.Helper()
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	sets := &flowSets{
 		router:   new(router.Router),
-		handlers: &flowHandlers{arrived: make(chan arrival, 4), again: map[string]func(context.Context, *transport.Link){}},
+		handlers: &flowHandlers{arrived: make(chan arrival, 4), again: map[string]func(context.Context, *buf.Link){}},
 		own:      &viewDNS{answer: "10.0.0.1"},
 		other:    &viewDNS{answer: "192.0.2.1"},
-		ctx:      context.WithValue(context.Background(), core.XrayKey(1), instance),
+		ctx:      context.Background(),
 	}
 	common.Must(sets.router.Init(context.Background(), flowRules("10.0.0.0/8", "own-direct"), sets.own, sets.handlers, nil))
 	common.Must(sets.router.InstallRuleSet("other", flowRules("192.0.2.0/24", "other-direct"), sets.other))
@@ -120,7 +113,7 @@ func newFlowSets(t *testing.T) *flowSets {
 	}
 	sets.dispatcher = &DefaultDispatcher{ohm: sets.handlers, router: sets.router, fdns: fakePool{}}
 	// As a loopback outbound sends a flow back in.
-	sets.handlers.again["again"] = func(ctx context.Context, link *transport.Link) {
+	sets.handlers.again["again"] = func(ctx context.Context, link *buf.Link) {
 		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "again"})
 		common.Must(sets.dispatcher.DispatchLink(ctx, siteDestination(), link))
 	}
@@ -148,7 +141,7 @@ func (s *flowSets) enter(ctx context.Context, inbound string) {
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: inbound})
 	reader, _ := pipe.New(pipe.WithoutSizeLimit())
 	_, writer := pipe.New(pipe.WithoutSizeLimit())
-	common.Must(s.dispatcher.DispatchLink(ctx, siteDestination(), &transport.Link{Reader: reader, Writer: writer}))
+	common.Must(s.dispatcher.DispatchLink(ctx, siteDestination(), &buf.Link{Reader: reader, Writer: writer}))
 }
 
 // firstRead tells when the dispatcher asks a flow for its first bytes, and gives none until released.
@@ -186,7 +179,7 @@ func TestAFlowThatBeganBeforeAMoveIsRoutedByTheRulesItBeganUnder(t *testing.T) {
 	reader := &firstRead{TimeoutReader: uplink, asked: make(chan struct{}), release: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
-		done <- sets.dispatcher.DispatchLink(ctx, siteDestination(), &transport.Link{Reader: reader, Writer: downlink})
+		done <- sets.dispatcher.DispatchLink(ctx, siteDestination(), &buf.Link{Reader: reader, Writer: downlink})
 	}()
 	<-reader.asked
 	if _, err := sets.router.Select("servers", "b1", "other"); err != nil {
@@ -217,7 +210,7 @@ func TestAFlowThatBeganBeforeAMoveIsRoutedByTheRulesItBeganUnder(t *testing.T) {
 func TestAFlowSentBackInIsRoutedByTheRulesItBeganUnder(t *testing.T) {
 	sets := newFlowSets(t)
 	again := sets.handlers.again["again"]
-	sets.handlers.again["again"] = func(ctx context.Context, link *transport.Link) {
+	sets.handlers.again["again"] = func(ctx context.Context, link *buf.Link) {
 		// Between the two decisions of one flow.
 		if _, err := sets.router.Select("servers", "b1", "other"); err != nil {
 			t.Error(err)
@@ -270,8 +263,8 @@ func TestWhatARuleSetSendsItselfIsRoutedByThatRuleSet(t *testing.T) {
 // tunnel moves again before it is answered.
 func TestAQuestionAboutAPeerIsAnsweredByWhatItsContextIsPinnedTo(t *testing.T) {
 	sets := newFlowSets(t)
-	flow := routing_session.NewFlowRoute()
-	flow.Read(func() *routing_session.Context {
+	flow := routing.NewFlowRoute()
+	flow.Read(func() routing.Context {
 		return &routing_session.Context{Inbound: &session.Inbound{Tag: "again"}}
 	})
 	flow.SettleWithOwnership("a1", routing.FlowOwnership{Role: routing.FlowOwnerRecovery, Balancer: "servers"})
@@ -321,12 +314,10 @@ func TestAPerAppChangeAsksAnOpenConnectionByTheRulesItWasRoutedBy(t *testing.T) 
 				TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "servers"}}},
 		}
 	}
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	sets := &flowSets{
 		router:   new(router.Router),
-		handlers: &flowHandlers{arrived: make(chan arrival, 4), again: map[string]func(context.Context, *transport.Link){}},
-		ctx:      context.WithValue(context.Background(), core.XrayKey(1), instance),
+		handlers: &flowHandlers{arrived: make(chan arrival, 4), again: map[string]func(context.Context, *buf.Link){}},
+		ctx:      context.Background(),
 	}
 	common.Must(sets.router.Init(context.Background(), rules(""), &viewDNS{answer: "10.0.0.1"}, sets.handlers, nil))
 	common.Must(sets.router.InstallRuleSet("other", rules("other-direct"), &viewDNS{answer: "192.0.2.1"}))
@@ -336,7 +327,7 @@ func TestAPerAppChangeAsksAnOpenConnectionByTheRulesItWasRoutedBy(t *testing.T) 
 	}
 	sets.dispatcher = &DefaultDispatcher{ohm: sets.handlers, router: sets.router, fdns: fakePool{}}
 	held, ended := make(chan struct{}, 1), make(chan struct{}, 1)
-	sets.handlers.again["a1"] = func(ctx context.Context, _ *transport.Link) {
+	sets.handlers.again["a1"] = func(ctx context.Context, _ *buf.Link) {
 		held <- struct{}{}
 		<-ctx.Done()
 		ended <- struct{}{}

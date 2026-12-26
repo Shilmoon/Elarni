@@ -2,19 +2,19 @@ package tun_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/tun"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 )
 
 // closedWindowApp is an app that reads 64 KiB and then closes its receive window until release.
@@ -66,8 +66,8 @@ func (c *userCounter) Add(d int64) int64 { return c.n.Add(d) }
 
 // A Mux session the server ends while its async (Windows) TUN writer still drains to an app whose receive
 // window is closed must not hold the carrier's reader: the END of another session in the same buffer ends
-// that session at once. The drained session still gets its whole reply before its FIN, and stays in the
-// carrier until then. Also behind the dispatcher's user traffic counter, which wraps the TUN's writer.
+// that session at once. The drained session still gets its whole reply before its FIN, and its flow lasts
+// until then. Also behind the dispatcher's user traffic counter, which wraps the TUN's writer.
 func TestMuxEndWhileAsyncTCPWriterDrainsDoesNotHoldOtherSessions(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -76,7 +76,7 @@ func TestMuxEndWhileAsyncTCPWriterDrainsDoesNotHoldOtherSessions(t *testing.T) {
 		{"direct", func(w buf.Writer) (buf.Writer, func() int64) { return w, nil }},
 		{"user stats", func(w buf.Writer) (buf.Writer, func() int64) {
 			c := new(userCounter)
-			return &dispatcher.SizeStatWriter{Counter: c, Writer: w}, c.Value
+			return &buf.SizeStatWriter{Counter: c, Writer: w}, c.Value
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,10 +90,7 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 	defer upReader.Interrupt()
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer downWriter.Close()
-	worker, err := mux.NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, mux.ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
-	if err != nil {
-		t.Fatal(err)
-	}
+	worker := multiplex.NewClientWorker(context.Background(), buf.Link{Reader: downReader, Writer: upWriter}, multiplex.ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 16})
 	defer worker.Close()
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
 
@@ -118,11 +115,10 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 	first, counted := wrap(firstTUN)
 	secondFIN := make(chan struct{})
 	second, _ := wrap(&tun.TCPWriter{Writer: buf.Discard, CloseWrite: func() error { close(secondFIN); return nil }})
+	var over []chan struct{}
 	for _, w := range []buf.Writer{first, second} {
 		input, _ := pipe.New(pipe.WithoutSizeLimit())
-		if !worker.Dispatch(ctx, &transport.Link{Reader: input, Writer: w}) {
-			t.Fatal("session not dispatched")
-		}
+		over = append(over, dispatchOn(t, ctx, worker, &buf.Link{Reader: input, Writer: w}))
 	}
 
 	// 72 KiB of reply: the first 64 KiB go synchronously, the rest starts the async pipe, whose write the
@@ -142,7 +138,7 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 	// Both ENDs in one buffer of the carrier.
 	frame := buf.New()
 	for _, id := range []uint16{1, 2} {
-		if err := (mux.FrameMetadata{SessionID: id, SessionStatus: mux.SessionStatusEnd}).WriteTo(frame); err != nil {
+		if err := (multiplex.FrameMetadata{SessionID: id, SessionStatus: multiplex.SessionStatusEnd}).WriteTo(frame); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -165,8 +161,13 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 		t.Fatalf("the first session got its FIN after %d of %d bytes, before its drain", got, reply)
 	default:
 	}
-	// The draining session stays in the carrier until its output ends; the other leaves it.
-	waitActive(t, worker, 1)
+	// The flow of the draining session lasts until its output ends; the other is over.
+	waitOver(t, over[1])
+	select {
+	case <-over[0]:
+		t.Fatal("the first flow was over before its drain")
+	default:
+	}
 
 	close(app.release)
 	select {
@@ -177,23 +178,48 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 	case <-time.After(5 * time.Second):
 		t.Fatal("the first session did not end after its drain")
 	}
-	waitActive(t, worker, 0)
+	waitOver(t, over[0])
+	if n := worker.ActiveConnections(); n != 0 {
+		t.Fatalf("active sessions = %d, want 0", n)
+	}
 	if counted != nil && counted() != reply {
 		t.Fatalf("user downlink counter = %d, want %d", counted(), reply)
 	}
 }
 
-func waitActive(t *testing.T, worker *mux.ClientWorker, want uint32) {
+// dispatchOn carries link in a session of worker, and ends the app's side after it as the outbound's handler does
+// (app/proxyman/outbound/handler.go). The result is closed then.
+func dispatchOn(t *testing.T, ctx context.Context, worker *multiplex.ClientWorker, link *buf.Link) chan struct{} {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		n := worker.ActiveConnections()
-		if n == want {
-			return
+	admitted, over := make(chan bool, 1), make(chan struct{})
+	go func() {
+		defer close(over)
+		err := multiplex.Dispatch(ctx, link, func(ctx context.Context, s *multiplex.Session) error {
+			ok := worker.TryAdmit(ctx, s)
+			admitted <- ok
+			if !ok {
+				return errors.New("not admitted")
+			}
+			return nil
+		})
+		if err != nil {
+			pipe.FailReply(ctx, link.Writer)
+		} else {
+			common.Close(link.Writer)
 		}
-		if n < want || time.Now().After(deadline) {
-			t.Fatalf("active sessions = %d, want %d", n, want)
-		}
-		time.Sleep(time.Millisecond)
+		common.Interrupt(link.Reader)
+	}()
+	if !<-admitted {
+		t.Fatal("session not dispatched")
+	}
+	return over
+}
+
+func waitOver(t *testing.T, over chan struct{}) {
+	t.Helper()
+	select {
+	case <-over:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flow is not over")
 	}
 }

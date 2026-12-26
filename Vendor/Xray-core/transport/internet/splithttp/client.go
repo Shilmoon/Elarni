@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/flightrecorder"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 )
@@ -36,14 +37,14 @@ type DefaultDialerClient struct {
 	client          *http.Client
 	closed          atomic.Bool
 	diagnosticID    uint64
-	httpVersion     string
-	// HTTP/1.1 upload connections, dialed with dialUploadConn
+	// HTTP/1.1 upload connections, dialed with dialUploadConn or, where ALPN chose HTTP/1.1, by the transport
 	uploadMu       sync.Mutex
 	uploadConns    []*H1Conn
 	uploadClosed   bool // set by Close: posts still writing must not pool their connections
-	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
-	preconnect     *preconnect   // HTTP/2 only
+	dialUploadConn http2.DialFunc
+	preconnect     *preconnect   // where HTTP/2 is possible
 	open           *atomic.Int32 // HTTP/2 and HTTP/3 connections up
+	endDials       context.CancelFunc
 }
 
 func (c *DefaultDialerClient) IsClosed() bool {
@@ -188,13 +189,23 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			probe.Record(ctx, probe.Event{Stage: "xhttp_connection_obtained", Reused: info.Reused})
 		},
 	})
-	req, err := http.NewRequestWithContext(probe.RequestContext(ctx), method, url, nil)
+	reqCtx := probe.RequestContext(ctx)
+	req, err := http.NewRequestWithContext(reqCtx, method, url, nil)
 	if err != nil {
 		return err
 	}
 	c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
 
-	if c.httpVersion != "1.1" {
+	dialH1 := c.dialUploadConn
+	if t, ok := c.client.Transport.(*http2.ALPNTransport); ok {
+		dialH1, err = t.HTTP1Dialer(reqCtx)
+		if err != nil {
+			c.closed.Store(true)
+			return err
+		}
+	}
+
+	if dialH1 == nil {
 		resp, err := c.client.Do(req)
 		status := 0
 		if resp != nil {
@@ -220,9 +231,8 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 		requestBuff.Grow(512 + int(req.ContentLength))
 		common.Must(req.WithContext(context.Background()).Write(requestBuff))
 
-		requestCtx := probe.RequestContext(ctx)
 		for {
-			conn, err := c.uploadConn(requestCtx)
+			conn, err := c.uploadConn(reqCtx, dialH1)
 			if err != nil {
 				return err
 			}
@@ -239,8 +249,8 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			}
 			select {
 			case err = <-answer:
-			case <-requestCtx.Done():
-				return requestCtx.Err()
+			case <-reqCtx.Done():
+				return reqCtx.Err()
 			}
 			if err != errNotProcessed {
 				return err
@@ -252,7 +262,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 }
 
 // uploadConn returns a pooled HTTP/1.1 upload connection or dials a new one.
-func (c *DefaultDialerClient) uploadConn(ctx context.Context) (*H1Conn, error) {
+func (c *DefaultDialerClient) uploadConn(ctx context.Context, dial http2.DialFunc) (*H1Conn, error) {
 	c.uploadMu.Lock()
 	if c.uploadClosed {
 		c.uploadMu.Unlock()
@@ -267,7 +277,7 @@ func (c *DefaultDialerClient) uploadConn(ctx context.Context) (*H1Conn, error) {
 		}
 	}
 	c.uploadMu.Unlock()
-	conn, err := c.dialUploadConn(ctx)
+	conn, err := dial(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -284,9 +294,14 @@ func (c *DefaultDialerClient) putUploadConn(conn *H1Conn) {
 	c.uploadConns = append(c.uploadConns, conn)
 }
 
-// HTTP/1.1 downloads and HTTP/2 close themselves; HTTP/3 and the HTTP/1.1
-// upload connections are closed here
+// HTTP/1.1 downloads close themselves; the idle HTTP/2 connections, HTTP/3 and
+// the HTTP/1.1 upload connections are closed here, and dials in flight end:
+// their connections would come up with nobody left to close them
 func (c *DefaultDialerClient) Close() error {
+	if c.endDials != nil {
+		c.endDials()
+	}
+	c.client.CloseIdleConnections()
 	transport := c.client.Transport
 	if h3Transport, ok := transport.(*http3.Transport); ok {
 		h3Transport.Close()

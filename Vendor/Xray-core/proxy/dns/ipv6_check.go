@@ -10,13 +10,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport/internet"
@@ -175,9 +176,18 @@ func newIPv6Check(dial func(context.Context, string, net.Destination) (net.Conn,
 }
 
 // dialThrough dials as the traffic of an inbound of instance
-func dialThrough(instance *core.Instance) func(context.Context, string, net.Destination) (net.Conn, error) {
+func dialThrough(instance *runtime.Instance) func(context.Context, string, net.Destination) (net.Conn, error) {
 	return func(ctx context.Context, tag string, dest net.Destination) (net.Conn, error) {
-		return core.Dial(session.ContextWithInbound(ctx, &session.Inbound{Tag: tag}), instance, dest)
+		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: tag})
+		// as core.Dial, which this package cannot import
+		if instance.Dispatcher == nil {
+			return nil, errors.New("no dispatcher to check IPv6 with")
+		}
+		link, err := instance.Dispatcher.Dispatch(runtime.ContextWithInstance(ctx, instance), dest)
+		if err != nil {
+			return nil, err
+		}
+		return cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), cnc.ConnectionOutputMulti(link.Reader)), nil
 	}
 }
 
@@ -186,7 +196,7 @@ func dialThrough(instance *core.Instance) func(context.Context, string, net.Dest
 // route that ends at a loopback outbound goes on with the routing of its inbound. It asks under
 // ctx's pinned snapshot (without firing webhooks) so F5 IPv6 checks evaluate domain routes
 // coherently with the query's snapshot.
-func routeThrough(router routing.Router, handlers outbound.Manager) func(context.Context, string, net.Destination, string) string {
+func routeThrough(router routePicker, handlers outbound.Manager) func(context.Context, string, net.Destination, string) string {
 	return func(ctx context.Context, tag string, dest net.Destination, name string) string {
 		if handler, _ := followRoutePinned(ctx, router, handlers, tag, net.Destination{}, nil, dest, name); handler != nil {
 			return handler.Tag()
@@ -199,11 +209,11 @@ func routeThrough(router routing.Router, handlers outbound.Manager) func(context
 // source: the outbound it ends at, nil when routing drops it. owner, when not nil, is the program
 // that owns the connection's socket: the process rules of every hop see it, and look up nothing.
 // It also returns whether a rule with a process condition took the first decision.
-func followRoute(router routing.Router, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (outbound.Handler, bool) {
+func followRoute(router routePicker, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (outbound.Handler, bool) {
 	return followRoutePinned(nil, router, handlers, tag, source, owner, dest, name)
 }
 
-func followRoutePinned(pinnedCtx context.Context, router routing.Router, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (outbound.Handler, bool) {
+func followRoutePinned(pinnedCtx context.Context, router routePicker, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (outbound.Handler, bool) {
 	ob := &session.Outbound{Target: dest}
 	content := &session.Content{}
 	if name != "" {
@@ -255,8 +265,8 @@ func directOutbound(handler outbound.Handler) bool {
 	if !ok {
 		return false
 	}
-	_, direct := holder.GetOutbound().(*freedom.Handler)
-	return direct
+	out, direct := holder.GetOutbound().(*freedom.Handler)
+	return direct && !out.Blocks() // a blackhole is a freedom outbound too
 }
 
 // ownRouteThrough asks router for the route of an asker's own traffic as the dispatcher routes
@@ -264,7 +274,7 @@ func directOutbound(handler outbound.Handler) bool {
 // program that owns that socket for the process rules. find (net.FindProcess) looks the program
 // up by the query's own socket, once per answer, and only while router has process rules. nil
 // when router cannot tell whether it has them.
-func ownRouteThrough(router routing.Router, handlers outbound.Manager, find func(network, srcIP string, srcPort uint16, dstIP string, dstPort uint16) (int, string, string, error)) func(dnsAsker) func(net.Destination, string) askerRoute {
+func ownRouteThrough(router routePicker, handlers outbound.Manager, find func(network, srcIP string, srcPort uint16, dstIP string, dstPort uint16) (int, string, string, error)) func(dnsAsker) func(net.Destination, string) askerRoute {
 	rules, ok := router.(interface{ HasProcessRules() bool }) // app/router
 	if !ok {
 		return nil

@@ -13,25 +13,23 @@ import (
 	"time"
 
 	appdns "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman"
 	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/http2"
 )
@@ -107,7 +105,8 @@ func startFlow(t *testing.T, h *Handler, ctx context.Context, dialer internet.Di
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	replies := make(capturedWrites, 64)
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	dialWith(t, h, dialer)
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: reader, Writer: replies}) }()
 	t.Cleanup(func() {
 		writer.Close()
 		<-done
@@ -121,7 +120,8 @@ func open(t *testing.T, h *Handler, tunnel *tunnel, dialer *setDialer) *resolver
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	link := &resolverLink{t: t, queries: writer, replies: make(capturedWrites, 4)}
 	ctx := flowContext(net.UDPDestination(net.ParseAddress("192.0.2.53"), 53))
-	go h.Process(tunnel.Pin(ctx), &transport.Link{Reader: reader, Writer: link.replies}, dialer)
+	dialWith(t, h, dialer)
+	go h.Process(tunnel.Pin(ctx), &buf.Link{Reader: reader, Writer: link.replies})
 	t.Cleanup(func() { writer.Close() })
 	return link
 }
@@ -259,8 +259,6 @@ func (d *setDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connec
 	d.mu.Unlock()
 	return net.DialUDP("udp", nil, &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)})
 }
-func (*setDialer) DestIpAddress() net.IP                                 { return nil }
-func (*setDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 func (d *setDialer) made() []string {
 	d.mu.Lock()
@@ -445,9 +443,6 @@ func (d *recordingPinnedDialer) Dial(ctx context.Context, dest net.Destination) 
 	}
 	return stat.Connection(conn), nil
 }
-
-func (d *recordingPinnedDialer) DestIpAddress() net.IP                                     { return nil }
-func (d *recordingPinnedDialer) SetOutboundGateway(_ context.Context, _ *session.Outbound) {}
 
 // Elarni (2.5): scoped upstreams are keyed by both routing pin and server destination so a
 // failover / rule-set move does not keep forwarding queries over a stale-pinned upstream even
@@ -758,10 +753,7 @@ func newF5ProxyDoHDispatcher() *f5ProxyDoHDispatcher {
 	}
 }
 
-func (*f5ProxyDoHDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (*f5ProxyDoHDispatcher) Start() error      { return nil }
-func (*f5ProxyDoHDispatcher) Close() error      { return nil }
-func (*f5ProxyDoHDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (*f5ProxyDoHDispatcher) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	return nil
 }
 
@@ -859,7 +851,7 @@ func f5AnswerPacket(exit string, query []byte) []byte {
 	return out
 }
 
-func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	exit := d.exitOf(ctx)
 	if exit == "elarni-block" {
 		return nil, errors.New("blocked by policy blackhole")
@@ -910,7 +902,7 @@ func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destinatio
 			})
 		}()
 	}
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	return &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 // f5ForwardDialer simulates per-exit forwarded UDP resolvers (both default and scoped) using
@@ -1015,9 +1007,6 @@ func (d *f5ForwardDialer) Dial(ctx context.Context, dest net.Destination) (stat.
 	return stat.Connection(clientConn), nil
 }
 
-func (*f5ForwardDialer) DestIpAddress() net.IP                                     { return nil }
-func (*f5ForwardDialer) SetOutboundGateway(_ context.Context, _ *session.Outbound) {}
-
 func buildF5PolicyRouter(t *testing.T, rootDNS dns.Client, backupDNS dns.Client, withRecovery bool) (*router.Router, *f5ProxyStubManager) {
 	t.Helper()
 	tags := []string{"exit-a", "exit-b", "exit-g2", "exit-g3", "exit-default", "exit-backup", "elarni-block"}
@@ -1084,9 +1073,6 @@ func buildF5PolicyRouter(t *testing.T, rootDNS dns.Client, backupDNS dns.Client,
 
 func makeAppDNSForProxyTest(t *testing.T, disp routing.Dispatcher, withRecovery bool, scopedDest net.Destination) (*appdns.DNS, *appdns.DNS) {
 	t.Helper()
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	common.Must(instance.AddFeature(disp))
 
 	makeCfg := func(tag string) *appdns.Config {
 		scopedDomains := []*geodata.DomainRule{
@@ -1118,8 +1104,7 @@ func makeAppDNSForProxyTest(t *testing.T, disp routing.Dispatcher, withRecovery 
 		}
 	}
 
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	root, err := appdns.New(ctx, makeCfg("dns-own"))
+	root, err := appdns.New(context.Background(), makeCfg("dns-own"), disp, nil)
 	common.Must(err)
 	var backup *appdns.DNS
 	if withRecovery {
@@ -1264,8 +1249,9 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 			baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
 			baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
 			procDone := make(chan error, 1)
+			dialWith(t, h, fwdDialer)
 			go func() {
-				procDone <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
+				procDone <- h.Process(r.Pin(baseCtx), &buf.Link{Reader: reader, Writer: replies})
 			}()
 			linkClosed := false
 			closeLink := func() {
@@ -1611,9 +1597,6 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 	dohDisp := newF5ProxyDoHDispatcher()
 
 	// Build app/dns with a custom-tagged DoH server + a scoped UDP server for scoped.fixed.test.
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	common.Must(instance.AddFeature(dohDisp))
 	scopedRule := common.Must2(geodata.ParseDomainRule("full:scoped.fixed.test", geodata.Domain_Full))
 	dnsCfg := &appdns.Config{
 		QueryStrategy: appdns.QueryStrategy_USE_IP,
@@ -1639,7 +1622,7 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 			},
 		},
 	}
-	rootDNS, err := appdns.New(context.WithValue(context.Background(), core.XrayKey(1), instance), dnsCfg)
+	rootDNS, err := appdns.New(context.Background(), dnsCfg, dohDisp, nil)
 	common.Must(err)
 	common.Must(rootDNS.Start())
 	t.Cleanup(func() { _ = rootDNS.Close() })
@@ -1766,7 +1749,7 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 	}
 }
 
-// Regression for Round 1 Finding #3: dial-time internet.LookupForIPContext through the real router
+// Regression for Round 1 Finding #3: dial-time internet.LookupForIP through the real router
 // must isolate Recovery lookups across member switches within the same rule set (retiring the old
 // Recovery context so stale answers are never reused) and isolate fixed-exit lookups by selected tag.
 func TestF5RecoveryDialLookupIsolatesAcrossMemberSwitchesInSameRuleSet(t *testing.T) {
@@ -1792,10 +1775,7 @@ func TestF5RecoveryDialLookupIsolatesAcrossMemberSwitchesInSameRuleSet(t *testin
 		return "exit-default"
 	}
 
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	common.Must(instance.AddFeature(disp))
-	rootDNS, err := appdns.New(context.WithValue(context.Background(), core.XrayKey(1), instance), &appdns.Config{
+	rootDNS, err := appdns.New(context.Background(), &appdns.Config{
 		QueryStrategy: appdns.QueryStrategy_USE_IP4,
 		Tag:           "dns-own",
 		NameServer: []*appdns.NameServer{{
@@ -1805,7 +1785,7 @@ func TestF5RecoveryDialLookupIsolatesAcrossMemberSwitchesInSameRuleSet(t *testin
 				Port:    443,
 			},
 		}},
-	})
+	}, disp, nil)
 	common.Must(err)
 	common.Must(rootDNS.Start())
 	t.Cleanup(func() { _ = rootDNS.Close() })
@@ -1824,10 +1804,10 @@ func TestF5RecoveryDialLookupIsolatesAcrossMemberSwitchesInSameRuleSet(t *testin
 		return rootDNS, mgr
 	})
 
-	// 1. Select Recovery member exit-a in the base rule set "" and resolve via LookupForIPContext.
+	// 1. Select Recovery member exit-a in the base rule set "" and resolve via LookupForIP.
 	common.Must2(r.Select("proxy", "exit-a", ""))
 	ctxA := r.Pin(baseCtx)
-	ipsA, err := internet.LookupForIPContext(ctxA, "site.test", internet.DomainStrategy_USE_IP4, nil)
+	ipsA, err := internet.LookupForIP(ctxA, "site.test", internet.DomainStrategy_USE_IP4, nil)
 	if err != nil || len(ipsA) != 1 || ipsA[0].String() != "10.1.0.1" {
 		t.Fatalf("Recovery exit-a lookup = %v (%v), want 10.1.0.1", ipsA, err)
 	}
@@ -1836,24 +1816,24 @@ func TestF5RecoveryDialLookupIsolatesAcrossMemberSwitchesInSameRuleSet(t *testin
 	}
 
 	// 2. Switch Recovery member to exit-b within the SAME base rule set "": old Recovery context must
-	// retire immediately and the next LookupForIPContext must return exit-b's answer (not cached 10.1.0.1).
+	// retire immediately and the next LookupForIP must return exit-b's answer (not cached 10.1.0.1).
 	common.Must2(r.Select("proxy", "exit-b", ""))
 	if rootDNS.ActiveContextCount() != 0 {
 		t.Fatalf("old Recovery context was not retired on same-rule-set switch: active=%d", rootDNS.ActiveContextCount())
 	}
 	ctxB := r.Pin(baseCtx)
-	ipsB, err := internet.LookupForIPContext(ctxB, "site.test", internet.DomainStrategy_USE_IP4, nil)
+	ipsB, err := internet.LookupForIP(ctxB, "site.test", internet.DomainStrategy_USE_IP4, nil)
 	if err != nil || len(ipsB) != 1 || ipsB[0].String() != "10.2.0.2" {
 		t.Fatalf("Recovery exit-b lookup = %v (%v), want 10.2.0.2 (stale exit-a answer reused!)", ipsB, err)
 	}
 
-	// 3. Fixed-exit dial-time LookupForIPContext (FlowOwnerFixed + selectedTag) pins egress to exit-a
+	// 3. Fixed-exit dial-time LookupForIP (FlowOwnerFixed + selectedTag) pins egress to exit-a
 	// even while Recovery is currently on exit-b, without touching exit-b's Recovery context.
 	exitBDialsBefore := disp.dialCount("exit-b")
 	fixedCtx := r.Pin(baseCtx)
 	fixedCtx = routing.ContextWithFlowOwner(fixedCtx, routing.FlowOwnerKey{Role: routing.FlowOwnerFixed})
 	fixedCtx = session.ContextWithOutbounds(fixedCtx, []*session.Outbound{{Tag: "exit-a"}})
-	ipsFixed, err := internet.LookupForIPContext(fixedCtx, "site.test", internet.DomainStrategy_USE_IP4, nil)
+	ipsFixed, err := internet.LookupForIP(fixedCtx, "site.test", internet.DomainStrategy_USE_IP4, nil)
 	if err != nil || len(ipsFixed) != 1 || ipsFixed[0].String() != "10.1.0.1" {
 		t.Fatalf("Fixed exit-a lookup = %v (%v), want 10.1.0.1", ipsFixed, err)
 	}
@@ -1937,7 +1917,7 @@ func TestF5ProxyDNSDepartedRecoveryViewFreesUpstreamCapacityAtCapOne(t *testing.
 //     lose its FlowOwnerFixed egress pinning or fall back to exit-default.
 //  2. With the real outbound.Manager, advancing routeGeneration past exit-b's TagIncarnation via
 //     unrelated G1 switches must NOT produce conflicting OwnerGenerations between dial-time
-//     LookupForIPContext and proxy/dns A queries (zero ErrStaleContext / SERVFAIL).
+//     LookupForIP and proxy/dns A queries (zero ErrStaleContext / SERVFAIL).
 func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *testing.T) {
 	defaultDest := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
 	mgr, err := proxyman_outbound.New(context.Background(), &proxyman.OutboundConfig{})
@@ -1951,11 +1931,10 @@ func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *test
 	}
 
 	dohDisp := newF5ProxyDoHDispatcher()
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	common.Must(instance.AddFeature(dohDisp))
-	common.Must(instance.AddFeature(mgr))
-	rootDNS, err := appdns.New(context.WithValue(context.Background(), core.XrayKey(1), instance), &appdns.Config{
+	handlersCtx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
+		return nil, mgr
+	})
+	rootDNS, err := appdns.New(handlersCtx, &appdns.Config{
 		QueryStrategy: appdns.QueryStrategy_USE_IP,
 		Tag:           "dns-own",
 		NameServer: []*appdns.NameServer{{
@@ -1965,7 +1944,7 @@ func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *test
 				Port:    443,
 			},
 		}},
-	})
+	}, dohDisp, nil)
 	common.Must(err)
 	common.Must(rootDNS.Start())
 	t.Cleanup(func() { _ = rootDNS.Close() })
@@ -2015,16 +1994,16 @@ func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *test
 		timeout:  time.Minute,
 	}
 
-	// 1. Perform a fixed-exit dial-time LookupForIPContext for exit-b.
+	// 1. Perform a fixed-exit dial-time LookupForIP for exit-b.
 	dialBaseCtx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
 		return rootDNS, mgr
 	})
 	fixedDialCtx := r.Pin(dialBaseCtx)
 	fixedDialCtx = routing.ContextWithFlowOwner(fixedDialCtx, routing.FlowOwnerKey{Role: routing.FlowOwnerFixed})
 	fixedDialCtx = session.ContextWithOutbounds(fixedDialCtx, []*session.Outbound{{Tag: "exit-b"}})
-	ips, err := internet.LookupForIPContext(fixedDialCtx, "fixed.test", internet.DomainStrategy_USE_IP4, nil)
+	ips, err := internet.LookupForIP(fixedDialCtx, "fixed.test", internet.DomainStrategy_USE_IP4, nil)
 	if err != nil || len(ips) != 1 || ips[0].String() != "10.2.0.2" {
-		t.Fatalf("fixed dial-time LookupForIPContext = %v (%v), want 10.2.0.2", ips, err)
+		t.Fatalf("fixed dial-time LookupForIP = %v (%v), want 10.2.0.2", ips, err)
 	}
 
 	// 2. Immediately follow with a proxy/dns A query for fixed.test (with unrelated 1.1.1.1/32 -> exit-b present).

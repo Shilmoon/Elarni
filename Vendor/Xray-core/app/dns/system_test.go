@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -72,7 +72,7 @@ func systemDNS(t *testing.T, names []string, nameServer func(query []byte) []byt
 		return nameServer(query)
 	})
 	allowed := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
-	d := &DNS{ctx: udpTestContext(t), clients: []*Client{server}, ipOption: &allowed, hosts: &StaticHosts{}, system: mustSystem(t, 300*time.Millisecond, names...), pool: newContextPool()}
+	d := &DNS{ctx: udpTestContext(t), cancel: func() {}, clients: []*Client{server}, ipOption: &allowed, hosts: &StaticHosts{}, system: mustSystem(t, 300*time.Millisecond, names...), pool: newContextPool()}
 	common.Must(d.Start())
 	t.Cleanup(func() { d.Close() })
 	return d, asked
@@ -168,7 +168,7 @@ func TestSystemDNSAnswersItsNamesBeforeTheNameServers(t *testing.T) {
 				return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7", "2001:db8::7")
 			})
 			started := time.Now()
-			ips, _, err := d.LookupIP("git.internal.lan", c.option)
+			ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", c.option)
 			if err != nil || !slices.Equal(addresses(ips), c.want) {
 				t.Fatalf("got %v, %v; want %v", addresses(ips), err, c.want)
 			}
@@ -202,7 +202,7 @@ func TestSystemDNSAnswersBothFamiliesAtOnceWithTheLeastTTL(t *testing.T) {
 		return packed, nil
 	})
 	d, asked := systemDNS(t, []string{"nas.home.arpa"}, nil)
-	ips, ttl, err := d.LookupIP("nas.home.arpa", dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+	ips, ttl, err := d.LookupIP(context.Background(), "nas.home.arpa", dns.IPOption{IPv4Enable: true, IPv6Enable: true})
 	if err != nil || !slices.Equal(addresses(ips), []string{"10.1.0.1", "fd00::1"}) || ttl != 5 {
 		t.Fatalf("got %v ttl %d, %v", addresses(ips), ttl, err)
 	}
@@ -216,13 +216,13 @@ func TestSystemDNSAnswersBothFamiliesAtOnceWithTheLeastTTL(t *testing.T) {
 func TestSystemDNSNeverAsksForANameNotListed(t *testing.T) {
 	network := onNetwork(t, answering(dnsmessage.RCodeServerFailure))
 	d, asked := systemDNS(t, []string{"*.internal.lan"}, nil) // the name server never answers
-	if _, _, err := d.LookupIP("git.internal.lan", ipv4Only); err == nil {
+	if _, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only); err == nil {
 		t.Fatal("a name neither the network nor the name servers answered got an answer")
 	}
-	if _, _, err := d.LookupIP("example.com", ipv4Only); err == nil {
+	if _, _, err := d.LookupIP(context.Background(), "example.com", ipv4Only); err == nil {
 		t.Fatal("a name no name server answered got an answer")
 	}
-	if _, _, err := d.LookupIP("internal.lan", ipv4Only); err == nil {
+	if _, _, err := d.LookupIP(context.Background(), "internal.lan", ipv4Only); err == nil {
 		t.Fatal("a name no name server answered got an answer")
 	}
 	if got := network.questions(); !slices.Equal(got, []string{"git.internal.lan. TypeA"}) {
@@ -238,7 +238,7 @@ func TestSystemDNSWithoutTheNetworksResolverIsSkipped(t *testing.T) {
 	d, asked := systemDNS(t, []string{"*.internal.lan"}, func(query []byte) []byte {
 		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7")
 	})
-	ips, _, err := d.LookupIP("git.internal.lan", ipv4Only)
+	ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only)
 	if err != nil || !slices.Equal(addresses(ips), []string{"192.0.2.7"}) {
 		t.Fatalf("got %v, %v", addresses(ips), err)
 	}
@@ -251,7 +251,7 @@ func TestSystemDNSWithoutTheNetworksResolverIsSkipped(t *testing.T) {
 func TestADNSWithoutSystemDNSNeverAsksTheNetwork(t *testing.T) {
 	network := onNetwork(t, answering(dnsmessage.RCodeSuccess, "10.1.0.1"))
 	d, _ := systemDNS(t, nil, func(query []byte) []byte { return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7") })
-	if ips, _, err := d.LookupIP("git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"192.0.2.7"}) {
+	if ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"192.0.2.7"}) {
 		t.Fatalf("got %v, %v", addresses(ips), err)
 	}
 	if got := network.questions(); len(got) != 0 {
@@ -264,7 +264,7 @@ func TestFixedAddressesAnswerBeforeSystemDNS(t *testing.T) {
 	network := onNetwork(t, answering(dnsmessage.RCodeSuccess, "10.1.0.1"))
 	d, _ := systemDNS(t, []string{"*.internal.lan"}, nil)
 	d.hosts = mustHosts(t, map[string]string{"git.internal.lan": "10.2.0.2"})
-	if ips, _, err := d.LookupIP("git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.2.0.2"}) {
+	if ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.2.0.2"}) {
 		t.Fatalf("got %v, %v", addresses(ips), err)
 	}
 	if got := network.questions(); len(got) != 0 {
@@ -287,22 +287,22 @@ func TestSystemDNSGivesRealAddressesWhereFakeDNSWouldGiveFakeOnes(t *testing.T) 
 	common.Must(err)
 	both := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
 	d := &DNS{
-		ctx: udpTestContext(t), ipOption: &both, hosts: &StaticHosts{},
+		ctx: udpTestContext(t), cancel: func() {}, ipOption: &both, hosts: &StaticHosts{},
 		clients: []*Client{{server: NewFakeDNSServer(engine), ipOption: &both, timeoutMs: time.Second}},
 		system:  mustSystem(t, 300*time.Millisecond, "*.internal.lan"),
 		pool:    newContextPool(),
 	}
 	common.Must(d.Start())
 	t.Cleanup(func() { d.Close() })
-	if ips, _, err := d.LookupIP("git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.1.0.1"}) {
+	if ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.1.0.1"}) {
 		t.Fatalf("the listed name got %v, %v", addresses(ips), err)
 	}
-	ips, _, err := d.LookupIP("example.com", ipv4Only)
+	ips, _, err := d.LookupIP(context.Background(), "example.com", ipv4Only)
 	if err != nil || len(ips) != 1 || !engine.IsIPInIPPool(net.IPAddress(ips[0])) {
 		t.Fatalf("a name not listed got %v, %v; want a fake address", addresses(ips), err)
 	}
 	// The network has no answer: the listed name goes on to FakeDNS as if it were not listed.
-	ips, _, err = d.LookupIP("gone.internal.lan", ipv4Only)
+	ips, _, err = d.LookupIP(context.Background(), "gone.internal.lan", ipv4Only)
 	if err != nil || len(ips) != 1 || !engine.IsIPInIPPool(net.IPAddress(ips[0])) {
 		t.Fatalf("a listed name the network did not answer got %v, %v; want a fake address", addresses(ips), err)
 	}
@@ -329,7 +329,7 @@ func TestSystemDNSAsksAgainAfterTheNetworkChanged(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		ips, _, err := d.LookupIP("git.internal.lan", ipv4Only)
+		ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only)
 		done <- result{ips, err}
 	}()
 	<-asked
@@ -359,7 +359,7 @@ func TestAPathChangeEndsWhatSystemDNSAsks(t *testing.T) {
 	})
 	d, _ := systemDNS(t, []string{"*.internal.lan"}, nil)
 	d.system.timeout = 10 * time.Second
-	go d.LookupIP("git.internal.lan", ipv4Only)
+	go d.LookupIP(context.Background(), "git.internal.lan", ipv4Only)
 	time.Sleep(50 * time.Millisecond)
 	internet.SocketPathChanged()
 	select {
@@ -564,7 +564,7 @@ func TestSystemDNSAsksTheSameQuestionOnce(t *testing.T) {
 	done := make(chan []string, 3)
 	for range 3 {
 		go func() {
-			ips, _, _ := d.LookupIP("git.internal.lan", ipv4Only)
+			ips, _, _ := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only)
 			done <- addresses(ips)
 		}()
 	}
@@ -588,7 +588,7 @@ func TestSystemDNSAsksTheSameQuestionOnce(t *testing.T) {
 func TestSystemDNSAskedForItselfGoesOnAfterItsTime(t *testing.T) {
 	var d *DNS
 	network := onNetwork(t, func(ctx context.Context, query []byte) ([]byte, error) {
-		ips, _, err := d.LookupIP("git.internal.lan", ipv4Only) // the question, back through the tunnel
+		ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only) // the question, back through the tunnel
 		if err != nil {
 			return nil, err
 		}
@@ -598,7 +598,7 @@ func TestSystemDNSAskedForItselfGoesOnAfterItsTime(t *testing.T) {
 		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7")
 	})
 	started := time.Now()
-	ips, _, err := d.LookupIP("git.internal.lan", ipv4Only)
+	ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only)
 	if err != nil || len(ips) != 1 {
 		t.Fatalf("got %v, %v", addresses(ips), err)
 	}
@@ -629,7 +629,7 @@ func TestSystemDNSFamilyChange(t *testing.T) {
 	})
 	done := make(chan []string, 1)
 	go func() {
-		ips, _, _ := d.LookupIP("host.lan", dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+		ips, _, _ := d.LookupIP(context.Background(), "host.lan", dns.IPOption{IPv4Enable: true, IPv6Enable: true})
 		done <- addresses(ips)
 	}()
 	<-started
@@ -668,7 +668,7 @@ func TestSystemDNSCloseNoFallback(t *testing.T) {
 	})
 	d, asked := systemDNS(t, []string{"host.lan"}, func(q []byte) []byte { return reply(q, dnsmessage.RCodeSuccess, "127.0.0.1") })
 	done := make(chan error, 1)
-	go func() { _, _, err := d.LookupIP("host.lan", ipv4Only); done <- err }()
+	go func() { _, _, err := d.LookupIP(context.Background(), "host.lan", ipv4Only); done <- err }()
 	<-started
 	d.Close()
 	err := <-done
@@ -700,7 +700,7 @@ func TestSystemDNSEmptyWildcard(t *testing.T) {
 	common.Must(err)
 	d.hosts, err = NewStaticHosts([]*Config_HostMapping{{Domain: rule}})
 	common.Must(err)
-	_, _, err = d.LookupIP("host.lan", ipv4Only)
+	_, _, err = d.LookupIP(context.Background(), "host.lan", ipv4Only)
 	if !go_errors.Is(err, dns.ErrEmptyResponse) || len(network.questions()) != 0 || len(askedTypes(asked)) != 0 {
 		t.Fatalf("empty wildcard leaked: %v %v", network.questions(), err)
 	}

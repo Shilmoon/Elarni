@@ -39,7 +39,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
-	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/socks"
 )
 
@@ -282,7 +282,8 @@ func TestCoreRestartsLeaveNoTransportState(t *testing.T) {
 			}
 			// The XHTTP server in this process keeps a reaper goroutine for 30 s
 			// after each packet-up session starts.
-			if n := settle(runtime.NumGoroutine, baseline, 35*time.Second); n > baseline {
+			// The relay may read a client's last datagram after it counted that client's socket as closed: count again.
+			if n := settle(func() int { liveSockets(); return runtime.NumGoroutine() }, baseline, 35*time.Second); n > baseline {
 				t.Errorf("%d goroutines outlived the next 3 stopped cores (%d after the first)", n-baseline, baseline)
 			}
 			reachable := func() (n int) {
@@ -424,10 +425,15 @@ func TestSocksLargeDatagramsCarryExactMessages(t *testing.T) {
 	for _, mode := range []string{"freedom", "vless-xudp", "vless-packet", "socks", "shadowsocks"} {
 		t.Run(mode, func(t *testing.T) {
 			carries := mode == "freedom" || mode == "socks"
-			upstream := mode
+			upstream, echoPort := mode, 0
+			direct := object{"finalRules": []any{object{"action": "allow", "ip": []string{"127.0.0.1/32", "::1/128"}}}}
 			if strings.HasPrefix(mode, "vless-") {
 				upstream = "vless"
-				t.Setenv("xray.cone.disabled", strconv.FormatBool(mode == "vless-packet"))
+			}
+			if mode == "vless-packet" {
+				// VLESS keeps its plain UDP request, whose packets carry no address, for ports 53 and 443.
+				echoPort = trafficPort(t)
+				direct["redirect"] = fmt.Sprintf(":%d", echoPort)
 			}
 			outbound := object{"protocol": "freedom"}
 			if upstream != "freedom" {
@@ -443,9 +449,8 @@ func TestSocksLargeDatagramsCarryExactMessages(t *testing.T) {
 					client["method"], client["password"] = "aes-128-gcm", "fixture-password"
 				}
 				_, stop := startTrafficCore(t, object{"log": object{"loglevel": "none"},
-					"inbounds": []any{object{"listen": "127.0.0.1", "port": port, "protocol": upstream, "settings": settings}},
-					"outbounds": []any{object{"protocol": "freedom", "settings": object{"finalRules": []any{
-						object{"action": "allow", "ip": []string{"127.0.0.1/32", "::1/128"}}}}}}})
+					"inbounds":  []any{object{"listen": "127.0.0.1", "port": port, "protocol": upstream, "settings": settings}},
+					"outbounds": []any{object{"protocol": "freedom", "settings": direct}}})
 				defer stop()
 				outbound = object{"protocol": upstream, "settings": client}
 			}
@@ -458,7 +463,7 @@ func TestSocksLargeDatagramsCarryExactMessages(t *testing.T) {
 				for _, size := range []int{8192, 32768} {
 					for _, direction := range []string{"uplink", "downlink"} {
 						t.Run(fmt.Sprintf("%s/%d/%s", host, size, direction), func(t *testing.T) {
-							echo, err := net.ListenPacket("udp", net.JoinHostPort(host, "0"))
+							echo, err := net.ListenPacket("udp", net.JoinHostPort(host, strconv.Itoa(echoPort)))
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -504,7 +509,13 @@ func TestSocksLargeDatagramsCarryExactMessages(t *testing.T) {
 							if err := udp.SetWriteBuffer(65535); err != nil {
 								t.Fatal(err)
 							}
-							dest := echo.LocalAddr().(*net.UDPAddr)
+							dest := *echo.LocalAddr().(*net.UDPAddr)
+							if echoPort != 0 {
+								dest.Port = 443
+							}
+							if plain := proxy.OnePeerRequest(xnet.DestinationFromAddr(&dest)); plain != (mode == "vless-packet") {
+								t.Fatalf("a plain VLESS request for %v: %t", &dest, plain)
+							}
 							header := []byte{0, 0, 0, 1}
 							ip := dest.IP.To4()
 							if ip == nil {

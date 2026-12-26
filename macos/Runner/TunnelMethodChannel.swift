@@ -193,7 +193,7 @@ final class TunnelMethodChannel {
   /// What the user changes, for the window's "Waiting…" while it waits for its turn.
   private static let changeMethods: Set<String> = [
     "importClientProfiles", "addSubscription", "refreshSubscription",
-    "selectNode", "selectProfileGroup", "setNodeIPPreference", "updateNodeConfig", "turnTrojanMuxOff",
+    "selectNode", "selectProfileGroup", "setNodeIPPreference", "updateNodeConfig",
     "setNodeFavorite", "renameNode", "deleteNode", "deleteNodes", "showNode",
     "renameSubscription", "deleteSubscription", "resetSubscriptionDeviceID", "updateSubscriptionFetchOptions", "hideSubscriptionMove",
     "updateTunnelSettings", "hideResetSettings", "updateInboundCredentials", "configureAutomation", "setLaunchAtLogin",
@@ -437,12 +437,6 @@ final class TunnelMethodChannel {
             result(try await Self.$publishingEdit.withValue(true) {
               try await store.replaceNodeConfig(nodeID: nodeID, content: content)
             })
-            return
-          }
-          if call.method == "turnTrojanMuxOff" {
-            guard let nodeID = try Self.arguments(call)["nodeId"] as? String else { throw SubscriptionError.invalidFeed }
-            let store = try self.subscriptionStore()
-            result(try await Self.$publishingEdit.withValue(true) { try await store.turnTrojanMuxOff(nodeID: nodeID) })
             return
           }
           if call.method == "importClientProfiles" {
@@ -1199,12 +1193,10 @@ final class TunnelMethodChannel {
               if state == "connected", self.coreFailover?["reserveGroup"] as? Bool == true,
                  self.coreFailover?["exhausted"] as? Bool == true { liveness = "exhausted" }
               let repairSummary = self.subscriptions?.routing.policyRepairSummary()
-              let trojanMux = liveness == "noTraffic" ? self.trojanMux() : nil
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull(),
                       "serverUse": (state == "connected" ? metrics?["serverUse"] : nil) ?? NSNull(),
-                      "trojanMux": trojanMux.map { ["nodeId": $0.nodeID, "hidden": $0.hidden] as Any } ?? NSNull(),
                       "usingPreviousConfig": self.policyRepairStatus.usingPreviousConfig,
                       "runningSnapshotDiverged": self.policyRepairStatus.runningSnapshotDiverged,
                       "policyRepairCount": repairSummary?.affectedCount ?? self.policyRepairStatus.affectedCount])

@@ -3,13 +3,14 @@ package websocket
 import (
 	"io"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/task"
 )
 
 var _ buf.Writer = (*connection)(nil)
@@ -21,35 +22,28 @@ type connection struct {
 	conn       *websocket.Conn
 	reader     io.Reader
 	remoteAddr net.Addr
-	closeCh    chan struct{}
-	closeOnce  sync.Once
+	keepalive  *task.Periodic
 }
 
 func NewConnection(conn *websocket.Conn, remoteAddr net.Addr, extraReader io.Reader, heartbeatPeriod uint32) *connection {
-	c := &connection{
+	wrappedConn := &connection{
 		conn:       conn,
 		remoteAddr: remoteAddr,
 		reader:     extraReader,
-		closeCh:    make(chan struct{}),
 	}
 	if heartbeatPeriod != 0 {
-		go func() {
-			ticker := time.NewTicker(time.Duration(heartbeatPeriod) * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-c.closeCh:
-					return
-				case <-ticker.C:
-					if err := conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(5*time.Second)); err != nil {
-						return
-					}
-				}
-			}
-		}()
+		keepalive := task.Periodic{
+			Execute: func() error {
+				// Elarni: with a deadline, so that a ping never waits for ever on a peer that takes nothing
+				return conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(5*time.Second))
+			},
+			Interval: time.Duration(heartbeatPeriod) * time.Second,
+		}
+		keepalive.Start()
+		wrappedConn.keepalive = &keepalive
 	}
 
-	return c
+	return wrappedConn
 }
 
 // Read implements net.Conn.Read()
@@ -104,9 +98,7 @@ func (c *connection) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (c *connection) Close() error {
-	c.closeOnce.Do(func() {
-		close(c.closeCh)
-	})
+	common.CloseIfExists(c.keepalive)
 	var errs []interface{}
 	if err := c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second*5)); err != nil {
 		errs = append(errs, err)

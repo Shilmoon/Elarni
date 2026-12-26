@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -47,8 +48,6 @@ type packet struct {
 }
 
 type xdnsClient struct {
-	dialer *finalmask.Dialer
-
 	clientID  ClientID
 	fragID    atomic.Uint32
 	domains   []*Domain
@@ -74,11 +73,15 @@ type xdnsClient struct {
 	// counts are those of the owner of the client (Elarni)
 	counts *counts
 
+	deadline readDeadline
+
 	readCh  chan packet
 	poolCh  chan struct{}
 	closeCh chan struct{}
 	// done is closed when the receive and poll loops, the pacer and the expiry loop have ended (Elarni)
-	done      chan struct{}
+	done chan struct{}
+	// unowned forgets the outbound, whose end closes the client (Elarni)
+	unowned   context.CancelFunc
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 	mu        sync.Mutex
@@ -93,14 +96,14 @@ type question struct {
 	data   [255]byte
 }
 
-func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
+func NewClient(ctx context.Context, c *Config, dialer *internet.MaskDialer) (net.PacketConn, error) {
 	m := c.newMask()
-	return newClientOn(process, m, dialer, m.counts)
+	return newClientOn(ctx, process, m, dialer, m.counts)
 }
 
 // newClientOn makes a client of the account a that adds to counts. It takes the place of a client there before
 // it opens a socket; a client that fails to start returns it, as Close does (Elarni).
-func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer, counts *counts) (net.PacketConn, error) {
+func newClientOn(ctx context.Context, a *account, mask *Mask, dialer *internet.MaskDialer, counts *counts) (net.PacketConn, error) {
 	c := mask.Config
 	if c.QueriesPerSecond < 0 || c.QueriesPerSecond > MaxQueriesPerSecond {
 		return nil, errors.New("xdns: invalid queriesPerSecond")
@@ -126,7 +129,7 @@ func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer, counts *count
 		if len(types) == 0 {
 			types = []uint16{16}
 		}
-		domain, err := NewDomain(c.Domains[i].Name, int(c.Domains[i].LenLimit), int(c.Domains[i].LabelLimit), types, uint16(c.Domains[i].Edns0))
+		domain, err := NewDomain(c.Domains[i].Name, int(c.Domains[i].LenLimit), int(c.Domains[i].LabelLimit), types, uint16(c.Domains[i].Edns0), c.Domains[i].Alphabet)
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +142,7 @@ func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer, counts *count
 	resolvers := make([]Resolver, 0, len(c.Resolvers))
 	endpoints := make([]string, 0, len(c.Resolvers))
 	for i := range c.Resolvers {
-		resolver, err := NewResolver(c.Resolvers[i], dialer)
+		resolver, err := NewResolver(ctx, c.Resolvers[i], dialer)
 		if err != nil {
 			for _, resolver := range resolvers {
 				resolver.Close()
@@ -152,7 +155,10 @@ func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer, counts *count
 		endpoints = append(endpoints, c.Resolvers[i].Type+":"+c.Resolvers[i].Addr)
 	}
 	client := newClient(a, domains, resolvers, endpoints, c.ExtraPoll, mask.queryPace(a), counts)
-	client.dialer = dialer
+	// the client ends with its outbound, as its resolvers do: its reader learns of it and its place returns
+	owned, cancel := xctx.ContextWithParents(context.Background(), dialer.Owner())
+	client.unowned = cancel
+	context.AfterFunc(owned, func() { _ = client.Close() })
 	return client, nil
 }
 
@@ -223,7 +229,7 @@ func (c *xdnsClient) MaxKCPPacketSize() int {
 
 // enqueue has the account admit the questions of one packet, or of one poll when p is empty, and queues them
 // for the pacer. It waits for nothing: without credit for all of them it queues none and returns
-// finalmask.ErrBackpressure (Elarni).
+// internet.ErrBackpressure (Elarni).
 func (c *xdnsClient) enqueue(p []byte, cl class) error {
 	domain := c.domains[mrand.Intn(len(c.domains))]
 	qtype := domain.types[mrand.Intn(len(domain.types))]
@@ -245,7 +251,7 @@ func (c *xdnsClient) enqueue(p []byte, cl class) error {
 	tickets, ok := c.acct.reserve(c, n, cl)
 	if !ok {
 		c.counts.refused.Add(uint64(n))
-		return finalmask.ErrBackpressure
+		return internet.ErrBackpressure
 	}
 	if c.qhead > 0 && len(c.queue)+n > cap(c.queue) {
 		c.queue = c.queue[:copy(c.queue, c.queue[c.qhead:])]
@@ -652,15 +658,17 @@ func (c *xdnsClient) poll() {
 }
 
 func (c *xdnsClient) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	packet, ok := <-c.readCh
-	if ok {
-		return copy(p, packet.p), packet.addr, nil
+	// Elarni: without closeCh. readCh closes once every credit is back, so a reader that Close ended knows
+	// that the place of the client is free
+	pkt, err := c.deadline.read(c.readCh, nil)
+	if err != nil {
+		return 0, nil, err
 	}
-	return 0, nil, io.ErrClosedPipe
+	return copy(p, pkt.p), pkt.addr, nil
 }
 
 // WriteTo queues the questions of a packet for the pacer and returns: it waits neither for credit nor for a
-// resolver. Without credit it returns finalmask.ErrBackpressure and nothing of the packet is sent (Elarni).
+// resolver. Without credit it returns internet.ErrBackpressure and nothing of the packet is sent (Elarni).
 func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	if c.closed() {
 		return 0, io.ErrClosedPipe
@@ -690,11 +698,15 @@ func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 func (c *xdnsClient) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closeCh)
-		for i := range c.resolvers {
-			c.resolvers[i].Close()
+		if c.unowned != nil {
+			c.unowned()
+		}
+		for _, resolver := range c.resolvers {
+			resolver.Close()
 		}
 	})
 	<-c.done
+	c.deadline.stop()
 	return nil
 }
 
@@ -702,7 +714,9 @@ func (c *xdnsClient) LocalAddr() net.Addr { return &net.UDPAddr{IP: []byte{0, 0,
 
 func (c *xdnsClient) SetDeadline(t time.Time) error { return errors.New("not support") }
 
-func (c *xdnsClient) SetReadDeadline(t time.Time) error { return errors.New("not support") }
+func (c *xdnsClient) SetReadDeadline(t time.Time) error {
+	return c.deadline.set(t)
+}
 
 func (c *xdnsClient) SetWriteDeadline(t time.Time) error { return errors.New("not support") }
 

@@ -6,9 +6,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -380,8 +380,8 @@ type heardCounter struct {
 }
 
 // EachRead keeps the raw copy (proxy.CopyRawConnIfExist) from splicing the connection: the kernel
-// would then move the server's bytes unseen, they would be counted when the connection ends, and
-// a server that sends for an hour would have been silent for that hour.
+// would then move the server's bytes unseen, they would be counted a megabyte at a time, and a server
+// that sends slowly would have been silent for minutes.
 func (heardCounter) EachRead() {}
 
 func (c heardCounter) Add(bytes int64) int64 {

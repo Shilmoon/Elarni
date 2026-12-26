@@ -228,7 +228,7 @@ func (proxy ClashProxy) shadowsocksOutbound() (*conf.OutboundDetourConfig, error
 	outbound.Protocol = "shadowsocks"
 	setOutboundName(outbound, proxy.Name)
 
-	settings := conf.ShadowsocksClientConfig{}
+	settings := &conf.ShadowsocksClientConfig{}
 
 	settings.Address = parseAddress(proxy.Server)
 	settings.Port = proxy.Port
@@ -314,7 +314,7 @@ func (proxy ClashProxy) vmessOutbound() (*conf.OutboundDetourConfig, error) {
 	outbound.Protocol = "vmess"
 	setOutboundName(outbound, proxy.Name)
 
-	settings := conf.VMessOutboundConfig{}
+	settings := &conf.VMessOutboundConfig{}
 
 	settings.Address = parseAddress(proxy.Server)
 	settings.Port = proxy.Port
@@ -342,7 +342,7 @@ func (proxy ClashProxy) vlessOutbound() (*conf.OutboundDetourConfig, error) {
 	outbound.Protocol = "vless"
 	setOutboundName(outbound, proxy.Name)
 
-	settings := conf.VLessOutboundConfig{}
+	settings := &conf.VLessOutboundConfig{}
 
 	settings.Address = parseAddress(proxy.Server)
 	settings.Port = proxy.Port
@@ -375,7 +375,7 @@ func (proxy ClashProxy) socksOutbound() (*conf.OutboundDetourConfig, error) {
 	outbound.Protocol = "socks"
 	setOutboundName(outbound, proxy.Name)
 
-	settings := conf.SocksClientConfig{}
+	settings := &conf.SocksClientConfig{}
 
 	settings.Address = parseAddress(proxy.Server)
 	settings.Port = proxy.Port
@@ -403,7 +403,7 @@ func (proxy ClashProxy) trojanOutbound() (*conf.OutboundDetourConfig, error) {
 	outbound.Protocol = "trojan"
 	setOutboundName(outbound, proxy.Name)
 
-	settings := conf.TrojanClientConfig{}
+	settings := &conf.TrojanClientConfig{}
 
 	settings.Address = parseAddress(proxy.Server)
 	settings.Port = proxy.Port
@@ -430,7 +430,7 @@ func (proxy ClashProxy) hysteria2Outbound() (*conf.OutboundDetourConfig, error) 
 	outbound.Protocol = "hysteria"
 	setOutboundName(outbound, proxy.Name)
 
-	settings := conf.HysteriaClientConfig{}
+	settings := &conf.HysteriaClientConfig{}
 
 	settings.Version = 2
 	settings.Address = parseAddress(proxy.Server)
@@ -746,7 +746,7 @@ func parseXHTTPXMUX(reuseSettings *ClashProxyXhttpOptsXMUX) (*conf.XmuxConfig, e
 func parseXHTTPDownloadSettings(downloadSettings *ClashProxyXhttpOptsDownloadSettings) (*conf.StreamConfig, error) {
 	streamSettings := &conf.StreamConfig{}
 
-	streamSettings.Address = parseAddress(downloadSettings.Server)
+	streamSettings.Address = new(parseAddress(downloadSettings.Server))
 	streamSettings.Port = downloadSettings.Port
 
 	streamSettings.Network = new(conf.TransportProtocol("xhttp"))

@@ -11,14 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const (
@@ -35,7 +34,7 @@ type refuser struct {
 	sent  chan struct{} // nil, or it ends only after this
 }
 
-func (d refuser) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (d refuser) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	uplink, upload := pipe.New(pipe.WithSizeLimit(pipeSize))
 	downlink, reply := pipe.New(pipe.WithoutSizeLimit())
 	blocked := make(chan struct{})
@@ -52,7 +51,7 @@ func (d refuser) Dispatch(context.Context, net.Destination) (*transport.Link, er
 			reply.Close()
 		}
 	}()
-	return &transport.Link{Reader: downlink, Writer: &offered{Writer: upload, full: blocked}}, nil
+	return &buf.Link{Reader: downlink, Writer: &offered{Writer: upload, full: blocked}}, nil
 }
 
 // offered closes full when a write comes that the pipe has no room for.
@@ -88,7 +87,7 @@ func serve(t *testing.T, dispatcher routing.Dispatcher, served chan struct{}) *s
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{config: &ServerConfig{}, policyManager: policy.DefaultManager{}}
+	server := &Server{config: &ServerConfig{}, policyManager: new(policy.Instance)}
 	go func() {
 		defer close(served)
 		server.Process(session.ContextWithInbound(context.Background(), &session.Inbound{}), net.Network_TCP, conn, dispatcher)

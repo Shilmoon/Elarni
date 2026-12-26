@@ -100,6 +100,23 @@ func setLogClock(t *testing.T, step time.Duration) *time.Time {
 	return &clock
 }
 
+// The apps write the block outbound themselves: a line that asks for another configuration would come with
+// every connection, and the user could do nothing about it.
+func TestAnAppsConfigurationStartsWithoutAWarning(t *testing.T) {
+	defer resetLogs()
+	resetLogs()
+	if err := RunXrayFromJSON(`{"log":{"loglevel":"none"},"outbounds":[{"tag":"direct","protocol":"freedom"},
+		{"tag":"block","protocol":"blackhole","settings":{"response":{"type":"none"}}}]}`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = StopXray() }()
+	for _, line := range ReadLogs(0).Entries {
+		if !strings.HasPrefix(line.Text, "core: Xray ") {
+			t.Errorf("logged %q", line.Text)
+		}
+	}
+}
+
 func TestLogsKeepTheNewestLinesAndRenumberRelayedOnes(t *testing.T) {
 	defer resetLogs()
 	resetLogs()

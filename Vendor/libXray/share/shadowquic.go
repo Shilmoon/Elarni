@@ -60,7 +60,7 @@ func (proxy xrayShareLink) shadowQUICOutbound() (*conf.OutboundDetourConfig, err
 			return nil, fmt.Errorf("duplicate ShadowQUIC URI parameter")
 		}
 	}
-	settings := &shadowQUICSettings{Address: parseAddress(u.Hostname()), Port: port, Username: username, Password: password,
+	settings := &shadowQUICSettings{Address: new(parseAddress(u.Hostname())), Port: port, Username: username, Password: password,
 		ServerName: query.Get("sni"), UDPOverStream: true}
 	if settings.ServerName == "" {
 		return nil, fmt.Errorf("ShadowQUIC requires an SNI")
@@ -171,7 +171,7 @@ func (proxy ClashProxy) shadowQUICOutbound() (*conf.OutboundDetourConfig, error)
 	if options == nil {
 		return nil, fmt.Errorf("invalid ShadowQUIC Clash proxy")
 	}
-	settings := &shadowQUICSettings{Address: parseAddress(proxy.Server), Port: proxy.Port, Username: proxy.Username, Password: proxy.Password,
+	settings := &shadowQUICSettings{Address: new(parseAddress(proxy.Server)), Port: proxy.Port, Username: proxy.Username, Password: proxy.Password,
 		ServerName: proxy.Sni, ALPN: proxy.Alpn, ZeroRTT: options.ZeroRTT, UDPOverStream: options.UDPOverStream}
 	if settings.ServerName == "" {
 		settings.ServerName = options.ServerName

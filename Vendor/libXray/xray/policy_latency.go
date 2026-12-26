@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
+	"github.com/xtls/xray-core/app/outbound"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/app/routing"
 )
 
 const (

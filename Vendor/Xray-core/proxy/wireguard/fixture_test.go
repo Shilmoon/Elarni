@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,7 +10,10 @@ import (
 	"testing"
 
 	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
-	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/app/dns/types"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.zx2c4.com/wireguard/device"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -59,7 +63,7 @@ func newTunnelFixture(tb testing.TB, o fixtureOptions) *tunnelFixture {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	handler := &Handler{conf: &DeviceConfig{SecretKey: hex.EncodeToString(clientKey.Bytes()), Amnezia: o.amnezia, AmneziaSettings: o.settings,
+	handler := &Handler{ctx: context.Background(), conf: &DeviceConfig{SecretKey: hex.EncodeToString(clientKey.Bytes()), Amnezia: o.amnezia, AmneziaSettings: o.settings,
 		Peers: []*PeerConfig{{PublicKey: hex.EncodeToString(serverKey.PublicKey().Bytes()), Endpoint: serverSocket.LocalAddr().String(), AllowedIps: []string{"0.0.0.0/0", "::/0"}}}},
 		dns: o.dns, tun: clientTun, tnet: clientNet, streamSettings: &internet.MemoryStreamConfig{}}
 	tb.Cleanup(func() { handler.Close() })
@@ -92,6 +96,15 @@ func newTunnelFixture(tb testing.TB, o fixtureOptions) *tunnelFixture {
 		tb.Fatal(err)
 	}
 	return f
+}
+
+// outbound makes an outbound of a core with the fixture's handler as its proxy.
+func (f *tunnelFixture) outbound(t *testing.T) *proxyman.Handler {
+	t.Helper()
+	return outboundtest.New(t, outboundtest.Outbound{}, func(ctx context.Context) (proxy.Outbound, error) {
+		f.handler.ctx = ctx
+		return f.handler, nil
+	})
 }
 
 // addClient lets the client in on the server, anew after removeClient.

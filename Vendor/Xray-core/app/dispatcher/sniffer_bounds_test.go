@@ -10,7 +10,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
 )
 
 // drain reads r to its end and returns every byte it gave.
@@ -156,14 +155,13 @@ func TestCachedReaderConsumesNonEmptyDataWithEOFBeforeSurfacingEOF(t *testing.T)
 		reads: []scriptedRead{{mb: buf.MultiBuffer{b}, err: io.EOF}},
 	}}
 
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	ctx = session.ContextWithContent(ctx, &session.Content{
+	ctx := session.ContextWithContent(context.Background(), &session.Content{
 		SniffingRequest: session.SniffingRequest{
 			Enabled:                        true,
 			OverrideDestinationForProtocol: []string{"http"},
 		},
 	})
-	res, err := sniffer(ctx, cReader, false, net.TCPDestination(net.LocalHostIP, 80))
+	res, err := new(DefaultDispatcher).sniff(ctx, cReader, false, net.TCPDestination(net.LocalHostIP, 80))
 	if err != nil {
 		t.Fatalf("sniffer failed on data+EOF read: %v", err)
 	}
@@ -182,7 +180,7 @@ func TestCachedReaderConsumesNonEmptyDataWithEOFBeforeSurfacingEOF(t *testing.T)
 	cReader2 := &cachedReader{reader: &scriptedTimeoutReader{
 		reads: []scriptedRead{{mb: buf.MultiBuffer{b2}, err: io.EOF}},
 	}}
-	_, _ = sniffer(ctx, cReader2, false, net.TCPDestination(net.LocalHostIP, 80))
+	_, _ = new(DefaultDispatcher).sniff(ctx, cReader2, false, net.TCPDestination(net.LocalHostIP, 80))
 
 	if replayed := drain(t, cReader2); !bytes.Equal(replayed, short) {
 		t.Fatalf("short data+EOF replayed %q, want %q", replayed, short)

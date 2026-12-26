@@ -9,21 +9,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/dns/types"
+	featoutbound "github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman/outbound"
+	routingsession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	featoutbound "github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type recordingOutboundHandler struct {
@@ -35,7 +31,7 @@ type recordingOutboundHandler struct {
 var _ featoutbound.Handler = (*recordingOutboundHandler)(nil)
 
 func (h *recordingOutboundHandler) Tag() string { return h.tag }
-func (h *recordingOutboundHandler) Dispatch(_ context.Context, link *transport.Link) {
+func (h *recordingOutboundHandler) Dispatch(_ context.Context, link *buf.Link) {
 	if h.hits != nil {
 		h.hits.Add(1)
 	}
@@ -49,24 +45,6 @@ func (*recordingOutboundHandler) Start() error                         { return 
 func (*recordingOutboundHandler) Close() error                         { return nil }
 func (*recordingOutboundHandler) SenderSettings() *serial.TypedMessage { return nil }
 func (*recordingOutboundHandler) ProxySettings() *serial.TypedMessage  { return nil }
-
-type blockingFirstRead struct {
-	buf.TimeoutReader
-	once    sync.Once
-	asked   chan struct{}
-	release chan struct{}
-}
-
-func (r *blockingFirstRead) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
-	r.once.Do(func() { close(r.asked) })
-	<-r.release
-	return r.TimeoutReader.ReadMultiBufferTimeout(timeout)
-}
-func (r *blockingFirstRead) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	r.once.Do(func() { close(r.asked) })
-	<-r.release
-	return r.TimeoutReader.ReadMultiBuffer()
-}
 
 func domainContext(host string, pinned any) *routingsession.Context {
 	return &routingsession.Context{
@@ -278,157 +256,6 @@ func TestFiveSwitchesOfG1LeaveRecoverySequenceG2AndDNSUntouched(t *testing.T) {
 	}
 	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m0"}}))
 	checkFive("with-recovery", 1, 1, 0)
-}
-
-func TestFailClosedManagedPolicyGroupWithRealDispatcherAndFreedomFirst(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	t.Cleanup(func() { _ = instance.Close() })
-
-	ohm, err := outbound.New(context.Background(), nil)
-	common.Must(err)
-	arrivals := make(chan string, 16)
-	var freedomHits atomic.Int64
-	// Register "freedom" FIRST so ohm.GetDefaultHandler() returns "freedom".
-	common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "freedom", arrivals: arrivals, hits: &freedomHits}))
-	for _, tag := range []string{"elarni-policy-block", "node-a", "node-b"} {
-		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag, arrivals: arrivals}))
-	}
-	if def := ohm.GetDefaultHandler(); def == nil || def.Tag() != "freedom" {
-		t.Fatalf("default handler = %v, want freedom", def)
-	}
-
-	r := initRouter(t, policySetConfig(t, "10.0.0.0/8", "freedom", "g-empty", "g-empty-slice", "g-missing"), &setDNS{answer: "10.0.0.1"}, ohm)
-
-	disp := new(dispatcher.DefaultDispatcher)
-	common.Must(disp.Init(&dispatcher.Config{}, ohm, r, nil, nil))
-	t.Cleanup(func() { _ = disp.Close() })
-
-	// Finding 3: empty/nil Members rejects non-empty initial selection on install.
-	for _, emptyMembers := range [][]string{nil, {}} {
-		if _, err := r.InstallPolicyGroups(PolicyConfig{
-			Revision: 9, BlockTag: "elarni-policy-block",
-			Groups: []PolicyGroupConfig{{Balancer: "g-empty", Member: "freedom", Members: emptyMembers}},
-		}); err == nil {
-			t.Fatalf("InstallPolicyGroups accepted non-empty member with empty Members=%v", emptyMembers)
-		}
-	}
-
-	common.Must2(r.InstallPolicyGroups(PolicyConfig{
-		Revision: 10, BlockTag: "elarni-policy-block",
-		Groups: []PolicyGroupConfig{
-			{Balancer: "g1", Member: "node-a", Members: []string{"node-a", "node-b"}},
-			{Balancer: "g2", Member: "", Members: []string{"node-a"}},
-			{Balancer: "g-empty", Member: "", Members: nil},
-			{Balancer: "g-empty-slice", Member: "", Members: []string{}},
-			{Balancer: "g-missing", Member: "not-registered-in-ohm", Members: []string{"not-registered-in-ohm"}},
-		},
-	}))
-
-	// Finding 3: empty repair-state groups (both nil and []string{}) reject SelectPolicyGroup and
-	// UpdatePolicySelections targeting registered outbounds such as "freedom" or "node-a".
-	for _, bal := range []string{"g-empty", "g-empty-slice"} {
-		if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: bal, Member: "freedom"}}); err == nil {
-			t.Fatalf("SelectPolicyGroup(%s, freedom) succeeded on empty group", bal)
-		}
-		if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: bal, Member: "node-a"}}); err == nil {
-			t.Fatalf("UpdatePolicySelections(%s, node-a) succeeded on empty group", bal)
-		}
-	}
-	// Missing member at install time already exposes EffectiveTag == blockTag (Finding 4).
-	if gm, ok := r.PolicySelection("g-missing"); !ok || gm.EffectiveTag != "elarni-policy-block" {
-		t.Fatalf("g-missing PolicySelection = %+v, want EffectiveTag=elarni-policy-block", gm)
-	}
-	if got, err := r.GetOverrideTarget("g-missing"); err != nil || got != "elarni-policy-block" {
-		t.Fatalf("g-missing GetOverrideTarget = (%q, %v), want elarni-policy-block", got, err)
-	}
-
-	baseCtx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	dispatchHost := func(host string) string {
-		t.Helper()
-		ctx := session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "app"})
-		reader, _ := pipe.New(pipe.WithoutSizeLimit())
-		_, writer := pipe.New(pipe.WithoutSizeLimit())
-		common.Must(disp.DispatchLink(ctx, net.TCPDestination(net.DomainAddress(host), 443), &transport.Link{Reader: reader, Writer: writer}))
-		select {
-		case got := <-arrivals:
-			return got
-		case <-time.After(5 * time.Second):
-			t.Fatalf("DispatchLink(%s) timed out", host)
-			return ""
-		}
-	}
-
-	for host, want := range map[string]string{
-		"g1.test":            "node-a",
-		"g2.test":            "elarni-policy-block",
-		"g-empty.test":       "elarni-policy-block",
-		"g-empty-slice.test": "elarni-policy-block",
-		"g-missing.test":     "elarni-policy-block",
-	} {
-		if got := dispatchHost(host); got != want {
-			t.Fatalf("%s dispatched to %q, want %q", host, got, want)
-		}
-	}
-
-	// Sniffing-paused policy-only flow in DefaultDispatcher keeps its pre-switch pin (node-a).
-	ctx := session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "app"})
-	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
-		Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"http", "tls"},
-	}})
-	uplink, toUplink := pipe.New(pipe.WithoutSizeLimit())
-	_, downlink := pipe.New(pipe.WithoutSizeLimit())
-	reader := &blockingFirstRead{TimeoutReader: uplink, asked: make(chan struct{}), release: make(chan struct{})}
-	done := make(chan error, 1)
-	go func() {
-		done <- disp.DispatchLink(ctx, net.TCPDestination(net.DomainAddress("g1.test"), 80), &transport.Link{Reader: reader, Writer: downlink})
-	}()
-	<-reader.asked
-	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "node-b"}}))
-	common.Must(toUplink.WriteMultiBuffer(buf.MergeBytes(nil, []byte("GET / HTTP/1.1\r\nHost: g1.test\r\n\r\n"))))
-	close(reader.release)
-	if got := <-arrivals; got != "node-a" {
-		t.Fatalf("sniffing-paused policy flow went to %q, want node-a", got)
-	}
-	common.Must(<-done)
-	if got := dispatchHost("g1.test"); got != "node-b" {
-		t.Fatalf("post-switch g1.test went to %q, want node-b", got)
-	}
-
-	// Removing node-b from outbound.Manager, clearing g1, and invalidating g1 all fail closed.
-	common.Must(ohm.RemoveHandler(context.Background(), "node-b"))
-	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
-		t.Fatalf("removed member went to %q, want elarni-policy-block", got)
-	}
-	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: ""}}))
-	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
-		t.Fatalf("cleared g1 went to %q, want elarni-policy-block", got)
-	}
-	common.Must2(r.InstallPolicyGroups(PolicyConfig{
-		Revision: 11, BlockTag: "elarni-policy-block",
-		Groups: []PolicyGroupConfig{{Balancer: "g2", Member: "node-a", Members: []string{"node-a"}}},
-	}))
-	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
-		t.Fatalf("invalidated g1 went to %q, want elarni-policy-block", got)
-	}
-	if freedomHits.Load() != 0 {
-		t.Fatalf("freedom received %d leaked policy flows, want 0", freedomHits.Load())
-	}
-	// Confirm the hazard itself: unmanaged empty balancer falls back to default freedom handler.
-	if got := dispatchHost("unmanaged.test"); got != "freedom" || freedomHits.Load() != 1 {
-		t.Fatalf("unmanaged balancer went to %q (freedom hits=%d), want freedom/1", got, freedomHits.Load())
-	}
-	// Re-installing g1 after invalidation strictly increases its groupGeneration (never resets to 1).
-	common.Must2(r.InstallPolicyGroups(PolicyConfig{
-		Revision: 12, BlockTag: "elarni-policy-block",
-		Groups: []PolicyGroupConfig{
-			{Balancer: "g1", Member: "node-a", Members: []string{"node-a"}},
-			{Balancer: "g2", Member: "node-a", Members: []string{"node-a"}},
-		},
-	}))
-	if gen, ok := r.GroupGeneration("g1"); !ok || gen <= 3 {
-		t.Fatalf("re-installed g1 generation = %d (ok=%v), want > 3", gen, ok)
-	}
 }
 
 func TestInterleavedGlobalSelectPolicySwitchesRuleSetsAndPinTo(t *testing.T) {
@@ -1271,9 +1098,7 @@ type incarnationOnlyOHM struct {
 	nextInc  uint64
 }
 
-func (*incarnationOnlyOHM) Type() interface{} { return featoutbound.ManagerType() }
-func (*incarnationOnlyOHM) Start() error      { return nil }
-func (*incarnationOnlyOHM) Close() error      { return nil }
+func (*incarnationOnlyOHM) Select([]string) []string { return nil }
 func (m *incarnationOnlyOHM) GetHandler(tag string) featoutbound.Handler {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

@@ -27,6 +27,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -34,12 +37,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/socks"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -71,7 +71,7 @@ func (c valuesContext) Value(key any) any {
 
 type Client struct {
 	config   *ClientConfig
-	policy   policy.Manager
+	policy   *policy.Instance
 	up, down stats.Counter
 
 	mu      sync.Mutex
@@ -146,20 +146,17 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if config.Address == nil || config.Port == 0 || config.Port > 65535 || config.Username == "" || config.Password == "" || config.ServerName == "" {
 		return nil, errors.New("invalid ShadowQUIC client configuration")
 	}
-	v := core.MustFromContext(ctx)
-	closeCtx, closeCancel := context.WithCancel(context.Background())
-	c := &Client{
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	closeCtx, closeCancel := context.WithCancel(parent.Ctx)
+	return &Client{
 		config:      config,
-		policy:      v.GetFeature(policy.ManagerType()).(policy.Manager),
+		policy:      instance.Policy,
+		up:          parent.UplinkCounter,
+		down:        parent.DownlinkCounter,
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
-	}
-	if h := session.FullHandlerFromContext(ctx); h != nil && h.Tag() != "" {
-		sm := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		c.up = sm.GetCounter("outbound>>>" + h.Tag() + ">>>traffic>>>uplink")
-		c.down = sm.GetCounter("outbound>>>" + h.Tag() + ">>>traffic>>>downlink")
-	}
-	return c, nil
+	}, nil
 }
 
 var _ proxy.LargePacketCarrier = (*Client)(nil)
@@ -167,9 +164,9 @@ var _ proxy.LargePacketCarrier = (*Client)(nil)
 // CarriesLargePackets implements proxy.LargePacketCarrier.
 func (c *Client) CarriesLargePackets() {}
 
-// Process implements proxy.Outbound. The dialer is unused: the ShadowQUIC client owns
-// the socket to the server, and the hop to the client is loopback.
-func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+// Process implements proxy.Outbound. It does not dial with the outbound's handler: the ShadowQUIC client
+// owns the socket to the server, and the hop to the client is loopback.
+func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 || !outbounds[len(outbounds)-1].Target.IsValid() {
 		return errors.New("ShadowQUIC target not specified")
@@ -210,19 +207,8 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	var detached context.Context
-	var detach context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		detached, detach = context.WithCancel(context.Background())
-	}
 	ctx, cancel := context.WithCancel(ctx)
-	end := func() {
-		cancel()
-		if detach != nil {
-			detach()
-		}
-	}
-	timer := signal.CancelAfterInactivity(ctx, end, p.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, p.Timeouts.ConnectionIdle)
 	exchange := proxy.NewExchange(ctx, timer, p.Timeouts, target)
 
 	var reader buf.Reader
@@ -243,7 +229,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 			var control [1]byte
 			for {
 				if _, err := conn.Read(control[:]); err != nil {
-					end()
+					cancel()
 					return
 				}
 			}
@@ -256,9 +242,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 	}
 	responseDone := func() error {
 		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
-	}
-	if detached != nil {
-		ctx = detached
 	}
 	if err := exchange.Run(ctx, link.Writer, requestDone, responseDone); err != nil {
 		return errors.New("connection ends").Base(err)
@@ -749,10 +732,4 @@ var errNotLinked = errors.New("the ShadowQUIC client is not part of this program
 // logLine passes a warning or an error of the client to the core's log.
 func logLine(line string) {
 	errors.LogWarning(context.Background(), "shadowquic: ", line)
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ClientConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewClient(ctx, config.(*ClientConfig))
-	}))
 }

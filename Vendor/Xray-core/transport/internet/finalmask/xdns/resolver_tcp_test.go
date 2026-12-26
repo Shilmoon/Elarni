@@ -1,6 +1,7 @@
 package xdns
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	gonet "net"
@@ -10,14 +11,14 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // The TCP resolver frames each query with its length, as DNS over TCP is, and its workers
 // answer every one; the old resolver wrote the length as an int, which binary.Write refuses.
 func TestTCPResolverFramesQueriesAndAnswersEach(t *testing.T) {
 	server := newSilentDNSOverTCP(t, func(int) bool { return true })
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: server.addr, Worker: 2}, loopbackTCPDialer())
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: server.addr, Worker: 2}, loopbackTCPDialer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,8 +132,8 @@ func newSilentDNSOverTCP(t *testing.T, answers func(conn int) bool) *silentDNSOv
 	return s
 }
 
-func loopbackTCPDialer() *finalmask.Dialer {
-	return &finalmask.Dialer{DialTCP: func(dest net.Destination) (net.Conn, error) {
+func loopbackTCPDialer() *internet.MaskDialer {
+	return &internet.MaskDialer{DialTCP: func(_ context.Context, dest net.Destination) (net.Conn, error) {
 		return gonet.Dial("tcp", dest.NetAddr())
 	}}
 }
@@ -161,7 +162,7 @@ func closes(t *testing.T, what string, closer func()) {
 // xdns client above went on reading after it was closed, and the connection stayed open.
 func TestTCPResolverCloseEndsAWorkerWaitingForAnAnswer(t *testing.T) {
 	server := newSilentDNSOverTCP(t, func(int) bool { return false })
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer())
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +192,7 @@ func TestTCPResolverCloseEndsAWorkerWaitingForAnAnswer(t *testing.T) {
 func TestTCPResolverWorkerGivesUpOnAnAnswerThatNeverComes(t *testing.T) {
 	// the first connection answers nothing, the ones after it answer every query
 	server := newSilentDNSOverTCP(t, func(conn int) bool { return conn > 0 })
-	resolver, err := newTCPResolver(&ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer(), 50*time.Millisecond)
+	resolver, err := newTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer(), 50*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +224,7 @@ func TestTCPResolverWorkerGivesUpOnAnAnswerThatNeverComes(t *testing.T) {
 }
 
 func TestTCPResolverNeedsAWorker(t *testing.T) {
-	if _, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "127.0.0.1:53"}, &finalmask.Dialer{}); err == nil {
+	if _, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: "127.0.0.1:53"}, &internet.MaskDialer{}); err == nil {
 		t.Fatal("a resolver without workers would take no query")
 	}
 }

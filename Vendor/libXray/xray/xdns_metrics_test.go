@@ -13,7 +13,6 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
@@ -149,7 +148,7 @@ func TestRuntimeMetricsCountOnlyTheRunningCoresXDNSHandlers(t *testing.T) {
 		}
 	}
 
-	manager := running.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := running.Outbound
 	if err := manager.RemoveHandler(context.Background(), "xdns"); err != nil {
 		t.Fatal(err)
 	}

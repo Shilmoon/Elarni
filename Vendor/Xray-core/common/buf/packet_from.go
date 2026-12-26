@@ -12,6 +12,11 @@ var udpScratch = sync.Pool{New: func() any { scratch := make([]byte, UDPSize); r
 // datagram is ready; other connections read into *scratch, allocated on first use.
 // *scratch belongs to one reader: on Windows it counts a UDP socket's queued bytes.
 func ReadPacketFrom(conn net.PacketConn, scratch *[]byte) (*Buffer, net.Addr, error) {
+	// On Windows a listener's socket is behind a type that skips the datagrams larger than the buffer
+	// (transport/internet/system_listener.go). None is larger than the one here.
+	if listener, ok := conn.(interface{ SystemUDPConn() *net.UDPConn }); ok {
+		conn = listener.SystemUDPConn()
+	}
 	if udp, ok := conn.(*net.UDPConn); ok && pooledUDPReads {
 		return readUDPFrom(udp, scratch)
 	}

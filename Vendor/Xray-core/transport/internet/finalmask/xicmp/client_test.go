@@ -1,6 +1,7 @@
 package xicmp
 
 import (
+	"context"
 	goerrors "errors"
 	gonet "net"
 	"testing"
@@ -29,7 +30,7 @@ func TestNewConnClientClosesICMP4WhenICMP6Fails(t *testing.T) {
 	}
 
 	dest := net.UDPDestination(net.LocalHostIP, 443)
-	conn, err := NewConnClient(&Config{DGRAM: true}, &dest)
+	conn, err := NewConnClient(context.Background(), &Config{DGRAM: true}, &dest)
 	if err == nil {
 		_ = conn.Close()
 		t.Fatal("expected NewConnClient to fail when icmp6 listen fails")
@@ -65,7 +66,7 @@ func TestNewConnClientRejectsInvalidIPWithoutPanicking(t *testing.T) {
 	}
 
 	dest := net.UDPDestination(net.LocalHostIP, 443)
-	conn, err := NewConnClient(&Config{DGRAM: true, IPs: []string{"not-an-ip"}}, &dest)
+	conn, err := NewConnClient(context.Background(), &Config{DGRAM: true, IPs: []string{"not-an-ip"}}, &dest)
 	if err == nil {
 		_ = conn.Close()
 		t.Fatal("expected invalid IP to return an error")

@@ -22,17 +22,16 @@ import (
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/dispatcher"
 	appdns "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/app/outbound"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -368,10 +367,9 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	if coreFailover != nil {
 		return errors.New("failover_running")
 	}
-	routes, routed := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	open, dispatched := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
-	if !routed || !managed || !dispatched {
+	routes, manager := coreServer.Router, coreServer.Outbound
+	open, dispatched := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher)
+	if !routes.Enabled() || !dispatched {
 		return errors.New("failover_unsupported")
 	}
 	// A reserve policy that does not run leaves no metered reserve in use.
@@ -713,7 +711,7 @@ func leaveReserve(routes *router.Router, manager outbound.Manager, spec Failover
 		if slices.Contains(spec.Reserve, tag) || closed[tag] || !held {
 			continue
 		}
-		if _, blackholed := handler.GetOutbound().(*blackhole.Handler); blackholed {
+		if blocksAll(handler) {
 			continue
 		}
 		if set, held := coreRuleSets.setOf(tag); held {
@@ -1922,10 +1920,13 @@ func restorable(all []restoring, token string) (*failover, error) {
 	return f, nil
 }
 
-// createRestoredOutbound builds a restored outbound, not yet in the core; tests make it fail.
-var createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (any, error) {
-	return core.CreateObject(server, config)
+// newOutbound builds an outbound of server, not yet in it.
+func newOutbound(server *core.Instance, config *core.OutboundHandlerConfig) (outbound.Handler, error) {
+	return proxyman.NewHandler(server.Ctx, config, server.Policy, server.Stats, core.NewOutboundProxy)
 }
+
+// createRestoredOutbound builds a restored outbound, not yet in the core; tests make it fail.
+var createRestoredOutbound = newOutbound
 
 // restoreSwap is outbounds staged for the core: built and not in it yet, the restored servers'
 // (stageRestore) and those a reload adds, which commit puts in place in one step, in the place of
@@ -1966,23 +1967,11 @@ func (s *restoreSwap) closeReplaced() {
 	s.replaced = nil
 }
 
-// stageOutbounds is an empty restoreSwap of the running core. Holds coreServerMu.
-func stageOutbounds() (*restoreSwap, error) {
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(*proxyman.Manager)
-	if !managed {
-		return nil, errors.New("failover_unsupported")
-	}
-	return &restoreSwap{manager: manager}, nil
-}
-
 // stageRestore builds the outbound of each server it restores, none of them in the core, so that
 // nothing is routed through one before the whole restore is committed: all of them, or, when one
 // does not build or is closed itself, none. Holds coreServerMu.
 func stageRestore(all []restoring) (*restoreSwap, error) {
-	swap, err := stageOutbounds()
-	if err != nil {
-		return nil, err
-	}
+	swap := &restoreSwap{manager: coreServer.Outbound}
 	for _, item := range all {
 		built, err := createRestoredOutbound(coreServer, item.config)
 		handler, watched := built.(*proxyman.Handler)
@@ -1999,7 +1988,7 @@ func stageRestore(all []restoring) (*restoreSwap, error) {
 		swap.staged = append(swap.staged, handler)
 		swap.done = append(swap.done, failoverRestored{tag: item.tag, health: handler.Health()})
 		// A blackhole by any of its names takes no connection: nothing is restored to one.
-		if _, closed := handler.GetOutbound().(*blackhole.Handler); closed {
+		if blocksAll(handler) {
 			swap.discard()
 			return nil, errors.New("failover_invalid")
 		}

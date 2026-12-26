@@ -27,12 +27,12 @@ func xhttpServer(t *testing.T, h3 bool, quicParams *internet.QuicParams, handle 
 	}
 	port := freePort(t)
 	ln, err := splithttp.ListenXH(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
+		ProtocolName:     "xhttp",
 		ProtocolSettings: xhttpSettings(t, `{"path":"/x"}`),
 		SecurityType:     "tls",
 		SecuritySettings: security,
 		QuicParams:       quicParams,
-	}, func(conn stat.Connection) { go handle(conn) })
+	}, func(_ context.Context, conn stat.Connection) { go handle(conn) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,24 +61,26 @@ func countPackets(received *atomic.Int64) func(stat.Connection) {
 	}
 }
 
-func xhttpClient(t *testing.T, h3 bool, settings string) *internet.MemoryStreamConfig {
+func xhttpClient(t *testing.T, h3 bool, settings string) internet.Dialer {
+	return splithttp.OpenDialer(t, xhttpClientConfig(t, h3, settings))
+}
+
+func xhttpClientConfig(t *testing.T, h3 bool, settings string) *internet.MemoryStreamConfig {
 	security := &tls.Config{ServerName: "localhost", AllowInsecure: true}
 	if h3 {
 		security.NextProtocol = []string{"h3"}
 	}
-	client := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
+	return &internet.MemoryStreamConfig{
+		ProtocolName:     "xhttp",
 		ProtocolSettings: xhttpSettings(t, settings),
 		SecurityType:     "tls",
 		SecuritySettings: security,
 	}
-	t.Cleanup(func() { internet.ReleaseTransport(client) })
-	return client
 }
 
-func dialXHTTP(t *testing.T, ctx context.Context, dest net.Destination, client *internet.MemoryStreamConfig) stat.Connection {
+func dialXHTTP(t *testing.T, ctx context.Context, dest net.Destination, client internet.Dialer) stat.Connection {
 	t.Helper()
-	conn, err := splithttp.Dial(ctx, dest, client)
+	conn, err := client.Dial(ctx, dest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +175,7 @@ func tcpRelay(t *testing.T, target string, drop, hold *atomic.Bool) (string, *at
 }
 
 // pathFixture is an echo server behind a relay that can go silent, and a stream-one client.
-func pathFixture(t *testing.T, h3 bool) (dest net.Destination, client *internet.MemoryStreamConfig, drop *atomic.Bool, connections func() int) {
+func pathFixture(t *testing.T, h3 bool) (dest net.Destination, client internet.Dialer, drop *atomic.Bool, connections func() int) {
 	drop = new(atomic.Bool)
 	server := echoServer(t, h3, nil)
 	var relay string
@@ -405,7 +407,7 @@ func TestXHTTP3FailedDialsReleaseTheirSockets(t *testing.T) {
 	dest := destination(t, silent.LocalAddr().String())
 	before := quicTransports()
 	for range 3 {
-		if conn, err := splithttp.Dial(context.Background(), dest, client); err == nil {
+		if conn, err := client.Dial(context.Background(), dest); err == nil {
 			conn.Close()
 			t.Fatal("a dial to a silent server succeeded")
 		}
@@ -439,7 +441,7 @@ func TestXHTTP3SessionsBeyondTheStreamLimitDoNotStall(t *testing.T) {
 			t.Fatalf("a session failed with %d open: %v", sessions, err)
 		}
 	}
-	if splithttp.XmuxConnClosed(udp(dest), client) {
+	if splithttp.XmuxConnClosed(client, udp(dest)) {
 		t.Fatal("a connection was retired as stalled")
 	}
 }
@@ -452,7 +454,7 @@ func TestXHTTP3CanceledFirstFlowKeepsTheSharedDial(t *testing.T) {
 	dest := destination(t, relay)
 	first, cancelFirst := context.WithCancel(context.Background())
 	go func() {
-		if conn, err := splithttp.Dial(first, dest, client); err == nil {
+		if conn, err := client.Dial(first, dest); err == nil {
 			conn.Close()
 		}
 	}()
@@ -461,7 +463,7 @@ func TestXHTTP3CanceledFirstFlowKeepsTheSharedDial(t *testing.T) {
 	errs := make(chan error, waiters)
 	for i := range waiters {
 		go func() {
-			conn, err := splithttp.Dial(context.Background(), dest, client)
+			conn, err := client.Dial(context.Background(), dest)
 			if err == nil {
 				defer conn.Close()
 				err = echo(conn, byte(i))
@@ -476,7 +478,7 @@ func TestXHTTP3CanceledFirstFlowKeepsTheSharedDial(t *testing.T) {
 			t.Fatalf("a flow waiting for the canceled flow's dial failed: %v", err)
 		}
 	}
-	if splithttp.XmuxConnClosed(udp(dest), client) {
+	if splithttp.XmuxConnClosed(client, udp(dest)) {
 		t.Fatal("the canceled flow retired the shared connection")
 	}
 }

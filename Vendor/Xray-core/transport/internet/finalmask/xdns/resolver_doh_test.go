@@ -3,6 +3,7 @@ package xdns
 import (
 	"context"
 	"errors"
+	"io"
 	gonet "net"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
@@ -50,10 +51,10 @@ func (c *refusingPacketConn) SetWriteDeadline(time.Time) error { return nil }
 // which this packet conn ends only by closing.
 func TestDOHResolverClosesThePacketConnOfAFailedHTTP3Dial(t *testing.T) {
 	conn := &refusingPacketConn{closed: make(chan struct{})}
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-		return &net.PacketConnWrapper{PacketConn: conn, Dest: &gonet.UDPAddr{IP: gonet.IPv4(127, 0, 0, 1), Port: 8443}}, nil
+	dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
+		return conn, &gonet.UDPAddr{IP: gonet.IPv4(127, 0, 0, 1), Port: 8443}, nil
 	}}
-	resolver, err := NewDOHResolver(&ResolverProto{
+	resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 		Type:      "https",
 		Addr:      "https://127.0.0.1:8443/dns-query",
 		Worker:    1,
@@ -70,6 +71,42 @@ func TestDOHResolverClosesThePacketConnOfAFailedHTTP3Dial(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the packet conn of the failed dial is still open")
 	}
+}
+
+// Every worker waits for the one HTTP/2 connection of the resolver, so a server that takes the connection and
+// never answers the handshake must not hold them.
+func TestDOHResolverGivesUpASilentHandshake(t *testing.T) {
+	previous := tls.HandshakeTimeout
+	tls.HandshakeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { tls.HandshakeTimeout = previous })
+	listener, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	closed := make(chan struct{})
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+		close(closed)
+	}()
+	resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
+		Type:      "https",
+		Addr:      "https://" + listener.Addr().String() + "/dns-query",
+		Worker:    1,
+		TlsConfig: &tls.Config{ServerName: "fixture.test", Fingerprint: "unsafe"},
+	}, loopbackTCPDialer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+
+	resolver.Send([]byte("query"), farDeadline(), atOnce)
+	await(t, closed, "the connection of a handshake nobody answers is still open")
 }
 
 // A DoH answer that is not a 200 was reported with every response header, which reach the logs:

@@ -73,7 +73,7 @@ func echoServer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	s := grpc.NewServer()
-	encoding.RegisterGRPCServiceServerX(s, Listener{ctx: context.Background(), handler: func(conn stat.Connection) {
+	encoding.RegisterGRPCServiceServerX(s, Listener{ctx: context.Background(), handler: func(_ context.Context, conn stat.Connection) {
 		go func() {
 			io.Copy(conn, conn)
 			conn.Close()
@@ -89,16 +89,16 @@ type flow struct {
 	pooled *client
 }
 
-func dialFlow(t *testing.T, r *relay, streamSettings *internet.MemoryStreamConfig) flow {
+func dialFlow(t *testing.T, r *relay, d *dialer) flow {
 	dest := net.DestinationFromAddr(r.Addr())
-	conn, err := Dial(context.Background(), dest, streamSettings)
+	conn, err := d.Dial(context.Background(), dest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
-	return flow{conn, globalDialerMap[dialerConf{dest, streamSettings}]}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return flow{conn, d.clients[dest]}
 }
 
 func echoes(conn stat.Connection) error {
@@ -110,21 +110,17 @@ func echoes(conn stat.Connection) error {
 	return err
 }
 
-func pooled(streamSettings *internet.MemoryStreamConfig) bool {
-	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
-	for key := range globalDialerMap {
-		if key.MemoryStreamConfig == streamSettings {
-			return true
-		}
-	}
-	return false
+// pooled reports whether new flows get a connection that d already has.
+func pooled(d *dialer) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.clients) > 0
 }
 
-// signalMove sends the socket path signal and waits until new flows no longer get streamSettings' connection.
-func signalMove(t *testing.T, streamSettings *internet.MemoryStreamConfig) {
+// signalMove sends the socket path signal and waits until new flows no longer get d's connection.
+func signalMove(t *testing.T, d *dialer) {
 	internet.SocketPathChanged()
-	for deadline := time.Now().Add(2 * time.Second); pooled(streamSettings); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Second); pooled(d); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the connection stayed in use for new flows after the socket path changed")
 		}
@@ -146,13 +142,13 @@ func waitFor(c *client, state connectivity.State, within time.Duration) bool {
 // answers must keep the flows on it.
 func TestSpuriousPathChangeKeepsAHealthyConnectionsFlows(t *testing.T) {
 	r := newRelay(t, echoServer(t))
-	streamSettings := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{ServiceName: "svc"}}
-	defer internet.ReleaseTransport(streamSettings)
-	old := dialFlow(t, r, streamSettings)
+	d := newDialer(context.Background(), &Config{ServiceName: "svc"})
+	defer d.Close()
+	old := dialFlow(t, r, d)
 	if err := echoes(old); err != nil {
 		t.Fatal(err)
 	}
-	signalMove(t, streamSettings)
+	signalMove(t, d)
 	time.Sleep(3 * probeBound) // the check has run
 	if old.pooled.GetState() != connectivity.Ready {
 		t.Fatalf("a connection that answered is %v", old.pooled.GetState())
@@ -160,7 +156,7 @@ func TestSpuriousPathChangeKeepsAHealthyConnectionsFlows(t *testing.T) {
 	if err := echoes(old); err != nil {
 		t.Fatalf("a flow on a healthy connection broke after a path change: %v", err)
 	}
-	fresh := dialFlow(t, r, streamSettings)
+	fresh := dialFlow(t, r, d)
 	if fresh.pooled == old.pooled {
 		t.Fatal("a new flow got the connection from before the path change")
 	}
@@ -176,15 +172,14 @@ func TestSpuriousPathChangeKeepsAHealthyConnectionsFlows(t *testing.T) {
 // After a real change the old path delivers nothing; gRPC flows stalled for minutes.
 func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	r := newRelay(t, echoServer(t))
-	streamSettings := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{ServiceName: "svc"}}
-	defer internet.ReleaseTransport(streamSettings)
-	old := dialFlow(t, r, streamSettings)
+	d := newDialer(context.Background(), &Config{ServiceName: "svc"})
+	defer d.Close()
+	old := dialFlow(t, r, d)
 	if err := echoes(old); err != nil {
 		t.Fatal(err)
 	}
 	r.frozen.Store(true)
-	time.Sleep(probeBound) // a watcher pass from an earlier test is over
-	signalMove(t, streamSettings)
+	signalMove(t, d)
 	if !waitFor(old.pooled, connectivity.Shutdown, probeBound+time.Second) {
 		t.Fatalf("a connection on a dead path is %v", old.pooled.GetState())
 	}
@@ -193,25 +188,25 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	}
 }
 
-// Elarni (1.5): releaseClients (core Stop) must also close gRPC connections that were retired
+// Elarni (1.5): closing the dialer (core Stop) must also close gRPC connections that were retired
 // by a prior socket path change while still carrying active streams.
-func TestReleaseClientsClosesRetiredConnections(t *testing.T) {
+func TestCloseClosesRetiredConnections(t *testing.T) {
 	r := newRelay(t, echoServer(t))
-	streamSettings := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{ServiceName: "svc"}}
-	old := dialFlow(t, r, streamSettings)
+	d := newDialer(context.Background(), &Config{ServiceName: "svc"})
+	old := dialFlow(t, r, d)
 	if err := echoes(old); err != nil {
 		t.Fatal(err)
 	}
 
-	signalMove(t, streamSettings)
+	signalMove(t, d)
 	time.Sleep(3 * probeBound)
 	if old.pooled.GetState() != connectivity.Ready {
 		t.Fatalf("expected healthy retired connection to stay Ready while stream is open, got %v", old.pooled.GetState())
 	}
 
 	// Simulate core Stop while the retired connection still has an open stream.
-	internet.ReleaseTransport(streamSettings)
+	d.Close()
 	if !waitFor(old.pooled, connectivity.Shutdown, time.Second) {
-		t.Fatalf("retired gRPC connection was not closed by releaseClients; state=%v", old.pooled.GetState())
+		t.Fatalf("retired gRPC connection was not closed with its dialer; state=%v", old.pooled.GetState())
 	}
 }

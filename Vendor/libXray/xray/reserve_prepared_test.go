@@ -7,10 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // A provider's reserve group prepared by elarni-domain while the names of its anchor and its other
@@ -58,7 +56,7 @@ func TestPreparedReserveGroupWithoutItsAnchorLoadsAndMovesToTheReserve(t *testin
 		t.Fatalf("the core refused the prepared group: %v", err)
 	}
 	defer func() { _ = StopXray() }()
-	routes := runningCore().(*core.Instance).GetFeature(routing.RouterType()).(*router.Router)
+	routes := runningCore().(*core.Instance).Router
 	picked := func() []string {
 		var tags []string
 		for _, inbound := range config.entries() {

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
-	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 )
 
@@ -64,13 +64,13 @@ func TestXHTTPProbeCloseEndsAnInFlightDial(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			dest := silentPort(t)
-			settings := xhttpFixtureConfig(t, scenario.settings)
+			client := splithttp.OpenDialer(t, xhttpFixtureConfig(t, scenario.settings))
 			base, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ctx, recorder := probe.New(base, "")
 			dialed := make(chan error, 1)
 			go func() {
-				conn, err := splithttp.Dial(ctx, dest, settings)
+				conn, err := client.Dial(ctx, dest)
 				if err == nil {
 					// packet-up returns before its first request dials.
 					_, err = conn.Write([]byte("x"))
@@ -87,7 +87,7 @@ func TestXHTTPProbeCloseEndsAnInFlightDial(t *testing.T) {
 			}
 			// As probe.go's cleanup does: cancel, close the instance, join.
 			cancel()
-			internet.ReleaseTransport(settings)
+			common.Close(client)
 			join, stop := context.WithTimeout(context.Background(), 2*time.Second)
 			defer stop()
 			if !recorder.CloseTransport(join) {

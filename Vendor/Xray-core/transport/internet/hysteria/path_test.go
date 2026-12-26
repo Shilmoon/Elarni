@@ -195,17 +195,13 @@ func pooledClientWith(t *testing.T, r *relay, params *internet.QuicParams) *clie
 		time.Sleep(10 * time.Millisecond)
 	}
 	conn.SetNetworkGapHold(func() bool { return r.route() == internet.RouteMissing })
-	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket, route: r.route}}
-	key := dialerConf{xnet.DestinationFromAddr(socket.LocalAddr()), &internet.MemoryStreamConfig{}}
-	// A pool of its own: a path change of an earlier test, whose pass may still be due, does not reach c.
-	pool := &clientManager{m: map[dialerConf]*client{key: c}}
+	// A dialer of its own: a path change of an earlier test, whose pass may still be due, does not reach c.
+	pool := dialerOf(t, context.Background(), &internet.MemoryStreamConfig{})
+	c := &client{ctx: pool.ctx, lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket, route: r.route}}
+	pool.mu.Lock()
+	pool.clients[xnet.DestinationFromAddr(socket.LocalAddr())] = c
 	pool.start()
-	t.Cleanup(func() {
-		pool.Lock()
-		delete(pool.m, key)
-		pool.Unlock()
-		c.clean(true)
-	})
+	pool.mu.Unlock()
 	return c
 }
 
@@ -417,8 +413,7 @@ func TestConcurrentDialsShareOneBoundedDial(t *testing.T) {
 			sources <- from.String()
 		}
 	}()
-	streamSettings := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{}, SecuritySettings: &tls.Config{}}
-	defer internet.ReleaseTransport(streamSettings)
+	pool := dialerOf(t, context.Background(), &internet.MemoryStreamConfig{ProtocolName: "hysteria", ProtocolSettings: &Config{}, SecuritySettings: &tls.Config{}})
 	dest := xnet.DestinationFromAddr(server.LocalAddr())
 	first, cancelFirst := context.WithCancel(context.Background())
 	results := make(chan time.Duration, 5)
@@ -429,7 +424,7 @@ func TestConcurrentDialsShareOneBoundedDial(t *testing.T) {
 			ctx = first
 		}
 		go func() {
-			if _, err := Dial(ctx, dest, streamSettings); err == nil {
+			if _, err := pool.Dial(ctx, dest); err == nil {
 				t.Error("dialed a server that never answers")
 			}
 			results <- time.Since(started)

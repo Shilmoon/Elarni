@@ -29,7 +29,14 @@ var (
 )
 
 func IsValidTLSVersion(major, minor byte) bool {
-	return major == 3
+	if major != 3 {
+		return false
+	}
+	// 1 = TLS 1.0, 4 = TLS 1.3
+	if minor < 1 || minor > 4 {
+		return false
+	}
+	return true
 }
 
 // ReadClientHello returns server name (if any) from TLS client hello message.
@@ -135,10 +142,7 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 	return ErrNoServerName
 }
 
-const (
-	maxTLSRecordLen = 16384 // RFC 8446 section 5.1 maximum TLSPlaintext fragment length
-	maxSniffSize    = 32767
-)
+const maxTLSRecordLen = 16384 // RFC 8446 section 5.1 maximum TLSPlaintext fragment length
 
 func SniffTLS(b []byte) (*SniffHeader, error) {
 	// Elarni: reject from the first bytes rather than wait for a whole record header.
@@ -152,14 +156,20 @@ func SniffTLS(b []byte) (*SniffHeader, error) {
 		return nil, common.ErrNoClue
 	}
 	headerLen := int(binary.BigEndian.Uint16(b[3:5]))
-	if headerLen > maxTLSRecordLen || 5+headerLen > maxSniffSize {
+	if headerLen > maxTLSRecordLen {
+		return nil, errNotTLS
+	}
+	if len(b) > 5 && b[5] != 0x01 /* ClientHello */ {
+		return nil, errNotClientHello
+	}
+	if headerLen > 5 && len(b) > 10 && !IsValidTLSVersion(b[9], b[10]) {
 		return nil, errNotTLS
 	}
 	if 5+headerLen > len(b) {
-		// Elarni: a ClientHello with post-quantum key shares spans several segments on a small MSS.
-		// A handshake record that starts as one is waited for until the sniffing deadline, not for
-		// two reads only, or its domain rule is silently skipped.
-		if len(b) > 5 && b[5] == 0x01 /* ClientHello */ {
+		// A ClientHello with post-quantum key shares spans several segments on a small MSS. A handshake
+		// record that starts as one is waited for until the sniffing deadline, not for two reads only,
+		// or its domain rule is silently skipped.
+		if len(b) > 5 {
 			return nil, protocol.ErrProtoNeedMoreData
 		}
 		return nil, common.ErrNoClue

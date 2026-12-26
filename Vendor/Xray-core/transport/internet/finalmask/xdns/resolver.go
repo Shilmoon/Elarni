@@ -1,12 +1,13 @@
 package xdns
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"time"
 
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type Resolver interface {
@@ -26,14 +27,14 @@ var (
 	errNoSocket     = errors.New("xdns: no socket to the resolver")
 )
 
-func NewResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
+func NewResolver(ctx context.Context, config *ResolverProto, dialer *internet.MaskDialer) (Resolver, error) {
 	switch config.Type {
 	case "tcp":
-		return NewTCPResolver(config, dialer)
+		return NewTCPResolver(ctx, config, dialer)
 	case "udp":
-		return NewUDPResolver(config, dialer)
+		return NewUDPResolver(ctx, config, dialer)
 	case "https":
-		return NewDOHResolver(config, dialer)
+		return NewDOHResolver(ctx, config, dialer)
 	default:
 		return nil, errors.New("unknown type")
 	}
@@ -49,13 +50,13 @@ type query struct {
 }
 
 // handOver gives a copy of p to a free worker on sendCh and returns whether the query leaves. With every
-// worker busy the query waits until its deadline or closeCh, and is dropped then without its turn.
-func handOver(sendCh chan<- *query, closeCh <-chan struct{}, p []byte, deadline time.Time, depart func() error) error {
+// worker busy the query waits until its deadline or closed, and is dropped then without its turn.
+func handOver(sendCh chan<- *query, closed <-chan struct{}, p []byte, deadline time.Time, depart func() error) error {
 	q := &query{p: append([]byte(nil), p...), deadline: deadline, depart: depart, left: make(chan error, 1)}
 	expired := time.NewTimer(time.Until(deadline))
 	defer expired.Stop()
 	select {
-	case <-closeCh:
+	case <-closed:
 		return io.ErrClosedPipe
 	case <-expired.C:
 		return errSendDeadline
