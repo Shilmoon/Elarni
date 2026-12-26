@@ -969,6 +969,11 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/finalmask/proxyprotocol/config.go`: without the source address of an inbound a
   PROXY header is an error, where it would name this machine. Test:
   `transport/internet/finalmask/proxyprotocol/client_test.go`.
+- `transport/internet/finalmask/xmc/{client,protocol_probe}.go`: the time that the last data has to
+  go out in, and that of the question for the server's version, end by closing the connection. One
+  that goes through another outbound (`dialerProxy`) has no deadlines, so both waited for as long as
+  that outbound did, and the change to another server with them. Test:
+  `transport/internet/finalmask/xmc/chained_test.go`.
 - `infra/conf/transport_finalmask.go`: the `yggdrasil` account of the `minecraft` mask is refused.
   Its login opens connections past the dialer and the socket protection of the outbound, so they
   would go into the tunnel that waits for them. The TURN mask is not copied.
@@ -1214,8 +1219,11 @@ and a path that ends with `/` for the whole folder.
 - `proxy/reply_writer.go`, `proxy/{http,socks}/server.go`: a reply that was cut in the middle resets
   the client's connection, where a FIN would pass it off as finished. A whole one keeps its FIN,
   also when it came before the end of the upload: what the client still sends is read for a short
-  time. Test: `proxy/reply_writer_test.go`, `proxy/{http,socks}/interrupt_test.go`,
-  `proxy/http/mux_interrupt_test.go`.
+  time. When a Mux connection breaks while a part of the reply still waits for the app,
+  `app/proxyman/outbound/handler.go` cuts the reply before it returns, as the inbound closes the
+  client's connection right after. Test: `proxy/reply_writer_test.go`,
+  `proxy/{http,socks}/interrupt_test.go`, `proxy/http/mux_interrupt_test.go`,
+  `app/proxyman/outbound/handler_test.go`.
 - `proxy/http/server.go`: a plain HTTP request whose outbound ended before it took the whole body
   still gets the reply, and the rest of the body is read for at most 30 s. Test:
   `proxy/http/upload_end_test.go`.
@@ -1335,7 +1343,8 @@ and a path that ends with `/` for the whole folder.
   addresses are errors instead of a panic. Test: `infra/conf/dns_nil_test.go`.
 - `infra/conf/legacy_outbound.go`, `infra/conf/{vless,vmess,trojan,shadowsocks,socks,http}.go`: the
   older forms of an outbound, which older profiles have, keep working. A nested `vnext` or `servers`
-  with one server and one user is read into the flat fields, which win when both are there. The
+  with one server and one user is read into the flat fields, which win when both are there. A nested
+  user of SOCKS or HTTP is an account also without a name, as before; a flat one is not. The
   `mux` of a VLESS or VMess outbound becomes `multiplex` of its settings with its old meaning: a
   `concurrency` of 0 is 8 and a negative one means no TCP in it, an `xudpConcurrency` of 0 shares
   the carriers of TCP and a negative one means no UDP. Other protocols have no multiplexing, and

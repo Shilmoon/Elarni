@@ -166,6 +166,7 @@ func (v *SocksClientConfig) FlattenLegacy() error {
 	v.Address, v.Port = *server.Address, server.Port
 	v.Level, v.Email = user.Level, user.Email
 	v.Username, v.Password = account.Username, account.Password
+	v.legacyUser = len(server.Users) == 1
 	return nil
 }
 
@@ -182,6 +183,7 @@ func (v *HTTPClientConfig) FlattenLegacy() error {
 	v.Address, v.Port = *server.Address, server.Port
 	v.Level, v.Email = user.Level, user.Email
 	v.Username, v.Password = account.Username, account.Password
+	v.legacyUser = len(server.Users) == 1
 	return nil
 }
 

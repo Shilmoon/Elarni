@@ -13,10 +13,11 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+// protocolProbeTimeout bounds one status round trip. A peer that cannot
+// answer status in this time is not going to answer the login either.
+var protocolProbeTimeout = 5 * time.Second
+
 const (
-	// protocolProbeTimeout bounds one status round trip. A peer that cannot
-	// answer status in this time is not going to answer the login either.
-	protocolProbeTimeout = 5 * time.Second
 	// protocolProbeTTL keeps detection off the connection path: a real client
 	// refreshes a server's status in its server list, not once per join.
 	protocolProbeTTL = 10 * time.Minute
@@ -64,15 +65,16 @@ func probeProtocolVersion(ctx context.Context, dest *xnet.Destination, hostname 
 	if err != nil {
 		return 0, "", fmt.Errorf("status probe: dial: %w", err)
 	}
+	// Elarni: the limit closes the connection, as the end of ctx does. One that goes
+	// through another outbound has no deadline (common/net/cnc).
+	ctx, cancel := context.WithTimeout(ctx, protocolProbeTimeout)
+	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer func() {
 		if stop() {
 			_ = conn.Close()
 		}
 	}()
-	if err := conn.SetDeadline(time.Now().Add(protocolProbeTimeout)); err != nil {
-		return 0, "", fmt.Errorf("status probe: set deadline: %w", err)
-	}
 
 	address := String(hostname)
 	if address == "" {

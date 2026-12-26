@@ -79,6 +79,7 @@ type SocksClientConfig struct {
 	Password string  `json:"pass"`
 
 	LegacyServers json.RawMessage `json:"servers"` // Elarni: read by FlattenLegacy
+	legacyUser    bool            // Elarni: a user of LegacyServers is an account also without a name
 }
 
 func (v *SocksClientConfig) Build() (proto.Message, error) {
@@ -94,7 +95,7 @@ func (v *SocksClientConfig) Build() (proto.Message, error) {
 		Address: v.Address.Build(),
 		Port:    uint32(v.Port),
 	}
-	if len(v.Username) > 0 {
+	if len(v.Username) > 0 || v.legacyUser {
 		account := &SocksAccount{
 			Username: v.Username,
 			Password: v.Password,

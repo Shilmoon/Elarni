@@ -17,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman"
 	. "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
@@ -447,7 +448,8 @@ func (deferredEnd) Error() string          { return "defer link writer close" }
 func (deferredEnd) DeferWriterClose() bool { return true }
 func (e deferredEnd) Failed() bool         { return e.failed }
 
-// endedWriter tells how it was ended; ending it blocks until that is read, as a write under way can block it.
+// endedWriter tells how it was ended. Without a buffer its end waits until that is read, as Close waits for a write
+// under way.
 type endedWriter chan string
 
 func (endedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error { buf.ReleaseMulti(mb); return nil }
@@ -455,8 +457,9 @@ func (w endedWriter) Close() error                            { w <- "closed"; r
 func (w endedWriter) Fail()                                   { w <- "failed" }
 func (w endedWriter) Interrupt()                              { w <- "interrupted" }
 
-// A reply that is still being written when its outbound returns ends as the outbound says, whole or cut, and
-// Dispatch does not wait for that write.
+// A reply that is still being written when its outbound returns ends as the outbound says, whole or cut. Dispatch does
+// not wait for the end of a whole one, and returns only after that of a cut one: the inbound closes the app's
+// connection next, with a FIN that would pass for the end of the reply.
 func TestAReplyStillBeingWrittenEndsAsItsOutboundSays(t *testing.T) {
 	for _, tc := range []struct {
 		name, want string
@@ -475,7 +478,13 @@ func TestAReplyStillBeingWrittenEndsAsItsOutboundSays(t *testing.T) {
 			}
 			uplinkReader, uplinkWriter := pipe.New()
 			writer := make(endedWriter)
+			if tc.failed {
+				writer = make(endedWriter, 1)
+			}
 			handlerOf(t, cutProxy{fixedErrProxy{errors.New("ended").Base(deferredEnd{tc.failed})}, cut}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: writer})
+			if tc.failed && len(writer) == 0 {
+				t.Error("Dispatch returned before the end of the cut reply")
+			}
 			cancel()
 			select {
 			case got := <-writer:
@@ -489,5 +498,74 @@ func TestAReplyStillBeingWrittenEndsAsItsOutboundSays(t *testing.T) {
 				t.Error("the upload is still open")
 			}
 		})
+	}
+}
+
+// unreadConn is the connection of an app that reads nothing: a write to it waits until it is closed.
+type unreadConn struct {
+	stdnet.Conn
+	writing, closed chan struct{}
+	close           sync.Once
+	reset           atomic.Bool // whether Close sends a reset instead of a FIN
+}
+
+func (c *unreadConn) Write([]byte) (int, error) {
+	close(c.writing)
+	<-c.closed
+	return 0, stdnet.ErrClosed
+}
+func (c *unreadConn) SetLinger(seconds int) error {
+	select {
+	case <-c.closed:
+	default:
+		c.reset.Store(seconds == 0)
+	}
+	return nil
+}
+func (c *unreadConn) Close() error { c.close.Do(func() { close(c.closed) }); return nil }
+
+// A Mux connection that breaks while a part of a reply waits for a slow app cuts that reply: the app behind the
+// local proxy gets a reset, although its inbound closes the connection as soon as the outbound returns.
+func TestAMuxConnectionThatBreaksUnderAWriteResetsTheApp(t *testing.T) {
+	carrierReader, carrierWriter := pipe.New() // the server's side of the Mux connection
+	fromServer, server := pipe.New(pipe.WithoutSizeLimit())
+	defer server.Interrupt()
+	client := multiplex.NewClient(t.Context(), &vless.Multiplex{MaxInnerConns: 8},
+		func(ctx context.Context) (context.Context, *buf.Link, error) {
+			return ctx, &buf.Link{Reader: fromServer, Writer: carrierWriter}, nil
+		})
+	app := &unreadConn{writing: make(chan struct{}), closed: make(chan struct{})}
+	upload, uploadWriter := pipe.New()
+	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}})
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		handlerOf(t, muxProxy{client}).Dispatch(ctx, &buf.Link{Reader: upload, Writer: proxy.NewReplyWriter(app)})
+		app.Close() // as the worker of the inbound does
+	}()
+	var opened multiplex.FrameMetadata
+	if err := opened.Unmarshal(&buf.BufferedReader{Reader: carrierReader}, false); err != nil {
+		t.Fatal(err)
+	}
+	part := []byte("part of the reply")
+	frame := buf.New()
+	common.Must(multiplex.FrameMetadata{SessionID: opened.SessionID, SessionStatus: multiplex.SessionStatusKeep, Option: multiplex.OptionData}.WriteTo(frame))
+	common.Must2(serial.WriteUint16(frame, uint16(len(part))))
+	common.Must(server.WriteMultiBuffer(append(buf.MultiBuffer{frame}, buf.FromBytes(part))))
+	select {
+	case <-app.writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reply did not reach the app")
+	}
+
+	carrierReader.Interrupt()
+	common.Must(uploadWriter.WriteMultiBuffer(buf.MergeBytes(nil, []byte("more")))) // finds it broken
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the outbound did not return")
+	}
+	if !app.reset.Load() {
+		t.Error("the cut reply ended with a FIN; want a reset")
 	}
 }

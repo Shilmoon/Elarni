@@ -508,6 +508,9 @@ func (c *clientConn) Write(b []byte) (int, error) {
 	return c.writer.Write(b)
 }
 
+// closeFlushTimeout bounds how long Close waits for the last data to go out.
+var closeFlushTimeout = time.Second
+
 func (c *clientConn) Close() error {
 	c.lifecycleMu.Lock()
 	c.closed = true
@@ -517,14 +520,19 @@ func (c *clientConn) Close() error {
 		c.cancel()
 		close(c.done)
 	})
+	closeConn := sync.OnceValue(c.c.Close)
 	if packet != nil {
 		// Write returns once data is queued for the next tick, so a graceful
 		// close has to flush the last tick instead of dropping it.
-		_ = c.c.SetWriteDeadline(time.Now().Add(time.Second))
+		// Elarni: the limit closes the connection, which ends any write. One that
+		// goes through another outbound has no deadline (common/net/cnc), and
+		// Close waited for as long as that outbound read nothing.
+		stalled := time.AfterFunc(closeFlushTimeout, func() { _ = closeConn() })
 		_ = packet.Flush()
+		stalled.Stop()
 		packet.Stop()
 	}
-	return c.c.Close()
+	return closeConn()
 }
 
 func (c *clientConn) LocalAddr() net.Addr {

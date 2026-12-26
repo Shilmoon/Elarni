@@ -6,6 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/proxy/http"
+	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessout "github.com/xtls/xray-core/proxy/vless/outbound"
 	vmessout "github.com/xtls/xray-core/proxy/vmess/outbound"
@@ -91,6 +95,37 @@ func TestLegacyServerBuildsAsItsFlatTwin(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A nested user is an account also without a name: some proxies ask for a password only.
+func TestALegacyUserWithoutANameIsAnAccount(t *testing.T) {
+	socksUser := func(password string) *protocol.User {
+		return &protocol.User{Level: 3, Account: serial.ToTypedMessage(&socks.Account{Password: password})}
+	}
+	httpUser := func(password string) *protocol.User {
+		return &protocol.User{Level: 3, Account: serial.ToTypedMessage(&http.Account{Password: password})}
+	}
+	for name, tc := range map[string]struct {
+		users       string
+		socks, http *protocol.User
+	}{
+		"a password alone":    {`,"users":[{"user":"","pass":"token","level":3}]`, socksUser("token"), httpUser("token")},
+		"nothing in the user": {`,"users":[{"level":3}]`, socksUser(""), httpUser("")},
+		"an empty list":       {`,"users":[]`, nil, nil},
+		"no list":             {``, nil, nil},
+	} {
+		settings := `{"servers":[{"address":"192.0.2.1","port":1` + tc.users + `}]}`
+		if got, err := buildOutboundSettings("socks", settings); err != nil {
+			t.Errorf("SOCKS, %s: %v", name, err)
+		} else if user := got.(*socks.ClientConfig).Server.User; !proto.Equal(user, tc.socks) {
+			t.Errorf("SOCKS, %s: the user is %v; want %v", name, user, tc.socks)
+		}
+		if got, err := buildOutboundSettings("http", settings); err != nil {
+			t.Errorf("HTTP, %s: %v", name, err)
+		} else if user := got.(*http.ClientConfig).Server.User; !proto.Equal(user, tc.http) {
+			t.Errorf("HTTP, %s: the user is %v; want %v", name, user, tc.http)
+		}
 	}
 }
 

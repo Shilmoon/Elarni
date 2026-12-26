@@ -321,13 +321,12 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 		return
 	}
 	if deferred {
-		switch {
-		case !cut:
+		if cut {
+			// Elarni: before the inbound goes on. It would close the app's connection first, with a FIN that
+			// passes for the end of the reply. This does not wait for the write under way, Close can.
+			pipe.FailReply(ctx, writer)
+		} else {
 			go common.Close(writer)
-		case ctx.Err() != nil: // as pipe.FailReply, asked now: ctx may end with this call
-			go common.Interrupt(writer)
-		default:
-			go pipe.Fail(writer)
 		}
 		common.Interrupt(reader)
 		return
