@@ -4,6 +4,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+## 0.8.1 - 2026-12-26
+
 ### Changed
 
 - Elarni says when a connection does not use the server: if the server's configuration sends all traffic directly and you did not
