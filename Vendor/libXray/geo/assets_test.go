@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -613,6 +614,23 @@ func TestPrepareSyncFailureOnCountJSONRemovesStage(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(root); len(entries) != 0 {
 		t.Fatalf("sync failure left stage behind: %d entries", len(entries))
+	}
+}
+
+// The index repeats a category's code for each of its attributes, so a small file can bring a huge one.
+func TestPrepareRefusesAnOversizedCountJSON(t *testing.T) {
+	root := t.TempDir()
+	site := testSiteEntry(strings.Repeat("A", 60000), "example.com")
+	for i := range MaxFileBytes/60000 + 1 {
+		site.Domain[0].Attribute = append(site.Domain[0].Attribute, &geodata.Domain_Attribute{Key: fmt.Sprintf("k%d", i)})
+	}
+	original := testSite(site)
+	req := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}}
+	if _, err := Prepare(context.Background(), root, req, bodies(func(string) ([]byte, error) { return original, nil })); !errors.Is(err, errInvalid) {
+		t.Fatalf("oversized index: got %v, want %v", err, errInvalid)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Fatalf("a refused index left its stage behind: %d entries", len(entries))
 	}
 }
 

@@ -251,6 +251,10 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			}
 			return nil, errInvalid
 		}
+		// The index has a size of its own: it repeats a category's code for each of its attributes.
+		if index, err := os.Lstat(filepath.Join(stage, name+".json")); err != nil || index.Size() > MaxFileBytes {
+			return nil, errInvalid
+		}
 		if ctx.Err() != nil {
 			return nil, errCanceled
 		}
