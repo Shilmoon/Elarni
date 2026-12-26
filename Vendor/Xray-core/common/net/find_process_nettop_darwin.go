@@ -126,7 +126,11 @@ func darwinNettopSockets(output string) iter.Seq[darwinNettopSocket] {
 			var localOK, remoteOK bool
 			socket.local, socket.localPort, localOK = darwinNettopEndpoint(six, local)
 			socket.remote, socket.remotePort, remoteOK = darwinNettopEndpoint(six, remote)
-			if owner > 0 && localOK && remoteOK && !yield(socket) {
+			if !localOK || !remoteOK {
+				owner = 0
+				continue
+			}
+			if owner > 0 && !yield(socket) {
 				return
 			}
 		}
