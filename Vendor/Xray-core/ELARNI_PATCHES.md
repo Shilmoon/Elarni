@@ -1226,9 +1226,10 @@ and a path that ends with `/` for the whole folder.
 - `proxy/reply_writer.go`, `proxy/{http,socks}/server.go`: a reply that was cut in the middle resets
   the client's connection, where a FIN would pass it off as finished. A whole one keeps its FIN,
   also when it came before the end of the upload: what the client still sends is read for a short
-  time. When a Mux connection breaks while a part of the reply still waits for the app,
-  `app/proxyman/outbound/handler.go` cuts the reply before it returns, as the inbound closes the
-  client's connection right after. Test: `proxy/reply_writer_test.go`,
+  time. When a Mux connection breaks while a part of the reply still waits for the app, or the
+  outbound is removed while it carries a reply, `app/proxyman/outbound/handler.go` cuts the reply
+  before it returns, as the inbound closes the client's connection right after. Test:
+  `proxy/reply_writer_test.go`,
   `proxy/{http,socks}/interrupt_test.go`, `proxy/http/mux_interrupt_test.go`,
   `app/proxyman/outbound/handler_test.go`.
 - `proxy/http/server.go`: a plain HTTP request whose outbound ended before it took the whole body

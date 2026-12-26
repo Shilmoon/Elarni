@@ -569,3 +569,42 @@ func TestAMuxConnectionThatBreaksUnderAWriteResetsTheApp(t *testing.T) {
 		t.Error("the cut reply ended with a FIN; want a reset")
 	}
 }
+
+// busyProxy carries a flow until its context ends.
+type busyProxy struct{ carrying chan struct{} }
+
+func (p busyProxy) Process(ctx context.Context, _ *buf.Link) error {
+	close(p.carrying)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// slowReader is an upload whose end takes a moment, as on a busy device.
+type slowReader struct{ buf.Reader }
+
+func (slowReader) Interrupt() { time.Sleep(100 * time.Millisecond) }
+
+// An outbound removed while it carries a reply, as a change of the routing does, cuts that reply: Dispatch returns only
+// after the app's connection was reset.
+func TestAReplyCutByTheRemovalOfItsOutboundResetsTheApp(t *testing.T) {
+	outbound := busyProxy{make(chan struct{})}
+	h := handlerOf(t, outbound)
+	app := &unreadConn{writing: make(chan struct{}), closed: make(chan struct{})}
+	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}})
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		h.Dispatch(ctx, &buf.Link{Reader: slowReader{}, Writer: proxy.NewReplyWriter(app)})
+		app.Close() // as the worker of the inbound does
+	}()
+	<-outbound.carrying
+	common.Must(h.Close())
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the outbound did not return")
+	}
+	if !app.reset.Load() {
+		t.Error("the cut reply ended with a FIN; want a reset")
+	}
+}

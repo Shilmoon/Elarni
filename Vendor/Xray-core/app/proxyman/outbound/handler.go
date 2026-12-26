@@ -229,11 +229,11 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 	defer cancel()
 
 	reader, writer := link.Reader, link.Writer
-	abort := func() {
+	abort := sync.OnceFunc(func() {
 		cancel()
 		common.Interrupt(reader)
 		common.Interrupt(writer)
-	}
+	})
 	if h.Ctx.Err() != nil || ctx.Err() != nil {
 		abort()
 		return
@@ -318,6 +318,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 		probe.Emit(ctx, "outbound_done", outcome, 0)
 	}
 	if !stop() {
+		abort() // Elarni: h was closed. The reply is cut before the inbound goes on, as below.
 		return
 	}
 	if deferred {

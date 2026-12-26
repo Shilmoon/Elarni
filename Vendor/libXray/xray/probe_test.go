@@ -64,6 +64,12 @@ func TestAnEndedProbeReportsWhyItEnded(t *testing.T) {
 			<-ctx.Done()
 			return io.EOF
 		}, "timeout"},
+		// The test's address was not found in its time: that says nothing about the server.
+		"out of time in the target's lookup": {200 * time.Millisecond, func(ctx context.Context, _ func()) error {
+			<-ctx.Done()
+			probe.Emit(ctx, "target_dns_done", ctx.Err(), 0)
+			return io.EOF
+		}, "target_dns_failed"},
 		"failed": {time.Minute, func(context.Context, func()) error { return io.EOF }, "eof"},
 		"failed lookup": {time.Minute, func(ctx context.Context, _ func()) error {
 			probe.Emit(ctx, "target_dns_done", errors.New("no such host"), 0)
