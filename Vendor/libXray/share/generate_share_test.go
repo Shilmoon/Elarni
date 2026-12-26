@@ -62,24 +62,12 @@ func TestShareLinksOfClassicXrayJSONImportAgain(t *testing.T) {
 			[]string{"type=kcp", "seed=fixture-seed"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			imported, err := ImportClientProfiles(`{"outbounds":[` + test.outbound + `]}`)
-			if err != nil {
-				t.Fatal(err)
-			}
-			links, err := ConvertXrayJsonToShareLinks(imported.Profiles[0].Config)
-			if err != nil || strings.HasPrefix(links, "{") {
-				t.Fatalf("exported %q (%v)", links, err)
-			}
+			links, want, got := shareAgain(t, `{"outbounds":[`+test.outbound+`]}`)
 			for _, part := range test.want {
 				if !strings.Contains(links, part) {
 					t.Errorf("link lacks %q: %s", part, links)
 				}
 			}
-			again, err := ImportClientProfiles(links)
-			if err != nil {
-				t.Fatalf("the exported link does not import: %v\n%s", err, links)
-			}
-			want, got := builtOutbound(t, imported.Profiles[0].Config), builtOutbound(t, again.Profiles[0].Config)
 			if !proto.Equal(want.proxy, got.proxy) {
 				t.Errorf("server changed:\n%v\nwas\n%v\nlink %s", got.proxy, want.proxy, links)
 			}
@@ -146,31 +134,13 @@ func TestShareLinksKeepXHTTPSettings(t *testing.T) {
 `},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			imported, err := ImportClientProfiles(test.source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			links, err := ConvertXrayJsonToShareLinks(imported.Profiles[0].Config)
-			if err != nil || strings.HasPrefix(links, "{") {
-				t.Fatalf("exported %q (%v)", links, err)
-			}
-			again, err := ImportClientProfiles(links)
-			if err != nil {
-				t.Fatalf("the exported link does not import: %v\n%s", err, links)
-			}
-			want, got := builtOutbound(t, imported.Profiles[0].Config), builtOutbound(t, again.Profiles[0].Config)
+			links, want, got := shareAgain(t, test.source)
 			if !proto.Equal(want.stream, got.stream) {
 				t.Errorf("transport changed:\n%v\nwas\n%v\nlink %s", got.stream, want.stream, links)
 			}
 			// A link is also shown as a QR code: it names only what the server sets.
 			if link, err := url.Parse(links); err != nil || strings.Contains(link.Query().Get("extra"), "seqKey") {
 				t.Errorf("extra carries settings the server leaves unset: %s (%v)", links, err)
-			}
-			// The name after "#" is the profile's, not the server's.
-			second, err := ConvertXrayJsonToShareLinks(again.Profiles[0].Config)
-			second, _, _ = strings.Cut(second, "#")
-			if links, _, _ := strings.Cut(links, "#"); err != nil || second != links {
-				t.Errorf("the imported link exports as\n%s\nnot\n%s (%v)", second, links, err)
 			}
 		})
 	}
@@ -206,19 +176,7 @@ func TestShareLinksKeepWhatALinkCanSay(t *testing.T) {
 			`"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1000,"tti":30,"seed":"s"}}}]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			imported, err := ImportClientProfiles(test.source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			links, err := ConvertXrayJsonToShareLinks(imported.Profiles[0].Config)
-			if err != nil || strings.HasPrefix(links, "{") {
-				t.Fatalf("exported %q (%v)", links, err)
-			}
-			again, err := ImportClientProfiles(links)
-			if err != nil {
-				t.Fatalf("the exported link does not import: %v\n%s", err, links)
-			}
-			want, got := builtOutbound(t, imported.Profiles[0].Config), builtOutbound(t, again.Profiles[0].Config)
+			links, want, got := shareAgain(t, test.source)
 			if !proto.Equal(want.proxy, got.proxy) {
 				t.Errorf("server changed:\n%v\nwas\n%v\nlink %s", got.proxy, want.proxy, links)
 			}
@@ -233,11 +191,6 @@ func TestShareLinksKeepWhatALinkCanSay(t *testing.T) {
 			}
 			if !proto.Equal(want.stream, got.stream) {
 				t.Errorf("transport changed:\n%v\nwas\n%v\nlink %s", got.stream, want.stream, links)
-			}
-			second, err := ConvertXrayJsonToShareLinks(again.Profiles[0].Config)
-			second, _, _ = strings.Cut(second, "#")
-			if links, _, _ := strings.Cut(links, "#"); err != nil || second != links {
-				t.Errorf("the imported link exports as\n%s\nnot\n%s (%v)", second, links, err)
 			}
 		})
 	}
@@ -383,19 +336,10 @@ func TestShareLinkCarriesAHostHeader(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := `{"outbounds":[{"protocol":"vless","settings":{"address":"` + test.address + `","port":443,"id":"` + id + `","encryption":"none"},"streamSettings":{` + test.stream + `}}]}`
-			imported, err := ImportClientProfiles(source)
-			if err != nil {
-				t.Fatal(err)
+			links, want, got := shareAgain(t, source)
+			if !strings.Contains(links, "host=cdn.example") {
+				t.Fatalf("exported %q", links)
 			}
-			links, err := ConvertXrayJsonToShareLinks(imported.Profiles[0].Config)
-			if err != nil || strings.HasPrefix(links, "{") || !strings.Contains(links, "host=cdn.example") {
-				t.Fatalf("exported %q (%v)", links, err)
-			}
-			again, err := ImportClientProfiles(links)
-			if err != nil {
-				t.Fatalf("the exported link does not import: %v\n%s", err, links)
-			}
-			want, got := builtOutbound(t, imported.Profiles[0].Config), builtOutbound(t, again.Profiles[0].Config)
 			if stream := want.stream.(*internet.StreamConfig); strings.HasPrefix(test.name, "behind") {
 				settings, err := stream.SecuritySettings[0].GetInstance()
 				if err != nil {
@@ -571,6 +515,31 @@ func TestLinkExtraKeepsTheDownloadServersSettings(t *testing.T) {
 }
 
 type builtEndpoint struct{ proxy, stream proto.Message }
+
+// shareAgain exports the profile of source as links and imports them: want and got are the server
+// before and after. A second export gives the same links.
+func shareAgain(t *testing.T, source string) (links string, want, got builtEndpoint) {
+	t.Helper()
+	imported, err := ImportClientProfiles(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err = ConvertXrayJsonToShareLinks(imported.Profiles[0].Config)
+	if err != nil || strings.HasPrefix(links, "{") {
+		t.Fatalf("exported %q (%v)", links, err)
+	}
+	again, err := ImportClientProfiles(links)
+	if err != nil {
+		t.Fatalf("the exported link does not import: %v\n%s", err, links)
+	}
+	// The name after "#" is the profile's, not the server's.
+	second, err := ConvertXrayJsonToShareLinks(again.Profiles[0].Config)
+	second, _, _ = strings.Cut(second, "#")
+	if first, _, _ := strings.Cut(links, "#"); err != nil || second != first {
+		t.Errorf("the imported link exports as\n%s\nnot\n%s (%v)", second, first, err)
+	}
+	return links, builtOutbound(t, imported.Profiles[0].Config), builtOutbound(t, again.Profiles[0].Config)
+}
 
 func builtOutbound(t *testing.T, raw []byte) builtEndpoint {
 	t.Helper()

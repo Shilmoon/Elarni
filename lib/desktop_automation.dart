@@ -48,26 +48,23 @@ CatalogMap defaultRecoveryDomain(String operation, CatalogMap payload) {
 
 /// Calls Rust `"recoveryDecision"` through [domain] (defaulting to Rust FFI)
 /// and verifies `schemaVersion == 1` on the reply.
-CatalogMap recoveryDecision(CatalogMap payload, {DomainRequest? domain}) {
-  final reply = (domain ?? defaultRecoveryDomain)('recoveryDecision', payload);
-  final version = reply['schemaVersion'];
-  if (version is! int || version != 1) {
-    throw FormatException(
-      'Unsupported recoveryDecision schemaVersion: $version.',
-    );
-  }
-  return reply;
-}
+CatalogMap recoveryDecision(CatalogMap payload, {DomainRequest? domain}) =>
+    _versionedRequest('recoveryDecision', payload, domain);
 
 /// Calls Rust `"recoveryLifecycle"` through [domain] (defaulting to Rust FFI)
 /// and verifies `schemaVersion == 1` on the reply.
-CatalogMap recoveryLifecycle(CatalogMap payload, {DomainRequest? domain}) {
-  final reply = (domain ?? defaultRecoveryDomain)('recoveryLifecycle', payload);
+CatalogMap recoveryLifecycle(CatalogMap payload, {DomainRequest? domain}) =>
+    _versionedRequest('recoveryLifecycle', payload, domain);
+
+CatalogMap _versionedRequest(
+  String operation,
+  CatalogMap payload,
+  DomainRequest? domain,
+) {
+  final reply = (domain ?? defaultRecoveryDomain)(operation, payload);
   final version = reply['schemaVersion'];
   if (version is! int || version != 1) {
-    throw FormatException(
-      'Unsupported recoveryLifecycle schemaVersion: $version.',
-    );
+    throw FormatException('Unsupported $operation schemaVersion: $version.');
   }
   return reply;
 }
@@ -78,8 +75,6 @@ typedef GeodataRequirements = ({
   List<String> selectors,
   List<String> optional,
   List<String> lists,
-  bool hasExternal,
-  String digest,
 });
 
 // Monotonic policy state; the owning backend serializes I/O and persists episodes.
@@ -282,7 +277,10 @@ final class DesktopAutomation {
         }
       }
       for (final srv in refServers) {
-        final found = catalog.findServer(srv);
+        final found = catalog.findNodeById(
+          srv.nodeId,
+          subscriptionId: srv.subscriptionId,
+        );
         if (found != null && found.node['config'] != null) {
           final key = '${srv.subscriptionId}:${srv.nodeId}';
           if (seen.add(key)) servers.add(found.node['config']);
@@ -335,17 +333,10 @@ final class DesktopAutomation {
       return List<String>.from(raw);
     }
 
-    final hasExternal = response['hasExternal'];
-    final digest = response['digest'];
-    if (hasExternal is! bool || digest is! String || digest.isEmpty) {
-      throw desktopError('invalid_configuration');
-    }
     return (
       selectors: strings('selectors'),
       optional: strings('optional'),
       lists: strings('lists'),
-      hasExternal: hasExternal,
-      digest: digest,
     );
   }
 
@@ -1069,7 +1060,6 @@ final class DesktopAutomation {
       'now': now,
       'jitter': 0.0,
       'exhaustionMode': 'continueSelected',
-      'applyJitter': false,
       'allowOffline': false,
     }, domain: _domain);
     _applyLifecycleState(catalogMap(reply['state']));
@@ -1098,7 +1088,7 @@ final class DesktopAutomation {
       if (_resumeAt != null) 'resumeAt': _resumeAt,
     }, domain: _domain);
     rotation = (reply['nextRotation']! as num).toInt();
-    _resumeAt = reply['nextResumeAt'] as String?;
+    _resumeAt = null;
     return (reply['selected']! as List).cast<String>().toList();
   }
 

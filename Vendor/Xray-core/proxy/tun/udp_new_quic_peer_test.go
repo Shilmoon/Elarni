@@ -83,6 +83,40 @@ type twoWays struct {
 // association of a SOCKS inbound, which is handed the dispatcher in a mux server.
 var socketPaths = []string{"TUN", "Apple packet bridge", "SOCKS association"}
 
+// openSocket opens an app's socket on f by path, whose inbound sniffs as sniff says, and returns its context and
+// what sends a datagram from it.
+func openSocket(t *testing.T, f *fakeNameCore, path string, sniff []string) (ctx context.Context, send func(dst net.Destination, data []byte)) {
+	src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40000)
+	ctx = context.WithValue(context.Background(), core.XrayKey(1), f.instance)
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "socks", Source: src})
+	request := session.SniffingRequest{Enabled: len(sniff) != 0, RouteOnly: true, OverrideDestinationForProtocol: sniff}
+	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: request})
+	switch path {
+	case "TUN":
+		f.handler.sniffingRequest = request
+		send = func(dst net.Destination, data []byte) { f.udp.HandlePacket(src, dst, buf.FromBytes(bytes.Clone(data))) }
+	case "Apple packet bridge":
+		socket := NewSocketFlows(ctx).Open(ctx, src, func(ctx context.Context, dst net.Destination, link *transport.Link) {
+			_ = f.dispatcher.DispatchLink(session.SubContextFromMuxInbound(ctx), dst, link)
+		}, func([]byte, net.Destination) {})
+		t.Cleanup(socket.Close)
+		send = func(dst net.Destination, data []byte) { socket.Send(dst, buf.FromBytes(bytes.Clone(data))) }
+	case "SOCKS association":
+		association := udp.NewDispatcher(mux.NewServer(ctx), func(_ context.Context, packet *udp_proto.Packet) { packet.Payload.Release() })
+		t.Cleanup(association.RemoveRay)
+		var first net.Destination
+		send = func(dst net.Destination, data []byte) {
+			if !first.IsValid() {
+				first = dst
+			}
+			b := buf.FromBytes(bytes.Clone(data))
+			b.UDP = &dst
+			association.Dispatch(ctx, first, b)
+		}
+	}
+	return ctx, send
+}
+
 func newTwoWays(t *testing.T, path string, fakeDNS bool, sniff []string, rules ...*router.RoutingRule) *twoWays {
 	started := startFakeNameCore(t, internet.DomainStrategy_FORCE_IP4, nil, &router.Config{Rule: rules}, fakeDNS)
 	f := &twoWays{fakeNameCore: started, left: map[string]chan leftDatagram{}}
@@ -136,35 +170,7 @@ func newTwoWays(t *testing.T, path string, fakeDNS bool, sniff []string, rules .
 		}()
 	}
 
-	src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40000)
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), f.instance)
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "socks", Source: src})
-	request := session.SniffingRequest{Enabled: len(sniff) != 0, RouteOnly: true, OverrideDestinationForProtocol: sniff}
-	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: request})
-	f.ctx = ctx
-	switch path {
-	case "TUN":
-		f.handler.sniffingRequest = request
-		f.send = func(dst net.Destination, data []byte) { f.udp.HandlePacket(src, dst, buf.FromBytes(bytes.Clone(data))) }
-	case "Apple packet bridge":
-		socket := NewSocketFlows(ctx).Open(ctx, src, func(ctx context.Context, dst net.Destination, link *transport.Link) {
-			_ = f.dispatcher.DispatchLink(session.SubContextFromMuxInbound(ctx), dst, link)
-		}, func([]byte, net.Destination) {})
-		t.Cleanup(socket.Close)
-		f.send = func(dst net.Destination, data []byte) { socket.Send(dst, buf.FromBytes(bytes.Clone(data))) }
-	case "SOCKS association":
-		association := udp.NewDispatcher(mux.NewServer(ctx), func(_ context.Context, packet *udp_proto.Packet) { packet.Payload.Release() })
-		t.Cleanup(association.RemoveRay)
-		var first net.Destination
-		f.send = func(dst net.Destination, data []byte) {
-			if !first.IsValid() {
-				first = dst
-			}
-			b := buf.FromBytes(bytes.Clone(data))
-			b.UDP = &dst
-			association.Dispatch(ctx, first, b)
-		}
-	}
+	f.ctx, f.send = openSocket(t, f.fakeNameCore, path, sniff)
 	return f
 }
 

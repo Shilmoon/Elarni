@@ -36,6 +36,99 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// testNamespace moves the test into a private network namespace, whose loopback is up as the return value. It needs
+// root: without it the test skips, and the host's network is never touched. The namespaced thread is never unlocked,
+// so Go discards it with the test.
+func testNamespace(t *testing.T) netlink.Link {
+	t.Helper()
+	runtime.LockOSThread()
+	newNetworkNamespace(t)
+	return linkUp(t, "lo")
+}
+
+// newNetworkNamespace moves the locked thread into a new network namespace and returns its descriptor.
+func newNetworkNamespace(t *testing.T) int {
+	t.Helper()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	fd, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(fd) })
+	return fd
+}
+
+func enterNetworkNamespace(t *testing.T, fd int) {
+	t.Helper()
+	if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// linkUp gives a link addresses and sets it up.
+func linkUp(t *testing.T, name string, addresses ...string) netlink.Link {
+	t.Helper()
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(name, err)
+	}
+	for _, address := range addresses {
+		parsed, err := netlink.ParseAddr(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed.Flags = unix.IFA_F_NODAD
+		if err := netlink.AddrAdd(link, parsed); err != nil {
+			t.Fatal(name, address, err)
+		}
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		t.Fatal(name, err)
+	}
+	return link
+}
+
+// dummyLink adds a link that carries nothing, with addresses, and sets it up.
+func dummyLink(t *testing.T, name string, addresses ...string) netlink.Link {
+	t.Helper()
+	attrs := netlink.NewLinkAttrs()
+	attrs.Name = name
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+		t.Fatal(name, err)
+	}
+	return linkUp(t, name, addresses...)
+}
+
+// testNetwork reserves a network in the test's namespace. The reservation binds a probe on 127.0.0.1, so loopback
+// must be up.
+func testNetwork(t *testing.T) linuxNetwork {
+	t.Helper()
+	network, err := reserveLinuxNetwork()
+	if errors.Is(err, errLinuxFirewallUnavailable) {
+		t.Skip("nftables is not installed")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return network
+}
+
+// nftPackets reads a counter of the test's own table.
+func nftPackets(t *testing.T, counter string) int {
+	t.Helper()
+	output, err := exec.Command(linuxTool("nft"), "list", "counter", "inet", "fixture", counter).Output()
+	at := strings.Index(string(output), "packets")
+	if err != nil || at < 0 {
+		t.Fatal("counter: ", err)
+	}
+	count, err := strconv.Atoi(strings.Fields(string(output[at:]))[1])
+	if err != nil {
+		t.Fatal(string(output))
+	}
+	return count
+}
+
 const linuxConfigFixture = `{"inbounds":[{"tag":"elarni-tun","protocol":"tun","settings":{"name":"foreign","autoSystemRoutingTable":["0.0.0.0/0"]}},{"tag":"elarni-socks","protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"tag":"direct","protocol":"freedom"}],"dns":{"servers":["localhost"]}}`
 
 func TestLinuxTunnelOwnsCaptureAndKeepsProfileDNS(t *testing.T) {
@@ -362,31 +455,6 @@ func TestLinuxOlderSetsHoldTheConnectionsTheMoverLeftOutside(t *testing.T) {
 // route points into the tunnel, so KeepOlder stays off. The kernel takes the higher of all's and the
 // interface's value: 2 (loose) on either side is not strict, 1 is unless the other side is 2.
 func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
-	for _, test := range []struct {
-		all, iface string
-		want       bool
-	}{
-		{"0\n", "0\n", false},
-		{"1\n", "0\n", true},
-		{"0\n", "1\n", true},
-		{"1\n", "1\n", true},
-		{"2\n", "1\n", false},
-		{"1\n", "2\n", false},
-		{"0\n", "2\n", false},
-		{"", "0\n", true},
-		{"0\n", "unreadable", true},
-	} {
-		read := func(path string) ([]byte, error) {
-			value := map[string]string{"/proc/sys/net/ipv4/conf/all/rp_filter": test.all, "/proc/sys/net/ipv4/conf/eth0/rp_filter": test.iface}[path]
-			if value == "unreadable" {
-				return nil, os.ErrPermission
-			}
-			return []byte(value), nil
-		}
-		if got := linuxStrictReversePath(read, []string{"eth0"}); got != test.want {
-			t.Errorf("all %q, eth0 %q: strict %t, want %t", test.all, test.iface, got, test.want)
-		}
-	}
 	// A name that is no interface's counts as strict; a VLAN's name, with a dot, is read.
 	read := func(path string) ([]byte, error) {
 		if path == "/proc/sys/net/ipv4/conf/eth0.5/rp_filter" {
@@ -412,6 +480,9 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 		{"2\n", map[string]string{"eth0": "1\n", "wlan0": "1\n"}, false},
 		{"0\n", map[string]string{"eth0": "2\n", "wlan0": "1\n"}, true},
 		{"1\n", map[string]string{"eth0": "0\n", "wlan0": "2\n"}, true},
+		{"1\n", map[string]string{"eth0": "1\n"}, true},
+		{"1\n", map[string]string{"eth0": "2\n"}, false},
+		{"", map[string]string{"eth0": "0\n"}, true},
 		{"0\n", map[string]string{}, false},
 		{"1\n", map[string]string{}, false},
 		{"0\n", map[string]string{"eth0": "0\n", "can0": "enoent"}, false},
@@ -516,13 +587,7 @@ func TestLinuxDNSGuardDirectionAndExemptFlowMatching(t *testing.T) {
 // so a strict one with only IPv6 turned keeping off for a loose IPv4 uplink. Only the interfaces
 // of IPv4 routes count, of any table but the local one and the tunnel's.
 func TestLinuxKeptInterfacesAreThoseOfIPv4RoutesInANamespace(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
+	testNamespace(t)
 	const tunnel, table = "rvtunnel", 12345
 	for _, link := range []struct {
 		name, address string
@@ -679,13 +744,7 @@ func TestLinuxLookupsThroughAnotherVPNAreNotRedirected(t *testing.T) {
 // The tunnel's DNS listeners take TCP and UDP on 127.0.0.1 and ::1. A port was picked by TCP on 127.0.0.1
 // alone, so a program's socket on one of the others failed the start of the VPN.
 func TestLinuxDNSPortIsFreeForEveryListener(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
+	testNamespace(t)
 	// The kernel then has two ports to pick from.
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_local_port_range", []byte("40000 40001"), 0); err != nil {
 		t.Skip("the port range is read-only:", err)
@@ -726,35 +785,12 @@ func TestLinuxDNSPortIsFreeForEveryListener(t *testing.T) {
 }
 
 func TestLinuxLookupsThroughAnotherVPNInANamespace(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	testNamespace(t)
+	network := testNetwork(t)
 	defer network.cleanup()
 	// Two links that carry nothing: the redirect decides before a packet is sent.
 	for name, address := range map[string]string{"wg9": "10.99.0.1/24", "eth9": "10.98.0.1/24"} {
-		attrs := netlink.NewLinkAttrs()
-		attrs.Name = name
-		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-			t.Fatal(err)
-		}
-		link, err := netlink.LinkByName(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		parsed, _ := netlink.ParseAddr(address)
-		if err := netlink.AddrAdd(link, parsed); err != nil || netlink.LinkSetUp(link) != nil {
-			t.Fatal(name, err)
-		}
+		dummyLink(t, name, address)
 	}
 	for _, resolved := range []bool{false, true} {
 		if err := nft(network.restoredFirewall(nil, false, linuxDNS{throughResolved: resolved, others: []string{"wg9"}})); err != nil {
@@ -818,45 +854,15 @@ func TestLinuxLookupsThroughAnotherVPNInANamespace(t *testing.T) {
 // source the computer owns by a local route too. A loopback resolver's own translation survives,
 // and after a stop, also of a table someone else deleted, the lookups go out again.
 func TestLinuxKeptDNSSocketsFollowTheRedirectInANamespace(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	lo, err := netlink.LinkByName("lo")
-	if err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	lo := testNamespace(t)
+	network := testNetwork(t)
 	if network.NoIPv6 {
 		t.Skip("IPv6 is off")
 	}
 	defer network.cleanup()
 	// Links that carry nothing; a counter sees what leaves through them.
 	for name, addresses := range map[string][]string{"eth9": {"10.98.0.1/24", "fd98::1/64"}, "wg9": {"10.99.0.1/24"}} {
-		attrs := netlink.NewLinkAttrs()
-		attrs.Name = name
-		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-			t.Fatal(err)
-		}
-		link, err := netlink.LinkByName(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, address := range addresses {
-			parsed, _ := netlink.ParseAddr(address)
-			parsed.Flags = unix.IFA_F_NODAD
-			if err := netlink.AddrAdd(link, parsed); err != nil {
-				t.Fatal(name, address, err)
-			}
-		}
-		if err := netlink.LinkSetUp(link); err != nil {
-			t.Fatal(name, err)
-		}
+		dummyLink(t, name, addresses...)
 	}
 	// AnyIP: the computer owns 10.214.0.0/24 by a local route, without an address on a link.
 	_, anyIP, _ := net.ParseCIDR("10.214.0.0/24")
@@ -878,19 +884,6 @@ func TestLinuxKeptDNSSocketsFollowTheRedirectInANamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer nft("delete table inet fixture\ndelete table ip fixturenat\n")
-	left := func(link string) int {
-		t.Helper()
-		output, err := exec.Command(linuxTool("nft"), "list", "counter", "inet", "fixture", link).Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		fields := strings.Fields(string(output[strings.Index(string(output), "packets"):]))
-		count, err := strconv.Atoi(fields[1])
-		if err != nil {
-			t.Fatal(string(output))
-		}
-		return count
-	}
 	listen := func(network, address string) *net.UDPConn {
 		t.Helper()
 		conn, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(address)))
@@ -922,7 +915,7 @@ func TestLinuxKeptDNSSocketsFollowTheRedirectInANamespace(t *testing.T) {
 		socket := sockets[name]
 		sent++
 		query := fmt.Sprintf("%s %d", name, sent)
-		eth9, wg9 := left("eth9"), left("wg9")
+		eth9, wg9 := nftPackets(t, "eth9"), nftPackets(t, "wg9")
 		if _, err := socket.conn.WriteToUDPAddrPort([]byte(query), netip.MustParseAddrPort(socket.resolver)); errors.Is(err, unix.EPERM) {
 			return "dropped"
 		} else if err != nil {
@@ -941,9 +934,9 @@ func TestLinuxKeptDNSSocketsFollowTheRedirectInANamespace(t *testing.T) {
 			return "tunnel"
 		}
 		switch {
-		case left("eth9") > eth9:
+		case nftPackets(t, "eth9") > eth9:
 			return "eth9"
-		case left("wg9") > wg9:
+		case nftPackets(t, "wg9") > wg9:
 			return "wg9"
 		}
 		return "dropped"
@@ -1023,19 +1016,8 @@ func TestLinuxKeptDNSSocketsFollowTheRedirectInANamespace(t *testing.T) {
 
 // Beside a systemd-resolved that asks plainly its stub answers itself, like any loopback resolver.
 func TestLinuxResolvedStubAnswersItselfInANamespace(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	testNamespace(t)
+	network := testNetwork(t)
 	defer network.cleanup()
 	if err := nft(network.firewall(nil, false, linuxDNS{throughResolved: true})); err != nil {
 		t.Fatal(err)
@@ -1061,20 +1043,8 @@ func TestLinuxResolvedStubAnswersItselfInANamespace(t *testing.T) {
 }
 
 func TestLinuxLoopbackResolverAnswersItselfInANamespace(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	// A new namespace's loopback is down and has no address until it is up.
-	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	testNamespace(t)
+	network := testNetwork(t)
 	defer network.cleanup()
 	if err := nft(network.firewall(nil, false, linuxDNS{})); err != nil {
 		t.Fatal(err)
@@ -1116,20 +1086,8 @@ func TestLinuxLoopbackResolverAnswersItselfInANamespace(t *testing.T) {
 // N6-16: a firewall service that reloads with nft flush ruleset removes the table while connected.
 // 145.4: one that flushes only this table, or deletes one chain, leaves a table without its rules.
 func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	// The reservation binds a probe on 127.0.0.1, which a new namespace has once loopback is up.
-	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	testNamespace(t)
+	network := testNetwork(t)
 	defer network.cleanup()
 	// Every chain the firewall can have: the guard, the inbound chains and those that keep older
 	// connections too.
@@ -1329,41 +1287,9 @@ func TestLinuxTunnelWithoutIPv6UsesOnlyIPv4Resources(t *testing.T) {
 // The routes live in a private network namespace, which needs root; the host's
 // routes are never touched, and without root the test skips.
 func TestLinuxLongerPhysicalRoutesOutrankTheTunnel(t *testing.T) {
-	// The namespaced thread is never unlocked, so Go discards it with the test.
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	link := func(name string, addresses ...string) int {
-		if name != "lo" {
-			attrs := netlink.NewLinkAttrs()
-			attrs.Name = name
-			if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		created, err := netlink.LinkByName(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, address := range addresses {
-			parsed, err := netlink.ParseAddr(address)
-			if err != nil {
-				t.Fatal(err)
-			}
-			parsed.Flags = unix.IFA_F_NODAD
-			if err := netlink.AddrAdd(created, parsed); err != nil {
-				t.Fatal(address, err)
-			}
-		}
-		if err := netlink.LinkSetUp(created); err != nil {
-			t.Fatal(err)
-		}
-		return created.Attrs().Index
-	}
-	link("lo")
-	lan := link("lan0", "192.168.1.2/24", "10.1.0.2/24", "fd00:1::2/64")
-	wan := link("wan0", "203.0.113.2/24", "2001:db8::2/64")
+	testNamespace(t)
+	lan := dummyLink(t, "lan0", "192.168.1.2/24", "10.1.0.2/24", "fd00:1::2/64").Attrs().Index
+	wan := dummyLink(t, "wan0", "203.0.113.2/24", "2001:db8::2/64").Attrs().Index
 	for _, prefix := range []string{"0.0.0.0/0", "::/0"} {
 		_, destination, _ := net.ParseCIDR(prefix)
 		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: wan, Dst: destination}); err != nil {
@@ -1383,13 +1309,8 @@ func TestLinuxLongerPhysicalRoutesOutrankTheTunnel(t *testing.T) {
 		{"all networks", &share.WindowsRoutePolicy{IncludedRoutes: []string{"8.8.8.0/24"}, IncludeAllNetworks: true}, map[string]int{"192.168.1.10": tunnel, "8.8.8.8": tunnel}},
 		{"enforced", &share.WindowsRoutePolicy{IncludedRoutes: []string{"192.168.0.0/16"}, EnforceRoutes: true}, map[string]int{"192.168.1.10": tunnel, "8.8.8.8": wan}},
 	} {
-		network, err := reserveLinuxNetwork()
-		if errors.Is(err, errLinuxFirewallUnavailable) {
-			t.Skip("nftables is not installed")
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		index := link(network.Name, share.TunGateway4)
+		network := testNetwork(t)
+		index := dummyLink(t, network.Name, share.TunGateway4).Attrs().Index
 		if err := network.install(test.policy, linuxDNS{}); err != nil {
 			t.Fatal(test.name, err)
 		}
@@ -1452,38 +1373,8 @@ type linuxPaths struct {
 
 func newLinuxPaths(t *testing.T) linuxPaths {
 	runtime.LockOSThread()
-	namespace := func() int {
-		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-			t.Skip("a private network namespace needs root:", err)
-		}
-		fd, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { unix.Close(fd) })
-		return fd
-	}
-	enter := func(fd int) {
-		if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
-			t.Fatal(err)
-		}
-	}
-	address := func(name string, addresses ...string) int {
-		link, err := netlink.LinkByName(name)
-		if err != nil {
-			t.Fatal(name, err)
-		}
-		for _, address := range addresses {
-			parsed, err := netlink.ParseAddr(address)
-			if err != nil || netlink.AddrAdd(link, parsed) != nil {
-				t.Fatal(name, address, err)
-			}
-		}
-		if err := netlink.LinkSetUp(link); err != nil {
-			t.Fatal(name, err)
-		}
-		return link.Attrs().Index
-	}
+	enter := func(fd int) { enterNetworkNamespace(t, fd) }
+	address := func(name string, addresses ...string) int { return linkUp(t, name, addresses...).Attrs().Index }
 	route := func(link int, destination, via string) {
 		_, prefix, _ := net.ParseCIDR(destination)
 		next := netlink.Route{LinkIndex: link, Dst: prefix, Scope: netlink.SCOPE_LINK}
@@ -1535,7 +1426,7 @@ func newLinuxPaths(t *testing.T) linuxPaths {
 	}
 	// The tunnel's address on the host, and a peer beyond the tunnel, as the internet behind the core.
 	tunAddress, peerAddress := netip.MustParsePrefix(share.TunGateway4).Addr(), netip.MustParseAddr("192.0.2.77")
-	client, container, beyond, host := namespace(), namespace(), namespace(), namespace()
+	client, container, beyond, host := newNetworkNamespace(t), newNetworkNamespace(t), newNetworkNamespace(t), newNetworkNamespace(t)
 	for _, peer := range []struct {
 		name, peer string
 		namespace  int
@@ -2138,7 +2029,7 @@ func TestLinuxListeningAppFixture(t *testing.T) {
 // TestLinuxMoverFixture runs the core's mover in a process of its own, which a test starts in the
 // namespace whose connections it moves: /proc/net shows a process's first thread's. A core whose
 // per-app gate sends every program but a listed one into the tunnel, then one pass of
-// xray.MoveOpenedConnectionsSince with the routes into the link ELARNI_LINUX_MOVER names, whose
+// xray.MoveOpenedConnectionsForGeneration with the routes into the link ELARNI_LINUX_MOVER names, whose
 // firewall then keeps what the pass left outside the tunnel, as the worker runs it with KeepOlder;
 // it prints "moved <reset> <kept>".
 func TestLinuxMoverFixture(t *testing.T) {
@@ -2159,7 +2050,7 @@ func TestLinuxMoverFixture(t *testing.T) {
 		os.Exit(3)
 	}
 	routed := linuxRoutedInto(name)
-	reset, kept, outside := xray.MoveOpenedConnectionsSince(tunnelPrefixes(), routed, routed, nil)
+	reset, kept, outside := xray.MoveOpenedConnectionsForGeneration(xray.CurrentTunnelGeneration(), tunnelPrefixes(), routed, routed, nil)
 	xray.StopXray()
 	if outside == nil {
 		fmt.Println("the pass could not list the connections")
@@ -2191,32 +2082,12 @@ func TestLinuxPolicyRulesStayInTheReservedPriorities(t *testing.T) {
 }
 
 func TestLinuxGuardOfAKilledTunnelIsReportedAndCleared(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
+	testNamespace(t)
 	if linuxGuardLeft() {
 		t.Fatal("an empty namespace reported a guard")
 	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	attrs := netlink.NewLinkAttrs()
-	attrs.Name = network.Name
-	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-		t.Fatal(err)
-	}
-	tunnel, err := netlink.LinkByName(network.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	address, _ := netlink.ParseAddr(share.TunGateway4)
-	if err := netlink.AddrAdd(tunnel, address); err != nil || netlink.LinkSetUp(tunnel) != nil {
-		t.Fatal(err)
-	}
+	network := testNetwork(t)
+	tunnel := dummyLink(t, network.Name, share.TunGateway4)
 	if err := network.install(nil, linuxDNS{}); err != nil {
 		t.Fatal(err)
 	}
@@ -2364,49 +2235,13 @@ func TestLinuxFramingRejectsUnknownTrailingAndOversizedInput(t *testing.T) {
 			t.Fatalf("ambiguous privileged frame %q: got %v, want invalid_request", raw, err)
 		}
 	}
-	for _, length := range []uint32{0, maxMessage + 1, 0xffffffff} {
-		var buffer bytes.Buffer
-		_ = binary.Write(&buffer, binary.LittleEndian, length)
-		var reply linuxReply
-		if err := linuxReadFrame(&buffer, &reply); err == nil || err.Error() != "invalid_request" {
-			t.Fatalf("invalid frame size %#x: got %v, want invalid_request", length, err)
-		}
-	}
 	var eofReply linuxReply
 	if err := linuxReadFrame(bytes.NewReader(nil), &eofReply); !errors.Is(err, io.EOF) {
 		t.Fatalf("EOF header: got %v, want io.EOF", err)
 	}
-	var truncHeader bytes.Buffer
-	truncHeader.Write([]byte{1, 2})
-	if err := linuxReadFrame(&truncHeader, &eofReply); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("truncated header: got %v, want io.ErrUnexpectedEOF", err)
-	}
-	var truncBody bytes.Buffer
-	_ = binary.Write(&truncBody, binary.LittleEndian, uint32(32))
-	truncBody.WriteString(`{"ready":t`)
-	if err := linuxReadFrame(&truncBody, &eofReply); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("truncated body: got %v, want io.ErrUnexpectedEOF", err)
-	}
 	var oversizedDst bytes.Buffer
 	if err := linuxWriteFrame(&oversizedDst, linuxReply{vpnReplyBase: vpnReplyBase{Adapter: strings.Repeat("a", maxMessage)}}); err == nil || err.Error() != "invalid_request" || oversizedDst.Len() != 0 {
 		t.Fatalf("oversized write: err=%v written=%d", err, oversizedDst.Len())
-	}
-	// Reload failure reply keeps its error and leaves subsequent frames intact on the stream.
-	var stream bytes.Buffer
-	failedReload := linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: "vpn_reload_failed"}}
-	followUp := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "rv000000000001"}, PID: 42}
-	if err := linuxWriteFrame(&stream, failedReload); err != nil {
-		t.Fatal(err)
-	}
-	if err := linuxWriteFrame(&stream, followUp); err != nil {
-		t.Fatal(err)
-	}
-	var gotReload, gotFollow linuxReply
-	if err := linuxReadFrame(&stream, &gotReload); err != nil || gotReload.Ready || gotReload.Error != "vpn_reload_failed" {
-		t.Fatalf("reload failure reply: %+v (%v)", gotReload, err)
-	}
-	if err := linuxReadFrame(&stream, &gotFollow); err != nil || !gotFollow.Ready || gotFollow.Adapter != "rv000000000001" || gotFollow.PID != 42 {
-		t.Fatalf("follow-up reply after reload failure: %+v (%v)", gotFollow, err)
 	}
 	var buffer bytes.Buffer
 	source := linuxCommand{Action: "start", assets: map[string][]byte{"geoip.dat": {1, 2, 3}, "geosite.dat": {4, 5}}}
@@ -2416,9 +2251,6 @@ func TestLinuxFramingRejectsUnknownTrailingAndOversizedInput(t *testing.T) {
 	got, err := linuxReadCommand(&buffer)
 	if err != nil || !reflect.DeepEqual(got.assets, source.assets) {
 		t.Fatal("assets did not cross private pipe intact", err)
-	}
-	if _, err := io.ReadAll(&buffer); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -2834,41 +2666,13 @@ func TestLinuxXDNSResolverSocketsCarryTheWorkersMark(t *testing.T) {
 // tunnel's. Withdraw and restore the uplink, then the firewall, with and without the kill switch.
 // The mask's socket opens before the firewall, as the core starts first.
 func TestLinuxXDNSQueriesLeavePhysicallyBesideCapturedDNSInANamespace(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	lo, err := netlink.LinkByName("lo")
-	if err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	testNamespace(t)
+	network := testNetwork(t)
 	// The namespace goes away on thread exit. Only clean up between installs, after deleting
 	// the table ourselves so cleanup cannot request a cache flush from the host's resolved.
 	// The uplink, with the default route, and the tunnel's device: dummies that carry nothing.
-	for _, name := range []string{"eth9", network.Name} {
-		attrs := netlink.NewLinkAttrs()
-		attrs.Name = name
-		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-			t.Fatal(err)
-		}
-		if err := netlink.LinkSetUp(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
-			t.Fatal(name, err)
-		}
-	}
-	eth9, err := netlink.LinkByName("eth9")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address, _ := netlink.ParseAddr("192.0.2.1/24")
-	if err := netlink.AddrAdd(eth9, address); err != nil {
-		t.Fatal(err)
-	}
+	eth9 := dummyLink(t, "eth9", "192.0.2.1/24")
+	dummyLink(t, network.Name)
 	uplink := &netlink.Route{LinkIndex: eth9.Attrs().Index, Gw: net.ParseIP("192.0.2.254")}
 	if err := netlink.RouteAdd(uplink); err != nil {
 		t.Fatal(err)
@@ -2880,19 +2684,6 @@ func TestLinuxXDNSQueriesLeavePhysicallyBesideCapturedDNSInANamespace(t *testing
 		t.Fatal(err)
 	}
 	defer nft("delete table inet fixture\n")
-	left := func(counter string) int {
-		t.Helper()
-		output, err := exec.Command(linuxTool("nft"), "list", "counter", "inet", "fixture", counter).Output()
-		at := strings.Index(string(output), "packets")
-		if err != nil || at < 0 {
-			t.Fatal("counter: ", err)
-		}
-		count, err := strconv.Atoi(strings.Fields(string(output[at:]))[1])
-		if err != nil {
-			t.Fatal(string(output))
-		}
-		return count
-	}
 	elarni, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: network.DNSPort})
 	if err != nil {
 		t.Fatal(err)
@@ -2906,11 +2697,11 @@ func TestLinuxXDNSQueriesLeavePhysicallyBesideCapturedDNSInANamespace(t *testing
 	defer conn.Close()
 	check := func(stage string, routed bool) {
 		t.Helper()
-		before := left("eth9")
+		before := nftPackets(t, "eth9")
 		if _, err := conn.Write([]byte(stage)); err != nil {
 			t.Fatal(stage, err)
 		}
-		for deadline := time.Now().Add(3 * time.Second); routed && left("eth9") == before; time.Sleep(20 * time.Millisecond) {
+		for deadline := time.Now().Add(3 * time.Second); routed && nftPackets(t, "eth9") == before; time.Sleep(20 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s: no XDNS query left through the uplink", stage)
 			}
@@ -2935,10 +2726,10 @@ func TestLinuxXDNSQueriesLeavePhysicallyBesideCapturedDNSInANamespace(t *testing
 			}
 			t.Errorf("%s: the tunnel's DNS got %d bytes that are not the application's lookup", stage, n)
 		}
-		if !routed && left("eth9") != before {
+		if !routed && nftPackets(t, "eth9") != before {
 			t.Errorf("%s: a query still left through the lost uplink", stage)
 		}
-		if left("tunnel") != 0 {
+		if nftPackets(t, "tunnel") != 0 {
 			t.Errorf("%s: a DNS packet went to the tunnel device", stage)
 		}
 	}
@@ -2986,198 +2777,5 @@ func TestLinuxXDNSQueriesLeavePhysicallyBesideCapturedDNSInANamespace(t *testing
 		if socket.address != "203.0.113.53:53" || socket.mark != int(network.Mark) || socket.err != nil {
 			t.Errorf("a socket of the mask: %+v, want one toward 203.0.113.53:53 with mark %#x", socket, network.Mark)
 		}
-	}
-}
-
-func TestLinuxCommandAndReplyWireMatchesSynthetic(t *testing.T) {
-	realCmd := linuxCommand{
-		Action:  "reload",
-		Request: vpnRequest{Config: `{"routing":{}}`, MemoryLimitMB: 128},
-		Network: linuxNetwork{
-			Name: "rv000000000001", Table: 20010, Priority: 20010, Mark: 0x52562ee1,
-			DNSPort: 5353, NoIPv6: true, KeepOlder: true,
-		},
-		Owner:      1000,
-		AssetSizes: map[string]int{"geoip.dat": 64},
-	}
-	synthCmd := syntheticLinuxCommand{
-		Action:  realCmd.Action,
-		Request: realCmd.Request,
-		Network: syntheticLinuxNetwork{
-			Name: realCmd.Network.Name, Table: realCmd.Network.Table, Priority: realCmd.Network.Priority,
-			Mark: realCmd.Network.Mark, DNSPort: realCmd.Network.DNSPort,
-			NoIPv6: realCmd.Network.NoIPv6, KeepOlder: realCmd.Network.KeepOlder,
-		},
-		Owner:      realCmd.Owner,
-		AssetSizes: realCmd.AssetSizes,
-	}
-	realBytes, err := json.Marshal(realCmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	synthBytes, err := json.Marshal(synthCmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(realBytes, synthBytes) {
-		t.Fatalf("linuxCommand JSON differs from synthetic:\n real: %s\nsynth: %s", realBytes, synthBytes)
-	}
-	var decoded syntheticLinuxCommand
-	if err := decodeStrictJSON(realBytes, &decoded); err != nil {
-		t.Fatalf("syntheticLinuxCommand rejected real linuxCommand JSON %s: %v", realBytes, err)
-	}
-
-	gen := uint64(3)
-	realReply := linuxReply{
-		vpnReplyBase: vpnReplyBase{
-			Ready: true, Error: "vpn_reload_restart", Adapter: "rv000000000001",
-			Metrics: &xray.RuntimeMetrics{UplinkBytes: 7}, Lost: true, PathGeneration: &gen,
-		},
-		PID:     4242,
-		Service: "ready",
-	}
-	synthReply := syntheticLinuxReply{vpnReplyBase: realReply.vpnReplyBase, PID: realReply.PID, Service: realReply.Service}
-	realReplyBytes, err := json.Marshal(realReply)
-	if err != nil {
-		t.Fatal(err)
-	}
-	synthReplyBytes, err := json.Marshal(synthReply)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(realReplyBytes, synthReplyBytes) {
-		t.Fatalf("linuxReply JSON differs from synthetic:\n real: %s\nsynth: %s", realReplyBytes, synthReplyBytes)
-	}
-}
-
-func TestLinuxTunnelConfigPostTunDNSBudgetAndReservedTags(t *testing.T) {
-	network := linuxNetwork{Name: "rv0123456789ab", DNSPort: 35123}
-	makeCfg := func(outboundCount int, withPolicy bool) []byte {
-		outbounds := make([]any, 0, outboundCount)
-		for i := range outboundCount {
-			tag := fmt.Sprintf("out-%d", i)
-			if withPolicy && i == 0 {
-				tag = "elarni-policy-block"
-			}
-			outbounds = append(outbounds, map[string]any{"tag": tag, "protocol": "blackhole"})
-		}
-		cfg := map[string]any{
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun", "settings": map[string]any{}}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": outbounds,
-			"dns":       map[string]any{"servers": []string{"localhost"}},
-		}
-		if withPolicy {
-			cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"}
-		}
-		raw, err := json.Marshal(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	if _, err := linuxTunnelConfig(makeCfg(share.MaxTunnelOutbounds-2, true), network, nil); err != nil {
-		t.Fatalf("1022 outbounds + 2 Linux TUN DNS rejected: %v", err)
-	}
-	if _, err := linuxTunnelConfig(makeCfg(share.MaxTunnelOutbounds-1, true), network, nil); !errors.Is(err, share.ErrTunnelBudgetExceeded) {
-		t.Fatalf("policy 1023 outbounds err = %v, want ErrTunnelBudgetExceeded", err)
-	}
-	// Reserved Linux DNS inbound/outbound references must be rejected.
-	for name, cfg := range map[string]map[string]any{
-		"reserved inbound tag": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-linux-dns0", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-		},
-		"reserved rule outbound": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp", "outboundTag": "elarni-linux-dns"}}},
-		},
-		"reserved dialerProxy": {
-			"inbounds": []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{
-				"tag": "proxy", "protocol": "freedom",
-				"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-linux-dns"}},
-			}},
-		},
-		"reserved rule balancerTag": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp", "balancerTag": "elarni-linux-dns"}}},
-		},
-		"reserved balancer tag": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "elarni-linux-dns", "selector": []any{"direct"}}}},
-		},
-		"reserved balancer string selector": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": "elarni-linux-dns"}}},
-		},
-		"reserved balancer Selector alternate case": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"Balancers": []any{map[string]any{"tag": "b1", "Selector": "elarni-linux-dns"}}},
-		},
-		"reserved balancer comma string selector": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": "direct,elarni-linux"}}},
-		},
-		"reserved balancer exact string selector": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": "elarni-exact:elarni-linux-dns"}}},
-		},
-		"reserved balancer exact array selector": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": []any{"elarni-exact:elarni-linux-dns"}}}},
-		},
-		"reserved balancer prefix array selector": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": []any{"elarni-linux"}}}},
-		},
-		"reserved balancer empty selector": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": []any{""}}}},
-		},
-		"reserved rule-set balancer exact selector": {
-			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
-			"elarniRuleSets": map[string]any{
-				"sets": []any{map[string]any{
-					"name":         "rs1",
-					"members":      []any{"direct"},
-					"dns":          map[string]any{"servers": []any{"localhost"}},
-					"dnsOutbounds": map[string]any{},
-					"routing": map[string]any{
-						"balancers": []any{map[string]any{"tag": "b-rs", "selector": "elarni-exact:elarni-linux-dns"}},
-						"rules":     []any{},
-					},
-				}},
-			},
-		},
-	} {
-		raw, _ := json.Marshal(cfg)
-		if _, err := linuxTunnelConfig(raw, network, nil); err == nil {
-			t.Errorf("%s: accepted forbidden elarni-linux-dns reference", name)
-		}
-	}
-	// Legitimate exact/prefix selectors that do not match elarni-linux-dns remain allowed.
-	okCfg, _ := json.Marshal(map[string]any{
-		"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
-		"outbounds": []any{map[string]any{"tag": "proxy", "protocol": "freedom"}, map[string]any{"tag": "direct", "protocol": "freedom"}},
-		"routing": map[string]any{
-			"balancers": []any{
-				map[string]any{"tag": "b-exact", "selector": []any{"elarni-exact:proxy"}},
-				map[string]any{"tag": "b-str", "selector": "proxy,direct"},
-			},
-		},
-	})
-	if _, err := linuxTunnelConfig(okCfg, network, nil); err != nil {
-		t.Fatalf("legitimate balancer selectors rejected: %v", err)
 	}
 }

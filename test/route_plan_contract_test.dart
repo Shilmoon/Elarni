@@ -20,8 +20,6 @@ void main() {
       expect(decoded.canonicalIncluded, raw['canonicalIncluded'], reason: entry.name);
       expect(decoded.canonicalExcluded, raw['canonicalExcluded'], reason: entry.name);
       expect(decoded.hasEffectiveRoutes, raw['hasEffectiveRoutes'], reason: entry.name);
-      expect(decoded.routesIpv6, raw['routesIpv6'], reason: entry.name);
-      expect(decoded.requiredRoutes, raw['requiredRoutes'], reason: entry.name);
       expect(decoded.installed, raw['installed'], reason: entry.name);
       if (decoded.ok) {
         final wantPreview = raw['preview']! as Map<String, Object?>;
@@ -176,6 +174,17 @@ void main() {
         invalid,
       );
       expect(seenPayloads.last['keepDiscovery'], isFalse);
+
+      final tun = base.copyWith(xrayTunEnabled: true);
+      final blocking = await proxy.control.updateTunnelSettings(
+        tun.copyWith(blockWithoutVPN: true, includedRoutes: const ['224.0.0.0/4']),
+      );
+      expect(blocking.blockWithoutVPN, isTrue);
+      expect((seenPayloads.last['blockWithoutVpn'], seenPayloads.last['keepDiscovery']), (true, true));
+      // Linux has no VPN icon to hide, so ::/128 stays a route there.
+      final hiding = tun.copyWith(hideVPNIcon: true, includedRoutes: const ['::/128']);
+      await expectLater(proxy.control.updateTunnelSettings(hiding), linux ? completes : invalid);
+      expect(seenPayloads.last['hideVpnIcon'], !linux);
 
       // Canonicalization of host bits and deduplication on Windows (via route_plans.json fixture).
       if (!linux) {

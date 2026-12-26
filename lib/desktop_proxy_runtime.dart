@@ -11,94 +11,60 @@ extension _ProxyRuntime on DesktopProxy {
       await _initialize();
       if (_disposed) throw desktopError('cancelled');
       if (_storageLost) throw desktopError('storage_unavailable');
-      if (_state != 'connected') {
+      const inactive = {
+        'active': false,
+        'unknown': false,
+        'stale': false,
+        'groups': <Object?>[],
+      };
+      CatalogMap reply(CatalogMap status, {bool stale = false, String? error}) {
         return {
-          'active': false,
-          'unknown': false,
-          'stale': false,
-          'usingPreviousConfig': false,
-          'runningSnapshotDiverged': false,
-          'catalogRevision': _catalog!.revision,
-          'groups': const <Object?>[],
-        };
-      }
-      if (_runningPolicyManifest != null && _coreSessionId != null) {
-        try {
-          return {
-            ..._namedPolicyGroups(await _readPolicyGroupsLive()),
-            'stale': _runningSnapshotDiverged,
-            'usingPreviousConfig': _runningSnapshotDiverged,
-            'runningSnapshotDiverged': _runningSnapshotDiverged,
-            'catalogRevision': _catalog!.revision,
-          };
-        } on PlatformException catch (error) {
-          if (error.code == 'policy_session_changed') {
-            return {
-              'active': false,
-              'unknown': false,
-              'stale': false,
-              'groups': const <Object?>[],
-            };
-          }
-          if (_policyGroupsSnapshot case final cached?) {
-            return {
-              ..._namedPolicyGroups(cached),
-              'stale': true,
-              'error': error.code,
-              'usingPreviousConfig': _runningSnapshotDiverged,
-              'runningSnapshotDiverged': _runningSnapshotDiverged,
-              'catalogRevision': _catalog!.revision,
-            };
-          }
-          rethrow;
-        }
-      }
-      if (_policyGroupsSnapshot case final cached?) {
-        return {
-          ..._namedPolicyGroups(cached),
-          'stale': _runningSnapshotDiverged,
+          ...status,
+          'stale': stale,
+          'error': ?error,
           'usingPreviousConfig': _runningSnapshotDiverged,
           'runningSnapshotDiverged': _runningSnapshotDiverged,
           'catalogRevision': _catalog!.revision,
         };
       }
-      return {
-        'active': false,
-        'unknown': false,
-        'stale': false,
-        'usingPreviousConfig': _runningSnapshotDiverged,
-        'runningSnapshotDiverged': _runningSnapshotDiverged,
-        'catalogRevision': _catalog!.revision,
-        'groups': const <Object?>[],
-      };
+
+      if (_state != 'connected') {
+        return {
+          ...reply(inactive),
+          'usingPreviousConfig': false,
+          'runningSnapshotDiverged': false,
+        };
+      }
+      if (_runningPolicyManifest != null && _coreSessionId != null) {
+        try {
+          final live = _namedPolicyGroups(await _readPolicyGroupsLive());
+          return reply(live, stale: _runningSnapshotDiverged);
+        } on PlatformException catch (error) {
+          if (error.code == 'policy_session_changed') return {...inactive};
+          if (_policyGroupsSnapshot case final cached?) {
+            return reply(
+              _namedPolicyGroups(cached),
+              stale: true,
+              error: error.code,
+            );
+          }
+          rethrow;
+        }
+      }
+      if (_policyGroupsSnapshot case final cached?) {
+        return reply(
+          _namedPolicyGroups(cached),
+          stale: _runningSnapshotDiverged,
+        );
+      }
+      return reply(inactive);
     }
     if (method == 'checkPolicyGroup') {
       if (_disconnecting != null) throw desktopError('busy');
       await _initialize();
       if (_disposed) throw desktopError('cancelled');
       if (_storageLost) throw desktopError('storage_unavailable');
-      const allowedCheckKeys = {
-        'id',
-        'groupId',
-        'session',
-        'revision',
-        'expectedRevision',
-        'expectedGroupGeneration',
-      };
-      if (arguments != null &&
-          arguments.keys.any((key) => !allowedCheckKeys.contains(key))) {
-        throw desktopError('policy_invalid');
-      }
-      final rawId = arguments?['id'];
-      final rawGroupId = arguments?['groupId'];
-      if (rawId != null && rawGroupId != null && rawId != rawGroupId) {
-        throw desktopError('policy_invalid');
-      }
-      final groupId = rawId ?? rawGroupId;
-      if (groupId is! String || groupId.isEmpty) {
-        throw desktopError('policy_invalid');
-      }
-      if (!_policyGroupsEnabled) {
+      if (!_releaseCheckpoint.policyGroupsEnabled) {
         throw desktopError('policy_runtime_unsupported');
       }
       if (_state != 'connected' ||
@@ -106,23 +72,17 @@ extension _ProxyRuntime on DesktopProxy {
           _runningPolicyManifest == null) {
         throw desktopError('policy_session_changed');
       }
-      final callerSession = arguments?['session'];
-      if (callerSession != null &&
-          (callerSession is! String || callerSession != _coreSessionId)) {
+      // Both callers, HeadlessControl and the window, check the arguments.
+      final args = arguments!;
+      if (args['session'] case final session?
+          when session != _coreSessionId) {
         throw desktopError('policy_session_changed');
-      }
-      final revA = arguments?['expectedRevision'];
-      final revB = arguments?['revision'];
-      final expectedGen = arguments?['expectedGroupGeneration'];
-      if ([revA, revB, expectedGen].any((v) => v != null && (v is! int || v < 0)) ||
-          (revA != null && revB != null && revA != revB)) {
-        throw desktopError('policy_invalid');
       }
       return _namedPolicyGroups(
         await _checkPolicyGroupLive(
-          groupId,
-          revision: (revA ?? revB) as int?,
-          generation: expectedGen as int?,
+          args['id']! as String,
+          revision: args['expectedRevision'] as int?,
+          generation: args['expectedGroupGeneration'] as int?,
         ),
       );
     }
@@ -262,18 +222,10 @@ extension _ProxyRuntime on DesktopProxy {
       generation: _generation,
       server: ready.server,
       backups: List<String>.from(ready.backups),
-      rawConfig: seed.rawConfig,
+      seed: seed,
       rawManifest: copyCatalog(seed.rawManifest),
-      failoverCompiled: seed.failoverCompiled,
       resolvedEndpoints: Map<String, String>.from(seed.resolvedEndpoints),
       unresolvedPaths: Set<String>.from(seed.unresolvedPaths),
-      staticUnavailable: Set<String>.from(seed.staticUnavailable),
-      nonPolicyUnavailable: Set<String>.from(seed.nonPolicyUnavailable),
-      preserveFailover: seed.preserveFailover,
-      whole: seed.whole,
-      endpointMeta: Map<String, CatalogMap>.from(seed.endpointMeta),
-      endpointMappings: Map<String, Map>.from(seed.endpointMappings),
-      slotMap: Map<String, _PolicyGroupSlotInfo>.from(seed.slotMap),
       preparedDigest: seed.preparedDigest,
       nextRetryAt: _now + _policyRepairBaseBackoff.inMilliseconds / 1000,
     );
@@ -1058,7 +1010,6 @@ extension _ProxyRuntime on DesktopProxy {
   }
 
   bool get _hasActiveVPNReply => _vpnPendingReplies.any((p) => !p.timedOut);
-  bool get _hasActiveProxyReply => _proxyPendingReplies.any((p) => !p.timedOut);
   // Whether the tunnel's helper owes an answer to more than a live command (a
   // check's permit), which the next command waits for (_inControlTurn).
   bool get _vpnReplyOwed =>
@@ -1087,44 +1038,36 @@ extension _ProxyRuntime on DesktopProxy {
     Process process,
     CatalogMap value,
   ) {
-    if (session && _vpnReplyProcess != process) {
-      throw const FormatException();
-    }
-    if (!session && _proxyReplyProcess != process) {
+    if ((session ? _vpnReplyProcess : _proxyReplyProcess) != process) {
       throw const FormatException();
     }
     final queue = session ? _vpnPendingReplies : _proxyPendingReplies;
-    final replyId = value['id'] is String ? value['id']! as String : null;
-    if (replyId != null) {
-      final idx = queue.indexWhere((e) => e.id == replyId);
-      if (idx >= 0) {
-        final entry = queue.removeAt(idx);
-        // Any older entries before a matched id that already timed out can be
-        // pruned from the active queue while keeping their ids remembered so
-        // late arrivals are still silently discarded.
-        for (var i = idx - 1; i >= 0; i--) {
-          if (queue[i].timedOut) {
-            _rememberTimedOutControlId(queue[i].id);
-            queue.removeAt(i);
-          }
-        }
-        if (entry.timedOut) return;
-        if (entry.completer.isCompleted) throw const FormatException();
-        if (value['success'] == true)
-          entry.succeeded?.call(catalogMap(value['data'] ?? const {}));
-        entry.completer.complete(value);
-        return;
-      }
-      if (_timedOutControlIds.remove(replyId)) return;
+    final id = value['id'];
+    // A reply without an id answers the oldest command.
+    final index = id is String
+        ? queue.indexWhere((entry) => entry.id == id)
+        : queue.isEmpty
+        ? -1
+        : 0;
+    if (index < 0) {
+      if (id is String && _timedOutControlIds.remove(id)) return;
       throw const FormatException();
     }
-    if (queue.isEmpty) throw const FormatException();
-    final head = queue.removeAt(0);
-    if (head.timedOut) return;
-    if (head.completer.isCompleted) throw const FormatException();
+    final entry = queue.removeAt(index);
+    // Any older entries before a matched id that already timed out can be
+    // pruned from the active queue while keeping their ids remembered so
+    // late arrivals are still silently discarded.
+    for (var i = index - 1; i >= 0; i--) {
+      if (queue[i].timedOut) {
+        _rememberTimedOutControlId(queue[i].id);
+        queue.removeAt(i);
+      }
+    }
+    if (entry.timedOut) return;
+    if (entry.completer.isCompleted) throw const FormatException();
     if (value['success'] == true)
-      head.succeeded?.call(catalogMap(value['data'] ?? const {}));
-    head.completer.complete(value);
+      entry.succeeded?.call(catalogMap(value['data'] ?? const {}));
+    entry.completer.complete(value);
   }
 
   Future<CatalogMap> _sendLiveControlNow(
@@ -1150,14 +1093,9 @@ extension _ProxyRuntime on DesktopProxy {
       throw desktopError('policy_session_changed');
     }
     final queue = isVpn ? _vpnPendingReplies : _proxyPendingReplies;
-    if (isVpn) {
-      if (_vpnReplyProcess != process || _hasActiveVPNReply) {
-        throw desktopError('policy_session_changed');
-      }
-    } else {
-      if (_proxyReplyProcess != process || _hasActiveProxyReply) {
-        throw desktopError('policy_session_changed');
-      }
+    if ((isVpn ? _vpnReplyProcess : _proxyReplyProcess) != process ||
+        queue.any((entry) => !entry.timedOut)) {
+      throw desktopError('policy_session_changed');
     }
     if (queue.length >= 8) {
       throw PlatformException(
@@ -2194,11 +2132,7 @@ extension _ProxyRuntime on DesktopProxy {
       if (_disposed) {
         reapGrace = _remainingBudget(
           deadline,
-          inFlightTimedOut
-              ? Duration(
-                  milliseconds: max(1, _helperExitGrace.inMilliseconds ~/ 4),
-                )
-              : _helperExitGrace,
+          inFlightTimedOut ? _inFlightReleaseWait() : _helperExitGrace,
         );
       } else if (inFlightElapsed > Duration.zero) {
         reapGrace = Duration(
@@ -2282,12 +2216,7 @@ extension _ProxyRuntime on DesktopProxy {
       await _reap(
         launch,
         grace: _disposed
-            ? _remainingBudget(
-                deadline,
-                Duration(
-                  milliseconds: max(1, _helperExitGrace.inMilliseconds ~/ 4),
-                ),
-              )
+            ? _remainingBudget(deadline, _inFlightReleaseWait())
             : null,
         killWait: _disposed
             ? _remainingBudget(deadline, const Duration(seconds: 1))
@@ -2371,10 +2300,7 @@ String desktopFailureCode(
   if (method == 'subscriptionAccountInfo' && code == 'invalid_feed')
     return 'invalid_feed';
   // A switch the running tunnel refused: it runs on, and the app restarts it.
-  if (method == 'switchVPN') {
-    if (code == 'vpn_reload_restart') return 'vpn_reload_restart';
-    runtime = true;
-  }
+  if (method == 'switchVPN') runtime = true;
   const safe = {
     'invalid_assets',
     'invalid_geodata',
@@ -2433,7 +2359,6 @@ String desktopFailureCode(
     'probe_network_changed',
     'probe_scheduler_closed',
     'probe_busy',
-    'probe_budget_exhausted',
     ...policyErrorCodes,
   };
   if (code is String && (safe.contains(code) || wintunFailure(code)))

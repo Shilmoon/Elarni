@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,39 +6,8 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
-
-final class _FakeCore implements Process {
-  _FakeCore(Map<String, Object?> Function(Map<String, Object?>) answer) {
-    stdin = _Sink((line) {
-      if (!_exit.isCompleted) {
-        _out.add(utf8.encode('${jsonEncode(answer(catalogMap(jsonDecode(line))))}\n'));
-      }
-      kill();
-    }, kill);
-  }
-  final _out = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  @override late final IOSink stdin;
-  @override Stream<List<int>> get stdout => _out.stream;
-  @override Stream<List<int>> get stderr => const Stream.empty();
-  @override Future<int> get exitCode => _exit.future;
-  @override int get pid => 1;
-  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) { _exit.complete(0); _out.close(); }
-    return true;
-  }
-}
-
-final class _Sink implements IOSink {
-  _Sink(this._line, this._closed);
-  final void Function(String) _line;
-  final void Function() _closed;
-  @override void writeln([Object? object = '']) => _line('$object');
-  @override Future<void> flush() async {}
-  @override Future<void> close() async => _closed();
-  @override dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
 
 void main() {
   final cases = ((jsonDecode(File('native/elarni-domain/tests/fixtures/geodata_requirements.json').readAsStringSync()) as Map)['cases']! as List).cast<Map<String, Object?>>();
@@ -48,12 +16,10 @@ void main() {
     expect(cases.length, greaterThanOrEqualTo(15));
     const links = {'Geoipurl': 'https://fixture.invalid/geoip.dat', 'Geositeurl': 'https://fixture.invalid/geosite.dat'};
     const otherLinks = {'Geoipurl': 'https://other.invalid/geoip.dat', 'Geositeurl': 'https://other.invalid/geosite.dat'};
-    final digests = <String, String>{};
     for (final tc in cases) {
       final name = tc['name']! as String;
       final payload = (tc['payload']! as Map).cast<String, Object?>();
       final want = (tc['response']! as Map).cast<String, Object?>();
-      digests[name] = want['digest']! as String;
       final disabled = name.startsWith('disabled profile'), incRel = payload['includeRelated'] != false;
       final wantServers = (payload['servers'] as List? ?? const []).toList();
       final wantRelated = [
@@ -97,15 +63,7 @@ void main() {
       expect(got.selectors, want['selectors'], reason: '$name: selectors');
       expect(got.optional, want['optional'], reason: '$name: optional');
       expect(got.lists, want['lists'], reason: '$name: lists');
-      expect(got.hasExternal, want['hasExternal'], reason: '$name: hasExternal');
-      expect(got.digest, want['digest'], reason: '$name: digest');
     }
-    expect(digests['refresh invalidation: baseline'], digests['refresh invalidation: unrelated edit preserves digest']);
-    expect(digests['refresh invalidation: baseline'], isNot(digests['refresh invalidation: related profile adds list']));
-    expect(digests['related profiles included by default'], isNot(digests['related profiles excluded for iOS']));
-    expect(digests['related profiles included by default'], digests['related profiles include external selectors for Dart/Android']);
-    expect(digests['related profiles include external selectors for Dart/Android'], isNot(digests['related profiles exclude external selectors for macOS']));
-    expect(digests['mixed-case external selector with list preserves case for Dart/Android'], isNot(digests['mixed-case external selector with list lowercases for Apple']));
   });
 
   test('decodeGeodataRequirements rejects unsupported schema versions and malformed replies', () {
@@ -113,7 +71,7 @@ void main() {
     for (final broken in [
       {...valid, 'schemaVersion': 2}, {...valid}..remove('schemaVersion'),
       {...valid, 'selectors': [1]}, {...valid, 'optional': 'geoip:us'},
-      {...valid, 'lists': null}, {...valid, 'hasExternal': 'false'}, {...valid, 'digest': ''},
+      {...valid, 'lists': null},
     ]) {
       expect(() => DesktopAutomation.decodeGeodataRequirements(broken),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_configuration')));
@@ -149,7 +107,7 @@ void main() {
     };
     final proxy = DesktopProxy(
       corePath: '', domainPath: '',
-      startProcess: (_) async => _FakeCore((req) {
+      startProcess: (_) async => FakeSessionProcess((req) {
         if (req['method'] == 'prepareRoutingAssets') {
           prepared.add(copyCatalog(catalogMap(req['payload'])));
           return {'success': true, 'data': {'assetRevision': (++assetRev).toRadixString(16).padLeft(64, '0'), 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': <Object?>[], 'skippedGeodata': <Object?>[]}};

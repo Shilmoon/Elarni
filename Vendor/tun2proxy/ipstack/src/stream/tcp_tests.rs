@@ -231,19 +231,7 @@ async fn connect_with(tcp: TcpConfig, window: u16, options: &[TcpOptionElement])
             output: device_output,
         },
     );
-    input
-        .send(client_packet(
-            ISN,
-            None,
-            Flags {
-                syn: true,
-                ..Flags::default()
-            },
-            window,
-            options,
-            &[],
-        ))
-        .unwrap();
+    input.send(client_packet(ISN, None, SYN, window, options, &[])).unwrap();
     let IpStackStream::Tcp(stream) = stack.accept().await.unwrap() else {
         panic!("not TCP")
     };
@@ -363,16 +351,7 @@ async fn an_unread_upload_closes_the_window_and_reopens_it_on_read() {
     while start.elapsed() < Duration::from_millis(800) || window > 0 && start.elapsed() < Duration::from_secs(5) {
         while next < acked + window {
             let len = MSS.min(acked + window - next);
-            peer.send(
-                next as u32,
-                peer.server_seq,
-                Flags {
-                    psh: true,
-                    ..Flags::default()
-                },
-                65535,
-                &[7u8; MSS][..len],
-            );
+            peer.send(next as u32, peer.server_seq, PSH, 65535, &[7u8; MSS][..len]);
             next += len;
         }
         for (_, segment) in peer.collect(Duration::from_millis(20)).await {
@@ -527,16 +506,7 @@ async fn a_client_reset_ends_a_pending_read() {
         stream.read(&mut buffer).await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    peer.send(
-        0,
-        peer.server_seq,
-        Flags {
-            rst: true,
-            ..Flags::default()
-        },
-        0,
-        &[],
-    );
+    peer.send(0, peer.server_seq, RST, 0, &[]);
     let result = tokio::time::timeout(Duration::from_secs(1), reader)
         .await
         .expect("read hung after RST")
@@ -548,12 +518,8 @@ async fn a_client_reset_ends_a_pending_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn out_of_order_segments_get_duplicate_acks_and_are_kept() {
     let (mut peer, mut stream) = connect(65535, &[]).await;
-    let flags = Flags {
-        psh: true,
-        ..Flags::default()
-    };
     for index in [0u32, 2, 3, 4, 5] {
-        peer.send(index * 1000, peer.server_seq, flags, 65535, &[index as u8; 1000]);
+        peer.send(index * 1000, peer.server_seq, PSH, 65535, &[index as u8; 1000]);
     }
     let gap = ISN + 1 + 1000;
     let mut duplicates = 0;
@@ -563,7 +529,7 @@ async fn out_of_order_segments_get_duplicate_acks_and_are_kept() {
     })
     .await;
     assert_eq!(duplicates, 4, "ACKs at the gap, want one per segment");
-    peer.send(1000, peer.server_seq, flags, 65535, &[1u8; 1000]);
+    peer.send(1000, peer.server_seq, PSH, 65535, &[1u8; 1000]);
     let acks = peer.collect_until(Duration::from_secs(1), |s| s.ack == ISN + 1 + 6000).await;
     assert!(
         acks.iter().any(|(_, s)| s.ack == ISN + 1 + 6000),
@@ -583,24 +549,7 @@ async fn out_of_order_segments_get_duplicate_acks_and_are_kept() {
 // One thread, and the write is polled before the stream's task first runs and sends the SYN-ACK.
 #[tokio::test(flavor = "current_thread")]
 async fn data_written_before_the_handshake_waits_for_it() {
-    let (up, mut output) = unbounded_channel::<NetworkPacket>();
-    let syn = NetworkPacket::parse(&client_packet(
-        ISN,
-        None,
-        Flags {
-            syn: true,
-            ..Flags::default()
-        },
-        65535,
-        &[],
-        &[],
-    ))
-    .unwrap();
-    let TransportHeader::Tcp(header) = syn.transport_header().clone() else {
-        panic!("not TCP")
-    };
-    let (client, server) = ((CLIENT, 41000).into(), (SERVER, 443).into());
-    let mut stream = IpStackTcpStream::new(client, server, header, 0, up, 1500, None, Default::default()).unwrap();
+    let (mut stream, mut output) = direct_stream(None);
     let early = tokio::time::timeout(Duration::ZERO, stream.write(b"banner")).await;
     let mut next = async || parse(&output.recv().await.unwrap().to_bytes().unwrap()).unwrap();
     let syn_ack = next().await;
@@ -620,22 +569,18 @@ async fn data_written_before_the_handshake_waits_for_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn duplicate_acks_keep_their_window_while_the_application_reads() {
     let (mut peer, mut stream) = connect(65535, &[]).await;
-    let flags = Flags {
-        psh: true,
-        ..Flags::default()
-    };
     for index in 0..20u32 {
-        peer.send(index * 1000, peer.server_seq, flags, 65535, &[1u8; 1000]);
+        peer.send(index * 1000, peer.server_seq, PSH, 65535, &[1u8; 1000]);
     }
     let gap = ISN + 1 + 20_000;
     for index in [21u32, 22] {
-        peer.send(index * 1000, peer.server_seq, flags, 65535, &[2u8; 1000]);
+        peer.send(index * 1000, peer.server_seq, PSH, 65535, &[2u8; 1000]);
     }
     let mut acks = peer.collect(Duration::from_millis(100)).await;
     let mut read = vec![0u8; 10_000];
     stream.read_exact(&mut read).await.unwrap();
     for index in [23u32, 24, 25] {
-        peer.send(index * 1000, peer.server_seq, flags, 65535, &[2u8; 1000]);
+        peer.send(index * 1000, peer.server_seq, PSH, 65535, &[2u8; 1000]);
     }
     acks.extend(peer.collect(Duration::from_millis(100)).await);
     let windows: Vec<u16> = acks.iter().filter(|(_, s)| s.ack == gap).map(|(_, s)| s.window).collect();
@@ -650,6 +595,27 @@ const FIN: Flags = Flags {
     fin: true,
     syn: false,
     rst: false,
+    psh: false,
+};
+
+const SYN: Flags = Flags {
+    syn: true,
+    fin: false,
+    rst: false,
+    psh: false,
+};
+
+const PSH: Flags = Flags {
+    syn: false,
+    fin: false,
+    rst: false,
+    psh: true,
+};
+
+const RST: Flags = Flags {
+    syn: false,
+    fin: false,
+    rst: true,
     psh: false,
 };
 
@@ -802,35 +768,6 @@ async fn one_read_takes_every_queued_segment_that_fits() {
     assert!((0..5).all(|i| buffer[i * 1000..(i + 1) * 1000].iter().all(|&b| b == i as u8)));
 }
 
-struct WaitingDevice {
-    input: UnboundedReceiver<Vec<u8>>,
-}
-
-impl AsyncRead for WaitingDevice {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        match self.input.poll_recv(cx) {
-            Poll::Ready(Some(packet)) => {
-                buf.put_slice(&packet);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(None) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl AsyncWrite for WaitingDevice {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
-        Poll::Pending
-    }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 // The stack wrote to the device inside its read loop, so a device waiting for room (the packet
 // bridge's full output queue) also stopped it reading, and the bridge dropped incoming packets.
 #[tokio::test(flavor = "multi_thread")]
@@ -838,7 +775,12 @@ async fn a_waiting_device_write_does_not_stop_reads() {
     let (input, device_input) = unbounded_channel();
     let mut config = IpStackConfig::default();
     config.mtu(1500).unwrap();
-    let mut stack = IpStack::new(config, WaitingDevice { input: device_input });
+    let reader = Device {
+        input: device_input,
+        output: unbounded_channel().0,
+    };
+    let (_unread, writer) = tokio::io::duplex(1);
+    let mut stack = IpStack::new(config, tokio::io::join(reader, writer));
     let mut streams = Vec::new();
     for port in [41000, 41001] {
         let mut syn = Vec::new();
@@ -871,25 +813,13 @@ impl AsyncRead for EndedDevice {
     }
 }
 
-impl AsyncWrite for EndedDevice {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        Poll::Ready(Ok(buf.len()))
-    }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 // EOF fed the stack an empty read again and again, each one accepted as a junk packet, and a read
 // error left the device unread until another event woke the loop: neither ended the stack, so its
 // user never learned the device was gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_at_eof_or_failing_ends_the_stack() {
     for error in [false, true] {
-        let mut stack = IpStack::new(IpStackConfig::default(), EndedDevice { error });
+        let mut stack = IpStack::new(IpStackConfig::default(), tokio::io::join(EndedDevice { error }, tokio::io::sink()));
         match tokio::time::timeout(Duration::from_secs(2), stack.accept()).await {
             Ok(Err(crate::IpStackError::AcceptError)) => {}
             Ok(Ok(_)) => panic!("a device that ended (error: {error}) produced a stream"),
@@ -922,30 +852,16 @@ impl AsyncRead for InterruptedDevice {
     }
 }
 
-impl AsyncWrite for InterruptedDevice {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        Poll::Ready(Ok(buf.len()))
-    }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 // An interrupted read (EINTR) is retried like any interrupted system call; it is not the end of
 // the device, and the packet read next is processed.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_device_read_is_retried() {
     let (input, device_input) = unbounded_channel();
-    let mut stack = IpStack::new(
-        IpStackConfig::default(),
-        InterruptedDevice {
-            interrupted: false,
-            input: device_input,
-        },
-    );
+    let device = InterruptedDevice {
+        interrupted: false,
+        input: device_input,
+    };
+    let mut stack = IpStack::new(IpStackConfig::default(), tokio::io::join(device, tokio::io::sink()));
     let mut syn = Vec::new();
     PacketBuilder::ipv4(CLIENT, SERVER, 64)
         .tcp(41000, 443, ISN, 65535)
@@ -991,17 +907,7 @@ fn a_waiting_device_queue_drops_datagrams_past_its_bound_but_keeps_tcp() {
 /// A stream driven without the stack's device task; the receiver gets every packet it sends.
 fn direct_stream(destroyed: Option<tokio::sync::oneshot::Sender<()>>) -> (IpStackTcpStream, UnboundedReceiver<NetworkPacket>) {
     let (up, output) = unbounded_channel::<NetworkPacket>();
-    let syn = client_packet(
-        ISN,
-        None,
-        Flags {
-            syn: true,
-            ..Flags::default()
-        },
-        65535,
-        &[],
-        &[],
-    );
+    let syn = client_packet(ISN, None, SYN, 65535, &[], &[]);
     let TransportHeader::Tcp(header) = NetworkPacket::parse(&syn).unwrap().transport_header().clone() else {
         panic!("not TCP")
     };
@@ -1057,17 +963,7 @@ async fn a_repeated_syn_gets_the_syn_ack_again() {
             output: device_output,
         },
     );
-    let syn = client_packet(
-        ISN,
-        None,
-        Flags {
-            syn: true,
-            ..Flags::default()
-        },
-        65535,
-        &[],
-        &[],
-    );
+    let syn = client_packet(ISN, None, SYN, 65535, &[], &[]);
     input.send(syn.clone()).unwrap();
     let IpStackStream::Tcp(mut stream) = stack.accept().await.unwrap() else {
         panic!("not TCP")
@@ -1109,11 +1005,7 @@ async fn a_burst_of_upload_segments_is_acked_every_second_segment() {
     );
     assert!(acks.len() <= 11, "{} ACKs for 20 segments: {acks:?}", acks.len());
     // A lone segment, like a small request, is acknowledged at once: when each task had its turn, not after a wait.
-    let flags = Flags {
-        psh: true,
-        ..Flags::default()
-    };
-    peer.send(20 * MSS as u32, peer.server_seq, flags, 65535, b"ping");
+    peer.send(20 * MSS as u32, peer.server_seq, PSH, 65535, b"ping");
     let mut lone = Vec::new();
     for _ in 0..100 {
         tokio::task::yield_now().await;
@@ -1237,21 +1129,13 @@ async fn a_segment_of_an_unknown_connection_is_reset_where_the_client_expects_it
         assert!(taken.is_err() && accepted.try_recv().is_err(), "the segment opened a session");
         parse(&output.try_recv().expect("no reply").to_bytes().unwrap()).unwrap()
     };
-    let push = Flags {
-        psh: true,
-        ..Flags::default()
-    };
-    let data = reset(client_packet(ISN, Some(777_777), push, 65535, &[], b"hello")).await;
+    let data = reset(client_packet(ISN, Some(777_777), PSH, 65535, &[], b"hello")).await;
     assert!(data.rst && data.seq == 777_777, "{data:?}");
     // Without an ACK to take the number from, the reset acknowledges the segment instead.
     let fin = reset(client_packet(ISN, None, FIN, 65535, &[], b"hello")).await;
     assert!(fin.rst && fin.acked && fin.seq == 0 && fin.ack == ISN + 5 + 1, "{fin:?}");
     // A reset is never answered.
-    let rst = Flags {
-        rst: true,
-        ..Flags::default()
-    };
-    let bytes = client_packet(ISN, Some(777_777), rst, 0, &[], &[]);
+    let bytes = client_packet(ISN, Some(777_777), RST, 0, &[], &[]);
     let taken = crate::process_device_read(&bytes, &mut fragments, &mut sessions, &remove, &up, &config, &accept).await;
     assert!(taken.is_err() && output.try_recv().is_err() && sessions.is_empty());
 }
@@ -1270,11 +1154,7 @@ async fn dropping_an_open_stream_resets_the_client() {
         "no reset at the next sequence number: {segments:?}"
     );
     // What the client sends afterwards meets no connection and is reset at its own ACK number.
-    let push = Flags {
-        psh: true,
-        ..Flags::default()
-    };
-    peer.send(0, peer.server_seq, push, 65535, b"hello");
+    peer.send(0, peer.server_seq, PSH, 65535, b"hello");
     let segments = peer.collect_until(Duration::from_secs(1), |s| s.rst).await;
     assert!(
         segments.last().is_some_and(|(_, s)| s.rst && s.seq == peer.server_seq),
@@ -1453,4 +1333,6 @@ async fn udp_stream_overflow_tail_drops_without_blocking() {
     }
     let expected: Vec<u8> = (0..=crate::stream::udp::UDP_STREAM_QUEUE_CAPACITY as u8).collect();
     assert_eq!(received, expected);
+    let more = tokio::time::timeout(Duration::ZERO, udp.recv_datagram(&mut buf)).await;
+    assert!(more.is_err(), "the queue held a datagram past its bound: {more:?}");
 }

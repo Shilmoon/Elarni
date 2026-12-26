@@ -247,20 +247,6 @@ func TestDnsQueryRawStructuresMatchWindows(t *testing.T) {
 	}
 }
 
-func localhostQuery(t *testing.T) []byte {
-	t.Helper()
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x6262, RecursionDesired: true})
-	b.StartQuestions()
-	if err := b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("localhost."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}); err != nil {
-		t.Fatal(err)
-	}
-	query, err := b.Finish()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return query
-}
-
 // Windows answers localhost itself, without a network: the whole path through DnsQueryRaw, its
 // callback and the TCP framing, under the query's ID.
 func TestDnsQueryRawAsksWindows(t *testing.T) {
@@ -269,13 +255,13 @@ func TestDnsQueryRawAsksWindows(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	reply, err := dnsQueryRaw(ctx, localhostQuery(t), physicalNetwork.defaults()[0])
+	reply, err := dnsQueryRaw(ctx, windowsQuery(t, "localhost."), physicalNetwork.defaults()[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	var parser dnsmessage.Parser
 	header, err := parser.Start(reply)
-	if err != nil || header.ID != 0x6262 || header.RCode != dnsmessage.RCodeSuccess {
+	if err != nil || header.ID != 0x5151 || header.RCode != dnsmessage.RCodeSuccess {
 		t.Fatalf("reply %+v: %v", header, err)
 	}
 	if err := parser.SkipAllQuestions(); err != nil {
@@ -298,7 +284,7 @@ func TestDnsQueryRawIsNotAskedAfterItsTime(t *testing.T) {
 		luid: func(uint32, string) (uint64, error) { return 1, nil },
 		open: func(uint64) (func(), error) { cancel(); return func() { closed = true }, nil }}
 	asked := dnsQueryRawNextID.Load()
-	if _, err := newWindowsSystemDNS(nil, guard).native(ctx, localhostQuery(t), physicalNetwork.defaults()[0], ""); !errors.Is(err, context.Canceled) {
+	if _, err := newWindowsSystemDNS(nil, guard).native(ctx, windowsQuery(t, "localhost."), physicalNetwork.defaults()[0], ""); !errors.Is(err, context.Canceled) {
 		t.Errorf("got %v", err)
 	}
 	if dnsQueryRawNextID.Load() != asked || !closed {
@@ -314,7 +300,7 @@ func TestDnsQueryRawEndsWithTheCaller(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	started := time.Now()
-	if _, err := dnsQueryRaw(ctx, localhostQuery(t), physicalNetwork.defaults()[0]); err != nil && !errors.Is(err, context.Canceled) {
+	if _, err := dnsQueryRaw(ctx, windowsQuery(t, "localhost."), physicalNetwork.defaults()[0]); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_ROOT_FILES = {
     '.gitignore', '.metadata', 'Cargo.toml', 'Cargo.lock', 'pubspec.yaml', 'pubspec.lock',
     'go.work', 'go.work.sum', 'rust-toolchain.toml', 'mise.toml', 'ffigen.yaml', 'l10n.yaml', '.gitattributes',
-    'package.json', 'package-lock.json', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES',
+    'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES',
     'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md',
 }
 PUBLIC_DIRECTORIES = {'.github', 'Vendor', 'android', 'docs', 'ios', 'bin', 'include', 'lib', 'linux', 'macos', 'windows',
@@ -28,7 +28,9 @@ PRIVATE_SUFFIXES = {'.key', '.pem', '.p12', '.pfx', '.jks', '.keystore', '.mobil
 
 
 def root_owned(info):
-    """Normalize tarball entry ownership and permissions so builder UID/GID are never embedded."""
+    """Normalize tarball entry ownership and permissions so builder UID/GID are never embedded.
+
+    Root may extract the archive, so no entry keeps group/other write either."""
     info.uid = info.gid = 0
     info.uname = info.gname = 'root'
     info.mode &= ~0o022

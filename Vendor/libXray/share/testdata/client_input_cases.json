@@ -463,6 +463,15 @@
     }
   },
   {
+    "name": "crypt1 of an http URL",
+    "input": "incy://crypt1/zH0Yyz6VgTSv0sDynVtaT1l81jPGzolJyNshLjUlgZtz2ZCghp8rAtbHfW7Jgil8cO8EaNg4YNJFmIU6zkKb0Zb5",
+    "want": {
+      "text": "http://192.0.2.1:2096/",
+      "shareLink": "incy://crypt1/zH0Yyz6VgTSv0sDynVtaT1l81jPGzolJyNshLjUlgZtz2ZCghp8rAtbHfW7Jgil8cO8EaNg4YNJFmIU6zkKb0Zb5",
+      "kind": "subscription"
+    }
+  },
+  {
     "name": "crypt1 with a fragment name",
     "input": "incy://crypt1/fsVN1OdaflDLBb9qzln4RvUgC5j9ZjNc4z2qWe0WtTBwPXdp-1i3rnvZJHn0haqAury0hFZYfB5M_Drl9pXVa5yTS9nMmUqzbQ6yZpQuNWQzPxeL",
     "want": {
@@ -521,6 +530,11 @@
       "shareLink": "incy://crypt1/K9MWROlY0BcoEy76Cb8LwqTBM8X81Fqb5GQvYFMuJGAOkqDxGkZ7IqTiSn3oN2W0iKMR4fs-jdf7sZiN4nkYMNnzmPn28nOPKV57Q3U",
       "kind": "subscription"
     }
+  },
+  {
+    "name": "crypt1 too short",
+    "input": "incy://crypt1/invalid",
+    "want": null
   },
   {
     "name": "crypt1 tampered",

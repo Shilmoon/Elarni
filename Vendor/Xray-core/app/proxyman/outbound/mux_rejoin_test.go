@@ -4,54 +4,19 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	stdnet "net"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/internal/coretest"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
-
-func startCore(t *testing.T, config string) *core.Instance {
-	t.Helper()
-	parsed, err := serial.LoadJSONConfig(strings.NewReader(config))
-	if err != nil {
-		t.Fatal(err)
-	}
-	instance, err := core.New(parsed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { instance.Close() })
-	return instance
-}
-
-// freePort picks a port below the ephemeral ranges: one that the system handed out could go to another process
-// before the core listens on it.
-func freePort(t *testing.T) int {
-	t.Helper()
-	for range 64 {
-		port := 20000 + rand.IntN(12000)
-		if listener, err := stdnet.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
-			listener.Close()
-			return port
-		}
-	}
-	t.Fatal("no free port")
-	return 0
-}
 
 // relay passes TCP connections on to a server and hands over each one, for the test to end it.
 func relay(t *testing.T, server string) (port int, conns chan stdnet.Conn) {
@@ -90,12 +55,12 @@ func TestAUDPFlowKeepsItsPortWhenItsMuxConnectionIsLost(t *testing.T) {
 	}
 	defer peer.Close()
 	const user = `"id":"00000000-0000-4000-8000-000000000001"`
-	port := freePort(t)
-	startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
+	port := coretest.FreePort(t)
+	coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"clients":[{%s}],"decryption":"none"}}],
 		"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}`, port, user))
 	carrier, conns := relay(t, fmt.Sprintf("127.0.0.1:%d", port))
-	client := startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"tag":"out","protocol":"vless",
+	client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"tag":"out","protocol":"vless",
 		"settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{%s,"encryption":"none"}]}]},
 		"mux":{"enabled":true,"concurrency":8,"xudpConcurrency":8}}]}`, carrier, user))
 	handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out")
@@ -140,13 +105,13 @@ func TestAUDPFlowKeepsItsPortWhenItsMuxConnectionIsLost(t *testing.T) {
 // host, opens the flow at the server, and must reach the port the app sent it to.
 func TestADatagramThatOpensAFlowReachesItsOwnPort(t *testing.T) {
 	const user = `"id":"00000000-0000-4000-8000-000000000001"`
-	port := freePort(t)
-	startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
+	port := coretest.FreePort(t)
+	coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"clients":[{%s}],"decryption":"none"}}],
 		"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}`, port, user))
 	for _, mux := range []bool{false, true} {
 		t.Run(fmt.Sprintf("Mux %t", mux), func(t *testing.T) {
-			client := startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"tag":"out","protocol":"vless",
+			client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"tag":"out","protocol":"vless",
 				"settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{%s,"encryption":"none"}]}]},
 				"mux":{"enabled":%t}}]}`, port, user, mux))
 			var peers [2]stdnet.PacketConn

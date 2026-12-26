@@ -19,79 +19,6 @@ closed_object!(
 );
 closed_text!(DeviceClass);
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SecretRef {
-    pub id: String,
-}
-
-impl SecretRef {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if self.id.is_empty() || self.id.len() > 128 {
-            return Err("secret reference length must be 1..=128");
-        }
-        if !self
-            .id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err("secret reference contains unsupported characters");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CanonicalHy2Endpoint {
-    pub schema_version: u32,
-    pub host: String,
-    pub port: u16,
-    pub server_name: Option<String>,
-    pub alpn: Vec<String>,
-    pub fingerprint: Option<String>,
-    pub obfuscation: Option<Hy2Obfuscation>,
-    pub bandwidth: Hy2Bandwidth,
-    pub port_hop: Option<Hy2PortHop>,
-    pub secret_ref: SecretRef,
-    pub display_name: Option<String>,
-    pub unknown_parameters: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Hy2Bandwidth {
-    pub upload: Option<String>,
-    pub download: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Hy2PortHop {
-    pub ports: String,
-    pub interval_seconds: Option<u32>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Hy2Obfuscation {
-    pub kind: String,
-    pub password_ref: SecretRef,
-}
-
-pub struct ParsedHy2 {
-    pub endpoint: CanonicalHy2Endpoint,
-    pub authentication: String,
-    pub obfuscation_password: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SecretMaterial {
-    pub secret_ref: SecretRef,
-    pub value: String,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RouteAction {
@@ -125,7 +52,7 @@ pub enum PreferredIp {
     Automatic,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProfileDnsMode {
     #[default]
@@ -146,7 +73,7 @@ pub enum PerAppMode {
 }
 
 /// The TLS hello of server connections: the one each server's link names, or one for all.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TlsFingerprint {
     #[default]
@@ -438,26 +365,13 @@ impl FailoverBudget {
     }
 
     /// Clamps this budget to the common absolute ceiling (never raising limits above 8 MiB / 1,024).
-    pub const fn clamped_to_common_ceiling(self) -> Self {
-        let config_bytes = if self.config_bytes < crate::policy_budget::COMMON_MAX_CONFIG_BYTES {
-            self.config_bytes
-        } else {
-            crate::policy_budget::COMMON_MAX_CONFIG_BYTES
-        };
-        let outbounds = if self.outbounds < crate::policy_budget::COMMON_MAX_OUTBOUNDS {
-            self.outbounds
-        } else {
-            crate::policy_budget::COMMON_MAX_OUTBOUNDS
-        };
-        let rule_set_bytes = match self.rule_set_bytes {
-            Some(limit) if limit < crate::policy_budget::COMMON_MAX_CONFIG_BYTES => Some(limit),
-            Some(_) => Some(crate::policy_budget::COMMON_MAX_CONFIG_BYTES),
-            None => None,
-        };
+    pub fn clamped_to_common_ceiling(self) -> Self {
+        let ceiling = Self::common_ceiling();
+        let max_bytes = ceiling.config_bytes;
         Self {
-            config_bytes,
-            outbounds,
-            rule_set_bytes,
+            config_bytes: self.config_bytes.min(max_bytes),
+            outbounds: self.outbounds.min(ceiling.outbounds),
+            rule_set_bytes: self.rule_set_bytes.map(|bytes| bytes.min(max_bytes)),
         }
     }
 
@@ -473,29 +387,14 @@ impl FailoverBudget {
     }
 
     /// Enforces the lower of `self` and `other` on every dimension, clamped to the common ceiling.
-    pub const fn intersect(self, other: Self) -> Self {
+    pub fn intersect(self, other: Self) -> Self {
         let a = self.clamped_to_common_ceiling();
         let b = other.clamped_to_common_ceiling();
-        let config_bytes = if a.config_bytes < b.config_bytes {
-            a.config_bytes
-        } else {
-            b.config_bytes
-        };
-        let outbounds = if a.outbounds < b.outbounds {
-            a.outbounds
-        } else {
-            b.outbounds
-        };
-        let rule_set_bytes = match (a.rule_set_bytes, b.rule_set_bytes) {
-            (Some(x), Some(y)) => Some(if x < y { x } else { y }),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
-        };
+        let rule_set_bytes = [a.rule_set_bytes, b.rule_set_bytes];
         Self {
-            config_bytes,
-            outbounds,
-            rule_set_bytes,
+            config_bytes: a.config_bytes.min(b.config_bytes),
+            outbounds: a.outbounds.min(b.outbounds),
+            rule_set_bytes: rule_set_bytes.into_iter().flatten().min(),
         }
     }
 }
@@ -676,26 +575,6 @@ impl DnsPolicy {
             },
         ]
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CompileRequest {
-    pub endpoint: CanonicalHy2Endpoint,
-    pub authentication: SecretMaterial,
-    pub obfuscation_password: Option<SecretMaterial>,
-    pub routes: RouteModel,
-    pub socks_port: u16,
-    #[serde(default)]
-    pub packet_backend: PacketBackend,
-    #[serde(default = "default_tun_mtu")]
-    pub tun_mtu: u16,
-    #[serde(default)]
-    pub runtime: RuntimeOptions,
-}
-
-fn default_tun_mtu() -> u16 {
-    1500
 }
 
 fn is_false(value: &bool) -> bool {
@@ -927,21 +806,7 @@ impl RouteModelV2 {
             validate_rule_matchers(&rule.domains, &rule.ips, &mut total_matchers)?;
         }
         if let Some(dns_policy) = &self.dns_policy {
-            let dns_targets = crate::routing::checked_dns_policy_target_count(dns_policy).ok_or(
-                PolicyError::LimitExceeded {
-                    field: "matchers",
-                    actual: usize::MAX,
-                    max: crate::routing::MAX_ROUTING_TARGETS,
-                },
-            )?;
-            total_matchers =
-                total_matchers
-                    .checked_add(dns_targets)
-                    .ok_or(PolicyError::LimitExceeded {
-                        field: "matchers",
-                        actual: usize::MAX,
-                        max: crate::routing::MAX_ROUTING_TARGETS,
-                    })?;
+            total_matchers += crate::routing::dns_policy_target_count(dns_policy);
             ensure_limit(
                 "matchers",
                 total_matchers,
@@ -960,21 +825,9 @@ impl RouteModelV2 {
 
     /// Returns the exact compact UTF-8 serialized JSON byte length of this v2 route model.
     pub fn encoded_json_bytes(&self) -> Result<u64, PolicyError> {
-        crate::policy_budget::serialized_json_len(self).map_err(|err| match err {
-            crate::policy_budget::BudgetError::Policy(policy_err) => policy_err,
-            crate::policy_budget::BudgetError::Overflow { .. } => PolicyError::LimitExceeded {
-                field: "effectiveRouteModelBytes",
-                actual: usize::MAX,
-                max: crate::routing::MAX_ROUTE_MODEL_BYTES,
-            },
-            crate::policy_budget::BudgetError::Exceeded {
-                actual, allowed, ..
-            } => PolicyError::LimitExceeded {
-                field: "effectiveRouteModelBytes",
-                actual: usize::try_from(actual).unwrap_or(usize::MAX),
-                max: usize::try_from(allowed).unwrap_or(usize::MAX),
-            },
-        })
+        crate::routing::encoded_json_len(self)
+            .map(|bytes| bytes as u64)
+            .map_err(|_| PolicyError::InvalidField("routeModel"))
     }
 
     /// Validates this v2 route model and enforces the trusted device class's effective route model

@@ -370,22 +370,7 @@ func spiderYRange(spiderY []int64, loIdx, hiIdx int, maxVal int64) int64 {
 		return 0
 	}
 	lo, hi := spiderY[loIdx], spiderY[hiIdx]
-	if lo > hi {
-		lo, hi = hi, lo
-	}
-	if lo < 0 {
-		lo = 0
-	}
-	if hi < 0 {
-		hi = 0
-	}
-	if lo > maxVal {
-		lo = maxVal
-	}
-	if hi > maxVal {
-		hi = maxVal
-	}
-	return crypto.RandBetween(lo, hi)
+	return crypto.RandBetween(min(max(lo, 0), maxVal), min(max(hi, 0), maxVal))
 }
 
 // spider browses the cover site over conn as a browser would: upstream's anti-probing.
@@ -446,18 +431,13 @@ func spider(conn net.Conn, serverName string, config *Config, localAddr string) 
 		firstURL := string(prefix) + getPathLocked(paths)
 		maps.Unlock()
 		get := func(first bool) {
-			var (
-				req *http.Request
-				err error
-			)
-			if first {
-				req, err = http.NewRequestWithContext(spiderCtx, "GET", firstURL, nil)
-			} else {
+			url := firstURL
+			if !first {
 				maps.Lock()
-				nextURL := string(prefix) + getPathLocked(paths)
+				url = string(prefix) + getPathLocked(paths)
 				maps.Unlock()
-				req, err = http.NewRequestWithContext(spiderCtx, "GET", nextURL, nil)
 			}
+			req, err := http.NewRequestWithContext(spiderCtx, "GET", url, nil)
 			if err != nil || req == nil {
 				if first {
 					crawlFailed.Store(true)

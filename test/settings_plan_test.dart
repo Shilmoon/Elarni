@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_integration.dart';
@@ -9,36 +8,8 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/live_domain.dart';
 
-typedef _FixtureCase = ({
-  String name,
-  CatalogMap payload,
-  CatalogMap response,
-});
-
-List<_FixtureCase> _loadFixture() {
-  final decoded =
-      jsonDecode(
-            File(
-              'native/elarni-domain/tests/fixtures/settings_plan.json',
-            ).readAsStringSync(),
-          )
-          as Map<String, Object?>;
-  if (decoded['schemaVersion'] != 1) {
-    throw StateError('Unexpected fixture schemaVersion: ${decoded['schemaVersion']}');
-  }
-  return [
-    for (final item in decoded['cases']! as List<Object?>)
-      if (item! as Map<Object?, Object?> case final raw)
-        (
-          name: raw['name']! as String,
-          payload: catalogMap(raw['payload']),
-          response: catalogMap(raw['response']),
-        ),
-  ];
-}
-
 void main() {
-  final cases = _loadFixture();
+  final cases = fixtureCases('settings_plan.json');
 
   test('replays every settings_plan.json golden case through settingsPlanRequest', () {
     expect(cases.length, greaterThanOrEqualTo(50));
@@ -349,19 +320,29 @@ void main() {
     expect(loadedSettings.memoryLimitMB, 256);
 
     CatalogMap? compiledPayload;
-    final compiled = DesktopProxy.compileWithWorker(
-      copyCatalog(legacyCatalog),
-      (op, payload) {
+    Object? compileFirst(CatalogMap data) {
+      CatalogMap domain(String op, CatalogMap payload) {
         if (op == 'compileProfile') {
           compiledPayload = copyCatalog(payload);
           return {'configUtf8': '{"compiled":true}'};
         }
         return customDefaults(op, payload);
-      },
-      'node-1',
-      portableDefaults: DesktopProxy.portableDefaults(customDefaults),
-    );
-    expect(compiled, '{"compiled":true}');
+      }
+
+      final catalog = DesktopCatalog(
+        copyCatalog(data),
+        (method, _) async => throw StateError(method),
+        domain,
+        portableDefaults: DesktopProxy.portableDefaults(customDefaults),
+      );
+      return DesktopProxy.compileProfileForTest(
+        domain,
+        catalog,
+        catalog.node('node-1'),
+      )['configUtf8'];
+    }
+
+    expect(compileFirst(legacyCatalog), '{"compiled":true}');
     expect(compiledPayload?['socksPort'], 10999);
     expect(catalogMap(compiledPayload?['runtime'])['connectionIdleSeconds'], 900);
 
@@ -396,20 +377,8 @@ void main() {
     expect(dnsLoaded.profileDNSMode, 'default');
     expect(dnsLoaded.useDNSFromJSON, isFalse);
 
-    CatalogMap? legacyCompiledPayload;
-    DesktopProxy.compileWithWorker(
-      copyCatalog(legacyDnsCatalog),
-      (op, payload) {
-        if (op == 'compileProfile') {
-          legacyCompiledPayload = copyCatalog(payload);
-          return {'configUtf8': '{"compiled":true}'};
-        }
-        return customDefaults(op, payload);
-      },
-      'node-1',
-      portableDefaults: DesktopProxy.portableDefaults(customDefaults),
-    );
-    expect(catalogMap(legacyCompiledPayload?['runtime'])['profileDnsMode'], 'default');
+    compileFirst(legacyDnsCatalog);
+    expect(catalogMap(compiledPayload?['runtime'])['profileDnsMode'], 'default');
 
     // Unrelated credentials update must preserve the legacy opt-out instead of reversing it to inherit/true.
     await legacyDnsProxy.control.updateInboundCredentials(

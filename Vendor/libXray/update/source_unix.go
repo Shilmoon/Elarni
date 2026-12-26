@@ -22,12 +22,7 @@ type sourceDir struct {
 }
 
 func (d *sourceDir) Close() error {
-	if d == nil || d.fd < 0 {
-		return nil
-	}
-	fd := d.fd
-	d.fd = -1
-	return unix.Close(fd)
+	return unix.Close(d.fd)
 }
 
 func openSourceDir(source string, asCaller func(func() error) error) (*sourceDir, error) {

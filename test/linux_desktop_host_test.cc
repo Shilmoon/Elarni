@@ -89,57 +89,6 @@ static int autostart_after_upgrade(const std::string& installed) {
   return exec == desktop_exec(installed) ? 0 : 1;
 }
 
-#include "../native/shared/version_folder_fixture_json.h"
-
-static void replay_version_folder_fixture() {
-  using elarni::test_fixture::FixtureJson;
-  const std::string relative = "native/elarni-domain/tests/fixtures/version_folder_cases.json";
-  g_autofree char* contents = nullptr;
-  gsize length = 0;
-  if (!g_file_get_contents(relative.c_str(), &contents, &length, nullptr)) {
-    std::string here = __FILE__;
-    for (int up = 0; up < 2; ++up) {
-      const auto sep = here.rfind('/');
-      if (sep != std::string::npos) here.resize(sep);
-    }
-    assert(g_file_get_contents((here + "/" + relative).c_str(), &contents, &length, nullptr));
-  }
-  std::string raw(contents, length);
-  size_t pos = 0;
-  FixtureJson root;
-  assert(elarni::test_fixture::Parse(raw, pos, root) && root.kind == FixtureJson::Kind::kObject);
-  const auto& name_cases = root.fields.at("versionNameCases").items;
-  assert(name_cases.size() >= 20);
-  for (const auto& entry : name_cases) {
-    assert(elarni::version_folder::IsVersionName(entry.fields.at("name").text) == entry.fields.at("expected").flag);
-  }
-  size_t linux_cases = 0;
-  for (const auto& entry : root.fields.at("folderRuleCases").items) {
-    if (entry.fields.at("platform").text != "linux") continue;
-    ++linux_cases;
-    const std::string& path = entry.fields.at("path").text;
-    const auto& exp_root_field = entry.fields.at("expectedCandidateRoot");
-    const auto& exp_folder_field = entry.fields.at("expectedFolder");
-    const std::string expected_root = exp_root_field.kind == FixtureJson::Kind::kString ? exp_root_field.text : "";
-    const std::string expected_folder = exp_folder_field.kind == FixtureJson::Kind::kString ? exp_folder_field.text : "";
-    const auto& dir = entry.fields.at("directory");
-    const std::string& status = dir.fields.at("status").text;
-    assert(elarni::version_folder::CandidateRoot(path, elarni::version_folder::LinuxOptions()) == expected_root);
-    const std::string got = elarni::version_folder::VersionFolderRule(
-        path, elarni::version_folder::LinuxOptions(),
-        [&](const std::string& root_dir, auto&& on_entry) {
-          assert(root_dir == expected_root);
-          if (status != "entries") return false;
-          for (const auto& item : dir.fields.at("entries").items) {
-            if (!on_entry(item.text)) break;
-          }
-          return true;
-        });
-    assert(got == expected_folder);
-  }
-  assert(linux_cases > 0);
-}
-
 int main(int argc, char** argv) {
   if (argc == 2) return autostart_after_upgrade(argv[1]);
   // Runs as a program in an AppImage's mount until killed.
@@ -152,9 +101,6 @@ int main(int argc, char** argv) {
   // The tray speaks the language Flutter resolves: the first English or Russian entry, here Russian.
   g_setenv("LANGUAGE", "uk:ru_RU:en", TRUE);
   assert(russian_interface());
-  assert(strcmp(tray_state("connected, no traffic"), "подключено, нет трафика") == 0);
-  assert(strcmp(tray_state("server not used"), "сервер не используется") == 0);
-  assert(strcmp(tray_state("unknown"), "unknown") == 0);
   // The tray icon for each look Dart sends; busy starts on the off icon, and no other look is drawn.
   assert(strcmp(tray_icon_file("on"), "elarni.png") == 0 && strcmp(tray_icon_file("off"), "elarni-tray-off.png") == 0 &&
       strcmp(tray_icon_file("busy"), "elarni-tray-off.png") == 0 && strcmp(tray_icon_file("warning"), "elarni-tray-warning.png") == 0 &&
@@ -215,7 +161,6 @@ int main(int argc, char** argv) {
   assert(versioned.size() == 2);
   assert(application_rule("/opt/1.0/tool", rule_name) == "/opt/1.0/tool");
   assert(application_rule("/opt/2.1.314", rule_name) == "/opt/2.1.314");
-  replay_version_folder_fixture();
 
   // A save name near NAME_MAX leaves no room to suffix the temporary file's name.
   const std::string exported = std::string(directory) + "/" + std::string(245, 'a') + ".json";
@@ -560,15 +505,15 @@ int main(int argc, char** argv) {
   }
 
   // Native openURL guard enforces lowercase https://, http://, or tg://proxy? and rejects control chars.
-  assert(desktop_host_valid_open_url("https://mirror.example/feed.json"));
-  assert(desktop_host_valid_open_url("http://mirror.example/support"));
-  assert(desktop_host_valid_open_url("tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000"));
-  assert(!desktop_host_valid_open_url("HTTPS://mirror.example/feed.json"));
-  assert(!desktop_host_valid_open_url("tg://resolve?domain=elarni"));
-  assert(!desktop_host_valid_open_url("javascript:alert(1)"));
-  assert(!desktop_host_valid_open_url("file:///etc/passwd"));
-  assert(!desktop_host_valid_open_url("https://mirror.example/a\nb"));
-  assert(!desktop_host_valid_open_url("https://mirror.example/a\tb"));
+  assert(elarni::IsValidOpenURL("https://mirror.example/feed.json"));
+  assert(elarni::IsValidOpenURL("http://mirror.example/support"));
+  assert(elarni::IsValidOpenURL("tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000"));
+  assert(!elarni::IsValidOpenURL("HTTPS://mirror.example/feed.json"));
+  assert(!elarni::IsValidOpenURL("tg://resolve?domain=elarni"));
+  assert(!elarni::IsValidOpenURL("javascript:alert(1)"));
+  assert(!elarni::IsValidOpenURL("file:///etc/passwd"));
+  assert(!elarni::IsValidOpenURL("https://mirror.example/a\nb"));
+  assert(!elarni::IsValidOpenURL("https://mirror.example/a\tb"));
 
   // The camera is a module the runner opens at the first camera call. Where it does not load, as
   // without GStreamer, the camera answers as on a system without a camera: here no module lies

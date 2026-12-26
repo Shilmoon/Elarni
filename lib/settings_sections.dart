@@ -11,17 +11,8 @@ import 'server_locations.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart';
 
-/// Saves the desktop preferences it is given.
-typedef SaveDesktop =
-    Future<void> Function({
-      ThemeMode? theme,
-      String? accent,
-      String? language,
-      String? sort,
-      bool? expiryReminders,
-      bool? favoritesFirst,
-      bool? autoUpdate,
-    });
+/// Waits for a [DesktopIntegration.update], which publishes its own error.
+typedef SaveDesktop = Future<void> Function(Future<void> update);
 
 /// A setting's title and where it is: a Settings category, or a view of the
 /// Routing page.
@@ -221,7 +212,7 @@ final class GeneralSettings {
           onChanged: !desktop.available || desktop.saving
               ? null
               : (value) {
-                  if (value != null) saveDesktop(language: value);
+                  if (value != null) saveDesktop(desktop.update(language: value));
                 },
         ),
       ),
@@ -344,7 +335,7 @@ final class GeneralSettings {
         value: desktop.expiryReminders,
         onChanged: !desktop.available || desktop.saving
             ? null
-            : (value) => saveDesktop(expiryReminders: value),
+            : (value) => saveDesktop(desktop.update(expiryReminders: value)),
       ),
       if (desktop.available)
         ElarniSelectTile(
@@ -368,7 +359,7 @@ final class GeneralSettings {
             onChanged: desktop.saving
                 ? null
                 : (value) {
-                    if (value != null) saveDesktop(sort: value);
+                    if (value != null) saveDesktop(desktop.update(sort: value));
                   },
           ),
         ),
@@ -378,7 +369,7 @@ final class GeneralSettings {
           value: desktop.favoritesFirst,
           onChanged: desktop.saving
               ? null
-              : (value) => saveDesktop(favoritesFirst: value),
+              : (value) => saveDesktop(desktop.update(favoritesFirst: value)),
         ),
       if (desktop.available) ...[
         tiles.section(l10n.updates),
@@ -417,7 +408,7 @@ final class GeneralSettings {
             value: desktop.updateFeedURL.isNotEmpty && desktop.autoUpdate,
             onChanged: desktop.saving || desktop.updateFeedURL.isEmpty
                 ? null
-                : (value) => saveDesktop(autoUpdate: value),
+                : (value) => saveDesktop(desktop.update(autoUpdate: value)),
           ),
       ],
       if (desktop.error != null) tiles.errorNotice(desktop.error!),
@@ -453,7 +444,7 @@ final class AppearanceSettings {
         onChanged: !desktop.available || desktop.saving
             ? null
             : (value) {
-                if (value != null) saveDesktop(theme: value);
+                if (value != null) saveDesktop(desktop.update(theme: value));
               },
       ),
     ),
@@ -478,7 +469,7 @@ final class AppearanceSettings {
         onChanged: !desktop.available || desktop.saving
             ? null
             : (value) {
-                if (value != null) saveDesktop(accent: value);
+                if (value != null) saveDesktop(desktop.update(accent: value));
               },
       ),
     ),
@@ -1022,7 +1013,7 @@ final class AdvancedSettings {
     tiles.numberSetting(
       l10n.xrayMemoryLimit,
       settings.memoryLimitMB,
-      (<int>{
+      <int>[
         0,
         if (desktopCore) ...[40, 45, 50],
         64,
@@ -1031,8 +1022,7 @@ final class AdvancedSettings {
         512,
         1024,
         4096,
-        settings.memoryLimitMB,
-      }.toList()..sort()),
+      ],
       (value) => settings.copyWith(memoryLimitMB: value),
     ),
     tiles.numberSetting(
@@ -1364,9 +1354,7 @@ final class PingSettings {
             DropdownMenuItem(value: 'GET', child: Text(l10n.proxyGet)),
             DropdownMenuItem(value: 'HEAD', child: Text(l10n.proxyHead)),
           ],
-          onChanged: disabled || protocol != 'proxy'
-              ? null
-              : (value) => onMethod(value!),
+          onChanged: disabled ? null : (value) => onMethod(value!),
         ),
       ),
       ElarniSelectTile(
@@ -1381,9 +1369,7 @@ final class PingSettings {
             DropdownMenuItem(value: 'double', child: Text(l10n.testModeDouble)),
             DropdownMenuItem(value: 'keepalive', child: Text('Keep-alive')),
           ],
-          onChanged: disabled || protocol != 'proxy'
-              ? null
-              : (value) => onMode(value!),
+          onChanged: disabled ? null : (value) => onMode(value!),
         ),
       ),
     ],

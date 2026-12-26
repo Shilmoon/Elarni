@@ -60,19 +60,17 @@ func startFailover(ctx context.Context, spec *xray.FailoverSpec) bool {
 func startFailoverUntil(parent context.Context, closed <-chan struct{}, spec *xray.FailoverSpec) (ok, cancelled bool) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	if closed != nil {
-		select {
-		case <-closed:
-			cancel()
-		default:
-			go func() {
-				select {
-				case <-closed:
-					cancel()
-				case <-ctx.Done():
-				}
-			}()
-		}
+	select {
+	case <-closed:
+		cancel()
+	default:
+		go func() {
+			select {
+			case <-closed:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 	}
 	ok = startFailover(ctx, spec)
 	return ok, ctx.Err() != nil

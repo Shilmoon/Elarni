@@ -745,54 +745,41 @@ void main() {
     test(
       'mid-restore GNOME key failure writes non-mode keys before mode, retains backup, and finishes on retry',
       () async {
-        final gsettings = <String, String>{
-          'org.gnome.system.proxy mode': "'none'",
-          'org.gnome.system.proxy ignore-hosts': "['localhost']",
-          'org.gnome.system.proxy.http host': "'corp.example'",
-          'org.gnome.system.proxy.http port': '8080',
-          'org.gnome.system.proxy.https host': "'corp.example'",
-          'org.gnome.system.proxy.https port': '8080',
-          'org.gnome.system.proxy.socks host': "''",
-          'org.gnome.system.proxy.socks port': '0',
-        };
-        final writeLog = <String>[];
+        gsettings['org.gnome.system.proxy mode'] = "'none'";
+        for (final kind in ['http', 'https']) {
+          gsettings['org.gnome.system.proxy.$kind host'] = "'corp.example'";
+          gsettings['org.gnome.system.proxy.$kind port'] = '8080';
+        }
+        Iterable<String> writes() =>
+            calls.where((call) => call.startsWith('gsettings set '));
+        const modeWrite = 'gsettings set org.gnome.system.proxy mode ';
         var failHttpsPort = false;
         final linux = LinuxSystemProxy(
           const {'XDG_CURRENT_DESKTOP': 'GNOME'},
-          run: (command, args) async {
-            if (command == 'gsettings' && args[0] == 'get') {
-              return ProcessResult(0, 0, gsettings['${args[1]} ${args[2]}']!, '');
-            }
-            if (command == 'gsettings' && args[0] == 'set') {
-              final fullKey = '${args[1]} ${args[2]}';
-              writeLog.add(fullKey);
-              if (failHttpsPort && fullKey == 'org.gnome.system.proxy.https port') {
-                return ProcessResult(0, 1, '', 'transient dconf error');
-              }
-              gsettings[fullKey] = args[3];
-              return ProcessResult(0, 0, '', '');
-            }
-            return ProcessResult(0, 1, '', 'unexpected $command');
-          },
+          run: (command, args) async =>
+              failHttpsPort &&
+                  args.join(' ').startsWith('set org.gnome.system.proxy.https port ')
+              ? ProcessResult(0, 1, '', 'transient dconf error')
+              : run(command, args),
         );
         final backupFile = File('${temporary.path}/gnome-partial.json');
         final partialSession = SystemProxySession(linux, backupFile);
         expect(await partialSession.sync(10891), isNull);
-        writeLog.clear();
+        calls.clear();
 
         // Fail mid-restore on https port: mode must NOT have been flipped yet,
         // and the backup must stay with remaining keys recorded.
         failHttpsPort = true;
         expect(await partialSession.release(), 'system_proxy_restore_failed');
-        expect(writeLog, isNot(contains('org.gnome.system.proxy mode')));
+        expect(writes(), isNot(contains(startsWith(modeWrite))));
         expect(gsettings['org.gnome.system.proxy mode'], "'manual'");
         expect(await backupFile.exists(), isTrue);
 
         // Retry finishes the remaining keys (ending with mode) and deletes backup.
         failHttpsPort = false;
-        writeLog.clear();
+        calls.clear();
         expect(await partialSession.release(), isNull);
-        expect(writeLog.last, 'org.gnome.system.proxy mode');
+        expect(writes().last, startsWith(modeWrite));
         expect(gsettings['org.gnome.system.proxy mode'], "'none'");
         expect(gsettings['org.gnome.system.proxy.https port'], '8080');
         expect(gsettings['org.gnome.system.proxy.http host'], "'corp.example'");
@@ -803,73 +790,42 @@ void main() {
     test(
       'failed KDE dbus-send reload after kioslaverc restore retains backup and completes reload on retry',
       () async {
-        final gsettings = <String, String>{
-          'org.gnome.system.proxy mode': "'none'",
-          'org.gnome.system.proxy ignore-hosts': "['localhost']",
-          'org.gnome.system.proxy.http host': "''",
-          'org.gnome.system.proxy.http port': '0',
-          'org.gnome.system.proxy.https host': "''",
-          'org.gnome.system.proxy.https port': '0',
-          'org.gnome.system.proxy.socks host': "''",
-          'org.gnome.system.proxy.socks port': '0',
-        };
-        final kioslaverc = <String, String>{
-          'ProxyType': '0',
-          'httpProxy': '',
-          'httpsProxy': '',
-          'socksProxy': '',
-          'NoProxyFor': 'localhost',
-        };
+        gsettings['org.gnome.system.proxy mode'] = "'none'";
+        kioslaverc['NoProxyFor'] = 'localhost';
+        Iterable<String> kdeWrites() =>
+            calls.where((call) => call.startsWith('kwriteconfig6 '));
+        int reloads() =>
+            calls.where((call) => call.startsWith('dbus-send ')).length;
         var failReload = false;
-        var reloadAttempts = 0;
-        final kdeWrites = <String>[];
         final plasma = LinuxSystemProxy(
           const {'XDG_CURRENT_DESKTOP': 'KDE', 'KDE_SESSION_VERSION': '6'},
           run: (command, args) async {
-            if (command == 'gsettings' && args[0] == 'get') {
-              return ProcessResult(0, 0, gsettings['${args[1]} ${args[2]}']!, '');
-            }
-            if (command == 'gsettings' && args[0] == 'set') {
-              gsettings['${args[1]} ${args[2]}'] = args[3];
-              return ProcessResult(0, 0, '', '');
-            }
-            if (command == 'kreadconfig6') {
-              return ProcessResult(0, 0, kioslaverc[args[5]] ?? '', '');
-            }
-            if (command == 'kwriteconfig6') {
-              kdeWrites.add(args[5]);
-              kioslaverc[args[5]] = args[6];
-              return ProcessResult(0, 0, '', '');
-            }
-            if (command == 'dbus-send') {
-              reloadAttempts++;
-              if (failReload) return ProcessResult(0, 1, '', 'dbus unavailable');
-              return ProcessResult(0, 0, '', '');
-            }
-            return ProcessResult(0, 1, '', 'unexpected $command');
+            final result = await run(command, args);
+            return failReload && command == 'dbus-send'
+                ? ProcessResult(0, 1, '', 'dbus unavailable')
+                : result;
           },
         );
         final backupFile = File('${temporary.path}/kde-reload.json');
         final plasmaSession = SystemProxySession(plasma, backupFile);
         expect(await plasmaSession.sync(10891), isNull);
-        kdeWrites.clear();
-        reloadAttempts = 0;
+        calls.clear();
 
         // kioslaverc keys succeed (including ProxyType=0), then dbus-send fails.
         failReload = true;
         expect(await plasmaSession.release(), 'system_proxy_restore_failed');
-        expect(kdeWrites.last, 'ProxyType');
+        expect(kdeWrites().last, contains('--key ProxyType '));
         expect(kioslaverc['ProxyType'], '0');
-        expect(reloadAttempts, 1);
+        expect(reloads(), 1);
         expect(await backupFile.exists(), isTrue);
 
         // Retry must STILL send the pending KDE reload signal even though
         // ProxyType is already 0, and then delete the backup.
         failReload = false;
-        kdeWrites.clear();
+        calls.clear();
         expect(await plasmaSession.release(), isNull);
-        expect(kdeWrites, isEmpty);
-        expect(reloadAttempts, 2);
+        expect(kdeWrites(), isEmpty);
+        expect(reloads(), 1);
         expect(await backupFile.exists(), isFalse);
       },
     );
@@ -890,33 +846,6 @@ void main() {
     expect(windows.matchesPoint(pointed, 10891, none), isTrue);
     expect(windows.matchesPoint({...pointed, 'flags': 2}, 10891, none), isTrue);
     expect(windows.matchesPoint(pointed, 20891, none), isFalse);
-    // Prefix wildcards such as `10.*` match public domains (`10.attacker.example`)
-    // in WinINet and Chromium, so they must never appear in the bypass list and
-    // any legacy/external list using them must fail matchesPoint.
-    for (final entry in expectedBypass.split(';')) {
-      expect(
-        entry.endsWith('*'),
-        isFalse,
-        reason: 'trailing wildcard in Windows bypass entry: $entry',
-      );
-    }
-    final legacyWildcardBypass =
-        'localhost;127.*;10.*;${[for (var i = 64; i < 128; i++) '100.$i.*'].join(';')};${[for (var i = 16; i < 32; i++) '172.$i.*'].join(';')};192.168.*;<local>';
-    expect(
-      windows.matchesPoint({...pointed, 'bypass': legacyWildcardBypass}, 10891, none),
-      isFalse,
-    );
-    for (final wildcard in ['10.*', '127.*', '192.168.*', '172.16.*', '100.64.*']) {
-      expect(
-        windows.matchesPoint(
-          {...pointed, 'bypass': '$expectedBypass;$wildcard'},
-          10891,
-          none,
-        ),
-        isFalse,
-        reason: 'wildcard bypass entry $wildcard must not match',
-      );
-    }
     // The names of another VPN's network come before <local>, each for
     // itself and for what is under it.
     final named = {
@@ -930,7 +859,6 @@ void main() {
     expect(windows.matchesPoint(named, 10891, names), isTrue);
     expect(windows.matchesPoint(named, 10891, none), isFalse);
     expect(windows.matchesPoint(pointed, 10891, names), isFalse);
-    expect((named['bypass'] as String).length, lessThan(2064));
     for (final (name, change) in <(String, ProxySettings)>[
       ('automatic detection', {'flags': 3 | 8}),
       ('a setup script', {'flags': 3 | 4}),

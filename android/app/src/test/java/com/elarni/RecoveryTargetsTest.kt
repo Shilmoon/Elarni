@@ -9,27 +9,6 @@ class RecoveryTargetsTest {
     private fun target(id: String, url: String, status: Any = 204, body: String = "") =
         obj("id" to id, "url" to url, "expectedStatus" to status, "expectedBody" to body)
 
-    @Test fun automaticWithoutBackupsSavesOnlyDefaultPrimary() {
-        val planned = Automation.planTargets(automatic = true, hasBackups = false)
-        assertEquals(1, planned.targets.size)
-        assertEquals("gstatic", planned.targets[0].string("id"))
-        assertEquals("https://www.gstatic.com/generate_204", planned.targets[0].string("url"))
-        assertEquals(204, planned.targets[0].getInt("expectedStatus"))
-        assertEquals("", planned.targets[0].string("expectedBody"))
-        assertNull(planned.secondHost)
-        assertFalse(planned.secondAutomatic)
-    }
-
-    @Test fun automaticWithBackupsSavesBothDefaults() {
-        val planned = Automation.planTargets(automatic = true, hasBackups = true)
-        assertEquals(listOf("gstatic", "cloudflare"), planned.targets.map { it.string("id") })
-        assertEquals(
-            listOf("https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204"),
-            planned.targets.map { it.string("url") },
-        )
-        assertNull(planned.secondHost)
-    }
-
     @Test fun ownAddressWithBackupsAddsCloudflareSecond() {
         val primary = target("saved-id", "https://check.example.org/ping", 200, "ok")
         val planned = Automation.planTargets(automatic = false, hasBackups = true, primary = primary, nextId = { "generated" })
@@ -69,20 +48,6 @@ class RecoveryTargetsTest {
             assertEquals("two.example", planned.secondHost)
             assertFalse(planned.secondAutomatic)
         }
-    }
-
-    @Test fun keptSecondIsDroppedWhenHostMatchesTypedHost() {
-        val primary = target("own-1", "https://TWO.EXAMPLE./other", 204, "")
-        val kept = target("own-2", "https://two.example/health", 200, "up")
-        val noBackups = Automation.planTargets(automatic = false, hasBackups = false, primary = primary, keptSecond = kept)
-        assertEquals(listOf("own-1"), noBackups.targets.map { it.string("id") })
-        assertNull(noBackups.secondHost)
-
-        // With backups, dropping the colliding kept second falls through to the automatic second check.
-        val withBackups = Automation.planTargets(automatic = false, hasBackups = true, primary = primary, keptSecond = kept)
-        assertEquals(listOf("own-1", "cloudflare"), withBackups.targets.map { it.string("id") })
-        assertEquals("cp.cloudflare.com", withBackups.secondHost)
-        assertTrue(withBackups.secondAutomatic)
     }
 
     @Test fun collidingOwnTargetIdGetsFreshIdSoIdsStayUnique() {

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,24 +165,16 @@ func linuxPingEndpoint(payload json.RawMessage) (any, error) {
 	return linuxTCPProbe(context.Background(), payload, 0)
 }
 func linuxTCPProbe(ctx context.Context, payload json.RawMessage, mark uint32) (any, error) {
-	var request struct {
-		Address string `json:"address"`
-		Port    int    `json:"port"`
-		Timeout int    `json:"timeout"`
+	request, err := parsePingEndpointRequest(payload)
+	if err != nil {
+		return nil, err
 	}
-	if decodeLinuxJSON(payload, &request) != nil || request.Port < 1 || request.Port > 65535 || request.Timeout < 1 || request.Timeout > 15 {
-		return nil, errors.New("invalid_request")
-	}
-	address, err := netip.ParseAddr(request.Address)
-	if err != nil || address.IsUnspecified() || address.IsMulticast() {
-		return nil, errors.New("invalid_request")
-	}
-	dialer := net.Dialer{Timeout: time.Duration(request.Timeout) * time.Second}
+	dialer := net.Dialer{Timeout: request.timeout}
 	if mark != 0 {
 		dialer.Control = linuxMarkControl(mark)
 	}
 	started := time.Now()
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address.String(), strconv.Itoa(request.Port)))
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(request.address.String(), strconv.Itoa(request.port)))
 	if err != nil {
 		return nil, errors.New("ping_failed")
 	}
@@ -198,7 +189,7 @@ func linuxICMP(payload json.RawMessage) (any, error) {
 		Address string `json:"address"`
 		Timeout int    `json:"timeout"`
 	}
-	if decodeLinuxJSON(payload, &request) != nil || request.Timeout < 1 || request.Timeout > 15 {
+	if decodeStrictJSON(payload, &request) != nil || request.Timeout < 1 || request.Timeout > 15 {
 		return nil, errors.New("invalid_request")
 	}
 	address, err := netip.ParseAddr(request.Address)
@@ -512,14 +503,6 @@ func pruneProbeOutbounds(outbounds []any) []any {
 	return pruned
 }
 
-func randomProbeSecret() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw[:]), nil
-}
-
 func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 	if len(raw) > 8*1024*1024 {
 		return "", "", errors.New("invalid_configuration")
@@ -600,21 +583,14 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 	delete(config, "burstObservatory")
 	config["inbounds"] = append(inbounds, map[string]any{"protocol": "tun", "tag": "elarni-tun", "port": 0, "settings": map[string]any{}})
 	source, _ := json.Marshal(config)
-	validated, err := share.WindowsTunnelConfig(source, "rvprobe")
+	validated, err := share.WindowsTunnelConfig(source, "rvprobe", nil)
 	if err != nil {
 		return "", "", err
 	}
 	if json.Unmarshal(validated, &config) != nil {
 		return "", "", errors.New("invalid_configuration")
 	}
-	user, err := randomProbeSecret()
-	if err != nil {
-		return "", "", err
-	}
-	pass, err := randomProbeSecret()
-	if err != nil {
-		return "", "", err
-	}
+	user, pass := rand.Text(), rand.Text()
 	owned := config["inbounds"].([]any)
 	kept := []any{}
 	for _, entry := range owned[1:] {
@@ -720,7 +696,7 @@ func linuxProbeChild(ctx context.Context, input io.Reader, output io.Writer) int
 			libxray.PingRequest
 			AssetRevision string `json:"assetRevision"`
 		}
-		if decodeLinuxJSON(request.Payload, &payload) != nil || payload.PacketPath || payload.OperationID != "" {
+		if decodeStrictJSON(request.Payload, &payload) != nil || payload.PacketPath || payload.OperationID != "" {
 			return 1
 		}
 		payload.ConfigJSON, payload.Proxy, err = linuxProbeConfig(payload.ConfigJSON, payload.Proxy)

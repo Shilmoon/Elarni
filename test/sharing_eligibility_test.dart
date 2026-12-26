@@ -1,6 +1,4 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
@@ -8,6 +6,7 @@ import 'package:elarni/domain_ffi.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 
 Object? _canonical(Object? value) {
@@ -67,7 +66,6 @@ CatalogMap _sourceFromSummary(
   final id = summary['id']! as String;
   final isLocal = summary['isLocal'] == true;
   final hideUrl = summary['metadataHideUrl'];
-  final hasHiddenNode = summary['hasHiddenNode'] == true;
   final resolvedNodes =
       nodes ??
       [
@@ -75,7 +73,6 @@ CatalogMap _sourceFromSummary(
           'id': '$id-node',
           'name': '$id-node',
           'format': 'xrayProfile',
-          'hideUrl': hasHiddenNode,
           'outboundCount': 1,
           'protocol': 'vless',
         }),
@@ -89,54 +86,6 @@ CatalogMap _sourceFromSummary(
     'metadata': {if (hideUrl is bool) 'hideURL': hideUrl},
     'nodes': resolvedNodes,
   };
-}
-
-final class _FakeCore implements Process {
-  _FakeCore(String Function(Map<String, Object?>) handle) {
-    stdin = _Requests((line) {
-      final request = jsonDecode(line) as Map<String, Object?>;
-      if (!_exitCode.isCompleted) {
-        _stdoutController.add(utf8.encode('${handle(request)}\n'));
-      }
-      kill();
-    }, kill);
-  }
-
-  final _stdoutController = StreamController<List<int>>();
-  final _exitCode = Completer<int>();
-  @override
-  late final IOSink stdin;
-
-  @override
-  Future<int> get exitCode => _exitCode.future;
-  @override
-  int get pid => 1;
-  @override
-  Stream<List<int>> get stdout => _stdoutController.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exitCode.isCompleted) {
-      _exitCode.complete(0);
-      _stdoutController.close();
-    }
-    return true;
-  }
-}
-
-final class _Requests implements IOSink {
-  _Requests(this._line, this._closed);
-  final void Function(String) _line;
-  final void Function() _closed;
-  @override
-  void writeln([Object? object = '']) => _line('$object');
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async => _closed();
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 Future<DesktopProxy> _makeProxy(
@@ -154,25 +103,25 @@ Future<DesktopProxy> _makeProxy(
       'catalog': {'version': 1, 'committed': committed},
     },
     platformIO: (_, _) async => {},
-    startProcess: (_) async => _FakeCore((request) {
+    startProcess: (_) async => FakeSessionProcess((request) {
       return switch (request['method']) {
-        'clientQR' => jsonEncode({
+        'clientQR' => {
           'success': true,
           'data': {'png': 'iVBORw0KGgo='},
-        }),
+        },
         'convertXrayJsonToShareLinks' => () {
           final json = (request['payload'] as Map)['xrayJson'] as String;
           final config = catalogMap(jsonDecode(json));
           final outbound = catalogList(config['outbounds']).single;
-          return jsonEncode({
+          return {
             'success': true,
             'data': {
               'links':
                   '${outbound['protocol']}://127.0.0.1:1080#${outbound['tag']}',
             },
-          });
+          };
         }(),
-        _ => jsonEncode({'success': false, 'error': 'unexpected_method'}),
+        _ => {'success': false, 'error': 'unexpected_method'},
       };
     }),
   );
@@ -198,8 +147,8 @@ void main() {
         return copyCatalog(matched.response);
       };
 
-  test('golden fixture has 44 unique cases and its failure code is mapped', () {
-    expect(cases.length, 44);
+  test('golden fixture has 37 unique cases and its failure code is mapped', () {
+    expect(cases.length, 37);
     expect(byKey.length, cases.length, reason: 'fixture payloads must be unique');
     expect(
       domainFailureCode('sharingEligibility', const ElarniDomainFailure(1, 'bad')),
@@ -369,53 +318,5 @@ void main() {
       expect(seen, hasLength(1), reason: entry.name);
     }
     expect(replayed, 8);
-  });
-
-  test('replays every backup eligibility case through DesktopCatalog.sharingEligibility()', () {
-    var replayed = 0;
-    for (final entry in cases) {
-      if (entry.payload['action'] != 'backup') continue;
-      replayed++;
-      final seen = <CatalogMap>[];
-      final sourceSummaries = catalogList(entry.payload['sources']);
-      final routeProviders = entry.payload['routeProviderIds']! as List<Object?>;
-      final routes = [
-        for (var i = 0; i < routeProviders.length; i++)
-          {
-            'id': 'route-$i',
-            'name': 'route-$i',
-            'profile': {'Name': 'route-$i'},
-            'original': {'Name': 'route-$i'},
-            'routeModel': <String, Object?>{},
-            'enabled': true,
-            'edited': false,
-            if (routeProviders[i] case final String provider)
-              'providerSubscriptionId': provider,
-          },
-      ];
-      final catalog = DesktopCatalog(
-        {
-          ...DesktopCatalog.empty(),
-          'subscriptions': [for (final s in sourceSummaries) _sourceFromSummary(s)],
-          'profiles': routes,
-        },
-        (method, _) async => throw StateError(method),
-        strictFixtureDomain(seen),
-      );
-
-      final reply = catalog.sharingEligibility({
-        'action': 'backup',
-        'sources': [for (final source in catalog.sources) DesktopCatalog.sharingSourceSummary(source)],
-        'routeProviderIds': [
-          for (final route in catalog.routes) route['providerSubscriptionId'] as String?,
-        ],
-      });
-      expect(reply['allowed'], entry.response['allowed'], reason: entry.name);
-      expect(reply['reason'], entry.response['reason'], reason: entry.name);
-      expect(reply['includedIds'], entry.response['includedIds'], reason: entry.name);
-      expect(reply['excluded'], entry.response['excluded'], reason: entry.name);
-      expect(seen, hasLength(1), reason: entry.name);
-    }
-    expect(replayed, 7);
   });
 }

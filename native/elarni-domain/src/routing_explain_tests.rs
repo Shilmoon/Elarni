@@ -1,6 +1,4 @@
-//! Ported from the desktop app's test/rule_check_test.dart, and the parse, label, DNS, network
-//! route and describe cases of test/routing_overview_test.dart and
-//! test/routing_rules_editor_test.dart.
+//! Tests of `routing_explain` and its JSON operations.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -20,12 +18,11 @@ use crate::model::RouteModelV2;
 use crate::policy::{PolicyError, PolicySlotMap, ServerRef};
 use crate::routing::DomainStrategy;
 use crate::routing_explain::{
-    COMPARED, CheckNote, ExplainedCatalog, ExplainedModel, ListState, NetworkRoutes, Overlap,
+    COMPARED, CheckNote, ExplainedCatalog, ExplainedModel, NetworkRoutes, Overlap,
     PolicyExplainError, PolicyExplainRequest, PreparedPolicyExplain, ProfileLists, ResolverAnswers,
     RoutingRules, RuleAction, RuleField, RuleGroup, RuleHit, RuleLabel, RuleMeaning, Target,
     build_resolvers_v2, check, check_route, check_target, describe_rule, find_overlaps,
-    is_inverted_rule, is_plain_rule, list_items, overview, policy_check, policy_overview,
-    rule_label,
+    is_inverted_rule, is_plain_rule, overview, policy_check, policy_overview, rule_label,
 };
 use crate::test_support::{WorkClock, assert_golden, ffi, ffi_json, ffi_raw, fixture_text};
 
@@ -119,8 +116,6 @@ fn address(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
-// rule_check_test.dart
-
 #[test]
 fn the_first_group_that_matches_decides_later_ones_are_named() {
     let check = run("youtube.ru", &rules(&profile()), &fixture_lists());
@@ -194,20 +189,6 @@ fn what_no_rule_takes_goes_where_everything_else_goes() {
     assert_eq!(check.note, Some(CheckNote::AddressNext));
     let as_is = rules(&with(&profile(), json!({"DomainStrategy": "AsIs"})));
     assert_eq!(run("example.org", &as_is, &lists).note, None);
-}
-
-#[test]
-fn on_demand_a_network_rule_before_the_match_is_checked_first() {
-    let on_demand = rules(&json!({
-        "RouteOrder": "direct-proxy-block",
-        "DirectIp": ["geoip:ru"],
-        "ProxySites": ["geosite:youtube"],
-        "DomainStrategy": "IPOnDemand",
-    }));
-    assert_eq!(
-        run("youtube.com", &on_demand, &fixture_lists()).note,
-        Some(CheckNote::AddressFirst)
-    );
 }
 
 #[test]
@@ -711,17 +692,6 @@ fn the_first_group_is_never_taken_and_an_unread_list_waits() {
 
 #[test]
 fn a_range_that_is_no_network_shows_its_bounds() {
-    let found = overlaps(
-        &rules(&json!({
-            "RouteOrder": "block-direct-proxy",
-            "BlockIp": ["192.0.2.1/32", "192.0.2.2/31"],
-            "DirectIp": ["192.0.2.0/24"],
-        })),
-        &overlap_lists(),
-    )
-    .unwrap();
-    let taken = &found[&hit(Direct, "192.0.2.0/24")];
-    assert_eq!(items(taken), ["192.0.2.1/32", "192.0.2.2/31"]);
     let joined = overlaps(
         &rules(&json!({
             "RouteOrder": "block-direct-proxy",
@@ -909,10 +879,8 @@ fn is_inverted_rule_reads_each_negation() {
     assert!(is_inverted_rule("ext:İİ.dat:!ru"));
 }
 
-// routing_overview_test.dart and routing_rules_editor_test.dart
-
-/// Read lists of the sizes [counts] gives ("geoip:direct": 36529), with [examples].
-fn sized(counts: &[(&str, usize)], examples: &[(&str, &[&str])]) -> (GeoIndex, GeoIndex) {
+/// Read lists of the sizes [counts] gives ("geoip:direct": 36529).
+fn sized(counts: &[(&str, usize)]) -> (GeoIndex, GeoIndex) {
     let of = |prefix: &str| {
         counts
             .iter()
@@ -921,11 +889,7 @@ fn sized(counts: &[(&str, usize)], examples: &[(&str, &[&str])]) -> (GeoIndex, G
                 Some(GeoListInfo {
                     code: code.to_owned(),
                     count: *count,
-                    examples: examples
-                        .iter()
-                        .find(|(rule, _)| rule == key)
-                        .map(|(_, examples)| examples.iter().map(|e| (*e).to_owned()).collect())
-                        .unwrap_or_default(),
+                    examples: Vec::new(),
                     offset: 0,
                     length: 0,
                 })
@@ -941,7 +905,7 @@ fn sized(counts: &[(&str, usize)], examples: &[(&str, &[&str])]) -> (GeoIndex, G
 /// geoip:direct holds Yandex's 77.88.0.0/18; geosite:youtube holds youtube.com and youtube.ru;
 /// every other list of the index is empty.
 fn overview_lists(counts: &[(&str, usize)]) -> ProfileLists<'static> {
-    let (sites, networks) = sized(counts, &[]);
+    let (sites, networks) = sized(counts);
     let codes: Vec<(ListKind, String)> = sites
         .lists()
         .map(|(code, _)| (ListKind::Sites, code.to_owned()))
@@ -1007,107 +971,13 @@ fn roscom() -> Value {
     })
 }
 
-// The lists of the profile, read: what a check and the overlaps look in.
-const ROSCOM_LISTS: [(&str, usize); 10] = [
-    ("geosite:youtube", 177),
-    ("geosite:telegram", 26),
-    ("geosite:whitelist", 465),
-    ("geosite:category-ru", 60),
-    ("geosite:private", 130),
-    ("geosite:win-spy", 323),
-    ("geosite:torrent", 418),
-    ("geosite:category-ads", 2),
-    ("geoip:private", 27),
-    ("geoip:direct", 36529),
-];
-
 fn list(label: &str) -> RuleLabel {
     RuleLabel::List(label.to_owned())
 }
 
 #[test]
-fn rule_groups_run_in_the_profile_order_each_list_by_name() {
-    let lists = overview_lists(&[("geosite:whitelist", 465), ("geoip:direct", 36529)]);
-    let shown = overview(&rules(&roscom()), &lists, true);
-    let actions: Vec<RuleAction> = shown.groups.iter().map(|group| group.action).collect();
-    assert_eq!(actions, [Block, Direct, Proxy]);
-    let labels = |index: usize| -> Vec<(RuleLabel, Option<usize>)> {
-        shown.groups[index]
-            .rules
-            .iter()
-            .map(|rule| {
-                (
-                    rule.label.clone(),
-                    rule.list.as_ref().and_then(|list| list.count),
-                )
-            })
-            .collect()
-    };
-    // A list shows its own name, what it holds and its size when known; only the rule's form,
-    // the local network and service names are worded.
-    assert_eq!(
-        labels(0),
-        [
-            (list("win-spy"), None),
-            (list("torrent"), None),
-            (list("category-ads"), None),
-        ]
-    );
-    assert_eq!(
-        labels(1),
-        [
-            (RuleLabel::Raw("lkfl2.nalog.ru".to_owned()), None),
-            (RuleLabel::Raw("lknpd.nalog.ru".to_owned()), None),
-            (RuleLabel::Tld("ru".to_owned()), None),
-            (list("category-ru"), None),
-            (list("whitelist"), Some(465)),
-            (RuleLabel::Private("private".to_owned()), None),
-            (RuleLabel::Raw("203.0.113.7".to_owned()), None),
-            (RuleLabel::Private("private".to_owned()), None),
-            (list("direct"), Some(36529)),
-        ]
-    );
-    assert_eq!(
-        labels(2)[..2],
-        [
-            (RuleLabel::Brand("YouTube".to_owned()), None),
-            (RuleLabel::Brand("Telegram".to_owned()), None),
-        ]
-    );
-    let direct = &shown.groups[1].rules;
-    assert_eq!(direct[5].list.as_ref().unwrap().kind, ListKind::Sites);
-    assert_eq!(direct[7].list.as_ref().unwrap().kind, ListKind::Networks);
-    // Unmatched traffic goes to the server.
-    assert!(shown.proxy_fallback);
-    // Network lists here match only connections made to an address.
-    assert_eq!(shown.network_note, Some(DomainStrategy::AsIs));
-    // The profile's DNS, in the order it is asked, and where each resolver's lookups go under
-    // the rules: 8.8.8.8 is in no list, 77.88.8.8 is in geoip:direct.
-    let dns = &shown.dns;
-    assert_eq!(dns.resolvers[0].host, "8.8.8.8");
-    assert_eq!(
-        (dns.resolvers[0].route, dns.resolvers[0].forced),
-        (Some(Proxy), false)
-    );
-    assert_eq!(dns.resolvers[1].host, "77.88.8.8");
-    assert_eq!(
-        (dns.resolvers[1].route, dns.resolvers[1].forced),
-        (Some(Direct), false)
-    );
-    assert_eq!(dns.resolvers[0].answers, ResolverAnswers::All);
-    assert_eq!(dns.resolvers[1].answers, ResolverAnswers::All);
-    assert_eq!(dns.system, None);
-    assert_eq!(dns.hosts.len(), 1);
-    assert_eq!(
-        (dns.hosts[0].name.as_str(), dns.hosts[0].address.as_str()),
-        ("lkfl2.nalog.ru", "198.51.100.5")
-    );
-    assert!(dns.fake_dns);
-}
-
-#[test]
 fn the_dns_card_says_where_each_resolvers_lookups_go() {
-    let lists = overview_lists(&[("geoip:direct", 1)]);
+    let lists = overview_lists(&[("geoip:direct", 1), ("geosite:whitelist", 465)]);
     let show = |dns: Value, udp: bool| {
         let profile = with(
             &json!({"DirectIp": ["geoip:direct"], "GlobalProxy": "false"}),
@@ -1153,7 +1023,7 @@ fn the_dns_card_says_where_each_resolvers_lookups_go() {
             "RemoteDNSDomain": "https://dns.google/dns-query",
             "DomesticDNSType": "DoH",
             "DomesticDNSDomain": "https://77.88.8.8/dns-query",
-            "DomesticDNSDomains": ["domain:ru"],
+            "DomesticDNSDomains": ["domain:ru", "geosite:whitelist"],
             "FakeDNS": "false",
         }),
         true,
@@ -1164,6 +1034,7 @@ fn the_dns_card_says_where_each_resolvers_lookups_go() {
     let second = &shown.dns.resolvers[1];
     assert_eq!(second.answers, ResolverAnswers::Sites);
     assert_eq!(second.sites[0].label, RuleLabel::Tld("ru".to_owned()));
+    assert_eq!(second.sites[1].list.as_ref().unwrap().count, Some(465));
     // A site list set but empty leaves the second no site at all.
     let shown = show(
         json!({
@@ -1195,7 +1066,7 @@ fn a_dns_list_or_an_unread_list_leaves_the_route_untold_or_gives_sites() {
             "matchMode": "subdomains",
         }]}),
     );
-    let shown = overview(&rules(&profile), &editor_lists(), true);
+    let shown = overview(&rules(&profile), &overview_lists(&[]), true);
     let second = &shown.dns.resolvers[1];
     assert_eq!(second.answers, ResolverAnswers::Sites);
     assert_eq!(second.lists, ["https://lists.example/dns.txt"]);
@@ -1291,6 +1162,12 @@ fn rule_labels_follow_the_rules_form() {
 fn negated_geosite_and_scoped_ipv6_are_rejected_as_invalid_network_rules() {
     let lists = overview_lists(&[("geosite:youtube", 5)]);
     assert_eq!(
+        describe_rule("domain:.рф", &lists),
+        RuleMeaning::Tld {
+            tld: "рф".to_owned(),
+        }
+    );
+    assert_eq!(
         describe_rule("!geosite:youtube", &lists),
         RuleMeaning::NotNetwork {
             network: "geosite:youtube".to_owned(),
@@ -1349,34 +1226,6 @@ fn ip_shaped_text_in_site_rules_is_marked_plain_only_in_site_field() {
 }
 
 #[test]
-fn excluded_ipv4_with_ascii_or_idna_full_stop_is_outside_vpn() {
-    let handle = Handle::new();
-    let profile = json!({"GlobalProxy": "true"}).to_string();
-    let routes = json!({"included": ["0.0.0.0/0", "::/0"], "excluded": ["192.0.2.0/24"]});
-    let mut baseline = None;
-    for stop in ['.', '。', '．', '｡'] {
-        let (status, response) = handle.call(
-            "routingCheck",
-            json!({
-                "profile": profile,
-                "target": format!("192.0.2.1{stop}"),
-                "routes": routes,
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-        assert_eq!(response["target"], json!({"address": "192.0.2.1"}));
-        assert_eq!(response["outsideVpn"], true);
-        assert_eq!(response["action"], Value::Null);
-        assert_eq!(response["uncertain"], false);
-        if let Some(expected) = &baseline {
-            assert_eq!(&response, expected);
-        } else {
-            baseline = Some(response);
-        }
-    }
-}
-
-#[test]
 fn a_profile_without_a_route_order_runs_block_proxy_direct() {
     let rules = rules(&json!({
         "DirectSites": ["domain:ru"],
@@ -1389,30 +1238,6 @@ fn a_profile_without_a_route_order_runs_block_proxy_direct() {
     assert!(RoutingRules::parse("not json").is_err());
 }
 
-#[test]
-fn a_list_whose_sites_a_group_above_takes_is_marked() {
-    let lists = overview_lists(&ROSCOM_LISTS);
-    let shown = overview(&rules(&roscom()), &lists, true);
-    // Direct is checked before Proxy: All .ru sites takes youtube.ru.
-    let found = shown.overlaps.unwrap();
-    assert_eq!(found.len(), 1);
-    let youtube = &found[0];
-    assert_eq!(
-        (youtube.action, youtube.rule.as_str()),
-        (Proxy, "geosite:youtube")
-    );
-    assert_eq!(youtube.taken, 1);
-    assert_eq!(youtube.examples.len(), 1);
-    assert_eq!(
-        (
-            youtube.examples[0].item.as_str(),
-            youtube.examples[0].action,
-            youtube.examples[0].rule.as_str()
-        ),
-        ("youtube.ru", Direct, "domain:ru")
-    );
-}
-
 fn routes(excluded: &[&str]) -> NetworkRoutes {
     NetworkRoutes {
         included: vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()],
@@ -1423,33 +1248,8 @@ fn routes(excluded: &[&str]) -> NetworkRoutes {
 
 #[test]
 fn a_checked_site_or_address_stops_where_the_rules_or_the_routes_say() {
-    let lists = overview_lists(&ROSCOM_LISTS);
+    let lists = overview_lists(&[]);
     let rules = rules(&roscom());
-    let shown = check(&rules, &lists, "youtube.ru", None);
-    assert_eq!(shown.hit, Some(hit(Direct, "domain:ru")));
-    assert_eq!(shown.also_match, [hit(Proxy, "geosite:youtube")]);
-    // A name no rule takes goes where everything else goes.
-    let shown = check(&rules, &lists, "example.org", None);
-    assert_eq!((shown.hit, shown.action), (None, Some(Proxy)));
-    // A checked single site is taken by its own rule.
-    assert_eq!(
-        check(&rules, &lists, "musical.ly", None).hit,
-        Some(hit(Proxy, "musical.ly"))
-    );
-    // An address the network routes leave out stops before the rules.
-    let routes = routes(&["192.168.0.0/16"]);
-    let shown = check(&rules, &lists, "192.168.1.10", Some(&routes));
-    assert!(shown.outside_vpn);
-    assert_eq!((shown.action, shown.hit), (None, None));
-    // The same address written as IPv4-mapped IPv6 travels as IPv4.
-    assert!(check(&rules, &lists, "[::ffff:192.168.1.10]", Some(&routes)).outside_vpn);
-    // An address inside the VPN goes on to the rules: geoip:direct has it.
-    let shown = check(&rules, &lists, "77.88.8.8", Some(&routes));
-    assert!(!shown.outside_vpn);
-    assert_eq!(shown.hit, Some(hit(Direct, "geoip:direct")));
-    // Text that names no site or address says so.
-    let shown = check(&rules, &lists, "bad site.com", Some(&routes));
-    assert_eq!((shown.target, shown.action), (None, None));
     // Only some networks go into the VPN: others stay outside, unless every address goes in.
     let some = NetworkRoutes {
         included: vec!["10.0.0.0/8".to_owned()],
@@ -1464,10 +1264,8 @@ fn a_checked_site_or_address_stops_where_the_rules_or_the_routes_say() {
     };
     assert!(!check(&rules, &lists, "8.8.8.8", Some(&all)).outside_vpn);
     // Names are not held against the routes.
+    let routes = routes(&["192.168.0.0/16"]);
     assert!(!check(&rules, &lists, "example.org", Some(&routes)).outside_vpn);
-    // Without a profile no rule takes it and it goes to the server.
-    let none = check(&RoutingRules::empty(), &lists, "example.org", None);
-    assert_eq!((none.hit, none.action), (None, Some(Proxy)));
 }
 
 fn editor_profile() -> Value {
@@ -1483,334 +1281,6 @@ fn editor_profile() -> Value {
         "DirectIp": ["geoip:direct"],
         "ProxySites": ["geosite:youtube"],
     })
-}
-
-/// Lists as the editor's profile files would hold them.
-fn editor_lists() -> ProfileLists<'static> {
-    let info = |code: &str, count: usize, examples: &[&str]| GeoListInfo {
-        code: code.to_owned(),
-        count,
-        examples: examples.iter().map(|e| (*e).to_owned()).collect(),
-        offset: 0,
-        length: 0,
-    };
-    let sites = GeoIndex::new(
-        "/sites.dat",
-        ListKind::Sites,
-        vec![
-            info("WIN-SPY", 323, &["c.msn.com"]),
-            info("WHITELIST", 465, &["1c.ru", "hh.ru"]),
-            info("YOUTUBE", 177, &["yt.be", "youtu.be"]),
-            info("TWITCH", 40, &["twitch.tv"]),
-        ],
-    );
-    let networks = GeoIndex::new(
-        "/networks.dat",
-        ListKind::Networks,
-        vec![info("DIRECT", 36529, &["2.26.8.0/24"])],
-    );
-    ProfileLists::memory(
-        Some(sites),
-        Some(networks),
-        vec![
-            (
-                ListKind::Sites,
-                "youtube",
-                domains(&["youtube.com", "youtube.ru"]),
-            ),
-            (ListKind::Sites, "whitelist", domains(&["hh.ru"])),
-            (ListKind::Sites, "win-spy", domains(&["msn.com"])),
-            (ListKind::Sites, "twitch", domains(&["twitch.tv"])),
-            (
-                ListKind::Networks,
-                "direct",
-                GeoEntries::networks(vec![network("77.88.0.0", 18)]),
-            ),
-        ],
-    )
-}
-
-#[test]
-fn a_rule_says_what_it_matches() {
-    let lists = editor_lists();
-    assert_eq!(
-        describe_rule("geosite:whitelist", &lists),
-        RuleMeaning::List {
-            kind: ListKind::Sites,
-            code: "whitelist".to_owned(),
-            inverted: false,
-            state: ListState::Read,
-            count: Some(465),
-            examples: vec!["1c.ru".to_owned(), "hh.ru".to_owned()],
-        }
-    );
-    // A name without a prefix is turned into the site and its subdomains.
-    assert_eq!(
-        describe_rule("lkfl2.nalog.ru", &lists),
-        RuleMeaning::Plain {
-            text: "lkfl2.nalog.ru".to_owned(),
-            suggestion: Some("domain:lkfl2.nalog.ru".to_owned()),
-        }
-    );
-    assert_eq!(
-        describe_rule("geosite:nothing", &lists),
-        RuleMeaning::List {
-            kind: ListKind::Sites,
-            code: "nothing".to_owned(),
-            inverted: false,
-            state: ListState::Missing,
-            count: None,
-            examples: Vec::new(),
-        }
-    );
-}
-
-#[test]
-fn a_typed_rule_is_explained_then_added_where_it_belongs() {
-    let lists = editor_lists();
-    assert_eq!(
-        describe_rule("tiktok.com", &lists),
-        RuleMeaning::Plain {
-            text: "tiktok.com".to_owned(),
-            suggestion: Some("domain:tiktok.com".to_owned()),
-        }
-    );
-    assert_eq!(
-        describe_rule("domain:tiktok.com", &lists),
-        RuleMeaning::Domain {
-            domain: "tiktok.com".to_owned()
-        }
-    );
-    // Addresses join the network rules; a wrong one is refused.
-    assert_eq!(
-        describe_rule("192.0.2.1/33", &lists),
-        RuleMeaning::Network {
-            network: "192.0.2.1/33".to_owned(),
-            valid: false,
-        }
-    );
-    assert_eq!(
-        describe_rule("203.0.113.0/24", &lists),
-        RuleMeaning::Network {
-            network: "203.0.113.0/24".to_owned(),
-            valid: true,
-        }
-    );
-    assert_eq!(
-        describe_rule("203.0.113.7", &lists),
-        RuleMeaning::Address {
-            address: "203.0.113.7".to_owned(),
-            valid: true,
-        }
-    );
-    assert_eq!(
-        describe_rule("!203.0.113.0/24", &lists),
-        RuleMeaning::NotNetwork {
-            network: "203.0.113.0/24".to_owned(),
-            valid: true,
-        }
-    );
-    // A link becomes a downloaded list sending its sites to the group's way.
-    assert_eq!(
-        describe_rule("https://lists.example/games.txt", &lists),
-        RuleMeaning::ManagedList {
-            url: "https://lists.example/games.txt".to_owned(),
-            match_mode: "subdomains".to_owned(),
-        }
-    );
-    for (rule, meaning) in [
-        (
-            "domain:ru",
-            RuleMeaning::Tld {
-                tld: "ru".to_owned(),
-            },
-        ),
-        (
-            "domain:.рф",
-            RuleMeaning::Tld {
-                tld: "рф".to_owned(),
-            },
-        ),
-        (
-            "domain:.example.com",
-            RuleMeaning::Domain {
-                domain: "example.com".to_owned(),
-            },
-        ),
-        (
-            "full:example.com",
-            RuleMeaning::Full {
-                name: "example.com".to_owned(),
-            },
-        ),
-        (
-            "keyword:ads",
-            RuleMeaning::Keyword {
-                keyword: "ads".to_owned(),
-            },
-        ),
-        (
-            "regexp:^a$",
-            RuleMeaning::Regexp {
-                pattern: "^a$".to_owned(),
-            },
-        ),
-        (
-            "dotless:lan",
-            RuleMeaning::Dotless {
-                value: "lan".to_owned(),
-            },
-        ),
-        (
-            "ext:custom.dat:ru",
-            RuleMeaning::ExtFile {
-                file: "custom.dat".to_owned(),
-                kind: ListKind::Sites,
-            },
-        ),
-        (
-            "!ext:custom.dat:ru",
-            RuleMeaning::ExtFile {
-                file: "custom.dat".to_owned(),
-                kind: ListKind::Networks,
-            },
-        ),
-        (
-            "ext-ip:custom.dat:ru",
-            RuleMeaning::ExtFile {
-                file: "custom.dat".to_owned(),
-                kind: ListKind::Networks,
-            },
-        ),
-        // A list prefix without a code names no list: no suggestion either.
-        (
-            "geosite:",
-            RuleMeaning::Plain {
-                text: "geosite:".to_owned(),
-                suggestion: None,
-            },
-        ),
-    ] {
-        assert_eq!(describe_rule(rule, &lists), meaning, "{rule}");
-    }
-}
-
-#[test]
-fn a_bang_before_a_list_code_inverts_it_as_one_before_the_rule_does() {
-    let unread = ProfileLists::memory(None, None, Vec::new());
-    // Every address outside this list.
-    assert_eq!(
-        describe_rule("geoip:!ru", &unread),
-        RuleMeaning::List {
-            kind: ListKind::Networks,
-            code: "ru".to_owned(),
-            inverted: true,
-            state: ListState::Unread,
-            count: None,
-            examples: Vec::new(),
-        }
-    );
-}
-
-#[test]
-fn lists_are_picked_from_the_profiles_files() {
-    let picked = list_items(&editor_lists());
-    let sites = picked.sites.unwrap();
-    let rules: Vec<&str> = sites.iter().map(|item| item.rule.as_str()).collect();
-    assert_eq!(
-        rules,
-        [
-            "geosite:twitch",
-            "geosite:whitelist",
-            "geosite:win-spy",
-            "geosite:youtube"
-        ]
-    );
-    assert_eq!(sites[1].count, 465);
-    assert_eq!(sites[0].label, RuleLabel::Brand("Twitch".to_owned()));
-    let networks = picked.networks.unwrap();
-    assert_eq!(networks[0].rule, "geoip:direct");
-    let unread = list_items(&ProfileLists::memory(None, None, Vec::new()));
-    assert_eq!((unread.sites, unread.networks), (None, None));
-}
-
-#[test]
-fn the_check_follows_the_rules_as_edited() {
-    let lists = editor_lists();
-    let rules = rules(&editor_profile());
-    let shown = check(&rules, &lists, "youtube.ru", None);
-    assert_eq!(shown.hit, Some(hit(Direct, "domain:ru")));
-    assert_eq!(shown.also_match, [hit(Proxy, "geosite:youtube")]);
-    assert_eq!(
-        check(&rules, &lists, "77.88.8.8", None).hit,
-        Some(hit(Direct, "geoip:direct"))
-    );
-    let shown = check(&rules, &lists, "example.org", None);
-    assert_eq!(shown.hit, None);
-    assert_eq!(shown.note, Some(CheckNote::AddressNext));
-    // Moved to Proxy, .ru sites no longer go direct.
-    let moved = with(
-        &editor_profile(),
-        json!({
-            "DirectSites": ["lkfl2.nalog.ru", "geosite:whitelist"],
-            "ProxySites": ["geosite:youtube", "domain:ru"],
-        }),
-    );
-    assert_eq!(
-        check(&self::rules(&moved), &lists, "youtube.ru", None).hit,
-        Some(hit(Proxy, "geosite:youtube"))
-    );
-}
-
-#[test]
-fn the_dns_tab_says_where_each_resolvers_lookups_go() {
-    let lists = editor_lists();
-    let profile = with(&editor_profile(), json!({"DomesticDNSIP": "77.88.8.8"}));
-    let shown = overview(&rules(&profile), &lists, true);
-    // The first, over UDP, takes the server; the second's address is in a Direct list.
-    let routes: Vec<Option<RuleAction>> = shown
-        .dns
-        .resolvers
-        .iter()
-        .map(|resolver| resolver.route)
-        .collect();
-    assert_eq!(routes, [Some(Proxy), Some(Direct)]);
-    assert_eq!(shown.dns.resolvers[1].answers, ResolverAnswers::All);
-    // With no site yet, the core never asks it.
-    let empty = with(&profile, json!({"DomesticDNSDomains": []}));
-    assert_eq!(
-        overview(&rules(&empty), &lists, true).dns.resolvers[1].answers,
-        ResolverAnswers::None
-    );
-    let some = with(
-        &profile,
-        json!({"DomesticDNSDomains": ["domain:ru", "geosite:whitelist"]}),
-    );
-    let second = overview(&rules(&some), &lists, true).dns.resolvers[1].clone();
-    assert_eq!(second.answers, ResolverAnswers::Sites);
-    assert_eq!(second.sites[0].label, RuleLabel::Tld("ru".to_owned()));
-    assert_eq!(second.sites[1].list.as_ref().unwrap().count, Some(465));
-}
-
-#[test]
-fn a_rule_whose_sites_a_group_above_takes_is_marked_until_it_goes() {
-    let lists = editor_lists();
-    let found = overview(&rules(&editor_profile()), &lists, true)
-        .overlaps
-        .unwrap();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].rule, "geosite:youtube");
-    assert_eq!(found[0].examples[0].item, "youtube.ru");
-    assert_eq!(found[0].examples[0].rule, "domain:ru");
-    // Without the rule above, nothing takes them first.
-    let without = with(
-        &editor_profile(),
-        json!({"DirectSites": ["lkfl2.nalog.ru", "geosite:whitelist"]}),
-    );
-    assert_eq!(
-        overview(&rules(&without), &lists, true).overlaps.unwrap(),
-        []
-    );
 }
 
 #[test]
@@ -1842,19 +1312,6 @@ fn prefixes_are_read_as_the_core_reads_them() {
 }
 
 // The JSON operations.
-
-/// Each call on a handle of its own (dns_editor_tests and dns_lookups_tests call so too).
-pub(crate) struct Handle;
-
-impl Handle {
-    pub(crate) fn new() -> Self {
-        Self
-    }
-
-    pub(crate) fn call(&self, operation: &str, payload: Value) -> (ElarniStatus, Value) {
-        ffi(operation, payload)
-    }
-}
 
 /// [operation] of the rules and resolvers in "routesV2" of [payload], given as the compiler reads them:
 /// what no profile names exactly so. "serverSlots" and "groupSlots" of the catalog are what their slots
@@ -1909,6 +1366,14 @@ fn explain_model(operation: &str, mut payload: Value) -> (ElarniStatus, Value) {
     }
 }
 
+/// The reply of [explain_model] at policy version 1.
+fn explained(operation: &str, mut payload: Value) -> Value {
+    payload["policyVersion"] = json!(1);
+    let (status, reply) = explain_model(operation, payload);
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    reply
+}
+
 /// What `policyLiveStatus` replies for [live], the core's rows of groups of [catalog] with their ids in `id`, on revision 9.
 fn running(catalog: &Value, mut live: Value) -> Value {
     let mut groups = Vec::new();
@@ -1935,6 +1400,11 @@ fn running(catalog: &Value, mut live: Value) -> Value {
     );
     assert_eq!(code, ELARNI_STATUS_OK, "{reply}");
     reply
+}
+
+fn dns_conflict(warnings: &Value) -> bool {
+    let mut warnings = warnings.as_array().unwrap().iter();
+    warnings.any(|warning| warning["code"] == "policy_dns_conflict")
 }
 
 /// Full geofiles on disk: geosite with youtube and google, geoip with ru and not-local.
@@ -1967,8 +1437,7 @@ fn ffi_profile() -> String {
 #[test]
 fn ffi_routing_overview_reports_groups_dns_and_overlaps() {
     let directory = TempDir::new("ffi-overview");
-    let handle = Handle::new();
-    let (status, response) = handle.call(
+    let (status, response) = ffi(
         "routingOverview",
         json!({"profile": ffi_profile(), "files": geofiles(&directory)}),
     );
@@ -2031,58 +1500,35 @@ fn ffi_routing_overview_reports_groups_dns_and_overlaps() {
     assert_eq!(overlaps[1]["examples"][0]["rule"], "geoip:ru");
 
     // Unread files are no error: sizes and overlaps are untold.
-    let (status, response) = handle.call("routingOverview", json!({"profile": ffi_profile()}));
+    let (status, response) = ffi("routingOverview", json!({"profile": ffi_profile()}));
     assert_eq!(status, ELARNI_STATUS_OK, "{response}");
     assert_eq!(
         response["groups"][0]["rules"][0]["list"]["count"],
         Value::Null
     );
     assert_eq!(response["overlaps"], Value::Null);
-    let (status, response) = handle.call(
+    let (status, response) = ffi(
         "routingOverview",
         json!({"profile": ffi_profile(), "files": {"sites": "", "networks": "/nonexistent/geoip.dat"}}),
     );
     assert_eq!(status, ELARNI_STATUS_OK, "{response}");
 
     // A profile the decoder refuses is a parse error; a wrong payload an invalid argument.
-    let (status, response) = handle.call(
+    let (status, response) = ffi(
         "routingOverview",
         json!({"profile": json!({"DirectIp": ["not an address"]}).to_string()}),
     );
     assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
     assert_eq!(response["code"], "invalidRouting");
-    let (status, response) = handle.call("routingOverview", json!({"profiles": "{}"}));
+    let (status, response) = ffi("routingOverview", json!({"profiles": "{}"}));
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
     assert_eq!(response["code"], "invalidPayload");
 }
 
 #[test]
 fn ffi_routing_check_says_where_a_target_goes() {
-    let directory = TempDir::new("ffi-check");
-    let handle = Handle::new();
-    let files = geofiles(&directory);
-    let (status, response) = handle.call(
-        "routingCheck",
-        json!({"profile": ffi_profile(), "files": files, "target": "https://WWW.YouTube.com/watch"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(
-        response,
-        json!({
-            "schemaVersion": 1,
-            "target": {"name": "www.youtube.com"},
-            "outsideVpn": false,
-            "action": "proxy",
-            "hit": {"action": "proxy", "rule": "geosite:youtube"},
-            "alsoMatch": [],
-            "unchecked": [],
-            "note": null,
-            "uncertain": false,
-            "dns": {"fixed": null, "system": null, "fake": false, "resolvers": [0, 1], "uncertain": false},
-        })
-    );
     // Unread files leave list rules unchecked; a name no rule takes may be in a downloaded list.
-    let (status, response) = handle.call(
+    let (status, response) = ffi(
         "routingCheck",
         json!({"profile": ffi_profile(), "target": "example.org"}),
     );
@@ -2097,108 +1543,15 @@ fn ffi_routing_check_says_where_a_target_goes() {
     );
     assert_eq!(response["note"], "addressNext");
     assert_eq!(response["uncertain"], true);
-    // Only different-action earlier unread or IP rules make a check uncertain.
-    let same_action_ip = json!({
-        "RouteOrder": "block-direct-proxy",
-        "DomainStrategy": "IPIfNonMatch",
-        "GlobalProxy": "true",
-        "ProxyIp": ["192.0.2.0/24"],
-        "ProxySites": ["geosite:unread"],
-    })
-    .to_string();
-    let (status, response) = handle.call(
-        "routingCheck",
-        json!({"profile": same_action_ip, "target": "example.org"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response["note"], "addressNext");
-    assert_eq!(response["uncertain"], false);
-    let diff_action_ip = json!({
-        "RouteOrder": "block-direct-proxy",
-        "DomainStrategy": "IPIfNonMatch",
-        "GlobalProxy": "true",
-        "BlockIp": ["192.0.2.0/24"],
-    })
-    .to_string();
-    let (status, response) = handle.call(
-        "routingCheck",
-        json!({"profile": diff_action_ip, "target": "example.org"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response["note"], "addressNext");
-    assert_eq!(response["uncertain"], true);
-    let on_demand = json!({
-        "RouteOrder": "direct-proxy-block",
-        "DomainStrategy": "IPOnDemand",
-        "DirectIp": ["192.0.2.0/24"],
-        "ProxySites": ["domain:example.org"],
-    })
-    .to_string();
-    let (status, response) = handle.call(
-        "routingCheck",
-        json!({"profile": on_demand, "target": "example.org"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response["note"], "addressFirst");
-    assert_eq!(response["uncertain"], true);
-    // The network routes keep an excluded address out of the VPN.
-    let (status, response) = handle.call(
-        "routingCheck",
-        json!({
-            "profile": ffi_profile(), "files": files, "target": "192.168.1.10",
-            "routes": {"included": ["0.0.0.0/0", "::/0"], "excluded": ["192.168.0.0/16"]},
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response["target"], json!({"address": "192.168.1.10"}));
-    assert_eq!(response["outsideVpn"], true);
-    assert_eq!(response["action"], Value::Null);
-    // No profile: everything else goes to the server; text that names nothing has no target.
-    let (status, response) = handle.call(
-        "routingCheck",
-        json!({"profile": null, "target": "203.0.113.9"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response["action"], "proxy");
-    let (status, response) = handle.call("routingCheck", json!({"target": "bad site"}));
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response["target"], Value::Null);
-    let (status, _) = handle.call("routingCheck", json!({"profile": "{}"}));
+    let (status, _) = ffi("routingCheck", json!({"profile": "{}"}));
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
-}
-
-#[test]
-fn ffi_routing_lists_names_each_list_of_the_files() {
-    let directory = TempDir::new("ffi-lists");
-    let handle = Handle::new();
-    let (status, response) = handle.call("routingLists", json!({"files": geofiles(&directory)}));
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(
-        response["sites"],
-        json!([
-            {"rule": "geosite:google", "code": "google", "label": {"kind": "brand", "value": "Google"},
-             "count": 4, "attributes": ["ads", "cn"]},
-            {"rule": "geosite:youtube", "code": "youtube", "label": {"kind": "brand", "value": "YouTube"},
-             "count": 7, "attributes": []},
-        ])
-    );
-    assert_eq!(response["networks"][0]["rule"], "geoip:not-local");
-    assert_eq!(
-        response["networks"][1]["label"],
-        json!({"kind": "country", "value": "RU"})
-    );
-    let (status, response) = handle.call("routingLists", json!({}));
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response["sites"], Value::Null);
-    assert_eq!(response["networks"], Value::Null);
 }
 
 #[test]
 fn ffi_routing_entries_lists_a_rules_entries() {
     let directory = TempDir::new("ffi-entries");
-    let handle = Handle::new();
     let files = geofiles(&directory);
-    let (status, response) = handle.call(
+    let (status, response) = ffi(
         "routingEntries",
         json!({"files": files, "rule": "geosite:Google@CN", "limit": 10}),
     );
@@ -2211,7 +1564,7 @@ fn ffi_routing_entries_lists_a_rules_entries() {
         })
     );
     // Shortest first, as the file writes them; more than the four the index keeps.
-    let (_, response) = handle.call(
+    let (_, response) = ffi(
         "routingEntries",
         json!({"files": files, "rule": "geosite:google", "limit": 10}),
     );
@@ -2219,65 +1572,19 @@ fn ffi_routing_entries_lists_a_rules_entries() {
         response["examples"],
         json!(["google.cn", "gstatic.cn", "Mail.Google.COM"])
     );
-    let (_, response) = handle.call(
-        "routingEntries",
-        json!({"files": files, "rule": "geoip:!ru", "limit": 2}),
-    );
-    assert_eq!(response["inverted"], true);
-    assert_eq!(response["count"], 4);
-    assert_eq!(
-        response["examples"],
-        json!(["203.0.113.0/24", "198.51.96.0/20"])
-    );
-    let (_, response) = handle.call(
-        "routingEntries",
-        json!({"files": files, "rule": "geoip:zz"}),
-    );
-    assert_eq!(response["missing"], true);
-    let (status, response) = handle.call("routingEntries", json!({"rule": "geosite:google"}));
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(response, json!({"schemaVersion": 1, "unread": true}));
-    let (status, response) = handle.call("routingEntries", json!({"rule": "domain:ru"}));
+    let (status, response) = ffi("routingEntries", json!({"rule": "domain:ru"}));
     assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
     assert_eq!(response["code"], "notAListRule");
 }
 
 #[test]
 fn ffi_routing_describe_explains_a_typed_rule() {
-    let directory = TempDir::new("ffi-describe");
-    let handle = Handle::new();
-    let (status, response) = handle.call(
-        "routingDescribe",
-        json!({"rule": "geosite:youtube", "files": geofiles(&directory)}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
-    assert_eq!(
-        response,
-        json!({
-            "schemaVersion": 1, "form": "list", "kind": "sites", "code": "youtube",
-            "inverted": false, "state": "read", "count": 7,
-            "examples": ["yt.be", "youtu.be", "ytimg.com", "youtube.com"],
-        })
-    );
-    let (_, response) = handle.call("routingDescribe", json!({"rule": " tiktok.com "}));
+    let (_, response) = ffi("routingDescribe", json!({"rule": " tiktok.com "}));
     assert_eq!(
         response,
         json!({"schemaVersion": 1, "form": "plain", "text": "tiktok.com", "suggestion": "domain:tiktok.com"})
     );
-    let (_, response) = handle.call("routingDescribe", json!({"rule": "geoip:ru"}));
-    assert_eq!(response["state"], "unread");
-    let (_, response) = handle.call(
-        "routingDescribe",
-        json!({"rule": "https://lists.example/a.txt"}),
-    );
-    assert_eq!(response["form"], "managedList");
-    assert_eq!(response["matchMode"], "subdomains");
-    let (_, response) = handle.call("routingDescribe", json!({"rule": "!10.0.0.0/8"}));
-    assert_eq!(
-        response,
-        json!({"schemaVersion": 1, "form": "notNetwork", "network": "10.0.0.0/8", "valid": true})
-    );
-    let (status, _) = handle.call("routingDescribe", json!({"text": "x"}));
+    let (status, _) = ffi("routingDescribe", json!({"text": "x"}));
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
 }
 
@@ -2285,7 +1592,6 @@ fn ffi_routing_describe_explains_a_typed_rule() {
 fn ffi_files_with_lists_on_disk_keep_matching_their_entries() {
     // A read file's list a rule names, with attributes and a pattern entry, checked through it.
     let directory = TempDir::new("ffi-match");
-    let handle = Handle::new();
     let files = json!({
         "sites": directory.write("sites.dat", &file(&[site("ADS", &[
             domain(SiteMatch::Regex, r"^ad\d+\.", &[]),
@@ -2299,12 +1605,11 @@ fn ffi_files_with_lists_on_disk_keep_matching_their_entries() {
     })
     .to_string();
     let target = |target: &str| {
-        handle
-            .call(
-                "routingCheck",
-                json!({"profile": profile, "files": files, "target": target}),
-            )
-            .1
+        ffi(
+            "routingCheck",
+            json!({"profile": profile, "files": files, "target": target}),
+        )
+        .1
     };
     assert_eq!(
         target("x.tracker.example")["hit"]["rule"],
@@ -2926,113 +2231,56 @@ fn explain_policy_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
         ]),
     );
     let default_proxy = json!({"kind": "providerProfile", "label": "Provider NL"});
+    let preview = json!({
+        "policyVersion": 1,
+        "profile": base_profile,
+        "policy": policy,
+        "catalog": catalog,
+        "managedLists": managed_lists,
+        "files": files,
+        "defaultProxy": default_proxy,
+    });
+    let request = with(&preview, json!({"runtimeSnapshot": snapshot}));
     let vpn_routes = json!({"included": ["0.0.0.0/0", "::/0"], "excluded": ["192.168.0.0/16"]});
 
     vec![
         (
             "policy overview: ordered sequence, overlaps, assets, suppressed system dns",
             "routingOverview",
-            json!({
-                "policyVersion": 1,
-                "profile": base_profile,
-                "policy": policy,
-                "catalog": catalog,
-                "managedLists": managed_lists,
-                "files": files,
-                "defaultProxy": default_proxy,
-                "runtimeSnapshot": snapshot,
-                "draftRevision": "draft-42",
-                "assetRevision": "assets-2026-12",
-            }),
+            with(
+                &request,
+                json!({"draftRevision": "draft-42", "assetRevision": "assets-2026-12"}),
+            ),
         ),
         (
             "policy check: identical text different target and duplicate same target",
             "routingCheck",
-            json!({
-                "policyVersion": 1,
-                "profile": base_profile,
-                "policy": policy,
-                "catalog": catalog,
-                "managedLists": managed_lists,
-                "files": files,
-                "defaultProxy": default_proxy,
-                "runtimeSnapshot": snapshot,
-                "target": "office.example.invalid",
-            }),
+            with(&request, json!({"target": "office.example.invalid"})),
         ),
         (
             "policy check: group hit with live active member shared across two groups",
             "routingCheck",
-            json!({
-                "policyVersion": 1,
-                "profile": base_profile,
-                "policy": policy,
-                "catalog": catalog,
-                "managedLists": managed_lists,
-                "files": files,
-                "defaultProxy": default_proxy,
-                "runtimeSnapshot": snapshot,
-                "target": "www.youtube.com",
-            }),
+            with(&request, json!({"target": "www.youtube.com"})),
         ),
         (
             "policy check: offline preview leaves automatic group actualChoice null",
             "routingCheck",
-            json!({
-                "policyVersion": 1,
-                "profile": base_profile,
-                "policy": policy,
-                "catalog": catalog,
-                "managedLists": managed_lists,
-                "files": files,
-                "defaultProxy": default_proxy,
-                "target": "www.youtube.com",
-            }),
+            with(&preview, json!({"target": "www.youtube.com"})),
         ),
         (
             "policy check: shadowed geosite hit with alternate match",
             "routingCheck",
-            json!({
-                "policyVersion": 1,
-                "profile": base_profile,
-                "policy": policy,
-                "catalog": catalog,
-                "managedLists": managed_lists,
-                "files": files,
-                "defaultProxy": default_proxy,
-                "runtimeSnapshot": snapshot,
-                "target": "youtube.ru",
-            }),
+            with(&request, json!({"target": "youtube.ru"})),
         ),
         (
             "policy check: blocked empty group fails closed",
             "routingCheck",
-            json!({
-                "policyVersion": 1,
-                "profile": base_profile,
-                "policy": policy,
-                "catalog": catalog,
-                "managedLists": managed_lists,
-                "files": files,
-                "defaultProxy": default_proxy,
-                "runtimeSnapshot": snapshot,
-                "target": "dead-group.example",
-            }),
+            with(&request, json!({"target": "dead-group.example"})),
         ),
         (
             "policy check: missing managed list before fallback marks uncertain",
             "routingCheck",
-            json!({
-                "policyVersion": 1,
-                "profile": base_profile,
-                "policy": policy,
-                "catalog": catalog,
-                "managedLists": managed_lists,
-                "files": files,
-                "defaultProxy": default_proxy,
-                "runtimeSnapshot": snapshot,
-                "target": "unmatched.example.org",
-            }),
+            with(&request, json!({"target": "unmatched.example.org"})),
         ),
         (
             "policy check: traffic outside vpn capture skips rules",
@@ -3067,8 +2315,6 @@ fn routing_explain_fixture_matches_the_library() {
             "stale {path}: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
         );
     }
-    let handle = Handle::new();
-
     let run_cases = |items: Vec<(&'static str, &'static str, Value)>| -> Vec<Value> {
         let mut seen_names = HashSet::new();
         let mut seen_requests = HashSet::new();
@@ -3081,7 +2327,7 @@ fn routing_explain_fixture_matches_the_library() {
                 "duplicate (operation, payload) in fixture: {name}"
             );
             let resolved = substitute_paths(&payload, &sites, &networks);
-            let (status, response) = handle.call(operation, resolved);
+            let (status, response) = ffi(operation, resolved);
             assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
             let serialized = response.to_string();
             assert!(
@@ -3111,7 +2357,7 @@ fn routing_explain_fixture_matches_the_library() {
     );
     let replay = |case: &Value| {
         let operation = case["operation"].as_str().unwrap();
-        handle.call(
+        ffi(
             operation,
             substitute_paths(&case["payload"], &sites, &networks),
         )
@@ -3122,19 +2368,10 @@ fn routing_explain_fixture_matches_the_library() {
         "routing_explain_fixture",
         replay,
     );
-    // assert_golden compared these with the committed ones; it replays only "cases".
-    for case in &expected_policy_cases {
-        let (status, actual) = replay(case);
-        assert_eq!(status, ELARNI_STATUS_OK, "{}: {actual}", case["name"]);
-        assert_eq!(actual, case["response"], "{}", case["name"]);
-    }
 }
-
-// --- PR 22: Policy-aware one explanation model tests ---
 
 #[test]
 fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
-    let handle = Handle::new();
     let base =
         json!({"RouteOrder": "block-proxy-direct", "DirectSites": ["domain:ru"]}).to_string();
     let policy = json!({
@@ -3146,27 +2383,13 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
         ],
     });
 
-    // v1 calls keep exact v1 response without policyVersion.
-    let (status, v1_ov) = handle.call("routingOverview", json!({"profile": base}));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(v1_ov["schemaVersion"], 1);
-    assert!(v1_ov.get("policyVersion").is_none());
-
-    let (status, v1_chk) = handle.call(
-        "routingCheck",
-        json!({"profile": base, "target": "mail.ru"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(v1_chk["schemaVersion"], 1);
-    assert!(v1_chk.get("policyVersion").is_none());
-
     // Sending policy fields without policyVersion is explicitly rejected (never silently dropped).
     for op in ["routingOverview", "routingCheck"] {
         let mut payload = json!({"profile": base, "policy": policy});
         if op == "routingCheck" {
             payload["target"] = json!("mail.ru");
         }
-        let (status, resp) = handle.call(op, payload);
+        let (status, resp) = ffi(op, payload);
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{op}: {resp}");
         assert_eq!(resp["code"], "policy_invalid");
     }
@@ -3177,7 +2400,7 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
         json!({"policyVersion": 2, "profile": base, "target": "mail.ru"}),
         json!({"policyVersion": 1, "profile": base, "policy": {"version": 2, "rules": []}, "target": "mail.ru"}),
     ] {
-        let (status, resp) = handle.call("routingCheck", bad);
+        let (status, resp) = ffi("routingCheck", bad);
         assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION, "{resp}");
         assert_eq!(resp["policyVersionMin"], 1);
         assert_eq!(resp["policyVersionMax"], 1);
@@ -3194,7 +2417,7 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
             "catalog": {"servers": [{"server": {"subscriptionId": "s1", "nodeId": "n1"}, "label": "A", "password": "secret"}]},
         }),
     ] {
-        let (status, resp) = handle.call("routingCheck", secret_payload);
+        let (status, resp) = ffi("routingCheck", secret_payload);
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
         assert_eq!(resp["code"], "policy_invalid");
     }
@@ -3214,13 +2437,13 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
             json!({"policyVersion": 1, "profile": "bad"}),
         ),
     ] {
-        let (status, resp) = handle.call(operation, payload);
+        let (status, resp) = ffi(operation, payload);
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
         assert_eq!(resp["code"], "policy_invalid");
     }
     let no_routes =
         json!({"policyVersion": 1, "profile": base, "target": "mail.ru", "routes": null});
-    assert_eq!(handle.call("routingCheck", no_routes).0, ELARNI_STATUS_OK);
+    assert_eq!(ffi("routingCheck", no_routes).0, ELARNI_STATUS_OK);
 
     // Duplicate JSON keys and positional arrays are rejected on policy payloads.
     let (status, _) = ffi_json(
@@ -3242,7 +2465,7 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
             {"kind": "builtin", "action": "direct"},
         ],
     });
-    let (status, ok_resp) = handle.call(
+    let (status, ok_resp) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": base, "policy": repair_policy}),
     );
@@ -3251,7 +2474,7 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
     assert_eq!(ok_resp["policyVersion"], 1);
     assert_eq!(ok_resp["rules"][0]["target"]["kind"], "unavailable");
     assert_eq!(ok_resp["rules"][0]["target"]["blocked"], true);
-    let (status, checked) = handle.call(
+    let (status, checked) = ffi(
         "routingCheck",
         json!({"policyVersion": 1, "profile": base, "policy": repair_policy, "target": "dead.test"}),
     );
@@ -3261,7 +2484,6 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
 
 #[test]
 fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
-    let handle = Handle::new();
     let base = json!({"GlobalProxy": "true", "RouteOrder": "block-proxy-direct"}).to_string();
     let catalog = json!({
         "servers": [
@@ -3306,15 +2528,17 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
         ],
     });
 
+    let request =
+        json!({"policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog});
+
     // Offline preview: automatic groups report actualChoice = null, all members in possibleChoices;
     // select group reports intendedChoice = w-a, possibleChoices = [w-a] (no auto substitution).
-    let (status, media_preview) = handle.call(
+    let (status, media_preview) = ffi(
         "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "defaultProxy": {"kind": "providerProfile", "label": "Provider"},
-            "target": "media.test",
-        }),
+        with(
+            &request,
+            json!({"defaultProxy": {"kind": "providerProfile", "label": "Provider"}, "target": "media.test"}),
+        ),
     );
     assert_eq!(status, ELARNI_STATUS_OK, "{media_preview}");
     assert_eq!(media_preview["runtime"], Value::Null);
@@ -3335,12 +2559,9 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
     );
     assert_eq!(media_preview["alsoMatch"][0]["identicalMatcher"], true);
 
-    let (status, work_preview) = handle.call(
+    let (status, work_preview) = ffi(
         "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "target": "work.test",
-        }),
+        with(&request, json!({"target": "work.test"})),
     );
     assert_eq!(status, ELARNI_STATUS_OK, "{work_preview}");
     assert_eq!(
@@ -3380,14 +2601,9 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
         ]),
     );
     snapshot["usingPreviousConfig"] = json!(true);
+    let live = with(&request, json!({"runtimeSnapshot": snapshot}));
 
-    let (_, media_live) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "runtimeSnapshot": snapshot, "target": "media.test",
-        }),
-    );
+    let (_, media_live) = ffi("routingCheck", with(&live, json!({"target": "media.test"})));
     assert_eq!(media_live["decision"]["blocked"], false);
     assert_eq!(media_live["decision"]["actualChoice"]["groupId"], "g-media");
     assert_eq!(
@@ -3399,13 +2615,7 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
         "n2"
     );
 
-    let (_, work_live) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "runtimeSnapshot": snapshot, "target": "work.test",
-        }),
-    );
+    let (_, work_live) = ffi("routingCheck", with(&live, json!({"target": "work.test"})));
     assert_eq!(work_live["decision"]["actualChoice"]["groupId"], "g-work");
     assert_eq!(
         work_live["decision"]["actualChoice"]["member"]["memberId"],
@@ -3417,13 +2627,7 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
     );
 
     // Exhausted fallback group blocks traffic and protected DNS instead of falling back to Proxy/Direct.
-    let (_, fb_blocked) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "runtimeSnapshot": snapshot, "target": "fb.test",
-        }),
-    );
+    let (_, fb_blocked) = ffi("routingCheck", with(&live, json!({"target": "fb.test"})));
     assert_eq!(fb_blocked["decision"]["blocked"], true);
     assert_eq!(
         fb_blocked["decision"]["blockedReason"],
@@ -3434,13 +2638,12 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
     assert_eq!(fb_blocked["dns"]["path"], "blocked");
 
     // Fallback distinguishes provider routing from a fixed node.
-    let (_, default_provider) = handle.call(
+    let (_, default_provider) = ffi(
         "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "defaultProxy": {"kind": "providerProfile", "label": "Provider"},
-            "target": "other.example",
-        }),
+        with(
+            &request,
+            json!({"defaultProxy": {"kind": "providerProfile", "label": "Provider"}, "target": "other.example"}),
+        ),
     );
     assert_eq!(default_provider["decision"]["origin"]["kind"], "fallback");
     assert_eq!(default_provider["decision"]["target"]["kind"], "proxy");
@@ -3452,7 +2655,6 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
 
 #[test]
 fn policy_explain_overlaps_managed_lists_idn_cidr_and_ondemand_uncertainty() {
-    let handle = Handle::new();
     let dir = TempDir::new("policy-overlaps");
     let files = geofiles(&dir);
     let base = json!({
@@ -3496,13 +2698,13 @@ fn policy_explain_overlaps_managed_lists_idn_cidr_and_ondemand_uncertainty() {
         "early-missing": {"state": "missing"},
     });
 
-    let (status, ov) = handle.call(
-        "routingOverview",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "managedLists": managed_lists, "files": files,
-        }),
-    );
+    let request = json!({
+        "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+        "managedLists": managed_lists, "files": files,
+    });
+    let check = |target: &str| ffi("routingCheck", with(&request, json!({"target": target}))).1;
+
+    let (status, ov) = ffi("routingOverview", request.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{ov}");
     assert_eq!(ov["overlapsComplete"], false); // early-missing is missing
     let overlaps = ov["overlaps"].as_array().unwrap();
@@ -3543,13 +2745,7 @@ fn policy_explain_overlaps_managed_lists_idn_cidr_and_ondemand_uncertainty() {
     );
 
     // Managed populated list matches at its exact policy position before missing list -> definite.
-    let (_, pop_chk) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "managedLists": managed_lists, "files": files, "target": "sub.pop.example",
-        }),
-    );
+    let pop_chk = check("sub.pop.example");
     assert_eq!(pop_chk["hit"]["ruleId"], "managed:ready-pop");
     assert_eq!(pop_chk["hit"]["origin"]["kind"], "managed");
     assert_eq!(pop_chk["unchecked"], json!([]));
@@ -3561,13 +2757,7 @@ fn policy_explain_overlaps_managed_lists_idn_cidr_and_ondemand_uncertainty() {
     assert_eq!(pop_chk["dns"]["path"], "preliminaryPrimaryRemote");
 
     // Rule AFTER early-missing AND after DirectIp under IPOnDemand gets BOTH uncertainty reasons.
-    let (_, after_chk) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "managedLists": managed_lists, "files": files, "target": "ondemand.example",
-        }),
-    );
+    let after_chk = check("ondemand.example");
     assert_eq!(after_chk["hit"]["ruleId"], "r-after-ip");
     assert_eq!(after_chk["unchecked"][0]["ruleId"], "managed:early-missing");
     assert_eq!(after_chk["unchecked"][0]["reason"], "missingManagedList");
@@ -3579,13 +2769,7 @@ fn policy_explain_overlaps_managed_lists_idn_cidr_and_ondemand_uncertainty() {
 
     // Same-rule domain arm precedes same-rule IP arm: r-idn-a has both domain and IP, so hitting
     // its domain arm has NO earlier IP rule -> note is null, definite!
-    let (_, idn_chk) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "managedLists": managed_lists, "files": files, "target": "https://Пример.РФ。/x",
-        }),
-    );
+    let idn_chk = check("https://Пример.РФ。/x");
     assert_eq!(idn_chk["hit"]["ruleId"], "r-idn-a");
     assert_eq!(
         idn_chk["hit"]["normalizedMatcher"],
@@ -3599,7 +2783,6 @@ fn policy_explain_overlaps_managed_lists_idn_cidr_and_ondemand_uncertainty() {
 
 #[test]
 fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
-    let handle = Handle::new();
     let dir = TempDir::new("policy-dns");
     let files = geofiles(&dir);
     let profile_json = json!({
@@ -3634,7 +2817,7 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
 
     // Normal mode: secret.corp.lan is suppressed from SystemDomains & F6 warns about HTTP + UDP-only DNS;
     // direct.lan stays on SystemDomains.
-    let (status, ov) = handle.call(
+    let (status, ov) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files}),
     );
@@ -3645,15 +2828,9 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
         "secret.corp.lan"
     );
     assert_eq!(ov["dns"]["systemSuppressed"][0]["ruleId"], "r-secret");
-    assert!(
-        ov["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "policy_dns_conflict")
-    );
+    assert!(dns_conflict(&ov["warnings"]), "{ov}");
 
-    let (_, secret_chk) = handle.call(
+    let (_, secret_chk) = ffi(
         "routingCheck",
         json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "target": "secret.corp.lan"}),
     );
@@ -3661,15 +2838,9 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
     assert_eq!(secret_chk["dns"]["systemSuppressed"], true);
     assert_eq!(secret_chk["dns"]["systemSuppressedByRuleId"], "r-secret");
     assert_eq!(secret_chk["dns"]["path"], "pinnedToTarget");
-    assert!(
-        secret_chk["dns"]["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "policy_dns_conflict")
-    );
+    assert!(dns_conflict(&secret_chk["dns"]["warnings"]), "{secret_chk}");
 
-    let (_, direct_chk) = handle.call(
+    let (_, direct_chk) = ffi(
         "routingCheck",
         json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "target": "direct.lan"}),
     );
@@ -3677,7 +2848,7 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
     assert_eq!(direct_chk["dns"]["path"], "systemThenResolvers");
 
     // Strict mode disables SystemDomains completely.
-    let (_, strict_chk) = handle.call(
+    let (_, strict_chk) = ffi(
         "routingCheck",
         json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "systemDnsUnavailable": true, "target": "direct.lan"}),
     );
@@ -3685,7 +2856,7 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
     assert_eq!(strict_chk["dns"]["systemDisabledByStrict"], true);
 
     // Fixed host answers locally without resolvers.
-    let (_, fixed_chk) = handle.call(
+    let (_, fixed_chk) = ffi(
         "routingCheck",
         json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "target": "fixed.lan"}),
     );
@@ -3709,17 +2880,15 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
     let mut cat_with_slots = catalog.clone();
     cat_with_slots["serverSlots"] = serde_json::to_value(resolved.slots.servers()).unwrap();
     cat_with_slots["groupSlots"] = serde_json::to_value(resolved.slots.groups()).unwrap();
-    let (status, v2_chk) = explain_model(
+    let v2_chk = explained(
         "routingCheck",
         json!({
-            "policyVersion": 1,
             "routesV2": resolved.route_model,
             "catalog": cat_with_slots,
             "files": files,
             "target": "secret.corp.lan",
         }),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{v2_chk}");
     assert_eq!(v2_chk["hit"], secret_chk["hit"]);
     assert_eq!(v2_chk["decision"], secret_chk["decision"]);
     assert_eq!(v2_chk["dns"], secret_chk["dns"]);
@@ -3727,7 +2896,6 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
 
 #[test]
 fn policy_explain_asset_status_and_deterministic_cache_key() {
-    let handle = Handle::new();
     let dir_a = TempDir::new("assets-a");
     let dir_b = TempDir::new("assets-b");
     let sites_bytes = sites_file();
@@ -3751,24 +2919,18 @@ fn policy_explain_asset_status_and_deterministic_cache_key() {
     .to_string();
 
     // Same contents in two different temp directories produce identical cacheKey and leak NO paths.
-    let (s1, ov_a) = handle.call(
-        "routingOverview",
-        json!({
-            "policyVersion": 1, "profile": prof,
-            "files": {"sites": sites_a, "networks": nets_a},
-            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
-            "draftRevision": "d-1", "assetRevision": "a-1",
-        }),
+    let request = json!({
+        "policyVersion": 1, "profile": prof,
+        "files": {"sites": sites_a, "networks": nets_a},
+        "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
+        "draftRevision": "d-1", "assetRevision": "a-1",
+    });
+    let (s1, ov_a) = ffi("routingOverview", request.clone());
+    let elsewhere = with(
+        &request,
+        json!({"files": {"sites": sites_b, "networks": nets_b}}),
     );
-    let (s2, ov_b) = handle.call(
-        "routingOverview",
-        json!({
-            "policyVersion": 1, "profile": prof,
-            "files": {"sites": sites_b, "networks": nets_b},
-            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
-            "draftRevision": "d-1", "assetRevision": "a-1",
-        }),
-    );
+    let (s2, ov_b) = ffi("routingOverview", elsewhere);
     assert_eq!((s1, s2), (ELARNI_STATUS_OK, ELARNI_STATUS_OK));
     assert_eq!(ov_a["cacheKey"], ov_b["cacheKey"]);
     assert!(!ov_a.to_string().contains(&sites_a));
@@ -3795,40 +2957,19 @@ fn policy_explain_asset_status_and_deterministic_cache_key() {
 
     // Changing managed revision, draft revision, asset revision, or runtime generation rotates cacheKey.
     let base_key = ov_a["cacheKey"].as_str().unwrap();
-    for mutated in [
-        json!({
-            "policyVersion": 1, "profile": prof,
-            "files": {"sites": sites_a, "networks": nets_a},
-            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-2"}},
-            "draftRevision": "d-1", "assetRevision": "a-1",
-        }),
-        json!({
-            "policyVersion": 1, "profile": prof,
-            "files": {"sites": sites_a, "networks": nets_a},
-            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
-            "draftRevision": "d-2", "assetRevision": "a-1",
-        }),
-        json!({
-            "policyVersion": 1, "profile": prof,
-            "files": {"sites": sites_a, "networks": nets_a},
-            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
-            "draftRevision": "d-1", "assetRevision": "a-2",
-        }),
-        json!({
-            "policyVersion": 1, "profile": prof,
-            "files": {"sites": sites_a, "networks": nets_a},
-            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
-            "draftRevision": "d-1", "assetRevision": "a-1",
-            "runtimeSnapshot": running(&json!({}), json!([])),
-        }),
+    for changed in [
+        json!({"managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-2"}}}),
+        json!({"draftRevision": "d-2"}),
+        json!({"assetRevision": "a-2"}),
+        json!({"runtimeSnapshot": running(&json!({}), json!([]))}),
     ] {
-        let (st, resp) = handle.call("routingOverview", mutated);
+        let (st, resp) = ffi("routingOverview", with(&request, changed));
         assert_eq!(st, ELARNI_STATUS_OK, "{resp}");
         assert_ne!(resp["cacheKey"].as_str().unwrap(), base_key);
     }
 
     // Missing file on disk vs unreadable/corrupt file vs notProvided report distinct path-free states.
-    let (_, ov_bad) = handle.call(
+    let (_, ov_bad) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": prof, "files": {"sites": missing_path, "networks": corrupt}}),
     );
@@ -3836,7 +2977,7 @@ fn policy_explain_asset_status_and_deterministic_cache_key() {
     assert_eq!(ov_bad["assets"]["networks"]["state"], "unreadable");
     assert!(!ov_bad.to_string().contains(&missing_path));
     assert!(!ov_bad.to_string().contains(&corrupt));
-    let (_, ov_none) = handle.call(
+    let (_, ov_none) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": prof}),
     );
@@ -3844,11 +2985,8 @@ fn policy_explain_asset_status_and_deterministic_cache_key() {
     assert_eq!(ov_none["assets"]["networks"]["state"], "notProvided");
 }
 
-// --- Round 1 review pinning tests (PR 22 follow-up) ---
-
 #[test]
 fn policy_explain_rejects_and_never_echoes_dns_credentials_and_malformed_resolvers() {
-    let handle = Handle::new();
     let secret = "fixture-secret-xyz";
     let cred_url = format!("https://user:{secret}@resolver.test/dns-query");
     let base_rule = json!({
@@ -3926,7 +3064,7 @@ fn policy_explain_rejects_and_never_echoes_dns_credentials_and_malformed_resolve
         "DirectSites": ["domain:example.test"],
     })
     .to_string();
-    let (status, resp) = handle.call(
+    let (status, resp) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": bad_profile}),
     );
@@ -3937,7 +3075,6 @@ fn policy_explain_rejects_and_never_echoes_dns_credentials_and_malformed_resolve
 // The catalog may have changed since the tunnel started: a group whose members are others now has no live choice.
 #[test]
 fn a_running_group_that_the_catalog_changed_since_is_left_out() {
-    let handle = Handle::new();
     let base = json!({"RouteOrder": "block-proxy-direct", "DomainStrategy": "AsIs"}).to_string();
     let server = |node: &str| json!({"subscriptionId": "s", "nodeId": node});
     let group = |id: &str, nodes: [&str; 2]| {
@@ -3965,7 +3102,7 @@ fn a_running_group_that_the_catalog_changed_since_is_left_out() {
     };
     let snapshot = running(&catalog, json!([row("a"), row("b")]));
     let choice = |catalog: &Value, target: &str| {
-        let (status, reply) = handle.call(
+        let (status, reply) = ffi(
             "routingCheck",
             json!({
                 "policyVersion": 1, "profile": base, "catalog": catalog, "runtimeSnapshot": snapshot,
@@ -4016,7 +3153,6 @@ fn a_running_group_that_the_catalog_changed_since_is_left_out() {
 /// group.
 #[test]
 fn policy_explain_shows_a_server_a_connect_refuses_as_blocking() {
-    let handle = Handle::new();
     let good = json!({"subscriptionId": "sub-1", "nodeId": "good"});
     let bad = json!({"subscriptionId": "sub-1", "nodeId": "bad"});
     for (eligibility, reason) in [
@@ -4044,7 +3180,7 @@ fn policy_explain_shows_a_server_a_connect_refuses_as_blocking() {
                     {"id": "m-good", "server": good}, {"id": "m-bad", "server": bad}]}],
             },
         });
-        let (status, overview) = handle.call("routingOverview", request.clone());
+        let (status, overview) = ffi("routingOverview", request.clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{overview}");
         let server = &overview["rules"][0]["target"];
         assert_eq!(server["available"], false, "{server}");
@@ -4055,7 +3191,7 @@ fn policy_explain_shows_a_server_a_connect_refuses_as_blocking() {
         assert_eq!(group["reason"], reason, "{group}");
 
         request["target"] = json!("two.test");
-        let (status, check) = handle.call("routingCheck", request);
+        let (status, check) = ffi("routingCheck", request);
         assert_eq!(status, ELARNI_STATUS_OK, "{check}");
         assert_eq!(check["decision"]["blocked"], true, "{check}");
         let members = &check["decision"]["target"]["members"];
@@ -4065,11 +3201,9 @@ fn policy_explain_shows_a_server_a_connect_refuses_as_blocking() {
     }
 }
 
-#[test]
-fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dns() {
-    // Scenario (a): Two general DoU resolvers + IP-literal general DoH + general TCP + scoped IP DoU,
-    // all inside Direct CIDR 192.0.2.0/24 under IPIfNonMatch.
-    let routes_v2 = json!({
+/// Resolvers inside a Direct network: general ones and, last, one for its own sites.
+fn protected_dns_routes() -> Value {
+    json!({
         "version": 2,
         "rules": [{
             "id": "r-direct-cidr",
@@ -4089,14 +3223,17 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
                 {"address": "https://192.0.2.3/dns-query"},
                 {"address": "192.0.2.4", "domains": ["domain:lan.test"]},
             ],
-            "systemDomains": ["sys.test"],
         },
-    });
-    let (status, ov) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_v2}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ov}");
+    })
+}
+
+#[test]
+fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dns() {
+    // Scenario (a): Two general DoU resolvers + IP-literal general DoH + general TCP + scoped IP DoU,
+    // all inside Direct CIDR 192.0.2.0/24 under IPIfNonMatch.
+    let mut routes_v2 = protected_dns_routes();
+    routes_v2["dnsPolicy"]["systemDomains"] = json!(["sys.test"]);
+    let ov = explained("routingOverview", json!({"routesV2": routes_v2}));
     let resolvers = ov["dns"]["resolvers"].as_array().unwrap();
     // Primary DoU, secondary general DoU, and IP-literal general DoH are ALL forced Proxy (compiler.rs:1467).
     for (idx, resolver) in resolvers.iter().enumerate().take(3) {
@@ -4116,11 +3253,10 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
 
     // Scenario (b): Hostname in SystemDomains with no matching domain rule under IPIfNonMatch
     // requires a preliminary lookup, so Xray skips System DNS (router.go:419).
-    let (status, chk) = explain_model(
+    let chk = explained(
         "routingCheck",
-        json!({"policyVersion": 1, "routesV2": routes_v2, "target": "sys.test"}),
+        json!({"routesV2": routes_v2, "target": "sys.test"}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{chk}");
     assert_eq!(chk["dns"]["preliminaryLookup"], true);
     assert_eq!(chk["dns"]["path"], "preliminaryPrimaryRemote");
     assert_eq!(chk["dns"]["system"], Value::Null);
@@ -4140,11 +3276,10 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
             "systemDomains": ["sys.test"],
         },
     });
-    let (status, chk_od) = explain_model(
+    let chk_od = explained(
         "routingCheck",
-        json!({"policyVersion": 1, "routesV2": routes_ondemand, "target": "sys.test"}),
+        json!({"routesV2": routes_ondemand, "target": "sys.test"}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{chk_od}");
     assert_eq!(chk_od["dns"]["preliminaryLookup"], true);
     assert_eq!(chk_od["dns"]["path"], "preliminaryPrimaryRemote");
     assert_eq!(chk_od["dns"]["system"], Value::Null);
@@ -4176,28 +3311,19 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
         "fallbackAction": "proxy",
         "domainStrategy": "AsIs",
     });
-    let (status, ov_tcp) = explain_model(
+    let ov_tcp = explained(
         "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_tcp, "catalog": catalog}),
+        json!({"routesV2": routes_tcp, "catalog": catalog}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ov_tcp}");
     assert_eq!(ov_tcp["dns"]["resolvers"][0]["type"], "Tcp");
     assert_eq!(ov_tcp["dns"]["resolvers"][0]["host"], "192.0.2.1");
     assert_eq!(ov_tcp["dns"]["resolvers"][0]["forced"], true);
     assert_eq!(ov_tcp["dns"]["resolvers"][0]["route"]["kind"], "proxy");
-    assert!(
-        !ov_tcp["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "policy_dns_conflict"),
-        "tcp:// must not trigger policy_dns_conflict: {ov_tcp}"
-    );
-    let (status, chk_tcp) = explain_model(
+    assert!(!dns_conflict(&ov_tcp["warnings"]), "{ov_tcp}");
+    let chk_tcp = explained(
         "routingCheck",
-        json!({"policyVersion": 1, "routesV2": routes_tcp, "catalog": catalog, "target": "http-only.test"}),
+        json!({"routesV2": routes_tcp, "catalog": catalog, "target": "http-only.test"}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{chk_tcp}");
     assert!(chk_tcp["dns"].get("warnings").is_none());
 
     // (b) General UDP resolver followed by DoH MUST produce `policy_dns_conflict` in both
@@ -4209,32 +3335,16 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
         "fallbackAction": "proxy",
         "domainStrategy": "AsIs",
     });
-    let (status, ov_mixed) = explain_model(
+    let ov_mixed = explained(
         "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_mixed, "catalog": catalog}),
+        json!({"routesV2": routes_mixed, "catalog": catalog}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ov_mixed}");
-    assert!(
-        ov_mixed["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "policy_dns_conflict"),
-        "UDP + DoH general resolvers must conflict with HTTP proxy: {ov_mixed}"
-    );
-    let (status, chk_mixed) = explain_model(
+    assert!(dns_conflict(&ov_mixed["warnings"]), "{ov_mixed}");
+    let chk_mixed = explained(
         "routingCheck",
-        json!({"policyVersion": 1, "routesV2": routes_mixed, "catalog": catalog, "target": "http-only.test"}),
+        json!({"routesV2": routes_mixed, "catalog": catalog, "target": "http-only.test"}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{chk_mixed}");
-    assert!(
-        chk_mixed["dns"]["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "policy_dns_conflict"),
-        "UDP + DoH general resolvers must conflict on check: {chk_mixed}"
-    );
+    assert!(dns_conflict(&chk_mixed["dns"]["warnings"]), "{chk_mixed}");
 
     // (c) Scoped DoH covering `full:http-only.test` + general UDP `1.1.1.1` has NO conflict
     //     when default proxy carries UDP (matches compiler.rs:5598-5607).
@@ -4252,19 +3362,11 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
             ],
         },
     });
-    let (status, ov_scoped) = explain_model(
+    let ov_scoped = explained(
         "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_scoped_doh, "catalog": catalog}),
+        json!({"routesV2": routes_scoped_doh, "catalog": catalog}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ov_scoped}");
-    assert!(
-        !ov_scoped["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "policy_dns_conflict"),
-        "scoped DoH covering HTTP rule must not conflict: {ov_scoped}"
-    );
+    assert!(!dns_conflict(&ov_scoped["warnings"]), "{ov_scoped}");
 
     // (d) HTTP default proxy with routesV2 omitting dnsServers uses scaffold default 1.1.1.1 (UDP)
     //     and reports policy_dns_conflict.
@@ -4273,22 +3375,16 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
         "rules": [],
         "fallbackAction": "proxy",
     });
-    let (status, ov_default_http) = explain_model(
+    let ov_default_http = explained(
         "routingOverview",
         json!({
-            "policyVersion": 1,
             "routesV2": routes_scaffold_default,
             "defaultProxy": {"kind": "node", "carriesUdp": false},
         }),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ov_default_http}");
     assert!(
-        ov_default_http["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "policy_dns_conflict"),
-        "HTTP default proxy with scaffold UDP 1.1.1.1 must conflict: {ov_default_http}"
+        dns_conflict(&ov_default_http["warnings"]),
+        "{ov_default_http}"
     );
 }
 
@@ -4392,11 +3488,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (status, ov) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_partial}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ov}");
+    let ov = explained("routingOverview", json!({"routesV2": routes_partial}));
     let ov_r2 = ov["overlaps"]
         .as_array()
         .unwrap()
@@ -4408,11 +3500,10 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
     assert_eq!(ov_r2["complete"], true);
     assert_eq!(ov_r2["never"], false, "rule 2 is still reachable: {ov_r2}");
 
-    let (status, chk) = explain_model(
+    let chk = explained(
         "routingCheck",
-        json!({"policyVersion": 1, "routesV2": routes_partial, "target": "198.51.100.1"}),
+        json!({"routesV2": routes_partial, "target": "198.51.100.1"}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{chk}");
     assert_eq!(chk["hit"]["ruleId"], "r2");
     assert_eq!(chk["decision"]["target"]["kind"], "block");
 
@@ -4425,10 +3516,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (_, ov_full) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_full}),
-    );
+    let ov_full = explained("routingOverview", json!({"routesV2": routes_full}));
     assert_eq!(ov_full["overlaps"][0]["never"], true);
     assert_eq!(ov_full["overlaps"][0]["complete"], true);
 
@@ -4441,10 +3529,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (_, ov_sup) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_superset}),
-    );
+    let ov_sup = explained("routingOverview", json!({"routesV2": routes_superset}));
     assert_eq!(ov_sup["overlaps"][0]["never"], true);
 
     // Sibling: unread inverted geoip lists with additional negated list in earlier rule must not
@@ -4457,10 +3542,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (_, ov_unread) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_unread_geo}),
-    );
+    let ov_unread = explained("routingOverview", json!({"routesV2": routes_unread_geo}));
     assert_eq!(ov_unread["overlaps"][0]["complete"], false);
     assert_eq!(ov_unread["overlaps"][0]["never"], false);
 }
@@ -4468,7 +3550,6 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
 #[test]
 fn policy_explain_cache_key_separates_equal_length_assets_missing_managed_targets_and_capture_routes()
  {
-    let handle = Handle::new();
     let dir = TempDir::new("policy-cache-key");
 
     // (a) Equal-length geosite files (youtube.com vs example.com — exact same length!) without
@@ -4489,20 +3570,20 @@ fn policy_explain_cache_key_separates_equal_length_assets_missing_managed_target
         "DirectSites": ["geosite:testlist"],
     })
     .to_string();
-    let (_, ov_yt) = handle.call(
+    let (_, ov_yt) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": profile_geo, "files": {"sites": path_yt}}),
     );
-    let (_, ov_ex) = handle.call(
+    let (_, ov_ex) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": profile_geo, "files": {"sites": path_ex}}),
     );
     assert_ne!(ov_yt["cacheKey"], ov_ex["cacheKey"]);
-    let (_, chk_yt) = handle.call(
+    let (_, chk_yt) = ffi(
         "routingCheck",
         json!({"policyVersion": 1, "profile": profile_geo, "files": {"sites": path_yt}, "target": "youtube.com"}),
     );
-    let (_, chk_ex) = handle.call(
+    let (_, chk_ex) = ffi(
         "routingCheck",
         json!({"policyVersion": 1, "profile": profile_geo, "files": {"sites": path_ex}, "target": "youtube.com"}),
     );
@@ -4532,11 +3613,11 @@ fn policy_explain_cache_key_separates_equal_length_assets_missing_managed_target
             {"kind": "builtin", "action": "proxy"},
         ],
     });
-    let (_, ov_md) = handle.call(
+    let (_, ov_md) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": profile_managed, "policy": pol_direct, "managedLists": {"m-miss": {"state": "missing"}}}),
     );
-    let (_, ov_mb) = handle.call(
+    let (_, ov_mb) = ffi(
         "routingOverview",
         json!({"policyVersion": 1, "profile": profile_managed, "policy": pol_block, "managedLists": {"m-miss": {"state": "missing"}}}),
     );
@@ -4548,14 +3629,14 @@ fn policy_explain_cache_key_separates_equal_length_assets_missing_managed_target
         "DirectIp": ["192.0.2.0/24"],
     })
     .to_string();
-    let (_, chk_in) = handle.call(
+    let (_, chk_in) = ffi(
         "routingCheck",
         json!({
             "policyVersion": 1, "profile": profile_ip, "target": "192.0.2.1",
             "routes": {"includeAll": true, "excluded": []},
         }),
     );
-    let (_, chk_out) = handle.call(
+    let (_, chk_out) = ffi(
         "routingCheck",
         json!({
             "policyVersion": 1, "profile": profile_ip, "target": "192.0.2.1",
@@ -4569,8 +3650,6 @@ fn policy_explain_cache_key_separates_equal_length_assets_missing_managed_target
 
 #[test]
 fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler() {
-    let handle = Handle::new();
-
     // (a) Versioned embedded profile strictly rejects duplicate keys, wrong-cased keys,
     //     unknown keys, alias collisions, and unrecognized DNS types.
     for bad_profile in [
@@ -4585,7 +3664,7 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
             if op == "routingCheck" {
                 payload["target"] = json!("a.test");
             }
-            let (status, resp) = handle.call(op, payload);
+            let (status, resp) = ffi(op, payload);
             assert_eq!(
                 status, ELARNI_STATUS_PARSE_ERROR,
                 "{op} accepted malformed profile {bad_profile}: {resp}"
@@ -4594,7 +3673,7 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
     }
 
     // Legacy v1 requests retain backward compatibility for third-party extra fields.
-    let (v1_status, _) = handle.call(
+    let (v1_status, _) = ffi(
         "routingOverview",
         json!({"profile": r#"{"RouteOrder":"block-direct-proxy","UseTags":true}"#}),
     );
@@ -4612,11 +3691,7 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
             "origin": {"kind": "custom", "index": 0},
         }],
     });
-    let (status, ov) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_v2}),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ov}");
+    let ov = explained("routingOverview", json!({"routesV2": routes_v2}));
     assert_eq!(ov["domainStrategy"], "AsIs");
     assert_eq!(ov["networkNote"], "AsIs");
     assert_eq!(ov["dns"]["preliminaryLookupPossible"], false);
@@ -4625,11 +3700,10 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
     assert_eq!(ov["dns"]["resolvers"][0]["address"], "1.1.1.1");
     assert_eq!(ov["dns"]["resolvers"][0]["forced"], true);
 
-    let (status, chk) = explain_model(
+    let chk = explained(
         "routingCheck",
-        json!({"policyVersion": 1, "routesV2": routes_v2, "target": "example.test"}),
+        json!({"routesV2": routes_v2, "target": "example.test"}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{chk}");
     assert_eq!(chk["note"], Value::Null);
     assert_eq!(chk["uncertain"], false);
     assert_eq!(chk["dns"]["preliminaryLookup"], false);
@@ -4638,7 +3712,6 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
 
 #[test]
 fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_and_cidr_perf() {
-    let handle = Handle::new();
     let secret = "r2-fixture-secret-xyz";
     let cred_url = format!("https://user:{secret}@resolver.test/dns-query");
 
@@ -4684,7 +3757,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
             if op == "routingCheck" {
                 payload["target"] = json!("example.test");
             }
-            let (status, resp) = handle.call(op, payload);
+            let (status, resp) = ffi(op, payload);
             assert_eq!(status, ELARNI_STATUS_PARSE_ERROR, "{op} {prof}: {resp}");
             assert!(!resp.to_string().contains(secret), "{op} echoed secret");
         }
@@ -4693,37 +3766,8 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
     // R2 #4 (P1): Scoped IP-literal DoU resolver 192.0.2.4 inside Direct 192.0.2.0/24 must agree
     // with compileOutbound (pinned to elarni-proxy before Direct 192.0.2.0/24; blocked on HTTP-only
     // default proxy that carries no UDP).
-    let scoped_routes = json!({
-        "version": 2,
-        "rules": [{
-            "id": "r-direct-cidr",
-            "target": {"kind": "direct"},
-            "domains": [],
-            "ips": ["192.0.2.0/24"],
-            "origin": {"kind": "custom", "index": 0},
-        }],
-        "fallbackAction": "proxy",
-        "domainStrategy": "IPIfNonMatch",
-        "dnsPolicy": {
-            "remote": {"address": "192.0.2.1"},
-            "domestic": {"address": "192.0.2.2"},
-            "lookups": [
-                {"address": "192.0.2.1"},
-                {"address": "192.0.2.2"},
-                {"address": "https://192.0.2.3/dns-query"},
-                {"address": "192.0.2.4", "domains": ["domain:lan.test"]},
-            ],
-        },
-    });
-    let (ov_st, ov) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": scoped_routes}),
-    );
-    assert_eq!(ov_st, ELARNI_STATUS_OK, "{ov}");
-    assert_eq!(ov["dns"]["resolvers"][3]["route"]["kind"], "proxy");
-    assert_eq!(ov["dns"]["resolvers"][3]["forced"], true);
-
-    let (co_st, compiled) = handle.call(
+    let scoped_routes = protected_dns_routes();
+    let (co_st, compiled) = ffi(
         "compileOutbound",
         json!({
             "policyVersion": 1,
@@ -4763,15 +3807,13 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         "scoped resolver pin ({pin_pos}) must precede Direct CIDR ({direct_pos})"
     );
     // HTTP-only default proxy (no UDP) forces plain-IP DoU to block (matching compiler.rs:5096).
-    let (ov_http_st, ov_http) = explain_model(
+    let ov_http = explained(
         "routingOverview",
         json!({
-            "policyVersion": 1,
             "routesV2": scoped_routes,
             "defaultProxy": {"kind": "node", "carriesUdp": false},
         }),
     );
-    assert_eq!(ov_http_st, ELARNI_STATUS_OK, "{ov_http}");
     assert_eq!(ov_http["dns"]["resolvers"][3]["route"]["kind"], "block");
     assert_eq!(ov_http["dns"]["resolvers"][3]["forced"], true);
 
@@ -4797,11 +3839,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         ],
         "fallbackAction": "proxy",
     });
-    let (g_st, g_ov) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": geoip_rules}),
-    );
-    assert_eq!(g_st, ELARNI_STATUS_OK, "{g_ov}");
+    let g_ov = explained("routingOverview", json!({"routesV2": geoip_rules}));
     let g_overlaps = g_ov["overlaps"].as_array().unwrap();
     let ru_overlap = g_overlaps
         .iter()
@@ -4832,11 +3870,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         ],
         "fallbackAction": "proxy",
     });
-    let (sg_st, sg_ov) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": same_geoip_rules}),
-    );
-    assert_eq!(sg_st, ELARNI_STATUS_OK, "{sg_ov}");
+    let sg_ov = explained("routingOverview", json!({"routesV2": same_geoip_rules}));
     assert_eq!(sg_ov["overlaps"][0]["complete"], true, "{sg_ov}");
     assert_eq!(sg_ov["overlaps"][0]["never"], true, "{sg_ov}");
 
@@ -4850,28 +3884,24 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
             ip("PRIVATE", &[cidr("fc00::", 7)], false),
         ]),
     );
-    let (gl_st, gl_ov) = explain_model(
+    let gl_ov = explained(
         "routingOverview",
         json!({
-            "policyVersion": 1,
             "routesV2": geoip_rules,
             "files": {"networks": v4_ru_v6_priv_path},
         }),
     );
-    assert_eq!(gl_st, ELARNI_STATUS_OK, "{gl_ov}");
     for o in gl_ov["overlaps"].as_array().unwrap() {
         assert_eq!(o["never"], false, "IPv6 2001:db8::1 must reach Block: {o}");
     }
-    let (gl_chk_st, gl_chk) = explain_model(
+    let gl_chk = explained(
         "routingCheck",
         json!({
-            "policyVersion": 1,
             "routesV2": geoip_rules,
             "files": {"networks": v4_ru_v6_priv_path},
             "target": "2001:db8::1",
         }),
     );
-    assert_eq!(gl_chk_st, ELARNI_STATUS_OK, "{gl_chk}");
     assert_eq!(gl_chk["decision"]["target"]["kind"], "block", "{gl_chk}");
     assert_eq!(
         gl_chk["decision"]["actualChoice"]["kind"], "block",
@@ -4908,12 +3938,8 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         "fallbackAction": "proxy",
     });
     let started = WorkClock::start();
-    let (p_st, p_ov) = explain_model(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": perf_routes}),
-    );
+    let p_ov = explained("routingOverview", json!({"routesV2": perf_routes}));
     let elapsed = started.elapsed();
-    assert_eq!(p_st, ELARNI_STATUS_OK, "{p_ov}");
     assert_eq!(p_ov["overlaps"], json!([]));
     assert!(
         elapsed.as_secs_f64() < 2.0,

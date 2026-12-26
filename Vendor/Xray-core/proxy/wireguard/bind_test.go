@@ -8,20 +8,14 @@ import (
 	"os"
 	"runtime"
 	"sync"
-	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/retry"
+	"github.com/xtls/xray-core/internal/udptest"
 	"golang.zx2c4.com/wireguard/conn"
 )
-
-type testCounter struct{ atomic.Int64 }
-
-func (c *testCounter) Value() int64      { return c.Load() }
-func (c *testCounter) Set(v int64) int64 { return c.Swap(v) }
-func (c *testCounter) Add(v int64) int64 { return c.Int64.Add(v) - v }
 
 // Linux reads and writes the queued datagrams of a batch in one system call; the
 // counters, reserved bytes and endpoints stay as they were per datagram. The socket is
@@ -36,7 +30,7 @@ func TestBindMovesDatagramBatchesWithReservedBytesAndCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	read, written := &testCounter{}, &testCounter{}
+	read, written := &stats.Counter{}, &stats.Counter{}
 	b := &bind{reserved: []byte{7, 8, 9}, listenFunc: func() (net.PacketConn, bool, error) {
 		return &PacketCounterConnection{PacketConn: socket, ReadCounter: read, WriteCounter: written}, false, nil
 	}}
@@ -131,7 +125,7 @@ func TestBindEnlargesTheSocketBuffers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaultSize := receiveBuffer(t, fresh)
+	defaultSize := udptest.ReceiveBuffer(t, fresh)
 	fresh.Close()
 	socket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -142,23 +136,9 @@ func TestBindEnlargesTheSocketBuffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	if size := receiveBuffer(t, socket); size <= defaultSize {
+	if size := udptest.ReceiveBuffer(t, socket); size <= defaultSize {
 		t.Fatalf("receive buffer %d, default %d", size, defaultSize)
 	}
-}
-
-func receiveBuffer(t *testing.T, conn syscall.Conn) int {
-	t.Helper()
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	size := 0
-	raw.Control(func(fd uintptr) { size, err = getReceiveBuffer(fd) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	return size
 }
 
 // Every received datagram allocated an endpoint, though the one peer rarely changes address.

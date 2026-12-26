@@ -3,6 +3,7 @@ package dispatcher
 import (
 	"context"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,8 +35,6 @@ type openConnection struct {
 	link *routing_session.Context
 	// The outbound that the router gave it.
 	outbound string
-	// The outbound it went on to after it re-entered routing through a loopback outbound, or nil.
-	final atomic.Pointer[string]
 	// A per-app rule gave it that outbound.
 	perApp bool
 	// Immutable dispatch-time logical ownership of the first decision and, after loopback
@@ -55,17 +54,8 @@ type openConnection struct {
 type ownerRevocation struct {
 	seq    uint64
 	filter routing.FlowOwnerFilter
-	tag    string
-	hasTag bool
 	all    bool
 }
-
-// Elarni: test hooks fired right before open-connection registration and loopback terminal-owner
-// publication to test concurrent reaping deterministically. Nil outside tests.
-var (
-	beforeTrackOpen       atomic.Pointer[func(routing.FlowOwnership)]
-	beforePublishTerminal atomic.Pointer[func(routing.FlowOwnership)]
-)
 
 func (c *openConnection) effectiveOwnership() routing.FlowOwnership {
 	if final := c.finalOwner.Load(); final != nil {
@@ -92,18 +82,12 @@ type routeMatcher interface {
 }
 
 func isLoopbackHandler(handler outbound.Handler) bool {
-	if handler == nil {
+	again, ok := handler.(reentering)
+	if !ok {
 		return false
 	}
-	if again, ok := handler.(reentering); ok {
-		if _, routed := again.NextInbound(); routed {
-			return true
-		}
-	}
-	if settings := handler.ProxySettings(); settings != nil {
-		return settings.Type == "xray.proxy.loopback.Config"
-	}
-	return false
+	_, routed := again.NextInbound()
+	return routed
 }
 
 // dispatchTracked hands a connection that the router routed to its outbound, and keeps it until
@@ -114,11 +98,6 @@ func isLoopbackHandler(handler outbound.Handler) bool {
 func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation, reapSeq uint64, finishInFlight func(), perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
 	isLoopback := isLoopbackHandler(handler)
 	if kept, _ := ctx.Value(openKey{}).(*openConnection); kept != nil {
-		if hook := beforePublishTerminal.Load(); hook != nil {
-			(*hook)(ownership)
-		}
-		tag := handler.Tag()
-		kept.final.Store(&tag)
 		finalOwner := ownership
 		kept.finalOwner.Store(&finalOwner)
 		if d.reapSeq.Load() != kept.pinnedReapSeq || d.generation.Load() != kept.pinnedGeneration {
@@ -139,9 +118,6 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		}
 		handler.Dispatch(ctx, link)
 		return
-	}
-	if hook := beforeTrackOpen.Load(); hook != nil {
-		(*hook)(ownership)
 	}
 	// The outbound returns once its context ends (task.Run), and cutting the link stops the
 	// inbound's side of a pipe. The link's ends are taken now: the outbound wraps them as it goes.
@@ -304,28 +280,6 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 	return ended
 }
 
-// CloseConnectionsThrough ends each open connection that goes through the outbound, also when it
-// reached it through a loopback outbound, and returns how many it ended.
-func (d *DefaultDispatcher) CloseConnectionsThrough(tag string) int {
-	d.rerouting.Lock()
-	defer d.rerouting.Unlock()
-	d.recordRevocationLocked(ownerRevocation{tag: tag, hasTag: true})
-	ended := 0
-	for _, connection := range d.open.list() {
-		through := connection.outbound
-		if final := connection.final.Load(); final != nil {
-			through = *final
-		}
-		if connection.ended || through != tag {
-			continue
-		}
-		connection.ended = true
-		connection.end()
-		ended++
-	}
-	return ended
-}
-
 // CloseRecoveryConnections ends open connections owned strictly by global Recovery (never policy
 // group, Per-App, Direct, or fixed-outbound flows) that went through memberTag (and balancer when
 // non-empty), including after loopback re-entry (Elarni F1 owner isolation).
@@ -450,10 +404,7 @@ func (d *DefaultDispatcher) endInFlightDispatch(seq uint64) {
 }
 
 func (d *DefaultDispatcher) inFlightBoundsLocked() (oldest uint64, anyActive bool) {
-	for seq, count := range d.inFlight {
-		if count <= 0 {
-			continue
-		}
+	for seq := range d.inFlight {
 		if !anyActive || seq < oldest {
 			oldest = seq
 			anyActive = true
@@ -467,40 +418,18 @@ func (d *DefaultDispatcher) inFlightBoundsLocked() (oldest uint64, anyActive boo
 func (d *DefaultDispatcher) pruneRevocationsLocked() {
 	d.inFlightMu.Lock()
 	defer d.inFlightMu.Unlock()
-	if len(d.revocations) == 0 {
-		d.hasRevocations = false
-		return
-	}
 	oldest, anyActive := d.inFlightBoundsLocked()
-	if !anyActive {
-		d.revocations = nil
-		d.hasRevocations = false
-		return
-	}
-	kept := d.revocations[:0]
-	for _, rev := range d.revocations {
-		if rev.seq > oldest {
-			kept = append(kept, rev)
-		}
-	}
-	if len(kept) == 0 {
-		d.revocations = nil
-		d.hasRevocations = false
-		return
-	}
-	d.revocations = kept
-	d.hasRevocations = true
+	d.revocations = slices.DeleteFunc(d.revocations, func(rev ownerRevocation) bool {
+		return !anyActive || rev.seq <= oldest
+	})
+	d.hasRevocations = len(d.revocations) > 0
 }
 
 func sameRevocationScope(a, b routing.FlowOwnerFilter) bool {
 	return a.Role == b.Role &&
-		a.HasRuleSet == b.HasRuleSet &&
-		a.RuleSet == b.RuleSet &&
 		a.PolicyGroup == b.PolicyGroup &&
 		a.Balancer == b.Balancer &&
-		a.SelectedTag == b.SelectedTag &&
-		a.RuleTag == b.RuleTag &&
-		a.ManifestRevision == b.ManifestRevision
+		a.SelectedTag == b.SelectedTag
 }
 
 // dominatesGenerationCap reports whether capA matches every generation matched by capB
@@ -512,7 +441,7 @@ func dominatesGenerationCap(capA, capB uint64) bool {
 // recordRevocationLocked records a reaping barrier and advances d.reapSeq BEFORE d.open.list() is
 // scanned so any dispatch that pinned before this reap is guaranteed to see d.reapSeq != reapSeq.
 // Older revocations are dropped only when strictly subsumed by the newer barrier (identical scope
-// and dominating caps on every axis) or pruned against active in-flight dispatches; incomparable
+// and a dominating cap) or pruned against active in-flight dispatches; incomparable
 // filters and unrelated owners are never merged.
 func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
 	seq := d.reapSeq.Add(1)
@@ -523,13 +452,9 @@ func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
 	} else {
 		kept := d.revocations[:0]
 		for _, existing := range d.revocations {
-			if rev.hasTag && existing.hasTag && existing.tag == rev.tag {
-				continue
-			}
 			if !rev.filter.IsZero() && !existing.filter.IsZero() &&
 				sameRevocationScope(existing.filter, rev.filter) &&
-				dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) &&
-				dominatesGenerationCap(rev.filter.MaxRouteGeneration, existing.filter.MaxRouteGeneration) {
+				dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) {
 				continue
 			}
 			kept = append(kept, existing)
@@ -545,9 +470,6 @@ func (d *DefaultDispatcher) matchesRevocationLocked(ownership routing.FlowOwners
 			continue
 		}
 		if rev.all {
-			return true
-		}
-		if rev.hasTag && ownership.SelectedTag == rev.tag {
 			return true
 		}
 		if !rev.filter.IsZero() && rev.filter.Matches(ownership) {

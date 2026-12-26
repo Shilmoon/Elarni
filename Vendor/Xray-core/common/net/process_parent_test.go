@@ -14,13 +14,32 @@ import (
 	"time"
 )
 
-// A parent test starts the test binary, which waits here.
+// The test binary waits here when startWaiting runs it.
 func TestHelperParentWaits(t *testing.T) {
 	if os.Getenv("ELARNI_PARENT_HELPER") != "1" {
 		return
 	}
 	fmt.Println("ready")
 	time.Sleep(30 * time.Second)
+}
+
+// startWaiting runs path, a copy of the test binary, with env added until the test ends.
+func startWaiting(t *testing.T, path string, env ...string) *exec.Cmd {
+	t.Helper()
+	command := exec.Command(path, "-test.run=^TestHelperParentWaits$")
+	command.Env = append(append(os.Environ(), "ELARNI_PARENT_HELPER=1"), env...)
+	output, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = command.Process.Kill(); _ = command.Wait() })
+	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("%s: %q %v", path, line, err)
+	}
+	return command
 }
 
 func sameProgram(a, b string) bool {
@@ -44,19 +63,7 @@ func TestParentProcessOfARunningProgram(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(self, "-test.run=^TestHelperParentWaits$")
-	command.Env = append(os.Environ(), "ELARNI_PARENT_HELPER=1")
-	output, err := command.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := command.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = command.Process.Kill(); _ = command.Wait() }()
-	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "ready\n" {
-		t.Fatalf("helper: %q %v", line, err)
-	}
+	command := startWaiting(t, self)
 	parent, ok := ParentProcess(command.Process.Pid)
 	if !ok || parent.PID != os.Getpid() || !sameProgram(parent.Path, self) || parent.Name != filepath.Base(parent.Path) ||
 		strings.Contains(parent.Path, `\`) {

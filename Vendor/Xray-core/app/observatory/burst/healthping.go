@@ -3,7 +3,6 @@ package burst
 import (
 	"context"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -85,10 +84,6 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 	} else if settings.SamplingCount > maxSamplingCount {
 		errors.LogWarning(ctx, "health check sampling count is too large, 256 is applied")
 		settings.SamplingCount = maxSamplingCount
-	}
-	maxSafeInterval := time.Duration(math.MaxInt64 / 2 / int64(settings.SamplingCount))
-	if settings.Interval > maxSafeInterval {
-		settings.Interval = maxSafeInterval
 	}
 	if settings.Timeout <= 0 {
 		// results are saved after all health pings finish,
@@ -178,23 +173,7 @@ type rtt struct {
 }
 
 func (h *HealthPing) samplingPeriod() time.Duration {
-	sampling := h.Settings.SamplingCount
-	if sampling <= 0 {
-		sampling = 10
-	} else if sampling > maxSamplingCount {
-		sampling = maxSamplingCount
-	}
-	interval := h.Settings.Interval
-	if interval < 10*time.Second {
-		interval = 10 * time.Second
-	} else if interval > maxPingInterval {
-		interval = maxPingInterval
-	}
-	maxSafe := time.Duration(math.MaxInt64 / 2 / int64(sampling))
-	if interval > maxSafe {
-		interval = maxSafe
-	}
-	return interval * time.Duration(sampling)
+	return h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
 }
 
 // selectTagsForCheck returns up to limit tags per round, rotating round-robin when len(tags) > limit
@@ -218,9 +197,6 @@ func (h *HealthPing) selectTagsForCheck(tags []string, limit int) []string {
 func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.Duration, rounds int) {
 	if len(tags) == 0 || rounds <= 0 {
 		return
-	}
-	if rounds > maxSamplingCount {
-		rounds = maxSamplingCount
 	}
 	tags = h.selectTagsForCheck(tags, maxScheduledChecks)
 	if len(tags) > maxScheduledChecks/rounds {

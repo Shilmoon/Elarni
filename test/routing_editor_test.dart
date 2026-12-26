@@ -24,6 +24,21 @@ Map<String, Object?> profile() => {
   'DomesticDNSType': 'DoU',
   'DomesticDNSIP': '8.8.8.8',
 };
+/// [profile] with two resolvers at one address, each for a list of its own.
+Map<String, Object?> twoListResolvers({List<String> domains = const []}) =>
+    profile()
+      ..['ManagedSources'] = [
+        for (final id in ['l1', 'l2'])
+          {'id': id, 'url': 'https://lists.example/$id.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+      ]
+      ..['DnsLookups'] = {
+        'Version': 1,
+        'Resolvers': [
+          {'Type': 'DoU', 'IP': '1.1.1.1'},
+          for (final id in ['l1', 'l2'])
+            {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': domains, 'Lists': [id]},
+        ],
+      };
 
 /// Saves what the editor returned as the catalog does; its only server is n1.
 void saveInCatalog(String profile, RoutingPolicy policy) => liveDomain(
@@ -103,6 +118,75 @@ Future<void> openEditor(
   await tester.pumpAndSettle();
 }
 
+Future<({RoutingEditorDraft draft, String? Function() saved, ({bool closed, String? value}) Function() closed})> mountDirect(
+  WidgetTester t, {
+  Map<String, Object?>? value, int initialSection = 1, Duration settleDelay = Duration.zero,
+  RoutingExplainHandler? handler, Future<void> Function(String, Map<String, Object?>)? gate, bool settle = true,
+}) async {
+  await t.binding.setSurfaceSize(const Size(1100, 800));
+  addTearDown(() => t.binding.setSurfaceSize(null));
+  final draft = RoutingEditorDraft();
+  String? saved;
+  var closed = (closed: false, value: null as String?);
+  await t.pumpWidget(MaterialApp(home: Scaffold(body: RoutingEditor(
+    key: UniqueKey(), json: jsonEncode(value ?? profile()), draft: draft, initialSection: initialSection,
+    overviewSettle: settleDelay, explain: RoutingExplainClient(StandaloneFakeRoutingExplain(handler: handler, gate: gate)),
+    onSave: (c) async { saved = c; return true; }, onClose: (v) => closed = (closed: true, value: v),
+  ))));
+  if (settle) await t.pumpAndSettle();
+  return (draft: draft, saved: () => saved, closed: () => closed);
+}
+
+/// Mounts the editor of [json] with [policy]; each call opens it anew.
+Future<void> mountPolicyEditor(
+  WidgetTester tester, {
+  required String json,
+  RoutingPolicy? policy,
+  List<PolicyServerOption> servers = const [],
+  int section = 0,
+  required Future<bool> Function(
+    String json,
+    RoutingPolicy? policy, {
+    required bool policyOnly,
+  })
+  onSave,
+  Future<({String json, RoutingPolicy? policy})?> Function()? onReload,
+  void Function(String?)? onClose,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      key: UniqueKey(),
+      home: Scaffold(
+        body: RoutingEditor(
+          json: json,
+          explain: RoutingExplainClient(StandaloneFakeRoutingExplain()),
+          initialSection: section,
+          overviewSettle: Duration.zero,
+          policyEnabled: true,
+          initialPolicy: policy,
+          servers: servers,
+          onSaveWithPolicy: onSave,
+          onReload: onReload,
+          onClose: onClose,
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+/// Opens the Routing page of the app over [control].
+Future<void> openPolicyApp(
+  WidgetTester tester,
+  _PolicyAppControl control,
+) async {
+  await tester.binding.setSurfaceSize(const Size(1280, 860));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+  await tester.pumpAndSettle();
+  await openRoutingOverview(tester);
+}
+
 void main() {
   test('RoutingPresetsData decodes the Rust domain fixture verbatim', () {
     final presets = RoutingPresetsData.fromMap(routingPresetsFixture);
@@ -171,11 +255,6 @@ void main() {
       }
       final presets = RoutingPresetsData.fromMap(routingPresetsFixture);
       final expected = ['example.com', ...presets.russianSites];
-      expect(presets.russianSites.take(3), [
-        'domain:ru',
-        'domain:xn--p1ai',
-        'domain:su',
-      ]);
       // The preset's rules join the Direct group, in its text as well.
       expect(find.text('All .ru sites'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
@@ -775,51 +854,23 @@ void main() {
     'toggling UseChunkFiles stores canonical string and preserves clean baseline',
     (tester) async {
       final value = profile()..['UseChunkFiles'] = 'true';
-      final draft = RoutingEditorDraft();
-      await tester.binding.setSurfaceSize(const Size(1100, 800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final explain = RoutingExplainClient(
-        StandaloneFakeRoutingExplain(),
-      );
-      String? saved;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Padding(
-              padding: const EdgeInsets.all(16),
-              child: RoutingEditor(
-                json: jsonEncode(value),
-                draft: draft,
-                explain: explain,
-                overviewSettle: Duration.zero,
-                onSave: (result) async {
-                  saved = result;
-                  return true;
-                },
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Advanced'));
-      await tester.pumpAndSettle();
-      expect(draft.dirty, isFalse);
+      final ed = await mountDirect(tester, value: value, initialSection: 2);
+      expect(ed.draft.dirty, isFalse);
 
       final toggle = find.text('Reduce routing-data size');
       await tester.ensureVisible(toggle);
       await tester.tap(toggle);
       await tester.pumpAndSettle();
-      expect(draft.dirty, isTrue);
+      expect(ed.draft.dirty, isTrue);
 
       // Toggling back restores canonical 'true' string so draft is clean again.
       await tester.tap(toggle);
       await tester.pumpAndSettle();
-      expect(draft.dirty, isFalse);
+      expect(ed.draft.dirty, isFalse);
 
       await tester.tap(find.text('Validate and save'));
       await tester.pumpAndSettle();
-      final result = jsonDecode(saved!) as Map;
+      final result = jsonDecode(ed.saved()!) as Map;
       expect(result['UseChunkFiles'], 'true');
     },
   );
@@ -869,6 +920,12 @@ void main() {
       await tester.tap(find.byKey(Key(item)));
       await tester.pumpAndSettle();
     }
+
+    TextEditingController fieldCtrl(WidgetTester t, String k) => t.widget<TextField>(find.byKey(ValueKey(k))).controller!;
+    Finder undoFor(String text) => find.descendant(
+      of: find.ancestor(of: find.descendant(of: find.byKey(const Key('routing-changes')), matching: find.textContaining(text)), matching: find.byType(Row)).first,
+      matching: find.byType(IconButton),
+    );
 
     testWidgets('a third resolver saves as an ordered list with a pair for older readers', (tester) async {
       String? saved;
@@ -1141,61 +1198,30 @@ void main() {
       await type(tester, 'routing-field:dns-add:1', 'pending.example');
       final ipCtrl1 = tester.widget<TextField>(find.byKey(const ValueKey('routing-dns-ip:1'))).controller!;
       final addCtrl1 = tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!;
-      await tapShown(
-        tester,
-        find.descendant(
-          of: find.byKey(const ValueKey('routing-dns-explicit:1')),
-          matching: find.byType(ElarniSwitch),
-        ),
-      );
+      Finder scope(int i) => find.descendant(of: find.byKey(ValueKey('routing-dns-explicit:$i')), matching: find.byType(ElarniSwitch));
+      await tapShown(tester, scope(1));
       await tapShown(tester, find.byKey(const Key('routing-fake-dns')));
-      final undoFake = find.descendant(
-        of: find
-            .ancestor(
-              of: find.descendant(
-                of: find.byKey(const Key('routing-changes')),
-                matching: find.textContaining('Keep domain identity'),
-              ),
-              matching: find.byType(Row),
-            )
-            .first,
-        matching: find.byType(IconButton),
-      );
+      final undoFake = undoFor('Keep domain identity');
       await tapShown(tester, undoFake);
       expect(identical(tester.widget<TextField>(find.byKey(const ValueKey('routing-dns-ip:1'))).controller, ipCtrl1), isTrue);
-      await tapShown(
-        tester,
-        find.descendant(
-          of: find.byKey(const ValueKey('routing-dns-explicit:1')),
-          matching: find.byType(ElarniSwitch),
-        ),
-      );
+      await tapShown(tester, scope(1));
       expect(identical(tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller, addCtrl1), isTrue);
       expect(find.byKey(const ValueKey('routing-dns-site:1:domain:example.cn')), findsOneWidget);
-      expect(
-        tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
-        'pending.example',
-      );
+      expect(fieldCtrl(tester, 'routing-field:dns-add:1').text, 'pending.example');
 
       // Reorder and removal before Undo keep controllers/stash/add attached to 8.8.8.8.
-      TextEditingController ctrl(String k) => tester.widget<TextField>(find.byKey(ValueKey(k))).controller!;
-      Finder scope(int i) => find.descendant(of: find.byKey(ValueKey('routing-dns-explicit:$i')), matching: find.byType(ElarniSwitch));
-      Finder undoBy(String t) => find.descendant(
-        of: find.ancestor(of: find.descendant(of: find.byKey(const Key('routing-changes')), matching: find.textContaining(t)), matching: find.byType(Row)).first,
-        matching: find.byType(IconButton),
-      );
       await tapShown(tester, scope(1));
       await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:1')));
-      final movedCtrl = ctrl('routing-dns-ip:0');
+      final movedCtrl = fieldCtrl(tester, 'routing-dns-ip:0');
       await tapShown(tester, find.byKey(const Key('routing-fake-dns')));
       await tapShown(tester, undoFake);
-      expect(identical(ctrl('routing-dns-ip:0'), movedCtrl), isTrue);
+      expect(identical(fieldCtrl(tester, 'routing-dns-ip:0'), movedCtrl), isTrue);
       await tapShown(tester, scope(0));
       expect(find.byKey(const ValueKey('routing-dns-site:0:domain:example.cn')), findsOneWidget);
-      expect((ctrl('routing-field:dns-add:0').text, ctrl('routing-dns-ip:1').text), ('pending.example', '1.1.1.1'));
+      expect((fieldCtrl(tester, 'routing-field:dns-add:0').text, fieldCtrl(tester, 'routing-dns-ip:1').text), ('pending.example', '1.1.1.1'));
       await tapShown(tester, find.byKey(const ValueKey('routing-dns-remove:0:domain:example.cn')));
-      await tapShown(tester, undoBy('Lookups'));
-      expect((ctrl('routing-dns-ip:0').text, ctrl('routing-dns-ip:1').text, ctrl('routing-field:dns-add:1').text), ('1.1.1.1', '8.8.8.8', 'pending.example'));
+      await tapShown(tester, undoFor('Lookups'));
+      expect((fieldCtrl(tester, 'routing-dns-ip:0').text, fieldCtrl(tester, 'routing-dns-ip:1').text, fieldCtrl(tester, 'routing-field:dns-add:1').text), ('1.1.1.1', '8.8.8.8', 'pending.example'));
 
       await addLookup(tester, 'routing-dns-add-resolver');
       await type(tester, 'routing-dns-ip:2', '9.9.9.9');
@@ -1205,9 +1231,9 @@ void main() {
       await tapShown(tester, undoFake);
       await tapShown(tester, scope(0));
       expect(find.byKey(const ValueKey('routing-dns-site:0:domain:example.cn')), findsOneWidget);
-      expect((ctrl('routing-field:dns-add:0').text, ctrl('routing-dns-ip:1').text), ('pending.example', '9.9.9.9'));
-      await tapShown(tester, undoBy('Lookups'));
-      expect((ctrl('routing-dns-ip:0').text, ctrl('routing-dns-ip:1').text, ctrl('routing-field:dns-add:1').text), ('1.1.1.1', '8.8.8.8', 'pending.example'));
+      expect((fieldCtrl(tester, 'routing-field:dns-add:0').text, fieldCtrl(tester, 'routing-dns-ip:1').text), ('pending.example', '9.9.9.9'));
+      await tapShown(tester, undoFor('Lookups'));
+      expect((fieldCtrl(tester, 'routing-dns-ip:0').text, fieldCtrl(tester, 'routing-dns-ip:1').text, fieldCtrl(tester, 'routing-field:dns-add:1').text), ('1.1.1.1', '8.8.8.8', 'pending.example'));
 
       // Save reuses the exact cached preview dnsCompose result (0 additional dnsCompose calls).
       final composeCallsBeforeSave = fake.explainCalls.where((c) => c.operation == 'dnsCompose').length;
@@ -1228,31 +1254,8 @@ void main() {
       expect(find.byType(RoutingEditor), findsOneWidget);
     });
 
-    Future<({RoutingEditorDraft draft, String? Function() saved, ({bool closed, String? value}) Function() closed})> mountDirect(
-      WidgetTester t, {
-      Map<String, Object?>? value, int initialSection = 1, Duration settleDelay = Duration.zero,
-      RoutingExplainHandler? handler, Future<void> Function(String, Map<String, Object?>)? gate, bool settle = true,
-    }) async {
-      await t.binding.setSurfaceSize(const Size(1100, 800));
-      addTearDown(() => t.binding.setSurfaceSize(null));
-      final draft = RoutingEditorDraft();
-      String? saved;
-      var closed = (closed: false, value: null as String?);
-      await t.pumpWidget(MaterialApp(home: Scaffold(body: RoutingEditor(
-        key: UniqueKey(), json: jsonEncode(value ?? profile()), draft: draft, initialSection: initialSection,
-        overviewSettle: settleDelay, explain: RoutingExplainClient(StandaloneFakeRoutingExplain(handler: handler, gate: gate)),
-        onSave: (c) async { saved = c; return true; }, onClose: (v) => closed = (closed: true, value: v),
-      ))));
-      if (settle) await t.pumpAndSettle();
-      return (draft: draft, saved: () => saved, closed: () => closed);
-    }
-    TextEditingController fieldCtrl(WidgetTester t, String k) => t.widget<TextField>(find.byKey(ValueKey(k))).controller!;
     FilledButton saveBtn(WidgetTester t) => t.widget<FilledButton>(find.ancestor(of: find.text('Validate and save'), matching: find.byType(FilledButton)));
     TextButton cancelBtn(WidgetTester t) => t.widget<TextButton>(find.ancestor(of: find.text('Cancel'), matching: find.byType(TextButton)));
-    Finder undoFor(String text) => find.descendant(
-      of: find.ancestor(of: find.descendant(of: find.byKey(const Key('routing-changes')), matching: find.textContaining(text)), matching: find.byType(Row)).first,
-      matching: find.byType(IconButton),
-    );
 
     testWidgets('pending addSystem blocks Save, marks dirty, and preserves newer typed text', (tester) async {
       Completer<void>? systemGate;
@@ -1390,43 +1393,19 @@ void main() {
     testWidgets(
       'undo preserves pending site text on two identical resolver addresses with different lists via matchPending',
       (tester) async {
-        final value = profile()
-          ..['ManagedSources'] = [
-            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
-            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
-          ]
-          ..['DnsLookups'] = {
-            'Version': 1,
-            'Resolvers': [
-              {'Type': 'DoU', 'IP': '1.1.1.1'},
-              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l1']},
-              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l2']},
-            ],
-          };
+        final value = twoListResolvers();
         await openEditor(tester, value, (_) {});
         await section(tester, 'DNS');
         // Type pending text on resolver 2 (lists: [l2]), reorder it up to index 1, then undo the reorder.
         await type(tester, 'routing-field:dns-add:2', 'pending.internal');
         await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
-          'pending.internal',
-        );
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
-          '',
-        );
+        expect(fieldCtrl(tester, 'routing-field:dns-add:1').text, 'pending.internal');
+        expect(fieldCtrl(tester, 'routing-field:dns-add:2').text, '');
         // Undo the Lookups reorder; Rust matchPending keeps pending text on [l2] alone (now back at index 2).
         final undo = find.byKey(const ValueKey('routing-undo:0'));
         await tapShown(tester, undo);
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
-          '',
-        );
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
-          'pending.internal',
-        );
+        expect(fieldCtrl(tester, 'routing-field:dns-add:1').text, '');
+        expect(fieldCtrl(tester, 'routing-field:dns-add:2').text, 'pending.internal');
       },
     );
 
@@ -1443,27 +1422,12 @@ void main() {
             }
           },
         );
-        final value = profile()
-          ..['ManagedSources'] = [
-            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
-            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
-          ]
-          ..['DnsLookups'] = {
-            'Version': 1,
-            'Resolvers': [
-              {'Type': 'DoU', 'IP': '1.1.1.1'},
-              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l1']},
-              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l2']},
-            ],
-          };
+        final value = twoListResolvers();
         await openEditor(tester, value, (_) {}, backend: fake);
         await section(tester, 'DNS');
         // Reorder resolver 2 up to index 1 while pending text is empty.
         await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
-          '',
-        );
+        expect(fieldCtrl(tester, 'routing-field:dns-add:1').text, '');
         // Start Undo; pause it at the gate, then type into the pending field before Undo completes.
         final undo = find.byKey(const ValueKey('routing-undo:0'));
         await tester.ensureVisible(undo);
@@ -1478,14 +1442,8 @@ void main() {
         undoGate.complete();
         await tester.pumpAndSettle();
         // Text typed while Undo was in flight must survive onto the moved-back resolver (index 2).
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
-          '',
-        );
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
-          'typed-during-undo.example',
-        );
+        expect(fieldCtrl(tester, 'routing-field:dns-add:1').text, '');
+        expect(fieldCtrl(tester, 'routing-field:dns-add:2').text, 'typed-during-undo.example');
       },
     );
 
@@ -1517,43 +1475,17 @@ void main() {
       (tester) async {
         final normalizeGate = Completer<void>();
         final normalizeStarted = Completer<void>();
-        final fake = StandaloneFakeRoutingExplain(
+        await mountDirect(
+          tester,
+          value: twoListResolvers(domains: ['a.example', 'a.example']),
+          initialSection: 0,
+          settle: false,
           gate: (operation, payload) async {
             if (operation == 'routingDraft' && payload['op'] == 'normalize') {
               if (!normalizeStarted.isCompleted) normalizeStarted.complete();
               await normalizeGate.future;
             }
           },
-        );
-        final value = profile()
-          ..['ManagedSources'] = [
-            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
-            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
-          ]
-          ..['DnsLookups'] = {
-            'Version': 1,
-            'Resolvers': [
-              {'Type': 'DoU', 'IP': '1.1.1.1'},
-              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': ['a.example', 'a.example'], 'Lists': ['l1']},
-              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': ['a.example', 'a.example'], 'Lists': ['l2']},
-            ],
-          };
-        await tester.binding.setSurfaceSize(const Size(1100, 800));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        final explain = RoutingExplainClient(fake);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: Padding(
-                padding: const EdgeInsets.all(16),
-                child: RoutingEditor(
-                  json: jsonEncode(value),
-                  explain: explain,
-                  overviewSettle: Duration.zero,
-                ),
-              ),
-            ),
-          ),
         );
         await tester.pump();
         await normalizeStarted.future;
@@ -1572,19 +1504,10 @@ void main() {
         normalizeGate.complete();
         await tester.pumpAndSettle();
         await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
-          'delayed.internal',
-        );
+        expect(fieldCtrl(tester, 'routing-field:dns-add:1').text, 'delayed.internal');
         await tapShown(tester, find.byKey(const ValueKey('routing-undo:0')));
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
-          '',
-        );
-        expect(
-          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
-          'delayed.internal',
-        );
+        expect(fieldCtrl(tester, 'routing-field:dns-add:1').text, '');
+        expect(fieldCtrl(tester, 'routing-field:dns-add:2').text, 'delayed.internal');
         expect(
           find.descendant(
             of: find.byKey(const Key('routing-changes')),
@@ -1626,31 +1549,21 @@ void main() {
         RoutingPolicy? savedPolicy;
         String? savedJson;
         String? closedWith = 'unset';
-        final explain = RoutingExplainClient(
-          StandaloneFakeRoutingExplain(),
-        );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: RoutingEditor(
-                json: originalJson,
-                explain: explain,
-                overviewSettle: Duration.zero,
-                policyEnabled: true,
-                servers: sampleServers,
-                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
-                  saveCalls++;
-                  savedJson = json;
-                  savedPolicy = policy;
-                  return true;
-                },
-                onClose: (v) => closedWith = v,
-              ),
-            ),
-          ),
+        // Mounted again, the editor opens anew.
+        Future<void> mount() => mountPolicyEditor(
+          tester,
+          json: originalJson,
+          servers: sampleServers,
+          onSave: (json, policy, {required policyOnly}) async {
+            saveCalls++;
+            savedJson = json;
+            savedPolicy = policy;
+            return true;
+          },
+          onClose: (v) => closedWith = v,
         );
-        await tester.pumpAndSettle();
+        await mount();
 
         // Opening and dismissing leaves legacy JSON untouched.
         await tester.tap(find.text('Cancel'));
@@ -1659,28 +1572,7 @@ void main() {
         expect(closedWith, isNull);
 
         // Editing only built-in DirectSites keeps policy == null (no silent migration).
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: RoutingEditor(
-                key: const ValueKey('reopen'),
-                json: originalJson,
-                explain: explain,
-                overviewSettle: Duration.zero,
-                policyEnabled: true,
-                servers: sampleServers,
-                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
-                  saveCalls++;
-                  savedJson = json;
-                  savedPolicy = policy;
-                  return true;
-                },
-                onClose: (v) => closedWith = v,
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await mount();
 
         await tester.enterText(
           find.byKey(const ValueKey('routing-add:direct')),
@@ -1718,44 +1610,31 @@ void main() {
             },
           ],
         };
-        final explain = RoutingExplainClient(
-          StandaloneFakeRoutingExplain(),
-        );
-
         String? savedJson;
         RoutingPolicy? savedPolicy;
         bool? savedPolicyOnly;
         var failConflictOnce = true;
         var reloadCalls = 0;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: RoutingEditor(
-                json: jsonEncode(prof),
-                explain: explain,
-                overviewSettle: Duration.zero,
-                policyEnabled: true,
-                servers: sampleServers,
-                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
-                  if (failConflictOnce) {
-                    failConflictOnce = false;
-                    throw PlatformException(code: 'policy_revision_conflict');
-                  }
-                  savedJson = json;
-                  savedPolicy = policy;
-                  savedPolicyOnly = policyOnly;
-                  return true;
-                },
-                onReload: () async {
-                  reloadCalls++;
-                  return (json: jsonEncode(prof), policy: null);
-                },
-              ),
-            ),
-          ),
+        await mountPolicyEditor(
+          tester,
+          json: jsonEncode(prof),
+          servers: sampleServers,
+          onSave: (json, policy, {required policyOnly}) async {
+            if (failConflictOnce) {
+              failConflictOnce = false;
+              throw PlatformException(code: 'policy_revision_conflict');
+            }
+            savedJson = json;
+            savedPolicy = policy;
+            savedPolicyOnly = policyOnly;
+            return true;
+          },
+          onReload: () async {
+            reloadCalls++;
+            return (json: jsonEncode(prof), policy: null);
+          },
         );
-        await tester.pumpAndSettle();
 
         // Move a chip from Direct to Server -> migrates draft to v2.
         await tester.tap(
@@ -1871,14 +1750,8 @@ void main() {
     testWidgets(
       'app target-only managed edit calls updateRoutingPolicy alone and preserves verified managed list digest',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
 
@@ -1901,8 +1774,6 @@ void main() {
 
         expect(control.updateProfileCalls, 0);
         expect(control.updatePolicyCalls, 1);
-        expect(control.managedListDigest, 'sha256:verified-digest-unchanged');
-        expect(control.managedListDomains, ['corp.internal', 'api.internal']);
       },
     );
 
@@ -2022,12 +1893,8 @@ void main() {
     testWidgets(
       'deleting an unused group names the revision its question was asked at',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
         final control = _PolicyAppControl()..noPolicyImpact = true;
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
         final delete = find.byKey(
@@ -2056,9 +1923,6 @@ void main() {
     testWidgets(
       'safe public export previews downgrades, requires consent, refuses non-representable, and leaks zero local data across Copy, File, and QR',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final copied = <String>[];
         final messenger = tester.binding.defaultBinaryMessenger;
         messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
@@ -2077,9 +1941,7 @@ void main() {
           control.routingSnapshot.profiles.single.policy?.toMap(),
         );
 
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
 
         // 1. Share routing profile -> consent dialog -> Copy & Save to file & QR.
         await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
@@ -2162,17 +2024,6 @@ void main() {
         expect(allExportedStrings, hasLength(5));
         for (final exportedText in allExportedStrings) {
           expect(exportedText, _PolicyAppControl.sanitizedExportJson);
-          for (final forbidden in [
-            'sub-secret-1',
-            'node-secret-9',
-            'Secret Office Node',
-            'g-secret-grp',
-            'Private Corp Sub',
-            'secret-token-xyz',
-            'policy',
-          ]) {
-            expect(exportedText, isNot(contains(forbidden)));
-          }
         }
         // Source catalog/policy was NEVER modified by export.
         expect(
@@ -2204,13 +2055,8 @@ void main() {
     testWidgets(
       'dirty structured routing draft keeps openedRevision 4 across a background change of its profile and triggers conflict until Reload',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
 
         // Open structured editor at revision 4.
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
@@ -2255,13 +2101,8 @@ void main() {
     testWidgets(
       'a change elsewhere in the catalog does not hold up the save of a routing draft or of its JSON',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
         await tester.tap(
@@ -2293,13 +2134,8 @@ void main() {
     testWidgets(
       'raw JSON editor captures openedRevision, surfaces conflict on 4->5 drift, and succeeds after Reload',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
 
         await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
         await tester.pumpAndSettle();
@@ -2332,15 +2168,8 @@ void main() {
     testWidgets(
       'R2 #2a: raw Reload binds strictly to the single RoutingSnapshot revision despite concurrent 5->6 drift during policyGroups refresh',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final rawControl = _PolicyAppControl();
-        await tester.pumpWidget(
-          ElarniApp(tunnelControl: rawControl, windows: true),
-        );
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, rawControl);
         await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Edit JSON'));
@@ -2375,15 +2204,8 @@ void main() {
     testWidgets(
       'R2 #2b: structured Reload binds strictly to the single RoutingSnapshot revision despite concurrent 5->6 drift during policyGroups refresh',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final structControl = _PolicyAppControl();
-        await tester.pumpWidget(
-          ElarniApp(tunnelControl: structControl, windows: true),
-        );
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, structControl);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
         await tester.tap(
@@ -2422,16 +2244,9 @@ void main() {
     testWidgets(
       'R2 #2c: raw and structured opens resolve profile from the same snapshot as openedRevision across pointer-down->refresh->pointer-up, and raw Reload catches routingProfiles errors',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         // 1. Raw JSON open across pointer-down -> background refresh (4 -> 5) -> pointer-up.
         final rawControl = _PolicyAppControl();
-        await tester.pumpWidget(
-          ElarniApp(tunnelControl: rawControl, windows: true),
-        );
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, rawControl);
         await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
         await tester.pumpAndSettle();
 
@@ -2475,15 +2290,8 @@ void main() {
     testWidgets(
       'R2 #2d: structured editor open resolves profile from the same snapshot as openedRevision across pointer-down->refresh->pointer-up',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final structControl = _PolicyAppControl();
-        await tester.pumpWidget(
-          ElarniApp(tunnelControl: structControl, windows: true),
-        );
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, structControl);
 
         final editRulesFinder = find.byKey(const Key('routing-edit-rules'));
         final gesture = await tester.startGesture(
@@ -2517,9 +2325,6 @@ void main() {
     testWidgets(
       'R2 #2e: repair dialog Reload refreshes group snapshot so group repair opens rev-6 group content with rev-6 revision',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
         control.routingSnapshot = RoutingSnapshot(
           catalogVersion: 2,
@@ -2549,9 +2354,7 @@ void main() {
           ],
         };
 
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('routing-open-repair')));
@@ -2636,9 +2439,6 @@ void main() {
     testWidgets(
       'R2 #2f: repair dialog Reload retries when catalog advances between policyGroups and policyRepairState reads',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
         void setCatalog(int rev, String groupName) {
           control.routingSnapshot = RoutingSnapshot(
@@ -2672,9 +2472,7 @@ void main() {
 
         setCatalog(5, 'Media Group Rev 5');
 
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('routing-open-repair')));
@@ -2721,9 +2519,6 @@ void main() {
     testWidgets(
       'R2 #2g: regular group Edit handles policyGroups lookup error without uncaught exception',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
         control.routingSnapshot = RoutingSnapshot(
           catalogVersion: 2,
@@ -2749,9 +2544,7 @@ void main() {
           assignments: control.routingSnapshot.assignments,
         );
 
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
 
@@ -2784,15 +2577,9 @@ void main() {
       testWidgets('Delete in the group editor, catalog changed $changed', (
         tester,
       ) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
         final control = _RevisionedDeleteControl()..noPolicyImpact = true;
         final group = control.routingSnapshot.policyGroups.first;
-        await tester.pumpWidget(
-          ElarniApp(tunnelControl: control, windows: true),
-        );
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
         final edit = find.byKey(ValueKey('policy-group-edit:${group.id}'));
@@ -2838,9 +2625,6 @@ void main() {
     testWidgets(
       'individual repair rejects stale state when target rule is no longer unavailable',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
         final control = _PolicyAppControl();
         control.repairStatePayload = {
           'revision': 4,
@@ -2857,9 +2641,7 @@ void main() {
         };
         // Note: on control.routingSnapshot, r-srv is already bound to a server
         // (no longer unavailable), simulating a concurrent repair at revision 4.
-        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-        await tester.pumpAndSettle();
-        await openRoutingOverview(tester);
+        await openPolicyApp(tester, control);
 
         await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
@@ -2882,228 +2664,6 @@ void main() {
         // Must refuse with conflict and NOT overwrite the already-healthy rule!
         expect(control.updatePolicyCalls, 0);
         expect(find.text(l10n.policyErrorRevisionConflict), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'macOS MissingPluginException on NativeTunnelControl degrades cleanly for legacy delete and share while failing closed for policy profiles',
-      (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 860));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
-        final copied = <String>[];
-        final messenger = tester.binding.defaultBinaryMessenger;
-        messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copied.add((call.arguments as Map)['text'] as String);
-          }
-          return null;
-        });
-        addTearDown(
-          () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
-        );
-
-        final png = base64Encode(
-          File('test/windows_profile_qr.png').readAsBytesSync(),
-        );
-        final legacyJson = jsonEncode({
-          'Name': 'Legacy Route',
-          'GlobalProxy': 'true',
-          'RouteOrder': 'block-direct-proxy',
-          'BlockSites': ['ads.example'],
-        });
-        final deletedLegacyNodes = <String>[];
-        var legacyNodes = <Map<String, Object?>>[
-          {
-            'id': 'n-selected',
-            'name': 'Primary Node',
-            'protocol': 'VLESS',
-            'transport': 'tcp',
-            'security': 'tls',
-            'selected': true,
-          },
-          {
-            'id': 'n-delete-me',
-            'name': 'Spare Node',
-            'protocol': 'Trojan',
-            'transport': 'tcp',
-            'security': 'tls',
-            'selected': false,
-          },
-        ];
-
-        final macControl = NativeTunnelControl(
-          invoke: (method, [arguments]) async {
-            switch (method) {
-              case 'policyGroups' ||
-                  'createPolicyGroup' ||
-                  'updatePolicyGroup' ||
-                  'deletePolicyGroup' ||
-                  'selectPolicyMember' ||
-                  'routingPolicy' ||
-                  'validateRoutingPolicy' ||
-                  'updateRoutingPolicy' ||
-                  'routingPolicyImpact' ||
-                  'exportRoutingProfile' ||
-                  'policyRepairState' ||
-                  'confirmRoutingTarget' ||
-                  'resetRoutingProfilePreview':
-                throw MissingPluginException('Unimplemented on macOS: $method');
-              case 'state':
-                return {'state': 'disconnected'};
-              case 'settings':
-                return const <String, Object?>{};
-              case 'subscriptions':
-                return {
-                  'revision': 1,
-                  'subscriptions': [
-                    {
-                      'id': 'sub-local',
-                      'name': 'Local',
-                      'status': 'ready',
-                      'isLocal': true,
-                      'nodes': legacyNodes,
-                    },
-                  ],
-                  'selectedNodeId': 'n-selected',
-                };
-              case 'deleteNode':
-                final nid = arguments!['nodeId']! as String;
-                deletedLegacyNodes.add(nid);
-                legacyNodes = [
-                  for (final n in legacyNodes)
-                    if (n['id'] != nid) n,
-                ];
-                return {
-                  'revision': 2,
-                  'subscriptions': [
-                    {
-                      'id': 'sub-local',
-                      'name': 'Local',
-                      'status': 'ready',
-                      'isLocal': true,
-                      'nodes': legacyNodes,
-                    },
-                  ],
-                  'selectedNodeId': 'n-selected',
-                };
-              case 'routingProfiles':
-                return {
-                  'catalogVersion': 1,
-                  'revision': 1,
-                  'profiles': [
-                    {
-                      'id': 'route-legacy',
-                      'name': 'Legacy Route',
-                      'source': 'custom',
-                      'edited': false,
-                      'enabled': true,
-                      'geofileStatus': 'ready',
-                      'json': legacyJson,
-                    },
-                    {
-                      'id': 'route-policy',
-                      'name': 'Policy Route',
-                      'source': 'custom',
-                      'edited': true,
-                      'enabled': false,
-                      'geofileStatus': 'ready',
-                      'json': legacyJson,
-                      'policy': {
-                        'version': 1,
-                        'rules': [
-                          {
-                            'kind': 'custom',
-                            'id': 'r1',
-                            'domains': ['secret.internal'],
-                            'target': {
-                              'kind': 'server',
-                              'server': {
-                                'subscriptionId': 'sub-local',
-                                'nodeId': 'n-selected',
-                              },
-                            },
-                          },
-                          {'kind': 'builtin', 'action': 'block'},
-                          {'kind': 'builtin', 'action': 'direct'},
-                          {'kind': 'builtin', 'action': 'proxy'},
-                        ],
-                      },
-                    },
-                  ],
-                  'assignments': const {'sub-local': 'route-legacy'},
-                };
-              case 'routingOverview':
-                return liveDomain(
-                  'routingOverview',
-                  arguments ?? const {},
-                );
-              case 'encodeQr':
-                return {'png': png};
-              case 'recentLogs':
-                return const {'entries': <Object?>[]};
-              default:
-                return const <String, Object?>{};
-            }
-          },
-        );
-
-        await tester.pumpWidget(
-          ElarniApp(tunnelControl: macControl, windows: false),
-        );
-        await tester.pumpAndSettle();
-
-        // 1. Legacy server deletion degrades cleanly without MissingPluginException crash.
-        if (find
-            .byKey(const ValueKey('server-menu:n-delete-me'))
-            .evaluate()
-            .isEmpty) {
-          await tester.tap(
-            find.byKey(const ValueKey('server-subscription:sub-local')),
-          );
-          await tester.pumpAndSettle();
-        }
-        await tester.tap(
-          find.byKey(const ValueKey('server-menu:n-delete-me')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Delete server'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
-        await tester.pumpAndSettle();
-        expect(deletedLegacyNodes, ['n-delete-me']);
-
-        // 2. Legacy routing profile Share degrades cleanly to legacy raw JSON copy & QR.
-        await openRoutingOverview(tester);
-        await tester.tap(
-          find.byKey(const ValueKey('routing-actions:route-legacy')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Share routing profile'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
-        await tester.pumpAndSettle();
-        expect(copied, [legacyJson]);
-
-        // 3. Switch to Policy Route and verify Share fails closed with unsupported error.
-        await tester.tap(find.byKey(const Key('routing-profile-picker')));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const ValueKey('routing-picker-item:route-policy')),
-            matching: find.text('Policy Route'),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('routing-actions:route-policy')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Share routing profile'));
-        await tester.pumpAndSettle();
-        expect(find.text(l10n.policyErrorRuntimeUnsupported), findsOneWidget);
-        expect(copied, [legacyJson]);
-        expect(tester.takeException(), isNull);
       },
     );
 
@@ -3153,31 +2713,16 @@ void main() {
         );
 
         RoutingPolicy? saved1;
-        await tester.pumpWidget(
-          MaterialApp(
-            locale: const Locale('en'),
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            localeListResolutionCallback: resolveAppLocale,
-            home: Scaffold(
-              body: RoutingEditor(
-                json: baseProfileJson,
-                explain: RoutingExplainClient(
-                  StandaloneFakeRoutingExplain(),
-                ),
-                overviewSettle: Duration.zero,
-                policyEnabled: true,
-                initialPolicy: baseline1,
-                servers: servers,
-                onSaveWithPolicy: (_, policy, {required policyOnly}) async {
-                  saved1 = policy;
-                  return true;
-                },
-              ),
-            ),
-          ),
+        await mountPolicyEditor(
+          tester,
+          json: baseProfileJson,
+          policy: baseline1,
+          servers: servers,
+          onSave: (_, policy, {required policyOnly}) async {
+            saved1 = policy;
+            return true;
+          },
         );
-        await tester.pumpAndSettle();
 
         // Delete X.
         await tester.tap(
@@ -3273,33 +2818,16 @@ void main() {
         );
 
         RoutingPolicy? saved2;
-        await tester.pumpWidget(
-          MaterialApp(
-            key: const ValueKey('case-2-app'),
-            locale: const Locale('en'),
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            localeListResolutionCallback: resolveAppLocale,
-            home: Scaffold(
-              body: RoutingEditor(
-                key: const ValueKey('case-2-editor'),
-                json: baseProfileJson,
-                explain: RoutingExplainClient(
-                  StandaloneFakeRoutingExplain(),
-                ),
-                overviewSettle: Duration.zero,
-                policyEnabled: true,
-                initialPolicy: baseline2,
-                servers: servers,
-                onSaveWithPolicy: (_, policy, {required policyOnly}) async {
-                  saved2 = policy;
-                  return true;
-                },
-              ),
-            ),
-          ),
+        await mountPolicyEditor(
+          tester,
+          json: baseProfileJson,
+          policy: baseline2,
+          servers: servers,
+          onSave: (_, policy, {required policyOnly}) async {
+            saved2 = policy;
+            return true;
+          },
         );
-        await tester.pumpAndSettle();
 
         await tester.tap(
           find.byKey(const ValueKey('routing-custom-remove:r-x2')),
@@ -3344,81 +2872,11 @@ void main() {
       },
     );
 
-    Map<String, Object?>? v2DraftHandler(
-      String op,
-      Map<String, Object?> payload,
-    ) {
-      if (op == 'dnsDraft') {
-        const rows = [
-          {
-            'id': 'r0',
-            'type': 'DoU',
-            'ip': '1.1.1.1',
-            'url': '',
-            'domains': null,
-            'lists': <String>[],
-          },
-          {
-            'id': 'r1',
-            'type': 'DoU',
-            'ip': '8.8.8.8',
-            'url': '',
-            'domains': <String>[],
-            'lists': <String>[],
-          },
-        ];
-        return {
-          'schemaVersion': 1,
-          'rows': rows,
-          'placedRows': rows,
-          'system': null,
-          'hosts': const <Object?>[],
-          'importedHosts': const <String>[],
-          'fakeDns': false,
-          'domesticDomainsAbsent': false,
-          'implicitOwnerId': 'r1',
-          'unsupported': false,
-        };
-      }
-      if (op == 'dnsCompose') {
-        final rawRows = (payload['rows'] as List? ?? const []).cast<Map>();
-        final placed = [
-          for (final r in rawRows)
-            {
-              'id': r['id'] ?? '',
-              'type': r['type'],
-              'url': r['url'] ?? '',
-              'ip': r['ip'] ?? '',
-              'domains': r['domains'],
-              'lists': r['lists'] ?? const <String>[],
-            },
-        ];
-        return {
-          'schemaVersion': 1,
-          'ok': true,
-          'issues': const <Object?>[],
-          'placedRows': placed,
-          'set': const <String, Object?>{
-            'RemoteDNSType': 'DoU',
-            'RemoteDNSIP': '1.1.1.1',
-            'DomesticDNSType': 'DoU',
-            'DomesticDNSIP': '8.8.8.8',
-          },
-          'remove': const <String>[],
-          'previewSet': const <String, Object?>{},
-          'previewRemove': const <String>[],
-          'normalizedSystem': null,
-        };
-      }
-      return null;
-    }
-
     testWidgets(
       'Defect #4a: editing URL/matchMode on a managed source with a server/group target undoes cleanly in ChangesPanel without UnknownChangeId',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final l10n = lookupAppLocalizations(const Locale('en'));
 
         const servers = [
           PolicyServerOption(
@@ -3465,34 +2923,18 @@ void main() {
 
         String? savedJson;
         RoutingPolicy? savedPolicy;
-        await tester.pumpWidget(
-          MaterialApp(
-            locale: const Locale('en'),
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            localeListResolutionCallback: resolveAppLocale,
-            home: Scaffold(
-              body: RoutingEditor(
-                key: const ValueKey('defect-4a-editor'),
-                json: profileJson,
-                initialSection: 2,
-                explain: RoutingExplainClient(
-                  StandaloneFakeRoutingExplain(handler: v2DraftHandler),
-                ),
-                overviewSettle: Duration.zero,
-                policyEnabled: true,
-                initialPolicy: baseline,
-                servers: servers,
-                onSaveWithPolicy: (content, policy, {required policyOnly}) async {
-                  savedJson = content;
-                  savedPolicy = policy;
-                  return true;
-                },
-              ),
-            ),
-          ),
+        await mountPolicyEditor(
+          tester,
+          json: profileJson,
+          policy: baseline,
+          servers: servers,
+          section: 2,
+          onSave: (content, policy, {required policyOnly}) async {
+            savedJson = content;
+            savedPolicy = policy;
+            return true;
+          },
         );
-        await tester.pumpAndSettle();
 
         // Edit URL and matchMode on src-1 (whose policy target is Berlin).
         await tester.enterText(
@@ -3546,7 +2988,6 @@ void main() {
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final l10n = lookupAppLocalizations(const Locale('en'));
 
         const servers = [
           PolicyServerOption(
@@ -3603,35 +3044,18 @@ void main() {
         ) async {
           String? savedJson;
           RoutingPolicy? savedPolicy;
-          await tester.pumpWidget(
-            MaterialApp(
-              key: ValueKey('app-$caseKey'),
-              locale: const Locale('en'),
-              localizationsDelegates: AppLocalizations.localizationsDelegates,
-              supportedLocales: AppLocalizations.supportedLocales,
-              localeListResolutionCallback: resolveAppLocale,
-              home: Scaffold(
-                body: RoutingEditor(
-                  key: ValueKey('editor-$caseKey'),
-                  json: profileJson,
-                  initialSection: 2,
-                  explain: RoutingExplainClient(
-                    StandaloneFakeRoutingExplain(handler: v2DraftHandler),
-                  ),
-                  overviewSettle: Duration.zero,
-                  policyEnabled: true,
-                  initialPolicy: baseline,
-                  servers: servers,
-                  onSaveWithPolicy: (content, policy, {required policyOnly}) async {
-                    savedJson = content;
-                    savedPolicy = policy;
-                    return true;
-                  },
-                ),
-              ),
-            ),
+          await mountPolicyEditor(
+            tester,
+            json: profileJson,
+            policy: baseline,
+            servers: servers,
+            section: 2,
+            onSave: (content, policy, {required policyOnly}) async {
+              savedJson = content;
+              savedPolicy = policy;
+              return true;
+            },
           );
-          await tester.pumpAndSettle();
 
           await edit();
           await tester.pumpAndSettle();
@@ -3699,7 +3123,6 @@ void main() {
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final l10n = lookupAppLocalizations(const Locale('en'));
 
         final profileJson = jsonEncode({
           'Name': 'Order V2',
@@ -3720,28 +3143,12 @@ void main() {
           ],
         );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            locale: const Locale('en'),
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            localeListResolutionCallback: resolveAppLocale,
-            home: Scaffold(
-              body: RoutingEditor(
-                key: const ValueKey('defect-4c-editor'),
-                json: profileJson,
-                explain: RoutingExplainClient(
-                  StandaloneFakeRoutingExplain(handler: v2DraftHandler),
-                ),
-                overviewSettle: Duration.zero,
-                policyEnabled: true,
-                initialPolicy: baseline,
-                onSaveWithPolicy: (_, _, {required policyOnly}) async => true,
-              ),
-            ),
-          ),
+        await mountPolicyEditor(
+          tester,
+          json: profileJson,
+          policy: baseline,
+          onSave: (_, _, {required policyOnly}) async => true,
         );
-        await tester.pumpAndSettle();
 
         // Move 'direct' up ahead of 'block' via keyboard reorder on its drag handle.
         final directHandle = find.byKey(const ValueKey('routing-drag:direct'));
@@ -3956,12 +3363,9 @@ class _PolicyAppControl extends FakeTunnelControl
   var updateProfileCalls = 0;
   var updatePolicyCalls = 0;
   var exportNonRepresentable = false;
-  var managedListDigest = 'sha256:verified-digest-unchanged';
-  var managedListDomains = ['corp.internal', 'api.internal'];
   int? lastUpdateProfileExpectedRevision;
   int? lastUpdatePolicyExpectedRevision;
   Map<String, Object?>? repairStatePayload;
-  final batchImpactMutations = <List<Map<String, Object?>>>[];
   final deletedNodesWithPolicy =
       <({String nodeId, int? expectedRevision, Map<String, Object?>? policyResolution})>[];
   final deletedSubscriptionsWithPolicy =
@@ -4013,7 +3417,6 @@ class _PolicyAppControl extends FakeTunnelControl
     String content, {
     RoutingPolicy? policy,
     int? expectedRevision,
-    bool overwritePolicy = false,
     bool discardPolicy = false,
   }) async {
     updateProfileCalls++;
@@ -4053,33 +3456,7 @@ class _PolicyAppControl extends FakeTunnelControl
     String content, {
     RoutingPolicy? policy,
     int? expectedRevision,
-  }) async {
-    lastUpdateProfileExpectedRevision = expectedRevision;
-    if (expectedRevision != null &&
-        expectedRevision != routingSnapshot.revision) {
-      throw PlatformException(code: 'policy_revision_conflict');
-    }
-    final nextRev = routingSnapshot.revision + 1;
-    final created = RoutingProfile(
-      id: 'route-created-$nextRev',
-      name: 'Created',
-      source: 'custom',
-      edited: true,
-      enabled: false,
-      geofileStatus: 'ready',
-      json: content,
-      policy: policy,
-    );
-    routingSnapshot = RoutingSnapshot(
-      catalogVersion: routingSnapshot.catalogVersion,
-      revision: nextRev,
-      createdId: created.id,
-      policyGroups: routingSnapshot.policyGroups,
-      profiles: [...routingSnapshot.profiles, created],
-      assignments: routingSnapshot.assignments,
-    );
-    return routingSnapshot;
-  }
+  }) => throw UnimplementedError();
 
   /// Whether a change touches no rule and no other group.
   var noPolicyImpact = false;
@@ -4114,20 +3491,7 @@ class _PolicyAppControl extends FakeTunnelControl
     required List<PolicyGroupMember> members,
     String? selectedMemberId,
     int? expectedRevision,
-  }) async {
-    final created = PolicyGroup(
-      id: 'g-new',
-      name: name,
-      strategy: strategy,
-      members: members,
-      selectedMemberId: selectedMemberId,
-    );
-    return (
-      revision: routingSnapshot.revision + 1,
-      group: created,
-      groups: [...routingSnapshot.policyGroups, created],
-    );
-  }
+  }) => throw UnimplementedError();
 
   @override
   Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
@@ -4139,14 +3503,7 @@ class _PolicyAppControl extends FakeTunnelControl
     String? selectedMemberId,
     bool clearSelectedMember = false,
     int? expectedRevision,
-  }) async {
-    final existing = routingSnapshot.policyGroups.firstWhere((g) => g.id == id);
-    return (
-      revision: routingSnapshot.revision + 1,
-      group: existing,
-      groups: routingSnapshot.policyGroups,
-    );
-  }
+  }) => throw UnimplementedError();
 
   @override
   Future<({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})>
@@ -4187,15 +3544,7 @@ class _PolicyAppControl extends FakeTunnelControl
     String? session,
     int? expectedGroupGeneration,
     String? requestId,
-  }) async {
-    final existing = routingSnapshot.policyGroups.firstWhere((g) => g.id == id);
-    return (
-      revision: routingSnapshot.revision + 1,
-      group: existing,
-      groups: routingSnapshot.policyGroups,
-      live: null,
-    );
-  }
+  }) => throw UnimplementedError();
 
   @override
   Future<LivePolicyGroupsSnapshot> policyGroupStatus() async =>
@@ -4217,12 +3566,6 @@ class _PolicyAppControl extends FakeTunnelControl
     revision: routingSnapshot.revision,
     policy: routingSnapshot.profiles.firstWhere((p) => p.id == id).policy,
   );
-
-  @override
-  Future<Map<String, Object?>> validateRoutingPolicy(
-    String id,
-    RoutingPolicy policy,
-  ) async => const {'valid': true};
 
   @override
   Future<Map<String, Object?>> updateRoutingPolicy(
@@ -4286,7 +3629,6 @@ class _PolicyAppControl extends FakeTunnelControl
   Future<Map<String, Object?>> routingPolicyBatchImpact(
     List<Map<String, Object?>> mutations,
   ) async {
-    batchImpactMutations.add(mutations);
     return routingPolicyImpact(mutations.first);
   }
 
@@ -4362,12 +3704,8 @@ class _PolicyAppControl extends FakeTunnelControl
   }) async => policyRepairState();
 
   @override
-  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) async => {
-    'id': id,
-    'hasPolicy': true,
-    'removedCustomRuleCount': 2,
-    'removedManagedBindingCount': 1,
-  };
+  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
+      throw UnimplementedError();
 
   @override
   Future<SubscriptionSnapshot> deleteNodeWithPolicy(

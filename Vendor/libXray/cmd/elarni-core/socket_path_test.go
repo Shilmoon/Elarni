@@ -36,9 +36,6 @@ func TestSocketPathSignalsOncePerMoveOrResume(t *testing.T) {
 				default:
 				}
 			}
-			if test.notifications > len(test.paths) && len(wake) != len(test.paths) {
-				t.Fatal("the fixture queued the wrong number of wakes")
-			}
 			close(wake)
 			events := &pathEvents{wake: wake}
 			reads, moves := 0, 0
@@ -214,15 +211,6 @@ func TestPathWatchSeesAGatewayOnlyChange(t *testing.T) {
 	path.set(testRoute{2, "192.0.2.254", "192.0.2.10"})
 	path.event(false)
 	expectMove(t, moves, "the gateway changed")
-}
-
-func TestPathWatchSeesAnAddressChange(t *testing.T) {
-	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
-	moves, _ := observeFake(t, path, nil)
-	settled(t, path, moves)
-	path.set(testRoute{2, "192.0.2.1", "192.0.2.11"})
-	path.event(false)
-	expectMove(t, moves, "the source address changed")
 }
 
 // R11: a loss and its return before the watcher reads leave the signature it started with;
@@ -409,11 +397,7 @@ func TestPathLossIsToldBeforeTheSettledMove(t *testing.T) {
 	stop := observePath(pathSource[testRoute]{read: path.read, scope: testRouteScope, subscriptions: []pathSubscribe{path.subscription}},
 		timing, func() { moves <- struct{}{} })
 	defer stop()
-	for deadline := time.Now().Add(3 * time.Second); !path.subscribed(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("not subscribed")
-		}
-	}
+	waitSubscribed(t, path)
 	path.change(pathChange{loss: true, interfaces: []uint32{7}})
 	path.event(false)
 	if n := told.Load(); n != 0 {

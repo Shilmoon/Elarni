@@ -53,6 +53,24 @@ String ruleViewName(RuleView rule) => switch (ruleViewText(rule)) {
   (:final name, size: final size?) => l10n.routingListLabel(name, size),
 };
 
+/// Names the places [sources] go Direct from, in their order.
+String directSourceNames(List<DirectSource> sources) => [
+  for (final source in sources)
+    switch ((
+      switch (source.id) {
+        DirectSourceId.rules => l10n.directSourceRules,
+        DirectSourceId.defaultRoute => l10n.directSourceDefaultRoute,
+        DirectSourceId.dns => 'DNS',
+        DirectSourceId.perApp => l10n.directSourcePerApp,
+        DirectSourceId.profileOwn => l10n.directSourceProfileOwn,
+      },
+      source.certainty,
+    )) {
+      (final name, DirectCertainty.possible) => l10n.directSourcePossibly(name),
+      (final name, DirectCertainty.certain) => name,
+    },
+].join(', ');
+
 /// A downloaded domain list by the host it comes from.
 String managedListName(String url) {
   final host = Uri.tryParse(url)?.host ?? '';
@@ -275,8 +293,7 @@ String policyStrategyLabel(String strategy) => switch (strategy) {
 /// Localized explanation for an unavailable policy target or blocked group.
 String policyUnavailableReasonText(String? reason) => switch (reason) {
   'identityChanged' || 'identity_changed' => l10n.policyReasonIdentityChanged,
-  'unsupportedChain' ||
-  'unsupported_chain' => l10n.policyReasonUnsupportedChain,
+  'unsupportedChain' => l10n.policyReasonUnsupportedChain,
   'excluded' => l10n.policyReasonExcluded,
   _ => l10n.policyReasonMissing,
 };
@@ -335,8 +352,7 @@ String policyErrorMessage(Object error) {
 /// Localized message for a stable Plan §3.8 error code.
 String policyErrorCodeMessage(String code) => switch (code) {
   'policy_budget_exceeded' => l10n.policyErrorBudgetExceeded,
-  'policy_revision_conflict' ||
-  'revision_conflict' => l10n.policyErrorRevisionConflict,
+  'policy_revision_conflict' => l10n.policyErrorRevisionConflict,
   'policy_dns_conflict' => l10n.policyErrorDnsConflict,
   'policy_group_in_use' => l10n.policyErrorGroupInUse,
   'routing_export_not_representable' => l10n.policyErrorExportNotRepresentable,

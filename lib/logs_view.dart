@@ -197,20 +197,15 @@ class _LogsViewState extends State<LogsView> {
           _status = l10n.saved;
           _statusError = false;
         });
-    } on PlatformException catch (error) {
+    } on Object catch (error) {
       if (!mounted ||
-          const {'cancelled', 'operation_cancelled'}.contains(error.code))
+          error is PlatformException &&
+              const {'cancelled', 'operation_cancelled'}.contains(error.code))
         return;
       setState(() {
         _status = l10n.logNotSaved;
         _statusError = true;
       });
-    } on Object {
-      if (mounted)
-        setState(() {
-          _status = l10n.logNotSaved;
-          _statusError = true;
-        });
     }
   }
 

@@ -191,8 +191,6 @@ enum SubscriptionFeedFetcher {
     case "invalid_target", "invalid_fetch_options", "invalid_settings": return SubscriptionError.invalidURL
     case "input_too_large": return SubscriptionError.feedTooLarge
     case "invalid_feed": return SubscriptionError.invalidFeed
-    case "unsupported_policy_group_import": return SubscriptionError.incompatibleProfile(
-      "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS.")
     case "canceled", "fetch_cancelled": return CancellationError()
     case let code? where ["dns_failed", "provider_unreachable", "provider_error", "rate_limited",
                           "subscription_denied", "subscription_unavailable", "encrypted_feed",
@@ -217,16 +215,21 @@ enum SubscriptionFeedFetcher {
     // A 3x-ui account page leads the core to the feed it names (D-4).
     request["followAccountPage"] = true
     let result = try await run("fetchSubscription", request)
-    if let warning = result["warning"] as? [String: Any],
-       let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
-      throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
-        destinations: warning["destinations"] as? [String] ?? [])
-    }
+    try requireApproval(result)
     guard let body = result["body"] as? String, !body.isEmpty, body.utf8.count <= maxBytes,
           let finalText = result["url"] as? String, let finalURL = URL(string: finalText),
           let headers = result["headers"] as? [String: String], let chain = result["approvedChain"] as? [String] else { throw SubscriptionError.invalidFeed }
     return FeedResponse(data: Data(body.utf8), finalURL: finalURL, unsafeTargetChain: chain, headers: headers,
       formatLinks: result["formatLinks"] as? [String: String] ?? [:])
+  }
+
+  /// Throws what the user has to approve when the core warned instead of fetching.
+  fileprivate static func requireApproval(_ result: [String: Any]) throws {
+    if let warning = result["warning"] as? [String: Any],
+       let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
+      throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
+        destinations: warning["destinations"] as? [String] ?? [])
+    }
   }
 
   /// A 3x-ui subscription's account page, asked live (D-4): `{enabled, online?, lastOnline?, usage, formatLinks,
@@ -288,7 +291,7 @@ enum SubscriptionFeedFetcher {
   }
 
   /// Runs one fetch method under its own operation, which a cancelled task cancels in the core.
-  private static func run(_ method: String, _ request: [String: Any]) async throws -> [String: Any] {
+  fileprivate static func run(_ method: String, _ request: [String: Any]) async throws -> [String: Any] {
 #if os(iOS)
     let id = UUID().uuidString.lowercased()
     _ = try invoke("prepareFetch", ["operationId": id])
@@ -323,23 +326,12 @@ struct GeofileValidators: Codable, Equatable {
 // Use the same pinned-address transport as subscriptions and desktop assets.
 // No production caller supplies approvals for routing resources.
 enum RoutingResourceFetcher {
-  static func fetch(_ url: URL, maxBytes: Int, approvedChain: [String] = []) async throws -> Data {
-    guard maxBytes == 4 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }
-    let result = try await fetchResource(url, kind: "domains", approvedChain: approvedChain, stored: nil, destination: nil)
+  static func fetch(_ url: URL) async throws -> Data {
+    let result = try await SubscriptionFeedFetcher.run("fetchResource", ["url": url.absoluteString, "resourceKind": "domains"])
+    try SubscriptionFeedFetcher.requireApproval(result)
     guard let body = result["body"] as? String, let data = Data(base64Encoded: body),
-          !data.isEmpty, data.count <= maxBytes else { throw SubscriptionError.invalidFeed }
+          !data.isEmpty, data.count <= 4 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }
     return data
-  }
-
-  /// Saves the geofile to `destination` unread; libXray caps it at geo.MaxSourceBytes.
-  /// With the stored copy's validators, false means that copy is current.
-  static func fetchGeofile(_ url: URL, stored: GeofileValidators?, to destination: URL,
-    approvedChain: [String] = []) async throws -> (downloaded: Bool, validators: GeofileValidators?) {
-    let result = try await fetchResource(url, kind: "geofile", approvedChain: approvedChain, stored: stored, destination: destination)
-    if stored != nil, result["notModified"] as? Bool == true { return (false, stored) }
-    guard (result["bytes"] as? NSNumber)?.int64Value ?? 0 > 0 else { throw SubscriptionError.invalidFeed }
-    let validators = GeofileValidators(etag: result["etag"] as? String, lastModified: result["lastModified"] as? String)
-    return (true, validators == GeofileValidators() ? nil : validators)
   }
 
   /// Prepares routing assets in the core under a cancellable fetch operation (420 s budget).
@@ -404,56 +396,7 @@ enum RoutingResourceFetcher {
       }
     }
     guard let result = envelope["data"] as? [String: Any] else { throw SubscriptionError.fetchFailed }
-    if let warning = result["warning"] as? [String: Any],
-       let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
-      throw SubscriptionApprovalRequirement(
-        riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)),
-        candidateChain: chain,
-        destinations: warning["destinations"] as? [String] ?? []
-      )
-    }
+    try SubscriptionFeedFetcher.requireApproval(result)
     return result
-  }
-
-  private static func fetchResource(_ url: URL, kind: String, approvedChain: [String], stored: GeofileValidators?,
-    destination: URL?) async throws -> [String: Any] {
-#if os(iOS)
-    let id = UUID().uuidString.lowercased()
-    var request: [String: Any] = ["operationId": id, "url": url.absoluteString, "resourceKind": kind,
-      "approvedChain": approvedChain, "etag": stored?.etag ?? "", "lastModified": stored?.lastModified ?? ""]
-    if let destination { request["destination"] = destination.path }
-    let arguments = request
-    _ = try SubscriptionFeedFetcher.invoke("prepareFetch", arguments)
-    defer { _ = try? SubscriptionFeedFetcher.invoke("releaseFetch", ["operationId": id]) }
-    return try await withTaskCancellationHandler {
-      try Task.checkCancellation()
-      let result = try await Task.detached { try SubscriptionFeedFetcher.invoke("fetchResource", arguments) }.value
-      try Task.checkCancellation()
-      if let warning = result["warning"] as? [String: Any],
-         let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
-        throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
-          destinations: warning["destinations"] as? [String] ?? [])
-      }
-      return result
-    } onCancel: {
-      _ = try? SubscriptionFeedFetcher.invoke("cancelFetch", ["operationId": id])
-    }
-#else
-    guard SubscriptionFeedFetcher.fetchSlotGate.acquire() else { throw SubscriptionError.fetchFailed }
-    defer { SubscriptionFeedFetcher.fetchSlotGate.release() }
-    var request: [String: Any] = ["url": url.absoluteString, "resourceKind": kind,
-      "approvedChain": approvedChain, "etag": stored?.etag ?? "", "lastModified": stored?.lastModified ?? ""]
-    if let destination { request["destination"] = destination.path }
-    let timeout = kind == "geofile" ? 190 : 35
-    try Task.checkCancellation()
-    let result = try await SubscriptionFeedFetcher.invokeAsync("fetchResource", request, timeout: timeout)
-    try Task.checkCancellation()
-    if let warning = result["warning"] as? [String: Any],
-       let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
-      throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
-        destinations: warning["destinations"] as? [String] ?? [])
-    }
-    return result
-#endif
   }
 }

@@ -10,7 +10,10 @@ use crate::ffi::{
     ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus,
     elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
-use crate::model::{PreferredIp, RouteModelV2, RuntimeOptions};
+use crate::model::{
+    EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, PolicyServerTarget, PreferredIp,
+    RouteModelV2, RuntimeOptions,
+};
 use crate::outbound_registry::{OutboundRegistry, ProviderNamespace};
 use crate::profile::{PrepareOptions, PreparedConfigReport, evaluate_prepare_config_with_reserve};
 
@@ -182,6 +185,68 @@ pub(crate) fn assert_golden(
     );
 }
 
+/// Sends each payload of the committed fixture at [path] to [operation], sets its response and
+/// checks the file ([assert_golden]): [fields] are the fields before `cases`, in the file's order.
+/// New cases are written in the file. Returns the fixture for further checks.
+pub(crate) fn replay_fixture(path: &str, fields: &[&str], operation: &str, test: &str) -> Value {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("missing fixture {path}"));
+    let mut fixture: Value = serde_json::from_str(&text).unwrap();
+    let mut names = BTreeSet::new();
+    for case in fixture["cases"].as_array_mut().unwrap() {
+        let name = case["name"].as_str().unwrap().to_owned();
+        let (status, response) = ffi(operation, case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(response["schemaVersion"], 1, "{name}: {response}");
+        case["response"] = response;
+        assert!(
+            names.insert(name),
+            "duplicate fixture case: {}",
+            case["name"]
+        );
+    }
+    let (mut header, mut arrays) = (Vec::new(), Vec::new());
+    for &field in fields.iter().chain(&["cases"]) {
+        match fixture[field].as_array() {
+            Some(items) => arrays.push((field, items.as_slice())),
+            None => header.push((field, fixture[field].clone())),
+        }
+    }
+    assert_golden(path, &fixture_text(&header, &arrays, 1), test, |case| {
+        ffi(operation, case["payload"].clone())
+    });
+    fixture
+}
+
+/// The policy rule at `index` that a user wrote.
+pub(crate) fn custom_rule(
+    index: u32,
+    target: EffectiveTarget,
+    domains: &[&str],
+    ips: &[&str],
+) -> EffectiveRuleV2 {
+    EffectiveRuleV2 {
+        id: format!("r-{index}"),
+        target,
+        domains: domains.iter().map(|s| (*s).to_owned()).collect(),
+        ips: ips.iter().map(|s| (*s).to_owned()).collect(),
+        origin: EffectiveRouteOrigin::Custom { index },
+    }
+}
+
+pub(crate) fn server_target(
+    slot: u32,
+    server: Value,
+    preferred_ip: Option<PreferredIp>,
+    dns_hosts: BTreeMap<String, Vec<String>>,
+) -> PolicyServerTarget {
+    PolicyServerTarget {
+        slot,
+        server,
+        preferred_ip,
+        dns_hosts,
+    }
+}
+
 /// The one outbound tagged `tag` in a compiled Xray config.
 pub(crate) fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
     let found: Vec<&Value> = config["outbounds"]
@@ -192,6 +257,18 @@ pub(crate) fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
         .collect();
     assert_eq!(found.len(), 1, "outbounds tagged {tag}");
     found[0]
+}
+
+/// How many outbounds of a compiled Xray config belong to policy rules and groups.
+pub(crate) fn policy_servers(config: &Value) -> usize {
+    let outbounds = config["outbounds"].as_array().unwrap();
+    let tags = outbounds
+        .iter()
+        .filter_map(|outbound| outbound["tag"].as_str());
+    tags.filter(|tag| {
+        tag.starts_with("elarni-policy-fixed-") || tag.starts_with("elarni-policy-group-")
+    })
+    .count()
 }
 
 /// Measures work done on the calling thread, for tests that limit it. On Unix it counts the

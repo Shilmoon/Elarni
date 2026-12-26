@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -229,105 +230,91 @@ func TestGuardNamesTheDNSClientService(t *testing.T) {
 	}
 }
 
-func TestUnreadableFallbackOwnerBlocksClaimAndRepair(t *testing.T) {
+// claimUnderSquat claims the guard while another program holds its name, so the claim is a fallback event. The name
+// is free again on return. The returned function ends the claim, at the end of the test at the latest.
+func claimUnderSquat(t *testing.T) (end func()) {
+	t.Helper()
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("locked marker", func(t *testing.T) {
-		squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		owner, err := claimGuard()
-		if errors.Is(err, windows.ERROR_INVALID_OWNER) {
-			windows.CloseHandle(squat)
-			t.Skip("only an elevated helper can own the DNS guard")
-		}
-		if err != nil {
-			windows.CloseHandle(squat)
-			t.Fatal(err)
-		}
-		// Release the squatted primary so the primary name is free again while the
-		// fallback owner event is still held.
-		windows.CloseHandle(squat)
+	squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := claimGuard()
+	windows.CloseHandle(squat)
+	if errors.Is(err, windows.ERROR_INVALID_OWNER) {
+		t.Skip("only an elevated helper can own the DNS guard")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	end = sync.OnceFunc(func() { windows.CloseHandle(owner) })
+	t.Cleanup(end)
+	return end
+}
 
-		markerPath, err := guardOwnerFile()
-		if err != nil {
-			windows.CloseHandle(owner)
-			t.Fatal(err)
-		}
-		markerPtr, err := windows.UTF16PtrFromString(markerPath)
-		if err != nil {
-			windows.CloseHandle(owner)
-			t.Fatal(err)
-		}
-		// Open exclusively (shareMode = 0) and take a mandatory byte-range lock so
-		// os.ReadFile hits ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
-		locked, err := windows.CreateFile(markerPtr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-		if err != nil {
-			windows.CloseHandle(owner)
-			t.Fatal(err)
-		}
-		var lockOv windows.Overlapped
-		if err := windows.LockFileEx(locked, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, ^uint32(0), ^uint32(0), &lockOv); err != nil {
-			windows.CloseHandle(locked)
-			windows.CloseHandle(owner)
-			t.Fatal(err)
-		}
-		unlockAndClose := func() {
-			var unlockOv windows.Overlapped
-			_ = windows.UnlockFileEx(locked, 0, ^uint32(0), ^uint32(0), &unlockOv)
-			windows.CloseHandle(locked)
-		}
+// lockGuardMarker opens the owner marker exclusively (shareMode = 0) and takes a mandatory byte-range lock, so
+// os.ReadFile hits ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION until unlock or the end of the test.
+func lockGuardMarker(t *testing.T) (unlock func()) {
+	t.Helper()
+	markerPath, err := guardOwnerFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerPtr, err := windows.UTF16PtrFromString(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked, err := windows.CreateFile(markerPtr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockOv windows.Overlapped
+	if err := windows.LockFileEx(locked, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, ^uint32(0), ^uint32(0), &lockOv); err != nil {
+		windows.CloseHandle(locked)
+		t.Fatal(err)
+	}
+	unlock = sync.OnceFunc(func() {
+		var unlockOv windows.Overlapped
+		_ = windows.UnlockFileEx(locked, 0, ^uint32(0), ^uint32(0), &unlockOv)
+		windows.CloseHandle(locked)
+	})
+	t.Cleanup(unlock)
+	return unlock
+}
+
+func TestUnreadableFallbackOwnerBlocksClaimAndRepair(t *testing.T) {
+	t.Run("locked marker", func(t *testing.T) {
+		endClaim := claimUnderSquat(t)
+		unlock := lockGuardMarker(t)
 		if got, readErr := readGuardOwnerFallback(); readErr == nil {
-			unlockAndClose()
-			windows.CloseHandle(owner)
 			t.Fatalf("readGuardOwnerFallback unexpectedly succeeded while marker was locked: %q", got)
 		}
 		released := 0
 		release := func() error { released++; return nil }
 		if !liveGuard() {
-			unlockAndClose()
-			windows.CloseHandle(owner)
 			t.Fatal("elevated liveGuard returned false for unreadable fallback owner marker")
 		}
 		if second, claimErr := claimGuard(); claimErr == nil || errors.Is(claimErr, windows.ERROR_ALREADY_EXISTS) {
 			if second != 0 {
 				windows.CloseHandle(second)
 			}
-			unlockAndClose()
-			windows.CloseHandle(owner)
 			t.Fatalf("claimGuard with unreadable fallback owner marker = (%v, %v), want non-ALREADY_EXISTS error", second, claimErr)
 		}
 		if clearErr := clearStaleGuard(release); clearErr == nil || released != 0 {
-			unlockAndClose()
-			windows.CloseHandle(owner)
 			t.Fatalf("clearStaleGuard with unreadable fallback owner marker: err=%v released=%d", clearErr, released)
 		}
-		unlockAndClose()
-		windows.CloseHandle(owner)
+		unlock()
+		endClaim()
 		if clearErr := clearStaleGuard(release); clearErr != nil || released != 1 {
 			t.Fatalf("clearStaleGuard failed after fallback owner closed and marker became readable: err=%v released=%d", clearErr, released)
 		}
 	})
 
 	t.Run("corrupt marker", func(t *testing.T) {
-		squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		owner, err := claimGuard()
-		if errors.Is(err, windows.ERROR_INVALID_OWNER) {
-			windows.CloseHandle(squat)
-			t.Skip("only an elevated helper can own the DNS guard")
-		}
-		if err != nil {
-			windows.CloseHandle(squat)
-			t.Fatal(err)
-		}
-		defer windows.CloseHandle(owner)
-		windows.CloseHandle(squat)
+		claimUnderSquat(t)
 
 		markerPath, err := guardOwnerFile()
 		if err != nil {
@@ -366,7 +353,7 @@ func TestReleaseGuardDoesNotDeleteFallbackOwnerWhenLockBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	fallback := guardOwnerName + "-" + strings.Repeat("b", 32)
-	if err := writeGuardOwnerFallback(guardDir, fallback); err != nil {
+	if err := writeGuardOwnerFile(filepath.Join(guardDir, ".dns-guard-owner"), fallback); err != nil {
 		unlock()
 		t.Fatal(err)
 	}
@@ -396,60 +383,16 @@ func TestReleaseGuardDoesNotDeleteFallbackOwnerWhenLockBusy(t *testing.T) {
 }
 
 func TestUnelevatedLiveGuardDetectsLiveAndCrashedFallback(t *testing.T) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		t.Fatal(err)
-	}
-	squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	owner, err := claimGuard()
-	if errors.Is(err, windows.ERROR_INVALID_OWNER) {
-		windows.CloseHandle(squat)
-		t.Skip("only an elevated helper can own the DNS guard")
-	}
-	if err != nil {
-		windows.CloseHandle(squat)
-		t.Fatal(err)
-	}
-	windows.CloseHandle(squat)
-
+	endClaim := claimUnderSquat(t)
 	// Make the admin-only .guard\.dns-guard-owner unreadable to simulate an
 	// unelevated caller that gets ERROR_ACCESS_DENIED on .guard, while leaving
 	// helperRoot\.dns-guard-owner-hint readable.
-	markerPath, err := guardOwnerFile()
-	if err != nil {
-		windows.CloseHandle(owner)
-		t.Fatal(err)
-	}
-	markerPtr, err := windows.UTF16PtrFromString(markerPath)
-	if err != nil {
-		windows.CloseHandle(owner)
-		t.Fatal(err)
-	}
-	locked, err := windows.CreateFile(markerPtr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		windows.CloseHandle(owner)
-		t.Fatal(err)
-	}
-	var lockOv windows.Overlapped
-	if err := windows.LockFileEx(locked, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, ^uint32(0), ^uint32(0), &lockOv); err != nil {
-		windows.CloseHandle(locked)
-		windows.CloseHandle(owner)
-		t.Fatal(err)
-	}
-	defer func() {
-		var unlockOv windows.Overlapped
-		_ = windows.UnlockFileEx(locked, 0, ^uint32(0), ^uint32(0), &unlockOv)
-		windows.CloseHandle(locked)
-	}()
+	lockGuardMarker(t)
 
 	if !liveGuardWith(false) {
-		windows.CloseHandle(owner)
 		t.Fatal("unelevated liveGuardWith(false) missed live fallback guard via hint")
 	}
-	windows.CloseHandle(owner)
+	endClaim()
 	if liveGuardWith(false) {
 		t.Fatal("unelevated liveGuardWith(false) reported crashed fallback guard as live")
 	}
@@ -473,7 +416,7 @@ func TestReleaseGuardKeepsFallbackOwnerOnRouteCleanupFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	fallback := guardOwnerName + "-" + strings.Repeat("a", 32)
-	if err := writeGuardOwnerFallback(guardDir, fallback); err != nil {
+	if err := writeGuardOwnerFile(filepath.Join(guardDir, ".dns-guard-owner"), fallback); err != nil {
 		unlock()
 		t.Fatal(err)
 	}
@@ -954,43 +897,29 @@ func TestPhysicalDNSUsesSharedXrayResolver(t *testing.T) {
 }
 
 func TestPhysicalResolverBypassesSystemDNSAndHonorsSocketBinding(t *testing.T) {
-	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	go func() {
-		packet := make([]byte, 4096)
-		for {
-			n, peer, err := server.ReadFrom(packet)
-			if err != nil {
-				return
-			}
-			var query dnsmessage.Message
-			if query.Unpack(packet[:n]) != nil || len(query.Questions) != 1 {
-				continue
-			}
-			question := query.Questions[0]
-			reply := dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true, RecursionAvailable: true}, Questions: query.Questions}
-			answer := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: dnsmessage.ClassINET, TTL: 1}}
-			switch question.Type {
-			case dnsmessage.TypeA:
-				answer.Body = &dnsmessage.AResource{A: [4]byte{198, 18, 0, 1}}
-			case dnsmessage.TypeAAAA:
-				answer.Body = &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}
-			default:
-				continue
-			}
-			reply.Answers = []dnsmessage.Resource{answer}
-			data, err := reply.Pack()
-			if err == nil {
-				_, _ = server.WriteTo(data, peer)
-			}
+	server := uplinkFixture(t, 0, func(packet []byte) []byte {
+		var query dnsmessage.Message
+		if query.Unpack(packet) != nil || len(query.Questions) != 1 {
+			return nil
 		}
-	}()
+		question := query.Questions[0]
+		reply := dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true, RecursionAvailable: true}, Questions: query.Questions}
+		answer := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: dnsmessage.ClassINET, TTL: 1}}
+		switch question.Type {
+		case dnsmessage.TypeA:
+			answer.Body = &dnsmessage.AResource{A: [4]byte{198, 18, 0, 1}}
+		case dnsmessage.TypeAAAA:
+			answer.Body = &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}
+		default:
+			return nil
+		}
+		reply.Answers = []dnsmessage.Resource{answer}
+		data, _ := reply.Pack()
+		return data
+	}).String()
 	var bindings atomic.Int32
-	resolver := physicalResolver([]string{server.LocalAddr().String()}, func(network, address string, _ syscall.RawConn) error {
-		if address != server.LocalAddr().String() {
+	resolver := physicalResolver([]string{server}, func(network, address string, _ syscall.RawConn) error {
+		if address != server {
 			return errors.New("lookup escaped captured DNS")
 		}
 		bindings.Add(1)
@@ -1011,14 +940,14 @@ func TestPhysicalResolverBypassesSystemDNSAndHonorsSocketBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if conn.RemoteAddr().String() != server.LocalAddr().String() {
+	if conn.RemoteAddr().String() != server {
 		t.Fatal("synthetic DNS was not replaced")
 	}
 	conn.Close()
 	if _, err := physicalResolver(nil, nil).Dial(ctx, "udp", net.JoinHostPort(share.TunDNS4, "53")); err == nil {
 		t.Fatal("missing physical DNS fell back to the TUN")
 	}
-	denied := physicalResolver([]string{server.LocalAddr().String()}, func(string, string, syscall.RawConn) error { return errors.New("binding denied") })
+	denied := physicalResolver([]string{server}, func(string, string, syscall.RawConn) error { return errors.New("binding denied") })
 	if conn, err := denied.Dial(ctx, "udp", net.JoinHostPort(share.TunDNS4, "53")); err == nil {
 		conn.Close()
 		t.Fatal("binding failure was ignored")

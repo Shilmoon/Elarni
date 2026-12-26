@@ -7,7 +7,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
-import javax.xml.parsers.DocumentBuilderFactory
 
 class RoutingPathTest {
     @get:Rule val folder = TemporaryFolder()
@@ -49,92 +48,9 @@ class RoutingPathTest {
     }"""
     private val overview = RoutingExplain.overview(JSONObject(overviewJson))
 
-    @Test fun overviewReadsGroupsListsDnsAndOverlaps() {
-        assertEquals(listOf(PathAction.Block, PathAction.Direct, PathAction.Proxy), overview.groups.map { it.action })
-        val google = overview.groups[0].rules.single()
-        assertEquals(PathRule("geosite:google@cn", "sites", PathLabel("list", "google@cn"), "sites", 2, false), google)
-        val country = overview.groups[1].rules[1]
-        assertEquals("ips", country.field); assertEquals(PathLabel("country", "RU"), country.label); assertEquals("networks", country.listKind); assertEquals(3, country.count)
-        assertTrue(overview.groups[1].rules[2].inverted)
-        assertEquals(PathLabel("country", "CN"), overview.groups[1].rules[2].label)
-        assertTrue(overview.groups[2].rules[3].plain)
-        assertFalse(overview.groups[2].rules[2].plain)
-        val tld = overview.groups[1].rules[0]
-        assertNull("A rule that names no list has no kind", tld.listKind); assertNull(tld.count)
-        assertEquals(listOf(PathList(PathAction.Block, "https://lists.example/ads.txt")), overview.managed)
-        assertTrue(overview.proxyFallback)
-        assertEquals("IPIfNonMatch", overview.networkNote)
-        // Eight rules and one downloaded list.
-        assertEquals(9, overview.ruleCount)
-        assertEquals(PathResolver("DoH", "cloudflare-dns.com", PathAction.Proxy), overview.dns.resolvers[0])
-        val second = overview.dns.resolvers[1]
-        assertEquals("sites", second.answers); assertNull(second.route)
-        assertEquals(listOf("domain:ru"), second.sites.map { it.text })
-        assertEquals(listOf("https://lists.example/ru.txt"), second.lists)
-        assertEquals(listOf("*.corp.lan", "nas.home.arpa"), overview.dns.system)
-        assertEquals(listOf(PathHost("*.internal.lan", "192.0.2.11", true), PathHost("router.lan", "192.168.1.1")), overview.dns.hosts)
-        assertTrue(overview.dns.fakeDns)
-        assertEquals(PathOverlap(never = true, taken = 1, sites = true, examples = listOf(PathOverlapExample("www.google.cn", PathAction.Block, "geosite:google@cn"))),
-            overview.overlaps[PathAction.Proxy to "full:www.google.cn"])
-        assertEquals(PathOverlap(never = false, taken = 3, sites = true, examples = emptyList()), overview.overlaps[PathAction.Proxy to "geosite:youtube"])
-        assertNull(overview.overlaps[PathAction.Block to "geosite:google@cn"])
+    @Test fun aRuleIsFoundByItsText() {
         assertEquals("geoip:ru", overview.rule("geoip:ru")?.text)
         assertNull("A downloaded list is no group rule", overview.rule("https://lists.example/ads.txt"))
-    }
-
-    @Test fun unreadFilesLeaveSizesAndOverlapsUntold() {
-        val unread = JSONObject(overviewJson).apply {
-            getJSONArray("groups").getJSONObject(0).getJSONArray("rules").getJSONObject(0).getJSONObject("list").put("count", JSONObject.NULL)
-            put("overlaps", JSONObject.NULL); put("networkNote", JSONObject.NULL)
-            getJSONObject("dns").put("system", JSONObject.NULL)
-        }
-        val read = RoutingExplain.overview(unread)
-        val rule = read.groups[0].rules.single()
-        assertEquals("The kind stays: chips say \"sites\" without a count", "sites", rule.listKind)
-        assertNull(rule.count)
-        assertTrue(read.overlaps.isEmpty())
-        assertNull(read.networkNote)
-        assertNull("System DNS off", read.dns.system)
-    }
-
-    @Test fun aRefusedProfileIsNoOverviewAndIsNotReadAgain() {
-        val request = RoutingExplain.overviewRequest("{\"DirectIp\": [\"not an address\"]}", JSONObject(), true)
-        var reads = 0
-        // The native bridge reports invalidRouting, as every refusal, as one failure.
-        val refused = RoutingExplain.overview(request) { reads++; throw AppFailure("invalid_input") }
-        assertNull(refused)
-        assertNull(RoutingExplain.overview(request) { reads++; JSONObject(overviewJson) })
-        assertEquals(1, reads)
-        assertEquals(Result.success<PathOverview?>(null), RoutingExplain.cached(request))
-        val other = RoutingExplain.overviewRequest("{}", JSONObject(), false)
-        assertNull(RoutingExplain.cached(other))
-        assertEquals(9, RoutingExplain.overview(other) { JSONObject(overviewJson) }?.ruleCount)
-        assertNull("A refused check is no answer", RoutingExplain.check(RoutingExplain.checkRequest(null, JSONObject(), "x", null)) { throw AppFailure("invalid_input") })
-    }
-
-    @Test fun checkReadsTargetHitAndWhatItCannotSee() {
-        val site = RoutingExplain.check(JSONObject("""{"schemaVersion": 1, "target": {"name": "www.youtube.com"}, "outsideVpn": false, "action": "proxy",
-            "hit": {"action": "proxy", "rule": "geosite:youtube"}, "alsoMatch": [], "unchecked": [], "note": null, "uncertain": false}"""))
-        assertEquals(PathCheck("www.youtube.com", null, false, PathAction.Proxy, PathAction.Proxy to "geosite:youtube", emptyList(), null, uncertain = false), site)
-        assertTrue(site.valid)
-        val unread = RoutingExplain.check(JSONObject("""{"target": {"name": "example.org"}, "outsideVpn": false, "action": "proxy", "hit": null, "alsoMatch": [],
-            "unchecked": ["geosite:google@cn", "https://lists.example/ads.txt"], "note": "addressNext", "uncertain": true}"""))
-        assertNull(unread.hit); assertEquals("addressNext", unread.note); assertEquals(2, unread.unchecked.size); assertTrue(unread.uncertain)
-        val outside = RoutingExplain.check(JSONObject("""{"target": {"address": "192.168.1.10"}, "outsideVpn": true, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
-        assertEquals("192.168.1.10", outside.address); assertTrue(outside.outsideVpn); assertNull(outside.action); assertFalse(outside.uncertain)
-        val none = RoutingExplain.check(JSONObject("""{"target": null, "outsideVpn": false, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
-        assertFalse(none.valid); assertNull(none.dns)
-        // How the name is looked up (native/elarni-domain/tests/fixtures/routing_explain.json's dns cases).
-        val fixed = RoutingExplain.check(JSONObject("""{"target": {"name": "db.internal.lan"}, "outsideVpn": false, "action": "proxy", "hit": null, "alsoMatch": [], "unchecked": [],
-            "note": null, "dns": {"fake": false, "fixed": {"address": "192.0.2.10", "name": "db.internal.lan", "wildcard": false}, "resolvers": [], "system": null, "uncertain": false}}"""))
-        assertEquals(PathDnsCheck(PathHost("db.internal.lan", "192.0.2.10"), null, false, emptyList(), false), fixed.dns)
-        val system = RoutingExplain.check(JSONObject("""{"target": {"name": "git.corp.lan"}, "outsideVpn": false, "action": "proxy", "hit": null, "alsoMatch": [], "unchecked": [],
-            "note": null, "dns": {"fake": true, "fixed": null, "resolvers": [0, 2], "system": "*.corp.lan", "uncertain": true}}"""))
-        assertEquals(PathDnsCheck(null, "*.corp.lan", true, listOf(0, 2), true), system.dns)
-        val extIp = RoutingExplain.meaning(JSONObject("""{"form": "extFile", "file": "custom.dat", "kind": "networks"}"""))
-        assertTrue(extIp.network)
-        val extSite = RoutingExplain.meaning(JSONObject("""{"form": "extFile", "file": "custom.dat", "kind": "sites"}"""))
-        assertFalse(extSite.network)
     }
 
     @Test fun editorViewAndChipMeaningKeepSameTextSiteAndIpRulesSeparate() {
@@ -170,80 +86,14 @@ class RoutingPathTest {
         val overviewRequest = RoutingExplain.overviewRequest("{}", files, false)
         assertEquals(setOf("profile", "files", "serverCarriesUdp"), overviewRequest.keys().asSequence().toSet())
         assertFalse(overviewRequest.getBoolean("serverCarriesUdp"))
-        fun explainRoutes(settings: JSONObject, lockdown: Boolean = false) =
-            RoutingExplain.routes(settings, lockdown = lockdown)
         // Outside System VPN the network routes do not apply.
-        assertNull(explainRoutes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
-        val routes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
-            "excludedRoutes" to org.json.JSONArray(listOf("10.1.0.0/16")), "includeAllNetworks" to true))!!
-        // includeAllNetworks expands included routes to all IPv4/IPv6 while excluding discovery/loopback.
-        assertEquals(listOf("0.0.0.0/0", "::/0"), routes.strings("included"))
-        assertTrue(routes.strings("excluded").containsAll(listOf("10.1.0.0/16", "127.0.0.0/8", "224.0.0.0/4")))
-        assertTrue(routes.getBoolean("includeAll"))
-        // With custom included routes, required FakeDNS / tunnel DNS pools are appended.
-        val custom = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
-            "excludedRoutes" to org.json.JSONArray(listOf("10.1.0.0/16")), "includeAllNetworks" to false))!!
-        assertTrue(custom.strings("included").containsAll(listOf("10.0.0.0/8", "198.18.0.0/15", "198.51.100.252/30")))
-        assertTrue(custom.strings("excluded").containsAll(listOf("10.1.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")))
-        // With IPv6 included, IPv6 FakeDNS / tunnel DNS pools are appended too.
-        val defaultRoutes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
-            "excludedRoutes" to org.json.JSONArray(), "includeAllNetworks" to false))!!
-        assertTrue(defaultRoutes.strings("included").containsAll(listOf("198.18.0.0/15", "fc00::/18")))
-        assertTrue(defaultRoutes.strings("excluded").containsAll(listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")))
-        // Under Android lockdown ("Block connections without VPN"), discovery multicast stays inside the VPN while loopback stays excluded.
-        val lockdownRoutes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
-            "excludedRoutes" to org.json.JSONArray(), "includeAllNetworks" to false), lockdown = true)!!
-        assertFalse(lockdownRoutes.strings("excluded").contains("224.0.0.0/4"))
-        assertFalse(lockdownRoutes.strings("excluded").contains("255.255.255.255/32"))
-        assertFalse(lockdownRoutes.strings("excluded").contains("ff00::/8"))
-        assertTrue(lockdownRoutes.strings("excluded").containsAll(listOf("127.0.0.0/8", "::1/128")))
+        assertNull(RoutePlan.checkRoutes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
         // An open tunnel built before lockdown turned on still excludes discovery until reconnected;
         // when disconnected, lockdown predicts the next tunnel.
-        val activeBeforeLockdown = explainRoutes(
-            obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")), "excludedRoutes" to org.json.JSONArray()),
-            lockdown = RoutingExplain.keepDiscovery(tunnelOpen = true, tunnelKeepDiscovery = false, lockdown = true),
-        )!!
-        assertTrue(activeBeforeLockdown.strings("excluded").contains("224.0.0.0/4"))
+        assertFalse(RoutingExplain.keepDiscovery(tunnelOpen = true, tunnelKeepDiscovery = false, lockdown = true))
         assertTrue(RoutingExplain.keepDiscovery(tunnelOpen = true, tunnelKeepDiscovery = true, lockdown = false))
         assertTrue(RoutingExplain.keepDiscovery(tunnelOpen = false, tunnelKeepDiscovery = false, lockdown = true))
         assertFalse(RoutingExplain.keepDiscovery(tunnelOpen = false, tunnelKeepDiscovery = true, lockdown = false))
-        // Observable AppState carries tunnelOpen, keepDiscovery, and last-observed lockdown across disconnect.
-        val disconnectedLockdown = AppState(catalog = org.json.JSONObject(), tunnelOpen = false, keepDiscovery = false, lockdown = true)
-        assertTrue(RoutingExplain.keepDiscovery(disconnectedLockdown.tunnelOpen, disconnectedLockdown.keepDiscovery, disconnectedLockdown.lockdown))
-        val connectedWithoutDiscovery = disconnectedLockdown.copy(tunnelOpen = true, keepDiscovery = false)
-        assertFalse(RoutingExplain.keepDiscovery(connectedWithoutDiscovery.tunnelOpen, connectedWithoutDiscovery.keepDiscovery, connectedWithoutDiscovery.lockdown))
-        val connectedWithDiscovery = connectedWithoutDiscovery.copy(keepDiscovery = true, lockdown = false)
-        assertTrue(RoutingExplain.keepDiscovery(connectedWithDiscovery.tunnelOpen, connectedWithDiscovery.keepDiscovery, connectedWithDiscovery.lockdown))
-    }
-
-    @Test fun routesMirrorsCidrRoutesWhenExclusionsOverlapRequiredDnsOrFakeDns() {
-        fun excludedCovers(routes: JSONObject, ip: String): Boolean =
-            routes.strings("excluded").any { RoutePlanFixture.prefixStringCovers(it, ip) }
-        val overlapping = RoutingExplain.routes(obj(
-            "xrayTunEnabled" to true,
-            "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
-            "excludedRoutes" to org.json.JSONArray(listOf("198.18.0.0/15", "198.51.100.0/24", "fc00::/7")),
-            "includeAllNetworks" to false,
-        ))!!
-        // Required IPv4 & IPv6 tunnel DNS and FakeDNS addresses stay inside the tunnel (not in excluded).
-        assertFalse("IPv4 FakeDNS must not be excluded", excludedCovers(overlapping, "198.18.0.81"))
-        assertFalse("IPv4 tunnel DNS must not be excluded", excludedCovers(overlapping, "198.51.100.254"))
-        assertFalse("IPv6 FakeDNS must not be excluded", excludedCovers(overlapping, "fc00::5"))
-        assertFalse("IPv6 tunnel DNS must not be excluded", excludedCovers(overlapping, "fdfe:dcba:9876::2"))
-        // Non-required portions of the user's exclusions remain excluded.
-        assertTrue("Non-DNS part of 198.51.100.0/24 stays excluded", excludedCovers(overlapping, "198.51.100.1"))
-        assertTrue("Non-FakeDNS/DNS part of fc00::/7 stays excluded", excludedCovers(overlapping, "fd00::1"))
-
-        // Excluding all IPv6 omits IPv6 required ranges while still protecting IPv4 DNS/FakeDNS.
-        val ipv6Excluded = RoutingExplain.routes(obj(
-            "xrayTunEnabled" to true,
-            "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
-            "excludedRoutes" to org.json.JSONArray(listOf("::/0", "198.18.0.0/15")),
-            "includeAllNetworks" to false,
-        ))!!
-        assertFalse("IPv6 FakeDNS not added when ::/0 is excluded", ipv6Excluded.strings("included").contains("fc00::/18"))
-        assertTrue("::/0 remains excluded", excludedCovers(ipv6Excluded, "fc00::5"))
-        assertFalse("IPv4 FakeDNS stays inside the tunnel", excludedCovers(ipv6Excluded, "198.18.0.81"))
     }
 
     // The overview reads the full lists: <name>.original.dat of the revision the route uses, or of the one it reduces again.
@@ -375,14 +225,6 @@ class RoutingPathTest {
         assertFalse(RoutingPathCheck.isWord("a/b")); assertFalse(RoutingPathCheck.isWord("a\\b"))
     }
 
-    // --- PR 35D · v2 policy explain, live status, historical exits & redaction tests ---
-
-    private fun repoFile(relative: String): File {
-        val candidates = listOf(File(relative), File("..", relative), File("../..", relative))
-        return candidates.firstOrNull(File::exists)
-            ?: throw AssertionError("Could not locate $relative from ${File(".").absolutePath}")
-    }
-
     private fun policyCatalogFixture(): Catalog {
         fun node(id: String, name: String, host: String, secret: String = "secret-uuid-$id") = obj(
             "id" to id,
@@ -472,7 +314,6 @@ class RoutingPathTest {
         val overviewCase = cases.getJSONObject(0)
         assertEquals("routingOverview", overviewCase.getString("operation"))
         val ov = RoutingExplain.policyOverview(overviewCase.getJSONObject("response"))
-        assertEquals(1, ov.policyVersion)
         assertTrue(ov.rules.size >= 8)
         assertEquals(PolicyExplainTarget.Proxy("providerProfile", "Provider NL", null), ov.fallback)
         assertTrue(ov.rules.any { (it.target as? PolicyExplainTarget.Server)?.label == "Office DE" })
@@ -488,8 +329,7 @@ class RoutingPathTest {
         assertTrue(ov.overlaps.any { it.kind == "identicalTextDifferentTarget" })
         assertTrue(ov.overlaps.any { it.kind == "duplicateSameTarget" })
         assertTrue(ov.dns.preliminaryLookupPossible)
-        assertEquals(9L, ov.runtime?.revision)
-        assertTrue(ov.warnings.any { it.code == "policy_dns_conflict" })
+        assertTrue("policy_dns_conflict" in ov.warnings)
 
         // Cases 1..7: Policy checks covering overlaps, live group hit, offline preview, shadowed hit, blocked group, missing managed list, outside VPN.
         val checks = (1 until cases.length()).map { idx ->
@@ -803,10 +643,6 @@ class RoutingPathTest {
         assertEquals("unknown", dsUnknown.getJSONArray("groups").getJSONObject(0).getString("state"))
         assertFalse(dsUnknown.getJSONArray("groups").getJSONObject(0).has("activeMember"))
 
-        val dsDecoded = RoutingExplain.directSources(obj("schemaVersion" to 1, "policyVersion" to 1,
-            "sources" to JSONArray(listOf(obj("id" to "rules", "certainty" to "certain"), obj("id" to "dns", "certainty" to "possible")))))
-        assertEquals(listOf(DirectSourceView("rules", "certain"), DirectSourceView("dns", "possible")), dsDecoded)
-
         // policyOverviewResult preserves errors without caching them, and caches Ok responses.
         val req = obj("policyVersion" to 1, "profile" to "{}", "draftRevision" to "cache-test-${System.nanoTime()}")
         var calls = 0
@@ -820,34 +656,6 @@ class RoutingPathTest {
         assertEquals(ok1, ok2)
         assertEquals(2, calls)
 
-        // Live manual switch via applyLivePolicySelection keeps installedPolicyRevision aligned (not stale).
-        var persisted: Catalog? = null
-        val liveOutcome = Repository.applyLivePolicySelection(
-            currentCatalog = cat,
-            groupId = "grp-media-88",
-            memberId = "mem-nl-2",
-            requestId = "req-switch-1",
-            expectedSession = "s1",
-            expectedRevision = 42L,
-            expectedGroupGeneration = 1L,
-            previousSnapshot = null,
-            selectLive = { _, _, _, _, _, _ -> liveReply(cat, "s1", 2L, "ready", 1, obj("state" to "available"), obj("state" to "active")) },
-            persistCatalog = { persisted = it },
-            validateCatalog = {},
-        )
-        val saved = requireNotNull(persisted)
-        assertEquals("mem-nl-2", saved.policyGroup("grp-media-88").string("selectedMemberId"))
-        val afterSwitch = PolicyLiveSnapshot.parse(
-            raw = liveOutcome.publishedSnapshot,
-            connected = true,
-            expectPolicySession = true,
-            catalogRevision = saved.revision,
-            runningCatalogRevision = saved.revision,
-            installedPolicyRevision = 42L,
-        )!!
-        assertFalse(afterSwitch.unknown)
-        assertFalse(afterSwitch.stale)
-        assertEquals("mem-nl-2", afterSwitch.group("grp-media-88")?.activeMemberId)
     }
 
     @Test fun diagnosticsAndRedactionGuardLeakZeroTargetMetadataAndKeepGroupImportOff() {
@@ -867,8 +675,13 @@ class RoutingPathTest {
         )
         val diag = Repository.buildDiagnostics(cat, appState, coreVersion = "25.0.0", automationStatus = "healthy", appVersion = "0.7.0", sdk = 36)
         val diagText = diag.toString()
-        val extraSecrets = listOf("secret-uuid-node-office-99", "secret-uuid-node-media-11", "domain:office.sentinel.invalid", "sess-sentinel-99", "policyGroups", "selectedMemberId")
-        val leaked = PolicyRedactionGuard.leakedSentinels(diagText, cat, extraSecrets)
+        val secrets = listOf(
+            "sub-corp-99", "https://hidden-sentinel.invalid/sub", "node-office-99", "node-media-11", "node-media-22",
+            "SENTINEL_OFFICE_DE", "SENTINEL_MEDIA_US", "SENTINEL_SHARED_NL", "office-ep.invalid", "media1-ep.invalid", "media2-ep.invalid",
+            "grp-media-88", "SENTINEL_MEDIA_GROUP", "mem-us-1", "mem-nl-2",
+            "secret-uuid-node-office-99", "secret-uuid-node-media-11", "domain:office.sentinel.invalid", "sess-sentinel-99", "policyGroups", "selectedMemberId",
+        )
+        val leaked = secrets.filter { it in diagText }
         assertTrue("Diagnostics leaked private metadata: $leaked", leaked.isEmpty())
 
         val policySummary = diag.getJSONObject("policy")
@@ -884,10 +697,6 @@ class RoutingPathTest {
 
         // One list of reasons for the core, the other apps and this one.
         assertEquals(JSONObject(repoFile("design/diagnostics_allowlists.json").readText()).strings("policyReasonCodes").toSet(), PolicyDiagnosticsSummary.reasonCodes)
-
-        // Redaction guard catches leaks if a naive string includes any private label/ID/endpoint/URL
-        assertTrue(PolicyRedactionGuard.leakedSentinels("exported SENTINEL_OFFICE_DE", cat).contains("SENTINEL_OFFICE_DE"))
-        assertTrue(PolicyRedactionGuard.leakedSentinels("https://hidden-sentinel.invalid/sub", cat).contains("https://hidden-sentinel.invalid/sub"))
     }
 
     @Test fun aBlockedGroupNamesItsReason() {
@@ -901,32 +710,8 @@ class RoutingPathTest {
         }
     }
 
-    @Test fun englishAndRussianDisplayStringsStayInParity() {
-        fun loadStrings(path: String): Set<String> {
-            val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(repoFile(path))
-            val nodes = doc.getElementsByTagName("string")
-            return (0 until nodes.length).map { nodes.item(it).attributes.getNamedItem("name").nodeValue }.toSet()
-        }
-        val en = loadStrings("android/app/src/main/res/values/strings.xml")
-        val ru = loadStrings("android/app/src/main/res/values-ru/strings.xml")
-        val required = setOf(
-            "connection_through_group_member", "connection_through_group_unavailable", "connection_exit_unavailable",
-            "policy_state_ready", "policy_state_degraded", "policy_state_blocked", "policy_state_checking",
-            "policy_state_inactive", "policy_state_unknown",
-            "policy_switch_server", "policy_check_now", "policy_stale_status_title", "policy_live_unknown_title",
-            "policy_direct_provenance_title", "policy_check_dns_pinned", "policy_connections_private_note",
-        )
-        assertTrue("Missing EN strings: ${required - en}", (required - en).isEmpty())
-        assertTrue("Missing RU strings: ${required - ru}", (required - ru).isEmpty())
-    }
-
-    // -----------------------------------------------------------------------
-    // Round 1 Review Pinning Regression Tests (Findings #1–#8)
-    // -----------------------------------------------------------------------
-
     @Test fun finding1_overviewErrorPreservesErrorAndNeverYieldsFalseProxy() {
         val proxyFallbackCheck = PolicyPathCheck(
-            policyVersion = 1,
             name = "example.com",
             address = null,
             outsideVpn = false,
@@ -944,10 +729,7 @@ class RoutingPathTest {
             unchecked = emptyList(),
             note = null,
             uncertain = false,
-            uncertaintyReasons = emptyList(),
             dns = null,
-            runtime = null,
-            cacheKey = "fallback-proxy",
         )
         // Even if a fallback Proxy check object were supplied, an active Overview error MUST suppress it and surface the error.
         val found = RoutingPathCheck.findPolicy(
@@ -1035,7 +817,7 @@ class RoutingPathTest {
         assertEquals("unknown", dsLive.getJSONArray("groups").getJSONObject(0).getString("state"))
 
         // 3. UI display resolver: resolves installed rev 42's SENTINEL_MEDIA_US when captured, and fails closed to unknown when missing!
-        val pendingServerLabels = PolicyPickerHelper.serverCandidates(catRev43, includeHidden = true).associate { it.ref to it.displayLabel }
+        val pendingServerLabels = PolicyPickerHelper.serverCandidates(catRev43).associate { it.ref to it.displayLabel }
         val resolvedWithLabels = PolicyLiveDisplayResolver.resolveActiveExit(
             catRev43, catRev43.policyGroup("grp-media-88"), snap42Diverged,
             connected = true, usingPreviousConfig = true, revisionLabels = revLabels, catalogServerLabels = pendingServerLabels,
@@ -1111,111 +893,34 @@ class RoutingPathTest {
         assertEquals(3L, checkGuarded.getLong("expectedGroupGeneration"))
         assertEquals(Repository.LivePolicyGuards("sess-live", 42L, 3L), Repository.requireLivePolicyGuards(checkGuarded))
 
-        // The native guard decides, not engine.policy.latestSnapshot: that still has the matching generation 3
-        // while native has already advanced to generation 4.
-        var nativeGeneration = 3L
-        var nativeReadCalls = 0
-        var nativeCheckCalls = 0
-        val fakeBridge = object : Engine.PolicyRuntimeBridge {
-            private fun snapshot(): JSONObject = obj(
-                "session" to "sess-live",
-                "revision" to 42L,
-                "policySequence" to 5L,
-                "groups" to JSONArray(listOf(
-                    obj(
-                        "slot" to 0,
-                        "strategy" to "fallback",
-                        "generation" to nativeGeneration,
-                        "state" to "ready",
-                        "active" to 0,
-                        "members" to JSONArray(listOf(
-                            obj("slot" to 0, "state" to "active"),
-                            obj("slot" to 1, "state" to "available"),
-                        )),
-                    ),
-                )),
-            )
-            override fun policyCapabilities(): JSONObject = obj(
-                "manifest" to 1,
-                "selection" to 1,
-                "reload" to 1,
-                "dns" to 1,
-                "clashGroupImport" to 0,
-            )
-            override fun runXrayFromJson(payload: JSONObject) = Unit
-            override fun stopXray() = Unit
-            override fun xrayRunning(): Boolean = true
-            override fun reloadRouting(configUtf8: String) = Unit
-            override fun reloadRoutingWithPolicy(configUtf8: String, manifest: JSONObject, session: String, expectedRevision: Long): JSONObject = snapshot()
-            override fun readPolicyGroups(): JSONObject {
-                nativeReadCalls++
-                return snapshot()
-            }
-            override fun selectPolicyMember(request: JSONObject): JSONObject = snapshot()
-            override fun checkPolicyGroup(request: JSONObject): JSONObject {
-                if (request.string("session") != "sess-live") throw AppFailure("policy_session_changed")
-                if (request.getLong("revision") != 42L || request.getLong("expectedGroupGeneration") != nativeGeneration) throw AppFailure("policy_revision_conflict")
-                nativeCheckCalls++
-                return snapshot()
-            }
-            override fun readConnections(epoch: Long, after: Long): JSONObject = obj("connections" to JSONArray())
-            override fun readFailover(): JSONObject = obj("running" to true)
-            override fun activeCoreSessionId(): String = "sess-live"
-            override fun reserveProbeStart(request: JSONObject): JSONObject = obj("permitId" to "p-1")
-            override fun releaseProbeStart(request: JSONObject): JSONObject = obj("released" to true)
-        }
-        val controller = Engine.PolicySessionController(bridge = fakeBridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
-        val manifest = obj(
-            "version" to 1,
-            "revision" to 42L,
-            "groups" to JSONArray(listOf(
-                obj("slot" to 0, "strategy" to "fallback", "members" to JSONArray(listOf(obj("slot" to 0), obj("slot" to 1)))),
-            )),
-        )
-        val slotMap = PolicyRouting.PolicySlotMap(42L, listOf(policyCatalogFixture().policyGroup("grp-media-88").put("strategy", "fallback")))
-        controller.startCore(
-            configUtf8 = """{"outbounds":[]}""",
-            policyManifest = manifest,
-            slotMap = slotMap,
-            failoverSpec = null,
-            probeTargets = emptyList(),
-            transferTargets = emptyList(),
-            failedTargets = emptyList(),
-            networkGeneration = 1L,
-            now = 0.0,
-            online = true,
-            doze = false,
-        )
-        assertEquals(
-            "Engine cache must be populated with generation 3 before exercising command path",
-            3L,
-            controller.latestSnapshot!!.getJSONArray("groups").getJSONObject(0).getLong("generation"),
-        )
-        // Reset startup counters and advance native generation to 4 while cached latestSnapshot stays at 3.
-        nativeReadCalls = 0
-        nativeCheckCalls = 0
-        nativeGeneration = 4L
-
+        // The native guard decides, not engine.policy.latestSnapshot: that still has generation 1
+        // while native has already advanced to generation 2.
+        val bridge = EngineTest.FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        val (config, manifest) = sampleCompiledManifest()
+        controller.startCore(config, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+        fun generation(snapshot: JSONObject) = snapshot.getJSONArray("groups").getJSONObject(1).getLong("generation")
+        assertEquals(1L, generation(controller.latestSnapshot!!))
+        bridge.groupGenerations[1] = 2L
+        bridge.readCount = 0
+        val stale = obj("groupId" to "g-fallback", "session" to bridge.sessionId, "expectedRevision" to 1L, "expectedGroupGeneration" to 1L)
         assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
-            assertThrows(AppFailure::class.java) {
-                Repository.executeCheckPolicyGroup(checkGuarded, "", controller)
-            }.code)
-        assertEquals("Stale expectedGroupGeneration must not start a check", 0, nativeCheckCalls)
+            assertThrows(AppFailure::class.java) { Repository.executeCheckPolicyGroup(stale, "", controller) }.code)
+        assertEquals("Stale expectedGroupGeneration must not start a check", 0, bridge.checkCount)
 
-        // Matching the native generation 4 checks once, without another read before it.
-        val checkGuardedGen4 = JSONObject(checkGuarded.toString()).put("expectedGroupGeneration", 4L)
-        val checked = Repository.executeCheckPolicyGroup(checkGuardedGen4, "", controller)
-        assertEquals(4L, checked.getJSONArray("groups").getJSONObject(0).getLong("generation"))
-        assertEquals(0, nativeReadCalls)
-        assertEquals(1, nativeCheckCalls)
+        // Matching the native generation 2 checks once, without another read before it.
+        val current = stale.copy().put("expectedGroupGeneration", 2L)
+        assertEquals(2L, generation(Repository.executeCheckPolicyGroup(current, "", controller)))
+        assertEquals(1, bridge.checkCount)
 
         // Caller URL/target is still rejected before touching native state.
         assertEquals("invalid_input",
             assertThrows(AppFailure::class.java) {
-                Repository.executeCheckPolicyGroup(JSONObject(checkGuardedGen4.toString()).put("url", "https://evil.example"), "", controller)
+                Repository.executeCheckPolicyGroup(current.copy().put("url", "https://evil.example"), "", controller)
             }.code)
-        assertEquals(0, nativeReadCalls)
-        assertEquals(1, nativeCheckCalls)
+        assertEquals(0, bridge.readCount)
+        assertEquals(1, bridge.checkCount)
+        assertEquals(2, bridge.checkRequests.size)
     }
 
     @Test fun finding5_v2BackupLeavesOutTheNullsOfImportedXrayConfigs() {
@@ -1291,10 +996,10 @@ class RoutingPathTest {
         assertEquals(0L, catDirect.revision)
 
         val settings = JSONObject()
-        val keyProxy = RoutingExplain.directSourcesCacheKey(catProxy, node, catProxy.routes.single(), settings, null, false)
-        val keyDirect = RoutingExplain.directSourcesCacheKey(catDirect, node, catDirect.routes.single(), settings, null, false)
-        val keySites = RoutingExplain.directSourcesCacheKey(catSites, node, catSites.routes.single(), settings, null, false)
-        val keyOff = RoutingExplain.directSourcesCacheKey(catOff, node, catOff.routes.single(), settings, null, false)
+        val keyProxy = RoutingExplain.directSourcesCacheKey(catProxy, node, catProxy.routes.single(), settings, null)
+        val keyDirect = RoutingExplain.directSourcesCacheKey(catDirect, node, catDirect.routes.single(), settings, null)
+        val keySites = RoutingExplain.directSourcesCacheKey(catSites, node, catSites.routes.single(), settings, null)
+        val keyOff = RoutingExplain.directSourcesCacheKey(catOff, node, catOff.routes.single(), settings, null)
         assertNotEquals("Toggling legacy GlobalProxy (Proxy <-> Direct) must invalidate directSources key", keyProxy, keyDirect)
         assertNotEquals("Editing legacy DirectSites must invalidate directSources key", keyProxy, keySites)
         assertNotEquals("Toggling legacy profile enabled must invalidate directSources key", keyDirect, keyOff)

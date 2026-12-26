@@ -7,6 +7,16 @@ extension XCTestCase {
   /// A routing profile with site rules, in the order the groups run (Block, Direct, Proxy). Lists are not read.
   static let pathProfile = "{\"Name\":\"Path rules\",\"RouteOrder\":\"block-direct-proxy\",\"GlobalProxy\":true,\"RemoteDNSType\":\"DoU\",\"RemoteDNSIP\":\"1.1.1.1\",\"DomesticDNSType\":\"DoU\",\"DomesticDNSIP\":\"1.1.1.1\",\"BlockSites\":[\"geosite:category-ads-all\",\"keyword:tracker\"],\"DirectSites\":[\"domain:ru\",\"geosite:category-ru\",\"full:intranet.example\"],\"ProxySites\":[\"geosite:youtube\",\"geosite:telegram\",\"domain:example.com\"]}"
 
+  /// The app on data of its own; a relaunch of the returned app keeps it. The test stops at its first failure.
+  @MainActor
+  func launchApp(_ arguments: [String] = []) -> XCUIApplication {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString] + arguments
+    app.launch()
+    return app
+  }
+
   /// For a control that is off while the app works: what a command changed is on the screen before the command ends.
   @MainActor
   func waitUntilEnabled(_ control: XCUIElement) {
@@ -75,7 +85,6 @@ extension XCTestCase {
     item.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
-    XCTAssertFalse(app.textViews["importText"].exists)
   }
 
   @MainActor

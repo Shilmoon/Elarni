@@ -433,11 +433,11 @@ impl IDStore {
             return Ok(false);
         }
 
-        let ready_target = {
+        let (socket, addr) = {
             let mut lock = self.write_inner();
             // Recheck under write lock.
             if let Some(Ok(slot)) = lock.get(&id) {
-                Some(slot.val.clone())
+                slot.val.clone()
             } else {
                 if let Some(Err(pending)) = lock.get_mut(&id)
                     && pending.expired()
@@ -473,11 +473,8 @@ impl IDStore {
                 return Ok(true);
             }
         };
-        if let Some((socket, addr)) = ready_target {
-            socket.try_send_to(packet, addr).await?;
-            return Ok(false);
-        }
-        Ok(true)
+        socket.try_send_to(packet, addr).await?;
+        Ok(false)
     }
 
     /// Frees the slots of unannounced ids that are older than `PENDING_TTL`.
@@ -546,7 +543,6 @@ impl IDStore {
         };
         for round in 0..=MAX_PRELUDE_ROUNDS {
             enum Action {
-                AlreadyOwned,
                 Drain(Vec<Bytes>),
                 Promoted(Option<Sender<()>>, Vec<Bytes>),
             }
@@ -559,19 +555,14 @@ impl IDStore {
                     h.len()
                 );
                 match h.get_mut(&id) {
-                    Some(Ok(existing)) => {
-                        if existing.owner == owner {
-                            claim_guard.state = GuardState::Disarmed;
-                            Action::AlreadyOwned
-                        } else {
-                            error!(
-                                event = "squic:context_id_conflict",
-                                "id:{} already exists", id
-                            );
-                            return Err(SError::UDPSessionClosed(format!(
-                                "context id {id} already owned by another session"
-                            )));
-                        }
+                    Some(Ok(_)) => {
+                        error!(
+                            event = "squic:context_id_conflict",
+                            "id:{} already exists", id
+                        );
+                        return Err(SError::UDPSessionClosed(format!(
+                            "context id {id} already owned by another session"
+                        )));
                     }
                     Some(Err(pending)) => {
                         if let Some(claiming) = pending.claiming_owner
@@ -595,29 +586,21 @@ impl IDStore {
                             self.release_pending(batch.len());
                             Action::Drain(batch)
                         } else {
-                            let Some(slot) = h.get_mut(&id) else {
-                                unreachable!("checked present");
+                            let slot = OwnedSlot {
+                                owner,
+                                val: val.clone(),
                             };
-                            let prev = replace(
-                                slot,
-                                Ok(OwnedSlot {
-                                    owner,
-                                    val: val.clone(),
-                                }),
-                            );
-                            match prev {
-                                Ok(_) => unreachable!("checked pending"),
-                                Err(n) => {
-                                    self.release_pending(n.buffer.len());
-                                    let (notify, overflow) = n.into_fresh_buffer();
-                                    claim_guard.state = if overflow.is_empty() {
-                                        GuardState::Disarmed
-                                    } else {
-                                        GuardState::Promoted
-                                    };
-                                    Action::Promoted(Some(notify), overflow)
-                                }
-                            }
+                            let Some(Err(n)) = h.insert(id, Ok(slot)) else {
+                                unreachable!("checked pending");
+                            };
+                            self.release_pending(n.buffer.len());
+                            let (notify, overflow) = n.into_fresh_buffer();
+                            claim_guard.state = if overflow.is_empty() {
+                                GuardState::Disarmed
+                            } else {
+                                GuardState::Promoted
+                            };
+                            Action::Promoted(Some(notify), overflow)
                         }
                     }
                     None => {
@@ -628,14 +611,12 @@ impl IDStore {
                                 val: val.clone(),
                             }),
                         );
-                        claim_guard.state = GuardState::Disarmed;
                         Action::Promoted(None, Vec::new())
                     }
                 }
             };
 
             match action {
-                Action::AlreadyOwned => return Ok(()),
                 Action::Drain(batch) => {
                     let (socket, addr) = &val;
                     for bytes in batch {
@@ -1018,9 +999,6 @@ async fn read_framed_udp_packet<R: tokio::io::AsyncRead + Unpin>(
     if len == 0 {
         return Ok((Bytes::new(), None));
     }
-    if len > UNI_INFLIGHT_MAX_BYTES {
-        return Err(SError::ProtocolViolation);
-    }
     let read_all = async {
         // Wait for the first payload bytes before reserving budget or allocating
         // heap so stalled headers hold zero permits and zero memory.
@@ -1043,18 +1021,12 @@ async fn read_framed_udp_packet<R: tokio::io::AsyncRead + Unpin>(
             .await
             .map_err(|_| SError::UDPSessionClosed("udp frame budget closed".into()))?;
 
-        let mut out = BytesMut::with_capacity(first_n);
-        out.extend_from_slice(&scratch[..first_n]);
+        // Grows as the bytes arrive: the length is only the peer's word.
+        let mut out = BytesMut::from(&scratch[..first_n]);
         while out.len() < len {
             let to_read = (len - out.len()).min(scratch.len());
-            let n = stream.read(&mut scratch[..to_read]).await?;
-            if n == 0 {
-                return Err(SError::from(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading udp stream frame",
-                )));
-            }
-            out.extend_from_slice(&scratch[..n]);
+            stream.read_exact(&mut scratch[..to_read]).await?;
+            out.extend_from_slice(&scratch[..to_read]);
         }
         Ok((out.freeze(), Some(permit)))
     };

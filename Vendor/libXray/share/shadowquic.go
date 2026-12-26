@@ -3,7 +3,6 @@ package share
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -134,44 +133,20 @@ type clashShadowQUIC struct {
 
 // shadowQUICClashFields are the keys a ShadowQUIC proxy may have. Mihomo's tuning, from quic-versions on, has
 // nothing in the ShadowQUIC client to go to and is left out.
-var shadowQUICClashFields = map[string]bool{"name": true, "type": true, "server": true, "port": true, "username": true, "password": true,
-	"sni": true, "server-name": true, "alpn": true, "udp-over-stream": true, "zero-rtt": true, "congestion-controller": true,
-	"udp": true, "tls": true, "skip-cert-verify": true, "ip-version": true,
-	"quic-versions": true, "keep-alive-interval": true, "up": true, "down": true, "cwnd": true, "bbr-profile": true, "max-datagram-frame-size": true,
-	"max-open-streams": true, "recv-window-conn": true, "recv-window": true, "disable-mtu-discovery": true}
+//
+// The client always relays UDP over TLS and has no switch to skip verification: the common keys
+// only at the values that ask for nothing else, as for TUIC.
+var shadowQUICClashFields = map[string]clashValue{"name": clashText, "type": clashAny, "server": clashText, "port": clashAny, "username": clashText, "password": clashText,
+	"sni": clashText, "server-name": clashText, "alpn": clashAny, "udp-over-stream": clashFlag, "zero-rtt": clashFlag, "congestion-controller": clashText,
+	"udp": clashOnlyTrue, "tls": clashOnlyTrue, "skip-cert-verify": clashOnlyFalse, "ip-version": clashText,
+	"quic-versions": clashAny, "keep-alive-interval": clashAny, "up": clashAny, "down": clashAny, "cwnd": clashAny, "bbr-profile": clashAny, "max-datagram-frame-size": clashAny,
+	"max-open-streams": clashAny, "recv-window-conn": clashAny, "recv-window": clashAny, "disable-mtu-discovery": clashAny}
 
 // ShadowQUIC is as strict as TUIC, in the legacy converter too: a key it cannot carry refuses the proxy.
 func (proxy *ClashProxy) decodeShadowQUIC(node *yaml.Node) error {
-	var fields map[string]any
-	if err := node.Decode(&fields); err != nil {
+	fields, err := strictClashFields(node, "ShadowQUIC", shadowQUICClashFields, "username", "ShadowQUIC requires text username and password")
+	if err != nil {
 		return err
-	}
-	for key := range fields {
-		if !shadowQUICClashFields[key] {
-			return fmt.Errorf("unsupported ShadowQUIC Clash field")
-		}
-	}
-	for _, key := range []string{"username", "password"} {
-		if _, ok := fields[key].(string); !ok {
-			return fmt.Errorf("ShadowQUIC requires text username and password")
-		}
-	}
-	for _, key := range []string{"name", "server", "sni", "server-name", "congestion-controller", "ip-version"} {
-		if value, exists := fields[key]; exists {
-			if _, ok := value.(string); !ok {
-				return fmt.Errorf("invalid ShadowQUIC text field")
-			}
-		}
-	}
-	for _, key := range []string{"udp-over-stream", "zero-rtt", "udp", "tls", "skip-cert-verify"} {
-		if value, exists := fields[key]; exists {
-			flag, ok := value.(bool)
-			// The client always relays UDP over TLS and has no switch to skip verification: the common keys
-			// only at the values that ask for nothing else, as for TUIC.
-			if !ok || ((key == "udp" || key == "tls") && !flag) || (key == "skip-cert-verify" && flag) {
-				return fmt.Errorf("unsupported ShadowQUIC boolean field")
-			}
-		}
 	}
 	// Xray refuses a target strategy for this protocol; dual stack is what it does without one.
 	if version, exists := fields["ip-version"]; exists && version != "dual" {
@@ -223,13 +198,7 @@ func shadowQUICLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 			return errShadowQUICLinkLoses
 		}
 	}
-	var host string
-	if settings.Address.Family().IsIP() {
-		host = settings.Address.IP().String()
-	} else {
-		host = settings.Address.Domain()
-	}
-	link.Scheme, link.Host, link.User, link.Fragment = "sq", net.JoinHostPort(host, strconv.Itoa(int(settings.Port))), url.UserPassword(settings.Username, settings.Password), shareName(proxy)
+	link.Scheme, link.Host, link.User, link.Fragment = "sq", settings.Address.String()+":"+strconv.Itoa(int(settings.Port)), url.UserPassword(settings.Username, settings.Password), shareName(proxy)
 	query := url.Values{}
 	query.Set("sni", settings.ServerName)
 	if settings.UDPOverStream {

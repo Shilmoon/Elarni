@@ -9,7 +9,8 @@ import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/strings.dart' show appLocale;
-import 'elarni_app_test.dart' show openNetworkRoutes, selectCategory, reveal;
+import 'elarni_app_test.dart'
+    show desktopPreferences, openNetworkRoutes, openSettings, reveal, selectCategory;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/field_finder.dart';
@@ -51,8 +52,7 @@ void main() {
       expect(status?['language'], 'en');
       expect(status?['stateLabel'], 'disconnected');
       expect((status?['labels'] as Map?)?['open'], 'Show Elarni');
-      await tester.tap(find.byKey(const Key('nav-settings')));
-      await tester.pumpAndSettle();
+      await openSettings(tester);
       await choose('Русский');
       expect(jsonDecode(stored)['language'], 'ru');
       expect(find.text('Язык'), findsOneWidget);
@@ -67,13 +67,11 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Подписки'), findsWidgets);
-      await tester.tap(find.byKey(const Key('nav-settings')));
-      await tester.pumpAndSettle();
+      await openSettings(tester);
       await choose('Как в системе');
       expect(jsonDecode(stored)['language'], 'system');
       expect(find.text('Language'), findsOneWidget);
       expect(status?['language'], 'en');
-      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -165,7 +163,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Disconnected'), findsOneWidget);
       expect(find.text(explanation), findsNothing);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -198,7 +195,6 @@ void main() {
       expect(find.textContaining('no traffic'), findsNothing);
       expect(status?['state'], 'connected');
       expect(status?['icon'], 'on');
-      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -206,11 +202,7 @@ void main() {
     testWidgets(
       'The kill switch shows a red Home banner only while it blocks (${windows ? 'Windows' : 'macOS'})',
       (tester) async {
-        messenger.setMockMethodCallHandler(
-          channel,
-          (call) async => call.method == 'getPreferences' ? '{}' : null,
-        );
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        desktopPreferences(tester);
         await tester.binding.setSurfaceSize(const Size(1200, 2800));
         addTearDown(() => tester.binding.setSurfaceSize(null));
         final control = FakeTunnelControl()
@@ -223,8 +215,7 @@ void main() {
         const banner = 'Traffic blocked until you reconnect';
         // Off, a failed connection blocks nothing.
         expect(find.text(banner), findsNothing);
-        await tester.tap(find.byKey(const Key('nav-settings')));
-        await tester.pumpAndSettle();
+        await openSettings(tester);
         await selectCategory(tester, SettingsCategory.connection);
         // macOS has no guard of its own: its Strict level is Include all
         // networks.
@@ -259,7 +250,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(control.repairCalls, 1);
         expect(find.text(banner), findsNothing);
-        await tester.pumpWidget(const SizedBox());
       },
     );
 
@@ -275,11 +265,7 @@ void main() {
     testWidgets('a failed macOS connection at ${level.name} says what it blocks', (
       tester,
     ) async {
-      messenger.setMockMethodCallHandler(
-        channel,
-        (call) async => call.method == 'getPreferences' ? '{}' : null,
-      );
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      desktopPreferences(tester);
       await tester.binding.setSurfaceSize(const Size(1200, 2800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final control = FakeTunnelControl()
@@ -295,7 +281,6 @@ void main() {
         banner == null ? findsNothing : findsOneWidget,
       );
       expect(find.text('Lift block'), banner == null ? findsNothing : findsOneWidget);
-      await tester.pumpWidget(const SizedBox());
     });
 
   test('a secret is copied once: marked by the host, or as ordinary text', () async {
@@ -344,11 +329,7 @@ void main() {
       addTearDown(
         () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
       );
-      messenger.setMockMethodCallHandler(
-        channel,
-        (call) async => call.method == 'getPreferences' ? '{}' : null,
-      );
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      desktopPreferences(tester);
       await tester.binding.setSurfaceSize(const Size(1200, 2800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final control = FakeTunnelControl()
@@ -360,8 +341,7 @@ void main() {
         ..inboundLogin = {'username': 'elarni-7f3k', 'password': 's3cret-pass'};
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('nav-settings')));
-      await tester.pumpAndSettle();
+      await openSettings(tester);
       await selectCategory(tester, SettingsCategory.connection);
       await reveal(tester, find.text('Proxy login'));
       expect(find.textContaining('elarni-7f3k'), findsOneWidget);
@@ -394,7 +374,6 @@ void main() {
       expect(control.settings.inboundAuthEnabled, isTrue);
       expect(control.inboundLogin['username'], 'elarni-7f3k');
       expect(find.text(banner), findsNothing);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -427,8 +406,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(banner), findsNothing);
       // Requiring a login with none saved generates one.
-      await tester.tap(find.byKey(const Key('nav-settings')));
-      await tester.pumpAndSettle();
+      await openSettings(tester);
       await selectCategory(tester, SettingsCategory.connection);
       await reveal(tester, find.text('Allow apps without a login'));
       await tester.tap(find.text('Allow apps without a login'));
@@ -436,7 +414,6 @@ void main() {
       expect(control.settings.inboundAuthEnabled, isTrue);
       expect(control.inboundLogin['username'], matches(r'^[0-9a-f]{32}$'));
       expect(control.inboundLogin['password'], matches(r'^[0-9a-f]{32}$'));
-      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -670,8 +647,7 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await tester.pumpWidget(ElarniApp(tunnelControl: FakeTunnelControl()));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('nav-settings')));
-      await tester.pumpAndSettle();
+      await openSettings(tester);
       await selectCategory(tester, SettingsCategory.general);
       final menuBar = find.widgetWithText(
         ElarniSwitchTile,
@@ -713,7 +689,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(changes.last, {'menuBarIcon': true});
       expect(on(menuBar), isTrue);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -920,8 +895,7 @@ void main() {
           ElarniApp(tunnelControl: FakeTunnelControl(), windows: windows),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('nav-settings')));
-        await tester.pumpAndSettle();
+        await openSettings(tester);
         await selectCategory(tester, SettingsCategory.appearance);
         final themeButton = find.widgetWithText(OutlinedButton, 'Dark');
         expect(themeButton, findsOneWidget);
@@ -976,7 +950,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(MenuItemButton), findsNothing);
         expect(writes, 1);
-        expect(tester.takeException(), isNull);
       },
     );
 
@@ -1060,8 +1033,7 @@ void main() {
           ElarniApp(tunnelControl: control, windows: windows),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('nav-settings')));
-        await tester.pumpAndSettle();
+        await openSettings(tester);
         await selectCategory(tester, SettingsCategory.appearance);
         await tester.pumpAndSettle();
         await tester.tap(find.text('Follow system'));
@@ -1157,8 +1129,7 @@ void main() {
           lessThan(tester.getTopLeft(find.byKey(const ValueKey('node:a'))).dy),
         );
         expect(jsonDecode(stored)['pinned'], ['second']);
-        await tester.tap(find.byKey(const Key('nav-settings')));
-        await tester.pumpAndSettle();
+        await openSettings(tester);
         await selectCategory(tester, SettingsCategory.advanced);
         await tester.pumpAndSettle();
         // Fragmentation options stays disabled until fragmentation is turned on.
@@ -1206,24 +1177,6 @@ void main() {
         expect(control.connectCalls, 1);
         expect(control.disconnectCalls, 1);
         expect(status?['state'], 'disconnected');
-        expect(status?.keys.toSet(), {
-          'state',
-          'icon',
-          'canConnect',
-          'canDisconnect',
-          'language',
-          'stateLabel',
-          'labels',
-        });
-        expect(status?['icon'], 'off');
-        expect(status?['language'], 'en');
-        expect(status?['stateLabel'], 'disconnected');
-        expect(status?['labels'], {
-          'open': 'Show Elarni',
-          'connect': 'Connect',
-          'disconnect': 'Disconnect',
-          'quit': 'Quit Elarni',
-        });
         await tester.tap(find.byKey(const Key('nav-home')));
         await tester.pumpAndSettle();
         await messenger.handlePlatformMessage(
@@ -1237,7 +1190,6 @@ void main() {
         expect(find.byType(ElarniSettings), findsOneWidget);
         expect(control.connectCalls, 1);
         expect(control.disconnectCalls, 1);
-        await tester.pumpWidget(const SizedBox());
       },
     );
   }

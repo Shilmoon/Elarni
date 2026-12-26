@@ -177,22 +177,8 @@ data class PolicyGroupDraft(
             baseRevision = baseRevision,
         )
 
-        fun decode(text: String): PolicyGroupDraft {
-            val json = JSONObject(text)
-            return PolicyGroupDraft(
-                id = json.string("id"),
-                isNew = json.optBoolean("isNew"),
-                name = json.string("name"),
-                strategy = json.string("strategy", "select"),
-                members = json.objects("members").mapNotNull { m ->
-                    val s = m.optJSONObject("server") ?: return@mapNotNull null
-                    PolicyGroupMemberDraft(m.string("id"), s.string("subscriptionId"), s.string("nodeId"))
-                },
-                selectedMemberId = json.string("selectedMemberId").takeIf(String::isNotEmpty),
-                blockedReason = json.string("blockedReason").takeIf(String::isNotEmpty),
-                baseRevision = json.optLong("baseRevision", 0L),
-            )
-        }
+        fun decode(text: String): PolicyGroupDraft =
+            JSONObject(text).let { open(it, it.optLong("baseRevision")).copy(isNew = it.optBoolean("isNew")) }
 
         /** All routing profiles (enabled and disabled) referencing [groupId]. */
         fun linkedProfiles(catalog: Catalog, groupId: String): List<JSONObject> = catalog.routes.filter { route ->
@@ -241,7 +227,7 @@ object PolicyEditingSupport {
         val out = mutableListOf<PolicyRepairItem>()
         val routesById = catalog.routes.associateBy { it.string("id") }
         val groupsById = catalog.policyGroups.associateBy { it.string("id") }
-        val labels = PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel }
+        val labels = PolicyPickerHelper.serverCandidates(catalog).associate { it.ref to it.displayLabel }
 
         catalog.policyBindings.forEach { binding ->
             val pending = binding.optJSONObject("pending") ?: return@forEach
@@ -301,8 +287,7 @@ object PolicyEditingSupport {
         catalog.policyGroups.forEach { group ->
             val members = group.objects("members")
             val reason = group.string("blockedReason").takeIf(String::isNotEmpty)
-            val selectBroken = group.string("strategy") == "select" && group.string("selectedMemberId").isEmpty()
-            if (members.isEmpty() || reason != null || selectBroken) {
+            if (!PolicyEditingSupport.isGroupSelectableForBinding(group)) {
                 out += PolicyRepairItem.BlockedGroup(
                     groupId = group.string("id"),
                     groupName = group.string("name"),
@@ -348,19 +333,14 @@ object PolicyEditingSupport {
     }
 
     data class SafeExportPreview(
-        val status: String,
         val representable: Boolean,
         val requiresLossConsent: Boolean,
         val requiresManagedSnapshotConsent: Boolean,
         val downgradedServerRules: Int,
         val downgradedGroupRules: Int,
         val downgradedUnavailableRules: Int,
-        val downgradedManagedRules: Int,
-        val snapshottedManagedSources: Int,
         val strippedSystemDnsDomains: Int,
-        val strippedUnknownFields: Int,
         val refusalReason: String?,
-        val refusalCode: String?,
     ) {
         /** Total downgraded local bindings without double-counting `downgradedManagedRules`
          *  (a subset of the three target-kind counters in Rust `routing_export.rs:2107–2123`). */
@@ -393,7 +373,7 @@ object PolicyEditingSupport {
      *  the catalog, such as a refreshed subscription or a group made from the editor, does not hold the save up; one of
      *  what it edits, stored as [stored] at [revision] now, does. */
     fun revisionToSave(openedAt: Long, opened: JSONObject, revision: Long, stored: JSONObject): Long =
-        if (RoutingChanges.same(opened, stored)) revision else openedAt
+        if (DnsDomain.sameJson(opened, stored)) revision else openedAt
 
     /** Advances a routing editor draft's pinned revision from a successful `saveRouting` reply. */
     fun advanceDraftRevision(currentRevision: Long, saveReply: JSONObject): Long =
@@ -406,19 +386,14 @@ object PolicyEditingSupport {
     fun parseExportPreview(reply: JSONObject): SafeExportPreview {
         val loss = reply.mapObject("loss")
         return SafeExportPreview(
-            status = reply.string("status"),
             representable = reply.optBoolean("representable", false),
             requiresLossConsent = loss.optBoolean("requiresLossConsent", false),
             requiresManagedSnapshotConsent = loss.optBoolean("requiresManagedSnapshotConsent", false),
             downgradedServerRules = loss.optInt("downgradedServerRules"),
             downgradedGroupRules = loss.optInt("downgradedGroupRules"),
             downgradedUnavailableRules = loss.optInt("downgradedUnavailableRules"),
-            downgradedManagedRules = loss.optInt("downgradedManagedRules"),
-            snapshottedManagedSources = loss.optInt("snapshottedManagedSources"),
             strippedSystemDnsDomains = loss.optInt("strippedSystemDnsDomains"),
-            strippedUnknownFields = loss.optInt("strippedUnknownFields"),
             refusalReason = reply.string("refusalReason").takeIf(String::isNotEmpty),
-            refusalCode = reply.string("refusalCode").takeIf(String::isNotEmpty),
         )
     }
 
@@ -428,8 +403,6 @@ object PolicyEditingSupport {
         val blockingError: String?,
         val affectedProfiles: List<JSONObject>,
         val affectedGroups: List<JSONObject>,
-        val affectedPerApp: List<JSONObject>,
-        val affectedAssignments: List<JSONObject>,
     ) {
         val totalAffectedRules: Int get() = affectedProfiles.sumOf { it.objects("affectedRules").size }
     }
@@ -440,8 +413,6 @@ object PolicyEditingSupport {
         blockingError = reply.string("blockingError").takeIf(String::isNotEmpty),
         affectedProfiles = reply.objects("affectedProfiles"),
         affectedGroups = reply.objects("affectedGroups"),
-        affectedPerApp = reply.objects("affectedPerApp"),
-        affectedAssignments = reply.objects("affectedAssignments"),
     )
 }
 
@@ -504,9 +475,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     val groupObj = (target as? PolicyDestination.Group)?.let { g ->
         catalog.policyGroups.firstOrNull { it.string("id") == g.groupId }
     }
-    val groupBlocked = groupObj == null && target is PolicyDestination.Group ||
-        (groupObj != null && (groupObj.objects("members").isEmpty() || groupObj.string("blockedReason").isNotEmpty() ||
-            groupObj.string("strategy") == "select" && groupObj.string("selectedMemberId").isEmpty()))
+    val groupBlocked = target is PolicyDestination.Group && (groupObj == null || !PolicyEditingSupport.isGroupSelectableForBinding(groupObj))
     val colors: Pair<Color, Color> = when (target) {
         PolicyDestination.Block, is PolicyDestination.Unavailable -> Palette.dangerBackground.current to Palette.danger.current
         PolicyDestination.Direct -> Palette.infoBackground.current to Palette.info.current
@@ -575,7 +544,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
 ) {
     val scheme = MaterialTheme.colorScheme
     var query by rememberSaveable { mutableStateOf("") }
-    val all = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true) }
+    val all = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog) }
     val filtered = remember(all, query) { PolicyPickerHelper.filterCandidates(all, query) }
     ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("policy-server-picker"),
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -584,20 +553,9 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                 Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
                 IconButton(onDismiss, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
             }
-            TextField(
-                query, { query = it },
-                Modifier.fillMaxWidth().padding(bottom = 10.dp).testTag("policy-server-search"),
-                singleLine = true,
-                placeholder = { Text(tr(R.string.policy_search_servers), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-                trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }, colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_search), iconSize = 20.dp) } }},
-                shape = RoundedCornerShape(28.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
-                colors = TextFieldDefaults.colors(
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                    focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh,
-                ),
-            )
+            SearchField(query, { query = it }, tr(R.string.policy_search_servers), tr(R.string.clear_search),
+                Modifier.padding(bottom = 10.dp).testTag("policy-server-search"),
+                KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false))
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (filtered.isEmpty()) {
                     item(key = "empty") {
@@ -619,7 +577,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                     }
                     val subtitle = listOfNotNull(
                         item.subscriptionName.takeIf(String::isNotEmpty),
-                        item.endpoint.takeIf { it.isNotEmpty() && item.disambiguation != null },
+                        item.endpoint.takeIf { it.isNotEmpty() && item.displayLabel != item.name },
                     ).joinToString(" · ")
                     val talkBack = listOfNotNull(item.displayLabel, reasonText).joinToString(". ")
                     Row(
@@ -768,11 +726,10 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     catalog: Catalog,
     state: AppState,
     busy: Boolean,
-    activity: MainActivity,
     navigate: (String, String) -> Unit,
 ) {
     val health = remember(catalog) { PolicyRouting.summarizePolicyHealth(catalog) }
-    val candidates = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associateBy { it.ref } }
+    val candidates = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog).associateBy { it.ref } }
     SettingsColumn(Modifier.testTag("policy-groups-screen")) {
         if (state.usingPreviousConfig || health.hasIssues) {
             PolicyRepairBanner(state.usingPreviousConfig, health.affectedCount) { navigate("policyRepair", "") }
@@ -787,13 +744,12 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                     val strategy = group.string("strategy", "select")
                     val members = group.objects("members")
                     val linked = PolicyGroupDraft.linkedProfiles(catalog, gid).size
-                    val blockedReason = group.string("blockedReason").takeIf(String::isNotEmpty)
                     val selectedId = group.string("selectedMemberId").takeIf(String::isNotEmpty)
                     val activeMember = selectedId?.let { sel -> members.firstOrNull { it.string("id") == sel } }
                     val activeLabel = activeMember?.optJSONObject("server")?.let { s ->
                         candidates[s.string("subscriptionId") to s.string("nodeId")]?.displayLabel ?: tr(R.string.missing_server)
                     }
-                    val blocked = members.isEmpty() || blockedReason != null || (strategy == "select" && selectedId == null)
+                    val blocked = !PolicyEditingSupport.isGroupSelectableForBinding(group)
                     val summaryParts = listOfNotNull(
                         policyStrategyName(strategy),
                         trPlural(R.plurals.server_count, members.size, members.size),
@@ -847,7 +803,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     fun revisionToSave() = PolicyEditingSupport.revisionToSave(draft.baseRevision, JSONObject(baselineEncoded), catalog.revision,
         JSONObject(existing?.let { PolicyGroupDraft.open(it, draft.baseRevision).encode() } ?: baselineEncoded))
     val dirty = remember(encoded, baselineEncoded) { encoded != baselineEncoded }
-    val candidates = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associateBy { it.ref } }
+    val candidates = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog).associateBy { it.ref } }
     val linked = remember(catalog, draft.id) { if (draft.isNew) emptyList() else PolicyGroupDraft.linkedProfiles(catalog, draft.id) }
 
     var error by rememberSaveable { mutableStateOf<String?>(null) }
@@ -856,7 +812,6 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     var lastMemberWarning by rememberSaveable { mutableStateOf(false) }
     var deleteImpact by remember { mutableStateOf<PolicyEditingSupport.ImpactSummary?>(null) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
-    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun save(move: String? = null) {
         val current = PolicyGroupDraft.decode(encoded)
@@ -878,10 +833,6 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     DisposableEffect(activity.interaction) {
         activity.interaction.editorSave = { latestSave(null) }
         onDispose { activity.interaction.editorSave = null }
-    }
-    DisposableEffect(activity.interaction, dirty) {
-        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
-        onDispose { activity.interaction.leaveSave = null }
     }
 
     fun requestDeleteGroup() {
@@ -1146,20 +1097,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
         )
     }
 
-    leaving?.let { move ->
-        AlertDialog(
-            onDismissRequest = { leaving = null },
-            title = { Text(tr(R.string.discard_routing_changes)) },
-            text = { Text(tr(R.string.discard_routing_changes_message, draft.name.ifBlank { tr(R.string.policy_target_group) })) },
-            confirmButton = {
-                TextButton(
-                    { leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
-                    colors = ButtonDefaults.textButtonColors(contentColor = scheme.error),
-                ) { Text(tr(R.string.discard)) }
-            },
-            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } },
-        )
-    }
+    DiscardGuard(activity, dirty, draft.name.ifBlank { tr(R.string.policy_target_group) })
 }
 
 /** Repair screen handling pending identity confirmations, unavailable rule targets, and blocked/empty groups. */
@@ -1299,7 +1237,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     }
 }
 
-/** Pre-deletion cross-source impact confirmation dialog using Rust `routingPolicyImpact`. */
+/** Pre-deletion cross-source impact confirmation dialog using Rust `routingPolicyImpact`; it runs [command] with [args]. */
 @Composable fun PolicyImpactDialog(
     catalog: Catalog,
     title: String,
@@ -1311,15 +1249,24 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     busy: Boolean,
     activity: MainActivity,
     onDismiss: () -> Unit,
-    onProceed: (resolution: String?, replacement: JSONObject?) -> Unit,
+    command: String,
+    args: JSONObject,
+    done: () -> Unit = {},
 ) {
+    fun proceed(resolution: String? = null, replacement: JSONObject? = null) {
+        onDismiss()
+        args.put("expectedRevision", catalog.revision)
+        if (resolution != null) args.put("policyResolution", resolution)
+        if (replacement != null) args.put("replacementServer", replacement)
+        activity.run(command, args) { done() }
+    }
     var report by remember { mutableStateOf<PolicyEditingSupport.ImpactSummary?>(null) }
     var loadFailed by remember { mutableStateOf(false) }
     var pickingReplacement by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(mutations.toString()) {
         if (!catalog.hasPolicyState) {
-            report = PolicyEditingSupport.ImpactSummary(false, false, null, emptyList(), emptyList(), emptyList(), emptyList())
+            report = PolicyEditingSupport.ImpactSummary(false, false, null, emptyList(), emptyList())
             return@LaunchedEffect
         }
         val res = withContext(Dispatchers.IO) {
@@ -1337,7 +1284,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
             onDismiss = { pickingReplacement = false },
             onPick = { sid, nid ->
                 pickingReplacement = false
-                onProceed("replace", obj("subscriptionId" to sid, "nodeId" to nid))
+                proceed("replace", obj("subscriptionId" to sid, "nodeId" to nid))
             },
         )
         return
@@ -1397,7 +1344,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                             Text(tr(R.string.policy_choose_replacement))
                         }
                         TextButton(
-                            { onProceed("block", null) },
+                            { proceed("block") },
                             Modifier.testTag("policy-impact-block"),
                             enabled = !busy,
                             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -1405,7 +1352,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                     }
                 } else {
                     TextButton(
-                        { onProceed(null, null) },
+                        { proceed() },
                         Modifier.testTag("policy-impact-confirm"),
                         enabled = !busy,
                         colors = if (destructive) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors(),

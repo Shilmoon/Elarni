@@ -360,13 +360,8 @@ func (c *Client) pick(ctx context.Context) (up *upstream, old *upstream, err err
 			c.mu.Unlock()
 			return c.replaceAfterMove(ctx, cur)
 		}
-		if cur != nil {
-			c.current = nil
-			if cur.flows.Load() > 0 && cur.native.Running() {
-				c.draining = append(c.draining, cur)
-			} else if c.forget(cur) {
-				old = cur
-			}
+		if cur != nil && c.forget(cur) {
+			old = cur
 		}
 		if c.failed != nil && time.Since(c.failedAt) < startRetry {
 			err = c.failed
@@ -395,20 +390,8 @@ func (c *Client) pick(ctx context.Context) (up *upstream, old *upstream, err err
 	}
 }
 
-func (c *Client) ownedContext() context.Context {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closeCtx == nil {
-		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
-		if c.closed {
-			c.closeCancel()
-		}
-	}
-	return c.closeCtx
-}
-
 func (c *Client) lookupContext(flow context.Context) (context.Context, context.CancelFunc) {
-	base := c.ownedContext()
+	base := c.closeCtx
 	if flow != nil {
 		base = valuesContext{Context: base, values: flow}
 	}
@@ -424,27 +407,14 @@ func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstr
 	locCtx, locCancel := c.lookupContext(ctx)
 	now, nowBound, locErr := locateServer(c, locCtx)
 	locCancel()
-	if locErr != nil {
+	if locErr != nil || nowBound == cur.binding && c.keepsServer(ctx, cur.server, now) {
 		c.mu.Lock()
 		c.replacing = false
-		// An unreadable path keeps the client that runs; a later flow looks again (Elarni).
-		c.moved.Store(true)
-		c.lookupFailedAt = time.Now()
-		if c.closed {
-			c.mu.Unlock()
-			return nil, nil, os.ErrClosed
+		if locErr != nil {
+			// An unreadable path keeps the client that runs; a later flow looks again (Elarni).
+			c.moved.Store(true)
+			c.lookupFailedAt = time.Now()
 		}
-		if active := c.current; active != nil && active.native.Running() {
-			active.flows.Add(1)
-			c.mu.Unlock()
-			return active, nil, nil
-		}
-		c.mu.Unlock()
-		return c.pick(ctx)
-	}
-	if nowBound == cur.binding && c.keepsServer(ctx, cur.server, now) {
-		c.mu.Lock()
-		c.replacing = false
 		if c.closed {
 			c.mu.Unlock()
 			return nil, nil, os.ErrClosed
@@ -469,19 +439,6 @@ func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstr
 		}
 		return nil, nil, os.ErrClosed
 	}
-	if startErr != nil {
-		c.failed, c.failedAt = startErr, time.Now()
-		if previous := c.current; previous != nil {
-			c.current = nil
-			if previous.flows.Load() > 0 && previous.native.Running() {
-				c.draining = append(c.draining, previous)
-			} else if c.forget(previous) {
-				old = previous
-			}
-		}
-		c.mu.Unlock()
-		return nil, old, startErr
-	}
 	if previous := c.current; previous != nil {
 		c.current = nil
 		if previous.flows.Load() > 0 && previous.native.Running() {
@@ -489,6 +446,11 @@ func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstr
 		} else if c.forget(previous) {
 			old = previous
 		}
+	}
+	if startErr != nil {
+		c.failed, c.failedAt = startErr, time.Now()
+		c.mu.Unlock()
+		return nil, old, startErr
 	}
 	next.flows.Store(1)
 	c.failed, c.current = nil, next
@@ -724,7 +686,6 @@ func (c *Client) discard(up *upstream) {
 }
 
 // Close stops every client: the one of new flows and, Elarni, those that still carried flows after a change.
-// A start under way holds the lock, so its client is among them.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -732,7 +693,6 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
-	cancel := c.closeCancel
 	all := slices.Clone(c.draining)
 	if c.current != nil {
 		all = append(all, c.current)
@@ -741,9 +701,7 @@ func (c *Client) Close() error {
 	unwatch := c.unwatch
 	c.unwatch = nil
 	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	c.closeCancel()
 	if unwatch != nil {
 		unwatch()
 	}

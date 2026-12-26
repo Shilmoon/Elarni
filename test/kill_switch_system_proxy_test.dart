@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -14,34 +13,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'elarni_app_test.dart' show reveal, selectCategory;
+import 'support/connected_proxy.dart' show waitUntil;
+import 'support/fake_core.dart';
+import 'support/fake_system_proxy.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/subscription_domain.dart';
 
-// An OS setting that is either the user's own or a port Elarni pointed it at.
-final class _FakeOS implements SystemProxy {
-  ProxySettings current = {'user': 'pac'};
-
-  @override
-  Future<ProxySettings> read() async => {...current};
-
-  @override
-  Future<void> point(int port, List<String> direct) async =>
-      current = {'port': port};
-
-  @override
-  Future<void> write(ProxySettings settings) async => current = {...settings};
-
-  @override
-  bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
-
-  @override
-  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
-      settings['port'] == port;
-}
-
 // A selected server whose core never starts, so every Connect ends failed:
 // the state an unexpected stop leaves too.
-Future<({DesktopProxy proxy, _FakeOS os, File backup})> failing(
+Future<({DesktopProxy proxy, FakeSystemProxy os, File backup})> failing(
   TunnelSettings settings,
 ) async {
   final temporary = await Directory.systemTemp.createTemp('elarni-kill-');
@@ -62,7 +42,7 @@ Future<({DesktopProxy proxy, _FakeOS os, File backup})> failing(
   });
   catalog.data['selectedNodeId'] = 'node';
   catalog.data['settings'] = settings.toMap();
-  final os = _FakeOS();
+  final os = FakeSystemProxy();
   final backup = File('${temporary.path}/Elarni/system-proxy.json');
   final proxy = DesktopProxy(
     corePath: 'unused-core',
@@ -242,7 +222,7 @@ void main() {
   });
 
   group('kill switch safety on automatic refresh and ICMP ping', () {
-    Future<({DesktopProxy proxy, _FakeOS os, List<String> methods, List<String?> events, CatalogMap Function() committed})>
+    Future<({DesktopProxy proxy, FakeSystemProxy os, List<String> methods, List<String?> events, CatalogMap Function() committed})>
     harness(
       TunnelSettings base, {
       bool failConnect = false,
@@ -273,7 +253,7 @@ void main() {
         listeners.clear();
       }
       addTearDown(closeListeners);
-      final os = _FakeOS();
+      final os = FakeSystemProxy();
       final compiled = jsonEncode({
         'inbounds': [
           if (settings.xrayTunEnabled) {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
@@ -305,11 +285,16 @@ void main() {
           'prepareConfig' => {'config': p['config']},
           _ => {},
         },
-        startProcess: (_) async => _FakeCore(
-          (req) async {
+        startProcess: (_) async {
+          late final FakeSessionProcess core;
+          return core = FakeSessionProcess(serial: true, (req) async {
             final m = req['method'] as String;
             if (const {'runVPN', 'stopVPN', 'runXrayFromJson', 'pingICMP', 'clearVPNGuard'}.contains(m)) methods.add(m);
             if (m == 'runVPN' || m == 'runXrayFromJson') {
+              core.onExit = () async {
+                methods.add('reap');
+                await closeListeners();
+              };
               if (failConnect) return {'success': false, 'error': 'connection_failed'};
               await closeListeners();
               listeners.add(await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort));
@@ -325,13 +310,8 @@ void main() {
             if (m == 'validateConfig') return {'success': true, 'data': {'valid': true}};
             if (m == 'pingICMP') return {'success': true, 'data': {'milliseconds': 12}};
             return {'success': true, 'data': {}};
-          },
-          keepOpen: (req) => const {'runVPN', 'stopVPN', 'runXrayFromJson'}.contains(req['method']),
-          onReap: () async {
-            methods.add('reap');
-            await closeListeners();
-          },
-        ),
+          }, keepOpen: (req) => const {'runVPN', 'stopVPN', 'runXrayFromJson'}.contains(req['method']));
+        },
       );
       // dispose waits for the proxy's restore only as long as for a helper; the restore still reads its backup.
       addTearDown(proxy.releaseSystemProxy);
@@ -344,12 +324,6 @@ void main() {
         expect((await proxy.request('connect'))['state'], 'connected');
       }
       return (proxy: proxy, os: os, methods: methods, events: events, committed: () => committed);
-    }
-
-    Future<void> waitUntil(bool Function() ready) async {
-      for (var i = 0; i < 150 && !ready(); i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
     }
 
     for (final (label, settings, failConnect) in const [
@@ -446,49 +420,4 @@ void main() {
       expect((await h.proxy.request('state'))['state'], 'connected');
     });
   });
-}
-
-class _FakeCore implements Process {
-  _FakeCore(this._handle, {required this.keepOpen, this.onReap}) {
-    final buf = StringBuffer();
-    var chain = Future<void>.value();
-    _in.stream.listen((chunk) {
-      buf.write(utf8.decode(chunk));
-      for (var t = buf.toString(), nl = t.indexOf('\n'); nl >= 0; t = buf.toString(), nl = t.indexOf('\n')) {
-        final line = t.substring(0, nl).trim();
-        buf..clear()..write(t.substring(nl + 1));
-        if (line.isEmpty) continue;
-        final req = jsonDecode(line) as Map<String, Object?>;
-        chain = chain.then((_) async {
-          final reply = await _handle(req);
-          if (_out.isClosed) return;
-          _out.add(utf8.encode('${jsonEncode(reply)}\n'));
-          if (!keepOpen(req)) _close();
-        });
-      }
-    }, onDone: () {
-      if (!_exit.isCompleted) _reap();
-    });
-  }
-  final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
-  final bool Function(Map<String, Object?>) keepOpen;
-  // Closes the core's listeners. A real core's ports are free before its exit
-  // shows; a port freed after it fails the next start's port check.
-  final Future<void> Function()? onReap;
-  Future<void>? _reaped;
-  void _reap() => unawaited((_reaped ??= onReap?.call() ?? Future<void>.value()).then((_) => _close()));
-  final _in = StreamController<List<int>>(), _out = StreamController<List<int>>(), _err = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  late final IOSink _stdin = IOSink(_in.sink);
-  void _close() {
-    if (!_out.isClosed) _out.close();
-    if (!_err.isClosed) _err.close();
-    if (!_exit.isCompleted) _exit.complete(0);
-  }
-  @override IOSink get stdin => _stdin;
-  @override Stream<List<int>> get stdout => _out.stream;
-  @override Stream<List<int>> get stderr => _err.stream;
-  @override Future<int> get exitCode => _exit.future;
-  @override int get pid => 1;
-  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) { _reap(); return true; }
 }

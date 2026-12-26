@@ -114,17 +114,11 @@ func TestReserveFallbackLeavesAReserveTheCoreStartedOn(t *testing.T) {
 	})
 }
 
-// A server named missing whose outbound is open is not replaced.
-func TestReserveOpenServerNamedMissingIsNotReplaced(t *testing.T) {
-	c := newReserveCore(t)
+// A policy that names a server with an open outbound as missing does not start.
+func TestReserveOpenServerNamedMissingIsRefused(t *testing.T) {
+	newReserveCore(t)
 	if err := startFailover(missingSpec("b"), reserveTimings()); err == nil {
-		status, _ := ReadFailover()
-		if slices.ContainsFunc(status.Members, func(member FailoverMember) bool { return member.Reserve || member.State == "missing" }) {
-			t.Fatalf("the policy holds: %+v", status)
-		}
-	}
-	if err := c.restore("b"); err == nil {
-		t.Fatal("an open server was replaced")
+		t.Fatal("the policy started")
 	}
 }
 
@@ -207,22 +201,45 @@ func TestReserveKeepsNoWorkingServerOverANetworkChange(t *testing.T) {
 	}
 }
 
-// A check that passed on the path before a network change qualifies nothing on the new one.
+// A check that passed on the path before a network change qualifies nothing on the new one: after the
+// change, after a loss of the path that a watcher reports at once (FailoverPathLost), before its
+// debounced network change, and once the core advanced the path generation, before the selector heard
+// of it.
 func TestReserveStartDropsAVerdictFromTheOldPath(t *testing.T) {
-	c := newReserveCore(t)
-	c.a.delay.Store(int64(150 * time.Millisecond))
-	c.a.answers.Store(1)
-	if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for c.a.answers.Load() > 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	internet.SocketPathChanged()
-	status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
-	if status.Active != "b" {
-		t.Fatalf("a verdict of the old path: %+v", status)
+	// Each prepares the path before the start and returns its move.
+	for name, prepare := range map[string]func(*testing.T) func(){
+		"network change": func(*testing.T) func() { return internet.SocketPathChanged },
+		"path loss":      func(*testing.T) func() { return FailoverPathLost },
+		"path generation": func(t *testing.T) func() {
+			previous := socketPathGeneration
+			var moved atomic.Bool
+			socketPathGeneration = func() uint64 {
+				if moved.Load() {
+					return previous() + 1
+				}
+				return previous()
+			}
+			t.Cleanup(func() {
+				StopFailover()
+				socketPathGeneration = previous
+			})
+			return func() { moved.Store(true) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newReserveCore(t)
+			c.a.delay.Store(int64(150 * time.Millisecond))
+			c.a.answers.Store(1)
+			move := prepare(t)
+			if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
+				t.Fatal(err)
+			}
+			waitCondition(t, 5*time.Second, "the first server's answer", func() bool { return c.a.answers.Load() == 0 })
+			move()
+			if status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending }); status.Active != "b" {
+				t.Fatalf("a verdict of the old path: %+v", status)
+			}
+		})
 	}
 }
 
@@ -239,10 +256,7 @@ func TestReserveWayBackStartsOverAfterTheReserveChanged(t *testing.T) {
 	}
 	before := c.a.accepted.Load()
 	c.a.silent.Store(false)
-	deadline := time.Now().Add(5 * time.Second)
-	for c.a.accepted.Load() == before && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	waitCondition(t, 5*time.Second, "the first check of the way back", func() bool { return c.a.accepted.Load() != before })
 	// The first check of a passed; a fails the round that follows the reserve's failure.
 	time.Sleep(100 * time.Millisecond)
 	c.a.fake.Store(true)
@@ -341,10 +355,10 @@ func dialThrough(server *core.Instance, tag string) {
 	time.Sleep(300 * time.Millisecond)
 }
 
-// A network change that comes while the selector commits a verdict waits for it: what was checked
-// on the path before is committed before the change, never after.
-func TestReserveNetworkChangeWaitsForACommit(t *testing.T) {
-	c := newReserveCore(t)
+// changePathInACommit changes the network inside the next commit. What it returns waits for the change
+// and fails when it went past that commit.
+func changePathInACommit(t *testing.T) (committed func()) {
+	t.Helper()
 	var once sync.Once
 	changed := make(chan struct{})
 	var passed atomic.Bool
@@ -365,11 +379,22 @@ func TestReserveNetworkChangeWaitsForACommit(t *testing.T) {
 		StopFailover()
 		failoverCommitting = nil
 	})
-	status := c.start(reserveTimings())
-	<-changed
-	if passed.Load() {
-		t.Fatal("a network change went past a commit")
+	return func() {
+		t.Helper()
+		<-changed
+		if passed.Load() {
+			t.Fatal("a network change went past the commit")
+		}
 	}
+}
+
+// A network change that comes while the selector commits a verdict waits for it: what was checked
+// on the path before is committed before the change, never after.
+func TestReserveNetworkChangeWaitsForACommit(t *testing.T) {
+	c := newReserveCore(t)
+	committed := changePathInACommit(t)
+	status := c.start(reserveTimings())
+	committed()
 	if status.Active != "a" {
 		t.Fatalf("after the start: %+v", status)
 	}
@@ -383,34 +408,12 @@ func TestReserveNetworkChangeWaitsForACommit(t *testing.T) {
 func TestReserveNetworkChangeWaitsForARestoringReload(t *testing.T) {
 	c := newReserveCore(t, "a")
 	status := c.startMissing(reserveTimings(), "a")
-	var once sync.Once
-	changed := make(chan struct{})
-	var passed atomic.Bool
-	failoverCommitting = func() {
-		once.Do(func() {
-			go func() {
-				internet.SocketPathChanged()
-				close(changed)
-			}()
-			select {
-			case <-changed:
-				passed.Store(true)
-			case <-time.After(100 * time.Millisecond):
-			}
-		})
-	}
-	t.Cleanup(func() {
-		StopFailover()
-		failoverCommitting = nil
-	})
+	committed := changePathInACommit(t)
 	// The first commit the hook sees is the reload's.
 	if err := ReloadRoutingRestoring(c.reconfigured(func(map[string]any) {}, "a"), status.RestoreToken); err != nil {
 		t.Fatal(err)
 	}
-	<-changed
-	if passed.Load() {
-		t.Fatal("a network change went past the reload's commit")
-	}
+	committed()
 	waitFailover(t, "the restore", func(now FailoverStatus) bool { return memberStates(now)["a"] != "missing" })
 }
 
@@ -500,20 +503,35 @@ func TestReserveStartRoundFitsTheVerdictBudget(t *testing.T) {
 	}
 }
 
-// A reserve whose first transfer page is down for it qualifies on its other one at the start.
+// A reserve whose first transfer page is no use qualifies on its other one at the start.
 func TestReserveStartAsksTheOtherTransferPage(t *testing.T) {
-	spec := reserveSpec()
-	spec.Transfers = append(spec.Transfers, FailoverTarget{URL: "https://probe.test/big?again"})
-	c := newReserveCore(t)
-	c.quiet("a", "b", "s")
 	first := ""
-	c.r.lost.Store(&first)
-	if err := startFailover(spec, reserveTimings()); err != nil {
-		t.Fatal(err)
-	}
-	status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
-	if status.Active != "r" || status.Exhausted {
-		t.Fatalf("after the start: %+v", status)
+	for name, fault := range map[string]func(c *reserveCore){
+		"down": func(c *reserveCore) {
+			c.quiet("a", "b", "s")
+			c.r.lost.Store(&first)
+		},
+		// A page that takes the connection and never answers leaves the other page time to qualify a
+		// server, within the time of one download.
+		"silent": func(c *reserveCore) {
+			c.quiet("a", "b")
+			c.r.hung.Store(&first)
+			c.s.hung.Store(&first)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := reserveSpec()
+			spec.Transfers = append(spec.Transfers, FailoverTarget{URL: "https://probe.test/big?again"})
+			c := newReserveCore(t)
+			fault(c)
+			if err := startFailover(spec, reserveTimings()); err != nil {
+				t.Fatal(err)
+			}
+			status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
+			if status.Active != "r" || status.Exhausted {
+				t.Fatalf("after the start: %+v", status)
+			}
+		})
 	}
 }
 
@@ -587,25 +605,6 @@ func TestReserveFallbackTakesOnlyALiveOrdinaryServer(t *testing.T) {
 			t.Fatalf("start: %v", err)
 		}
 	})
-}
-
-// A transfer page that takes the connection and never answers leaves the other page time to qualify
-// a server at the start, within the time of one download.
-func TestReserveStartOutlastsASilentTransferPage(t *testing.T) {
-	spec := reserveSpec()
-	spec.Transfers = append(spec.Transfers, FailoverTarget{URL: "https://probe.test/big?again"})
-	c := newReserveCore(t)
-	c.quiet("a", "b")
-	first := ""
-	c.r.hung.Store(&first)
-	c.s.hung.Store(&first)
-	if err := startFailover(spec, reserveTimings()); err != nil {
-		t.Fatal(err)
-	}
-	status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
-	if status.Active != "r" || status.Exhausted {
-		t.Fatalf("after the start: %+v", status)
-	}
 }
 
 // A reload that adds an outbound and restores missing servers shows none of them while it stages
@@ -715,62 +714,15 @@ func TestReserveRestorePublishesItsOutboundsInOneStep(t *testing.T) {
 }
 
 // A loss of the path that a watcher reports at once (FailoverPathLost), before its debounced network
-// change, voids what was checked on the path before: a start verdict, and a restore looked up there.
+// change, voids a restore looked up on the path before.
 func TestReservePromptPathLossVoidsTheOldPath(t *testing.T) {
-	t.Run("verdict", func(t *testing.T) {
-		c := newReserveCore(t)
-		c.a.delay.Store(int64(150 * time.Millisecond))
-		c.a.answers.Store(1)
-		if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
-			t.Fatal(err)
-		}
-		for deadline := time.Now().Add(5 * time.Second); c.a.answers.Load() > 0 && time.Now().Before(deadline); {
-			time.Sleep(time.Millisecond)
-		}
-		FailoverPathLost()
-		if status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending }); status.Active != "b" {
-			t.Fatalf("a verdict of the old path: %+v", status)
-		}
-	})
-	t.Run("restore", func(t *testing.T) {
-		c := newReserveCore(t, "a")
-		status := c.startMissing(reserveTimings(), "a")
-		FailoverPathLost()
-		if err := c.restoreWith(status.RestoreToken, "a"); !errors.Is(err, ErrRestoreStale) {
-			t.Fatalf("a restore looked up before the loss: %v", err)
-		}
-		c.checkStillMissing("a")
-	})
-}
-
-// A network change whose path generation the core advanced before the selector heard of it voids a
-// verdict committed meanwhile.
-func TestReserveStartDropsAVerdictOnceThePathGenerationMoved(t *testing.T) {
-	c := newReserveCore(t)
-	c.a.delay.Store(int64(150 * time.Millisecond))
-	c.a.answers.Store(1)
-	previous := socketPathGeneration
-	var moved atomic.Bool
-	socketPathGeneration = func() uint64 {
-		if moved.Load() {
-			return previous() + 1
-		}
-		return previous()
+	c := newReserveCore(t, "a")
+	status := c.startMissing(reserveTimings(), "a")
+	FailoverPathLost()
+	if err := c.restoreWith(status.RestoreToken, "a"); !errors.Is(err, ErrRestoreStale) {
+		t.Fatalf("a restore looked up before the loss: %v", err)
 	}
-	t.Cleanup(func() {
-		StopFailover()
-		socketPathGeneration = previous
-	})
-	if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(5 * time.Second); c.a.answers.Load() > 0 && time.Now().Before(deadline); {
-		time.Sleep(time.Millisecond)
-	}
-	moved.Store(true)
-	if status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending }); status.Active != "b" {
-		t.Fatalf("a verdict of the old path: %+v", status)
-	}
+	c.checkStillMissing("a")
 }
 
 // After a loss of the path reported at once, the selector checks nothing until the network change

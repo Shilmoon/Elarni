@@ -27,6 +27,7 @@ import (
 
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/libxray/update"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/log"
@@ -87,10 +88,6 @@ type vpnReply struct {
 	// Why System DNS is unavailable on this tunnel ("" when it is available; windows_system_dns.go),
 	// sent when it changed and first by each tunnel.
 	SystemDNS *string `json:"systemDNS,omitempty"`
-}
-
-func (r vpnReply) MarshalJSON() ([]byte, error) {
-	return r.vpnReplyBase.marshalWindows(r.SystemDNS)
 }
 
 // SHELLEXECUTEINFOW is pointer-aligned by Go on the supported Windows x64 build.
@@ -249,16 +246,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 		if !ok || !platformRunning() {
 			platformStop()
 		}
-		if code := policyErrorFromText(reply.Error); code != "" {
-			return nil, errors.New(code)
-		}
-		if reply.Error == "invalid_vpn_config" {
-			return nil, errors.New(reply.Error)
-		}
-		if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
-			return nil, errors.New(reply.Error)
-		}
-		return nil, errors.New("vpn_failed")
+		return nil, vpnReplyError(reply.Error)
 	}
 	expected, err := windows.GetProcessId(process)
 	if err != nil {
@@ -269,17 +257,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 		vpnBroker.assets = request.AssetRevision
 	}
 	vpnBroker.Unlock()
-	if reply.Policy != nil {
-		relayPolicy(reply.Policy)
-	}
-	result := map[string]any{"adapter": reply.Adapter, "helperPid": expected}
-	if reply.Session != "" {
-		result["session"] = reply.Session
-	}
-	if reply.Policy != nil {
-		result["policy"] = reply.Policy
-	}
-	return result, nil
+	return vpnStartResult(reply.vpnReplyBase, expected), nil
 }
 
 var (
@@ -413,13 +391,6 @@ func controlVPN(method string, payload json.RawMessage) (any, error) {
 	if writeVPNCommand(pipe, vpnHandshake{Version: 1, Action: "control", Method: method, Payload: payload}, nil) != nil {
 		return nil, errors.New("vpn_failed")
 	}
-	wait := 8 * time.Second
-	switch method {
-	case "reserveProbeStart":
-		wait = xray.MaxExternalQueueWait + 5*time.Second
-	case "checkPolicyGroup":
-		wait = reloadWait
-	}
 	select {
 	case reply, ok := <-replies:
 		if ok && reply.Ready && reply.Error == "" {
@@ -436,7 +407,7 @@ func controlVPN(method string, payload json.RawMessage) (any, error) {
 				return nil, errors.New("policy_invalid")
 			}
 		}
-	case <-awakeAfter(wait):
+	case <-awakeAfter(controlWait(method, 5*time.Second)):
 	}
 	platformStop()
 	return nil, errors.New("vpn_failed")
@@ -783,7 +754,7 @@ func platformMain() (bool, int) {
 	}
 	if len(os.Args) == 5 && os.Args[1] == "--apply-update" {
 		app, err := strconv.ParseUint(os.Args[3], 10, 32)
-		if err != nil || !updateArgument(os.Args[2]) {
+		if err != nil || !update.ValidLocalDirectory(os.Args[2]) {
 			return true, 1
 		}
 		return true, applyUpdate(os.Args[2], uint32(app), os.Args[4] == "true")

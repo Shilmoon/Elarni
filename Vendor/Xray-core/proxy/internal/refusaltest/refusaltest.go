@@ -34,6 +34,45 @@ func (Policy) ForLevel(uint32) policy.Session {
 	return p
 }
 
+// LateClose is a reply's writer whose Close is held up until the outbound gives the reply up, or for a moment;
+// one that drains waits only for that, as the TUN's does while the app reads nothing.
+type LateClose struct {
+	*pipe.Writer
+	Drains bool
+	Failed chan struct{} // closed once the reply is given up
+}
+
+func (w *LateClose) Draining() bool { return w.Drains }
+
+func (w *LateClose) Fail() {
+	w.Writer.Fail()
+	close(w.Failed)
+}
+
+func (w *LateClose) Close() error {
+	wait := time.After(100 * time.Millisecond)
+	if w.Drains {
+		wait = nil
+	}
+	select {
+	case <-w.Failed:
+	case <-wait:
+	}
+	return w.Writer.Close()
+}
+
+// UplinkOnly is the default policy with that time for the app's side after the reply.
+type UplinkOnly struct {
+	policy.DefaultManager
+	time.Duration
+}
+
+func (p UplinkOnly) ForLevel(level uint32) policy.Session {
+	s := p.DefaultManager.ForLevel(level)
+	s.Timeouts.UplinkOnly = p.Duration
+	return s
+}
+
 // lateReply is a reply whose write or Close takes until the outbound has returned, or for a while.
 type lateReply struct {
 	*pipe.Writer

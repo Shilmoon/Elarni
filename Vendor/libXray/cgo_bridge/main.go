@@ -9,8 +9,6 @@ static void call_core_listener(core_listener listener) { listener(); }
 import "C"
 
 import (
-	"log"
-	"runtime/debug"
 	"unsafe"
 
 	libXray "github.com/xtls/libxray"
@@ -21,12 +19,6 @@ func main() {}
 
 //export CGoInvoke
 func CGoInvoke(requestJSON *C.char) (result *C.char) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			log.Printf("CGoInvoke recovered panic (%T): %v\n%s", recovered, recovered, debug.Stack())
-			result = C.CString(`{"success":false,"data":null,"error":"internal_error"}`)
-		}
-	}()
 	if requestJSON == nil {
 		return C.CString(`{"success":false,"data":null,"error":"invalid_request"}`)
 	}

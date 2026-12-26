@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum PolicyLiveControlError: Error, Equatable, Sendable {
@@ -33,7 +34,6 @@ struct PolicyLiveSnapshot: Codable, Equatable, Sendable {
     let state: String
     let active: Int?
     let activeMemberId: String?
-    let activeMemberLabel: String?
     let reason: String?
     let members: [Member]
     var id: String { groupId }
@@ -155,6 +155,7 @@ extension ConnectionSupportSnapshot {
 @MainActor
 protocol LivePolicyHost: AnyObject {
   var livePolicy: LivePolicyState { get set }
+  var rolledBackPlanDigests: Set<String> { get set }
   var policyRevisionHistory: PolicyRevisionHistory { get }
   var policyRepairStatus: PolicyRepairStatus { get }
   var tunnelConnected: Bool { get }
@@ -163,6 +164,20 @@ protocol LivePolicyHost: AnyObject {
 }
 
 extension LivePolicyHost {
+  nonisolated static func planDigest(_ plan: Data) -> String {
+    Data(SHA256.hash(data: plan)).base64EncodedString()
+  }
+
+  func noteRolledBackPlan(_ candidate: Data, restored previous: Data?) {
+    let candidateDigest = Self.planDigest(candidate)
+    if let previous {
+      let previousDigest = Self.planDigest(previous)
+      rolledBackPlanDigests.remove(previousDigest)
+      guard candidateDigest != previousDigest else { return }
+    }
+    rolledBackPlanDigests.insert(candidateDigest)
+  }
+
   /// The known status of the running groups as an explanation takes it.
   var livePolicyMap: [String: Any]? {
     guard let snapshot = livePolicy.snapshot,
@@ -300,13 +315,6 @@ struct PolicyRevisionMapping: Equatable, Sendable {
     let membersBySlot: [Int: MemberMapping]
   }
 
-  struct ServerMapping: Equatable, Sendable {
-    let slot: Int
-    let subscriptionID: String
-    let nodeID: String
-    let label: String
-  }
-
   struct RuleMapping: Equatable, Sendable {
     let slot: Int
     let ruleID: String
@@ -315,7 +323,6 @@ struct PolicyRevisionMapping: Equatable, Sendable {
 
   let policyRevision: UInt64
   let groupsBySlot: [Int: GroupMapping]
-  let serversBySlot: [Int: ServerMapping]
   let rulesBySlot: [Int: RuleMapping]
 
   func groupSlot(for groupID: String) -> Int? {
@@ -598,6 +605,14 @@ struct PolicyRepairStatus: Equatable, Sendable {
     pendingIdentityChanges + unavailableRules + blockedGroups + emptyGroups
   }
   var hasRepairs: Bool { affectedCount > 0 }
+
+  mutating func take(_ summary: RoutingStore.PolicyRepairSummary, catalogRevision: UInt64) {
+    pendingCatalogRevision = catalogRevision
+    pendingIdentityChanges = summary.pendingIdentityChanges
+    unavailableRules = summary.unavailableRules
+    blockedGroups = summary.blockedGroups
+    emptyGroups = summary.emptyGroups
+  }
 
   func channelMap(pendingIdentityChangeDetails: [[String: Any]] = []) -> [String: Any] {
     [

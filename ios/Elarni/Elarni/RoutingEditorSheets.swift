@@ -263,12 +263,7 @@ struct RoutingTextSheet: View {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discarding = true } else { dismiss() } } }
         ToolbarItem(placement: .confirmationAction) { Button("Done") { done(sites, ips); dismiss() }.appConfirmButton().accessibilityIdentifier("routing.text.done") }
       }
-      .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
-        Button("Discard", role: .destructive) { dismiss() }
-        Button("Cancel", role: .cancel) {}
-      } message: {
-        Text("Changes to \(RoutingWords.action(action)) are not saved yet.")
-      }
+      .discardDialog($discarding, message: Text("Changes to \(RoutingWords.action(action)) are not saved yet.")) { dismiss() }
       .interactiveDismissDisabled(dirty)
     }
   }

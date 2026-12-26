@@ -18,8 +18,7 @@ String _newMemberId() =>
 
 bool _isRevisionConflict(Object error) =>
     error is PlatformException &&
-    (error.code == 'policy_revision_conflict' ||
-        error.code == 'revision_conflict');
+    error.code == 'policy_revision_conflict';
 
 /// Result returned when [showPolicyGroupEditor] saves or deletes a group.
 typedef PolicyGroupSaveCallback =
@@ -1052,6 +1051,11 @@ class _PolicyImpactDialogState extends State<_PolicyImpactDialog> {
         if (g.id != widget.excludedGroupId && !g.isRepairBlocked) g,
     ];
 
+    final lineStyle = TextStyle(
+      fontSize: 12.5,
+      color: ElarniPalette.warning.of(brightness),
+    );
+    final headingStyle = lineStyle.copyWith(fontWeight: FontWeight.w600);
     return AlertDialog(
       key: const Key('policy-impact-dialog'),
       constraints: const BoxConstraints(minWidth: 280, maxWidth: 540),
@@ -1087,30 +1091,19 @@ class _PolicyImpactDialogState extends State<_PolicyImpactDialog> {
                         l10n.policyImpactAffectedProfiles(
                           affectedProfiles.length,
                         ),
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: ElarniPalette.warning.of(brightness),
-                        ),
+                        style: headingStyle,
                       ),
                       for (final p in affectedProfiles)
                         Text(
                           '• ${l10n.policyImpactProfileLine(widget.profileNames[p['profileId']] ?? '${p['profileId']}', p['affectedRules'] is List ? (p['affectedRules']! as List).length : (p['affectedRuleCount'] as int? ?? 1))}',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: ElarniPalette.warning.of(brightness),
-                          ),
+                          style: lineStyle,
                         ),
                     ],
                     if (affectedGroups.isNotEmpty) ...[
                       const SizedBox(height: 6),
                       Text(
                         l10n.policyImpactAffectedGroups(affectedGroups.length),
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: ElarniPalette.warning.of(brightness),
-                        ),
+                        style: headingStyle,
                       ),
                       for (final g in affectedGroups)
                         Text(
@@ -1119,10 +1112,7 @@ class _PolicyImpactDialogState extends State<_PolicyImpactDialog> {
                             'becomesEmptyBlocked' => l10n.policyImpactGroupEmpty(groupNames[g['groupId']] ?? '${g['groupId']}'),
                             _ => l10n.policyImpactGroupContinues(groupNames[g['groupId']] ?? '${g['groupId']}'),
                           }}',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: ElarniPalette.warning.of(brightness),
-                          ),
+                          style: lineStyle,
                         ),
                     ],
                   ],
@@ -1328,33 +1318,17 @@ class _RoutingExportConsentDialogState
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (servers > 0)
-                      Text(
+                    for (final line in [
+                      if (servers > 0)
                         l10n.policyExportDowngradeServers(servers),
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: ElarniPalette.warning.of(brightness),
-                        ),
-                      ),
-                    if (groups > 0)
-                      Text(
-                        l10n.policyExportDowngradeGroups(groups),
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: ElarniPalette.warning.of(brightness),
-                        ),
-                      ),
-                    if (unavailable > 0)
-                      Text(
+                      if (groups > 0) l10n.policyExportDowngradeGroups(groups),
+                      if (unavailable > 0)
                         l10n.policyExportDowngradeUnavailable(unavailable),
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: ElarniPalette.warning.of(brightness),
-                        ),
-                      ),
-                    if (managed > 0)
-                      Text(
+                      if (managed > 0)
                         l10n.policyExportDowngradeManaged(managed),
+                    ])
+                      Text(
+                        line,
                         style: TextStyle(
                           fontSize: 13,
                           color: ElarniPalette.warning.of(brightness),
@@ -1414,44 +1388,6 @@ class _RoutingExportConsentDialogState
 }
 
 /// Identity-change and unavailable-target repair dialog (Plan §2.4, §2.6).
-Future<void> showPolicyRepairDialog(
-  BuildContext context, {
-  required Map<String, Object?> repairState,
-  required List<PolicyServerOption> servers,
-  required List<PolicyGroup> groups,
-  Map<String, String> profileNames = const {},
-  required Future<Map<String, Object?>> Function(
-    Map<String, Object?> confirmation,
-    int expectedRevision,
-  )
-  onConfirmTarget,
-  required Future<Map<String, Object?>> Function(
-    Map<String, Object?> item,
-    PolicyTarget replacement,
-    int expectedRevision,
-  )
-  onRepairRule,
-  required Future<Map<String, Object?>> Function(
-    PolicyGroup group,
-    int expectedRevision,
-  )
-  onRepairGroup,
-  Future<Map<String, Object?>> Function()? onReload,
-}) => showDialog<void>(
-  context: context,
-  barrierDismissible: false,
-  builder: (context) => PolicyRepairDialog(
-    repairState: repairState,
-    servers: servers,
-    groups: groups,
-    profileNames: profileNames,
-    onConfirmTarget: onConfirmTarget,
-    onRepairRule: onRepairRule,
-    onRepairGroup: onRepairGroup,
-    onReload: onReload,
-  ),
-);
-
 class PolicyRepairDialog extends StatefulWidget {
   const PolicyRepairDialog({
     super.key,
@@ -1507,18 +1443,6 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
 
   int get _revision => _state['revision'] is int ? _state['revision']! as int : 0;
 
-  static List<PolicyGroup>? _groupsFromState(Map<String, Object?> state) {
-    final raw = state['groups'];
-    if (raw is! List) return null;
-    return [
-      for (final item in raw)
-        if (item is PolicyGroup)
-          item
-        else if (item is Map)
-          PolicyGroup.fromMap(Map<String, Object?>.from(item)),
-    ];
-  }
-
   Future<void> _run(Future<Map<String, Object?>> Function() op) async {
     if (_busy) return;
     setState(() {
@@ -1529,10 +1453,11 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
     try {
       final next = await op();
       if (mounted) {
-        final nextGroups = _groupsFromState(next);
         setState(() {
           _state = Map<String, Object?>.from(next);
-          if (nextGroups != null) _groups = nextGroups;
+          if (next['groups'] case final List<PolicyGroup> groups) {
+            _groups = groups;
+          }
         });
       }
     } on Object catch (error) {

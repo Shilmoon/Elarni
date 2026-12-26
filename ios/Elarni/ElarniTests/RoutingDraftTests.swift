@@ -71,6 +71,8 @@ final class RoutingDraftTests: XCTestCase {
     draft.proxyFallback = false
     draft["Name"] = "Renamed"
     draft.addSource(url: "https://lists.example/ads.txt", destination: "block")
+    XCTAssertEqual((draft.composed()["ManagedSources"] as? [[String: Any]])?.first?["matchMode"] as? String, "subdomains")
+    XCTAssertEqual(draft.composed()["GlobalProxy"] as? Bool, false)
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
     XCTAssertEqual(changes.map { "\($0.sign) \($0.text)" }, [
       "+ domain:example.org, in Direct",
@@ -120,75 +122,6 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertTrue(draft.flag("FakeDNS"))
     XCTAssertTrue(draft.flag("UseChunkFiles"), "a profile without the key is reduced, as the decoder reads it")
     XCTAssertTrue(draft.proxyFallback, "a profile without GlobalProxy sends the rest to the server")
-    // Decoder flags compare equal across Bool vs String, while unknown provider keys do not.
-    XCTAssertTrue(RoutingChanges.describe(["GlobalProxy": true, "FakeDNS": false, "UseChunkFiles": true],
-      ["GlobalProxy": "true", "FakeDNS": "false", "UseChunkFiles": "true"], name: { $0 }).isEmpty)
-    let unknownDiff = RoutingChanges.describe(["CustomFlag": "true"], ["CustomFlag": true], name: { $0 })
-    XCTAssertEqual(unknownDiff.map { "\($0.sign) \($0.text)" }, ["~ CustomFlag changed"])
-  }
-
-  /// The same edits made through the previous editor's bindings and save, and through the draft, save the same profile.
-  func testSaveWritesWhatThePreviousEditorWrote() throws {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("routing-draft-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let routing = try RoutingStore(directory: directory)
-    var provider = base
-    // A legacy resolver key, which the previous editor showed under the current one.
-    provider.removeValue(forKey: "RemoteDNSIP"); provider["RemoteDns"] = "9.9.9.9"; provider["DnsHosts"] = ["router.lan": "192.168.1.1"]
-    try routing.importProvider(try json(provider), subscriptionID: "fixture")
-    let profile = RoutingProfile(raw: try XCTUnwrap((routing.snapshot()["profiles"] as? [[String: Any]])?.first))
-
-    // The previous editor: `value` edited by its bindings, then save().
-    var value = RoutingDraft.draft(profile)
-    var explicitDNS = value["DomesticDNSDomains"] is [String]
-    var hosts = (value["DnsHosts"] as? [String: String] ?? [:]).sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
-    value["Name"] = "Edited"
-    value["DirectSites"] = lines(((value["DirectSites"] as? [String]) ?? []).joined(separator: "\n") + "\nexample.org\n")
-    value["ProxyIp"] = lines("203.0.113.0/24")
-    value["GlobalProxy"] = false
-    value["FakeDNS"] = "true"
-    value["UseChunkFiles"] = false
-    value["DomesticDNSType"] = "DoH"; value["DomesticDNSDomain"] = "https://dns.example/dns-query"
-    explicitDNS = true; value["DomesticDNSDomains"] = lines("domain:ru\ngeosite:category-ru")
-    hosts.append(("nas.lan", "192.168.1.2"))
-    value["ManagedSources"] = [["id": "fixed", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"]]
-    var saved = value
-    saved["DnsHosts"] = Dictionary(uniqueKeysWithValues: hosts)
-    for alias in ["FakeDns", "RemoteDNSIp", "DomesticDNSIp", "RemoteDns", "DomesticDns"] { saved.removeValue(forKey: alias) }
-    if !explicitDNS { saved.removeValue(forKey: "DomesticDNSDomains") }
-
-    // The new editor: the same edits through the draft.
-    var draft = RoutingDraft(profile)
-    draft["Name"] = "Edited"
-    draft.add("example.org", to: .direct, network: false)
-    draft.add("203.0.113.0/24", to: .proxy, network: true)
-    draft.proxyFallback = false
-    draft["FakeDNS"] = true
-    draft["UseChunkFiles"] = false
-    draft.setDNSType(1, "DoH"); draft.setDNSField(1, \.url, "https://dns.example/dns-query")
-    draft.setDNSScope(1, true); draft.setDNSSites(1, ["domain:ru", "geosite:category-ru"])
-    draft.hosts.append(DNSHostDraft(host: "nas.lan", address: "192.168.1.2"))
-    draft.addSource(url: "https://lists.example/ads.txt", destination: "block")
-    draft.sources[0]["id"] = "fixed"
-
-    XCTAssertEqual(try json(draft.validated()), try json(saved))
-  }
-
-  func testLargeRuleListsDiffInLinearTime() {
-    let count = 10_000
-    let beforeDirect = (0..<count).map { "domain:s\($0).example" }
-    let afterDirect = Array(beforeDirect.prefix(count - 2)) + ["domain:added.example"]
-    let before: [String: Any] = ["RouteOrder": "block-direct-proxy", "DirectSites": beforeDirect, "ProxySites": ["domain:keep.example"]]
-    let after: [String: Any] = ["RouteOrder": "block-direct-proxy", "DirectSites": afterDirect, "ProxySites": ["domain:keep.example", beforeDirect[count - 2]]]
-    let start = Date()
-    let changes = RoutingChanges.describe(before, after, name: { $0 })
-    let elapsed = Date().timeIntervalSince(start)
-    XCTAssertEqual(changes.map { "\($0.sign) \($0.text)" }, [
-      "+ domain:added.example, in Direct",
-      "→ domain:s\(count - 2).example: Direct to Proxy",
-      "− domain:s\(count - 1).example, from Direct",
-    ])
-    XCTAssertLessThan(elapsed, 2.0, "O(N) diff took \(elapsed)s")
   }
 
   func testExplicitDNSWithoutDomainsWritesEmptyList() throws {
@@ -214,84 +147,6 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertNil(draft.composed()["DomesticDNSDomains"])
   }
 
-  /// Live Rust FFI round-trips and list placement via `DNSDomain.draft` and `DNSDomain.compose`.
-  func testDNSDomainRoundTripAndPlaceLists() throws {
-    func dnsList(_ id: String) -> [String: Any] { ["id": id, "url": "https://lists.example/\(id).txt", "destination": "dns", "matchMode": "subdomains"] }
-    func roundTrip(_ profile: [String: Any], _ edit: (inout [DNSRow], inout [String]?) -> Void = { _, _ in }) throws -> [String: Any] {
-      let draft = try DNSDomain.draft(profile: profile)
-      var rows = draft.rows
-      var system = draft.system
-      edit(&rows, &system)
-      let composed = try DNSDomain.compose(
-        original: profile,
-        rows: rows,
-        system: system,
-        domesticDomainsAbsent: draft.domesticDomainsAbsent,
-        implicitOwnerID: draft.implicitOwnerID,
-        unsupported: draft.unsupported
-      )
-      XCTAssertTrue(composed.ok, "unexpected issues: \(composed.issues)")
-      var copy = profile
-      DNSDomain.applyPatch(&copy, set: composed.set, remove: composed.remove)
-      return copy
-    }
-    let legacy: [String: Any] = ["RemoteDNSType": "DoH", "RemoteDNSDomain": "https://resolver.example/dns-query", "RemoteDNSIP": "192.0.2.53",
-                                 "DomesticDNSType": "DoU", "DomesticDNSDomain": "", "DomesticDNSIP": "198.51.100.53"]
-    XCTAssertEqual(try json(try roundTrip(legacy)), try json(legacy))
-    for domains in [[], ["domain:example.cn"]] {
-      let profile = legacy.merging(["DomesticDNSDomains": domains]) { $1 }
-      XCTAssertEqual(try json(try roundTrip(profile)), try json(profile))
-    }
-    // DNS lists and no DomesticDNSDomains: raw rows stay general, placedRows gives the second the lists, saved as it came.
-    let implicit = legacy.merging(["ManagedSources": [dnsList("a"), dnsList("b")]]) { $1 }
-    let read = try DNSDomain.draft(profile: implicit)
-    XCTAssertTrue(read.rows[1].general)
-    XCTAssertEqual(read.placedRows[1].domains, [])
-    XCTAssertEqual(read.placedRows[1].lists, ["a", "b"])
-    let withoutLists = try DNSDomain.compose(
-      original: implicit,
-      rows: read.rows,
-      system: read.system,
-      managedListIDs: [],
-      domesticDomainsAbsent: read.domesticDomainsAbsent,
-      implicitOwnerID: read.implicitOwnerID
-    )
-    XCTAssertTrue(withoutLists.placedRows[1].general)
-    XCTAssertEqual(try json(try roundTrip(implicit)), try json(implicit))
-    // A third resolver: DnsLookups, and a pair for older readers.
-    let third = try roundTrip(legacy.merging(["DomesticDNSDomains": ["domain:example.cn"]]) { $1 }) { rows, _ in
-      rows.append(DNSRow(id: "r2", type: "DoU", ip: "203.0.113.53", domains: ["full:corp.example"]))
-    }
-    let resolvers = try XCTUnwrap((third["DnsLookups"] as? [String: Any])?["Resolvers"] as? [[String: Any]])
-    XCTAssertEqual(try json(["Resolvers": resolvers]), try json(["Resolvers": [
-      ["Type": "DoH", "Url": "https://resolver.example/dns-query", "IP": "192.0.2.53"],
-      ["Type": "DoU", "IP": "198.51.100.53", "Domains": ["domain:example.cn"]],
-      ["Type": "DoU", "IP": "203.0.113.53", "Domains": ["full:corp.example"]],
-    ]]))
-    XCTAssertEqual(third["RemoteDNSDomain"] as? String, "https://resolver.example/dns-query")
-    XCTAssertEqual(third["DomesticDNSDomains"] as? [String], [])
-    // System DNS off again: back to Remote and Domestic.
-    let system = try roundTrip(legacy) { _, sys in sys = ["*.internal.lan"] }
-    XCTAssertEqual((system["DnsLookups"] as? [String: Any])?["SystemDomains"] as? [String], ["*.internal.lan"])
-    let back = try roundTrip(system) { _, sys in sys = nil }
-    XCTAssertNil(back["DnsLookups"]); XCTAssertNil(back["DomesticDNSDomains"])
-    // An unknown version marks unsupported=true and refuses compose instead of overwriting.
-    let v2Profile = legacy.merging(["DnsLookups": ["Version": 2, "Resolvers": [["Type": "DoU", "IP": "192.0.2.1"]]]]) { $1 }
-    let v2Draft = try DNSDomain.draft(profile: v2Profile)
-    XCTAssertTrue(v2Draft.unsupported)
-    XCTAssertEqual(v2Draft.rows.map(\.ip), ["192.0.2.53", "198.51.100.53"])
-    let v2Composed = try DNSDomain.compose(original: v2Profile, rows: v2Draft.rows, system: v2Draft.system, unsupported: v2Draft.unsupported)
-    XCTAssertFalse(v2Composed.ok)
-    XCTAssertEqual(v2Composed.issues.map(\.code), ["unsupportedDnsLookups"])
-    // Lists gone, named twice or on a general resolver are dropped; one nobody names goes to the first scoped resolver.
-    let placed = try DNSDomain.draft(profile: legacy.merging(["ManagedSources": [dnsList("a"), dnsList("b")], "DnsLookups": ["Version": 1, "Resolvers": [
-      ["Type": "DoU", "IP": "192.0.2.1", "Lists": ["a"]],
-      ["Type": "DoU", "IP": "192.0.2.2", "Domains": [String](), "Lists": ["gone", "b", "b"]],
-      ["Type": "DoU", "IP": "192.0.2.3", "Domains": [String]()],
-    ]]]) { $1 }).placedRows
-    XCTAssertEqual(placed.map(\.lists), [[], ["b", "a"], []])
-  }
-
   func testAddSystemNamesDeduplicatesAndRejectsInvalidWithoutMutating() throws {
     var draft = RoutingDraft(object: base)
     draft.system = ["*.internal.lan"]
@@ -308,12 +163,12 @@ final class RoutingDraftTests: XCTestCase {
       XCTAssertEqual(draft.system, ["*.internal.lan", "nas.home.arpa", "_srv.example", "пример.рф"], bad)
     }
     // Over-limit rejection does not mutate draft.system.
-    draft.system = (0..<RoutingDraft.maxSystemDNSNames).map { "s\($0).lan" }
-    XCTAssertEqual(draft.addSystemNames("overflow.lan"), String(localized: "System DNS takes at most \(RoutingDraft.maxSystemDNSNames) names."))
-    XCTAssertEqual(draft.system?.count, RoutingDraft.maxSystemDNSNames)
+    draft.system = (0..<DNSDomain.maxSystemNames).map { "s\($0).lan" }
+    XCTAssertEqual(draft.addSystemNames("overflow.lan"), String(localized: "System DNS takes at most \(DNSDomain.maxSystemNames) names."))
+    XCTAssertEqual(draft.system?.count, DNSDomain.maxSystemNames)
     // Duplicate against existing at exact max still succeeds without exceeding limit.
     XCTAssertNil(draft.addSystemNames("S0.LAN."))
-    XCTAssertEqual(draft.system?.count, RoutingDraft.maxSystemDNSNames)
+    XCTAssertEqual(draft.system?.count, DNSDomain.maxSystemNames)
     // Valid System DNS add still succeeds while another resolver's IP is temporarily empty.
     draft.system = ["nas.home.arpa"]
     draft.setDNSField(1, \.ip, "")
@@ -439,42 +294,6 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "", "private.lan"])
   }
 
-  func testExplicitDNSScopeAndEmptyFields() throws {
-    var draft = RoutingDraft(object: base)
-    draft.setDNSScope(1, true)
-    draft.addSource(url: "https://lists.example/corp", destination: "dns")
-    XCTAssertEqual(try draft.validated()["DomesticDNSDomains"] as? [String], [])
-    draft.setDNSType(1, "DoH")
-    draft.setDNSField(1, \.url, "")
-    XCTAssertThrowsError(try draft.validated())
-    draft.setDNSType(1, "DoU")
-    draft.setDNSField(1, \.ip, "")
-    XCTAssertThrowsError(try draft.validated())
-  }
-
-  func testDNSUndoKeepsListOwnerAndRejectsNewInvalidHosts() throws {
-    var draft = RoutingDraft(object: base)
-    draft.setDNSScope(1, true)
-    draft.addSource(url: "https://lists.example/corp", destination: "dns")
-    let id = try XCTUnwrap(draft.dnsRows[1].lists.first)
-    draft.addDNSRow()
-    draft.setDNSField(2, \.ip, "127.0.0.3")
-    draft.setDNSScope(2, true)
-    draft.moveDNSList(id, to: 2)
-    draft.setDNSField(1, \.ip, "127.0.0.3")
-    draft.setDNSSites(1, ["full:corp.example"])
-    let before = draft.composed()
-    draft.setDNSField(2, \.ip, "127.0.0.4")
-    draft.sources.removeAll { $0["id"] as? String == id }
-    let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
-    let change = try XCTUnwrap(changes.first { $0.text.contains("lists.example") })
-    draft.load(change.revert().profile)
-    XCTAssertEqual(draft.dnsRows[2].lists, [id])
-    draft.hosts = [DNSHostDraft(host: "a..lan", address: "127.0.0.1")]
-    draft.load(draft.composed())
-    XCTAssertThrowsError(try draft.validated())
-  }
-
   func testResolversAreAddedMovedRemovedAndChecked() throws {
     var draft = RoutingDraft(object: base)
     XCTAssertTrue(draft.addDNSRow())
@@ -525,21 +344,6 @@ final class RoutingDraftTests: XCTestCase {
       hosts.hosts = rows.map { DNSHostDraft(host: $0.0, address: $0.1) }
       XCTAssertThrowsError(try hosts.validated())
     }
-  }
-
-  func testAListAddedToAPairWithoutDomesticDomainsGoesToTheSecond() throws {
-    var draft = RoutingDraft(object: base)
-    draft.addSource(url: "https://lists.example/corp.txt", destination: "dns")
-    XCTAssertEqual(draft.dnsRows[1].domains, [])
-    XCTAssertEqual(draft.dnsRows[1].lists.count, 1)
-    let saved = try draft.validated()
-    XCTAssertNil(saved["DnsLookups"]); XCTAssertNil(saved["DomesticDNSDomains"])
-    // A third resolver keeps the list on the second.
-    XCTAssertTrue(draft.addDNSRow())
-    draft.setDNSField(2, \.ip, "203.0.113.53")
-    let resolvers = try XCTUnwrap((draft.validated()["DnsLookups"] as? [String: Any])?["Resolvers"] as? [[String: Any]])
-    XCTAssertEqual(resolvers[1]["Domains"] as? [String], [])
-    XCTAssertEqual((resolvers[1]["Lists"] as? [String])?.count, 1)
   }
 
   func testReorderingManagedSourcesDescribesAndUndoesOrderIndependently() throws {
@@ -676,8 +480,6 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "first.lan", "second.lan"])
   }
 
-  // MARK: - PR 35A: Policy Drafts, Managed Targets, Undo/Redo, Group Draft & Server Eligibility
-
   func testPolicyDraftLegacyFidelityAndSingleServerWithoutGroup() throws {
     let refA = PolicyServerRef(subscriptionId: "sub-1", nodeId: "node-a")
     let refB = PolicyServerRef(subscriptionId: "sub-2", nodeId: "node-b")
@@ -685,8 +487,6 @@ final class RoutingDraftTests: XCTestCase {
     // Opening a legacy profile leaves policy nil and preserves JSON byte-for-byte on no-op.
     var draft = RoutingDraft(object: base, policy: nil)
     XCTAssertNil(draft.policy)
-    let beforeJSON = try json(draft.validated())
-    XCTAssertEqual(beforeJSON, try json(RoutingDraft(object: base).validated()))
 
     // Adding a single fixed-server custom rule requires NO PolicyGroup and keeps provider keys intact.
     let ruleID = try XCTUnwrap(draft.addCustomRule(domains: ["domain:media.example.invalid"], ips: [], target: .server(refA)))

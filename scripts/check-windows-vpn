@@ -38,6 +38,7 @@ if len(sys.argv) == 3 and sys.argv[1] == '--owner':
     owner(sys.argv[2])
     raise SystemExit(0)
 from check_report import record_check
+from policy_fixture import policy_bundle
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
 from windows_ports import lasting_port, start_report
@@ -141,12 +142,13 @@ def http_target(address, port, expect_success=True, expected_body=None):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    content = body
     def do_GET(self):
         self.send_response(200)
-        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Length', str(len(self.content)))
         self.end_headers()
         try:
-            self.wfile.write(body)
+            self.wfile.write(self.content)
         except ConnectionError:
             # The admission test deliberately closes an incomplete HTTP request.
             pass
@@ -154,18 +156,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class FixedHandler(http.server.BaseHTTPRequestHandler):
+class FixedHandler(Handler):
+    content = fixed_body
     def do_GET(self):
         fixed_http_hits[0] += 1
-        self.send_response(200)
-        self.send_header('Content-Length', str(len(fixed_body)))
-        self.end_headers()
-        try:
-            self.wfile.write(fixed_body)
-        except ConnectionError:
-            pass
-    def log_message(self, *_):
-        pass
+        super().do_GET()
 
 
 def dns_server(server):
@@ -291,9 +286,10 @@ def clear_left_block():
 
 
 def chosen_interfaces(address, adapter):
-    # The interfaces whose route to address Windows picks, as the discovery check below does it: the
-    # longest matching prefix, then the lowest route plus interface metric. Windows reports no
-    # interface metric for the adapter, which the core sets to 0.
+    # The interfaces whose route to address Windows picks: the longest matching prefix, then the lowest
+    # route plus interface metric (Find-NetRoute cannot resolve multicast destinations). Windows reports no
+    # interface metric for the adapter, which the core sets to 0; any other route without one has no IP
+    # interface for its family and is never chosen.
     table = json.loads(powershell('ConvertTo-Json -Compress -InputObject @(Get-NetRoute -ErrorAction SilentlyContinue | '
         'Select-Object DestinationPrefix,InterfaceAlias,RouteMetric,InterfaceMetric)'))
     def metric(row):
@@ -508,7 +504,6 @@ try:
             current['stats'] = {}
             current['policy'] = {'levels': {'0': {'connIdle': 1}},
                 'system': {'statsInboundUplink': True, 'statsInboundDownlink': True}}
-        policy_caps = {}
         if mode == 'policy-fixed':
             options['reuseSession'] = True
             policy_caps = native('policyCapabilities', {})
@@ -520,25 +515,7 @@ try:
                 and policy_caps.get('clashGroupImport') == 0
             ), 'policy-fixed requires a fixed-only core (manifest=1, selection=0, reload=1, dns=1, clashGroupImport=0): ' + str(policy_caps)
             # Unconditionally verify fixed-only builds refuse a real group-bearing manifest with policy_runtime_unsupported.
-            grp_cfg = json.loads(json.dumps(config))
-            g0 = json.loads(json.dumps(grp_cfg['outbounds'][0])); g0['tag'] = 'elarni-policy-s0'
-            g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': physical_address, 'port': fixed_upstream_port, 'users': [{'id': user_id, 'encryption': 'none'}]}]}}
-            grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
-            grp_cfg['routing'] = {
-                'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
-                'rules': [{'type': 'field', 'ip': ['198.18.0.1/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
-            }
-            grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
-            grp_text = json.dumps(grp_cfg)
-            grp_manifest = {
-                'version': 1, 'revision': 1,
-                'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
-                'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
-                'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
-                    'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
-                'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
-                'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
-            }
+            grp_text, grp_manifest = policy_bundle(config, 1, '198.18.0.1/32')
             probe_fixed = start_process([str(core)])
             try:
                 request(probe_fixed, 'runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, **options})
@@ -565,28 +542,7 @@ try:
             ready = request(broker, 'runVPN', {'configJSON': cfg_text, 'policyManifest': fixed_manifest, **options})
         elif mode == 'policy-ipc':
             options['reuseSession'] = True
-            def build_policy_bundle(rev, target_ip):
-                cfg = json.loads(json.dumps(config))
-                m0 = json.loads(json.dumps(cfg['outbounds'][0])); m0['tag'] = 'elarni-policy-s0'
-                m1 = json.loads(json.dumps(cfg['outbounds'][0])); m1['tag'] = 'elarni-policy-s1'
-                cfg['outbounds'].extend([m0, m1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
-                cfg['routing'] = {
-                    'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
-                    'rules': [{'type': 'field', 'ip': [target_ip], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
-                }
-                cfg['elarniPolicy'] = {'version': 1, 'revision': rev, 'blockTag': 'elarni-policy-block'}
-                cfg_text = json.dumps(cfg)
-                manifest = {
-                    'version': 1, 'revision': rev,
-                    'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
-                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
-                    'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
-                        'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
-                    'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
-                    'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
-                }
-                return cfg_text, manifest
-            policy_cfg_1, policy_manifest_1 = build_policy_bundle(1, '198.18.0.1/32')
+            policy_cfg_1, policy_manifest_1 = policy_bundle(config, 1, '198.18.0.1/32')
             # Marker without manifest must fail closed before starting the tunnel.
             probe_refuse = start_process([str(core)])
             try:
@@ -667,28 +623,14 @@ try:
             blocked = mode == 'block-broker-death'
             # The adapter keeps Windows' own routes to these, demoted below every other interface's.
             own = {'224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'}
-            # Find-NetRoute cannot resolve multicast destinations, so pick the route the way Windows
-            # does: the longest matching prefix, then the lowest route plus interface metric.
-            table = json.loads(powershell('@(Get-NetRoute -ErrorAction SilentlyContinue | Select-Object '
-                'DestinationPrefix,InterfaceAlias,RouteMetric,InterfaceMetric) | ConvertTo-Json -Compress'))
             for address in ('224.0.0.251', '239.255.255.250', '255.255.255.255', 'ff02::fb'):
                 assert blocked == any(ipaddress.ip_address(address) in p for p in prefixes if str(p) not in own), \
                     'Capture route for ' + address + ' in ' + str(routes)
-                # Windows reports no interface metric for the adapter, which the core sets to 0; any
-                # other route without one has no IP interface for its family and is never chosen.
-                def metric(row):
-                    interface = 0 if row['InterfaceAlias'] == adapter and row['InterfaceMetric'] is None else row['InterfaceMetric']
-                    return None if row['RouteMetric'] is None or interface is None else row['RouteMetric'] + interface
-                matches = [(ipaddress.ip_network(row['DestinationPrefix']).prefixlen, -metric(row), row['InterfaceAlias'])
-                           for row in table if metric(row) is not None
-                           and ipaddress.ip_address(address) in ipaddress.ip_network(row['DestinationPrefix'])]
-                assert matches, 'No route to ' + address
-                best = max(matches)[:2]
-                interfaces = sorted({alias for length, metric, alias in matches if (length, metric) == best})
-                assert (adapter in interfaces) == blocked, 'Discovery to ' + address + ' picks ' + str(interfaces) + ' from ' + \
-                    str([row for row in table if ipaddress.ip_address(address) in ipaddress.ip_network(row['DestinationPrefix'])]) + \
-                    ' ' + powershell('Get-NetIPInterface -InterfaceAlias \'' + adapter + '\' -ErrorAction SilentlyContinue | '
-                        'Select-Object AddressFamily,InterfaceMetric,ConnectionState | ConvertTo-Json -Compress')
+                interfaces = chosen_interfaces(address, adapter)
+                assert interfaces, 'No route to ' + address
+                assert (adapter in interfaces) == blocked, 'Discovery to ' + address + ' picks ' + str(interfaces) + ' ' + \
+                    powershell('Get-NetIPInterface -InterfaceAlias \'' + adapter + '\' -ErrorAction SilentlyContinue | '
+                    'Select-Object AddressFamily,InterfaceMetric,ConnectionState | ConvertTo-Json -Compress')
         if mode != 'policy-fixed':
             http_target('2001:db8::1' if mode == 'session-limits' else '198.18.0.1', http_server.server_port)
             if mode == 'session-limits':
@@ -807,13 +749,12 @@ try:
             hits_after_fixed = fixed_http_hits[0]
             http_target('2001:db8::1', http_server.server_port, expected_body=body)
             assert fixed_http_hits[0] == hits_after_fixed, 'Default traffic leaked into fixed exit responder'
-            if policy_caps.get('selection', 0) == 0:
-                try:
-                    request(broker, 'selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
-                        'requestId': 'win-fixed-denied', 'group': 0, 'member': 0})
-                    raise AssertionError('Fixed-only session accepted selectPolicyMember')
-                except RuntimeError as error:
-                    assert 'policy_runtime_unsupported' in str(error), str(error)
+            try:
+                request(broker, 'selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
+                    'requestId': 'win-fixed-denied', 'group': 0, 'member': 0})
+                raise AssertionError('Fixed-only session accepted selectPolicyMember')
+            except RuntimeError as error:
+                assert 'policy_runtime_unsupported' in str(error), str(error)
             broker.stdin.close()
         elif mode == 'policy-ipc':
             index = powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex")
@@ -835,7 +776,7 @@ try:
             except RuntimeError as error:
                 assert 'policy_revision_conflict' in str(error), str(error)
             # Atomic manifest-paired reload preserves live choice and adapter identity.
-            policy_cfg_2, policy_manifest_2 = build_policy_bundle(2, '198.18.0.1/32')
+            policy_cfg_2, policy_manifest_2 = policy_bundle(config, 2, '198.18.0.1/32')
             reloaded = request(broker, 'reloadVPN', {'configJSON': policy_cfg_2, 'policyManifest': policy_manifest_2,
                 'policySession': pol_session, 'expectedRevision': 1, **options})
             assert reloaded['revision'] == 2 and reloaded['groups'][0]['active'] == 1, str(reloaded)

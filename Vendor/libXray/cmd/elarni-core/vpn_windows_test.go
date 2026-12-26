@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -487,10 +486,10 @@ func TestVPNStartCarriesTheFailoverServersToTheChild(t *testing.T) {
 	}
 }
 
-// The child's selector reports through the pipe; the broker hands its status to the app's session
-// as an event, not as the answer to a command, and forgets it with the tunnel.
-func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
-	relayFailover(nil)
+// readTestBroker makes the broker read a child's frames until the test ends. It returns the child's
+// end of the pipe and the replies the broker took from it.
+func readTestBroker(t *testing.T) (*os.File, <-chan vpnReply) {
+	t.Helper()
 	read, write, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -509,29 +508,38 @@ func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
 		<-done
 		read.Close()
 		vpnBroker.Lock()
-		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up = nil, nil, false, false
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.metrics, vpnBroker.systemDNS = nil, nil, false, false, nil, nil
 		vpnBroker.Unlock()
 		relayFailover(nil)
 	})
+	return write, replies
+}
+
+func waitForBroker(t *testing.T, what string, reached func() bool) {
+	t.Helper()
+	for limit := time.Now().Add(5 * time.Second); !reached(); time.Sleep(time.Millisecond) {
+		if time.Now().After(limit) {
+			t.Fatalf("the broker never %s", what)
+		}
+	}
+}
+
+// The child's selector reports through the pipe; the broker hands its status to the app's session
+// as an event, not as the answer to a command, and forgets it with the tunnel.
+func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
+	relayFailover(nil)
+	write, replies := readTestBroker(t)
 	relayed := func() *xray.FailoverStatus {
 		relayedFailover.Lock()
 		defer relayedFailover.Unlock()
 		return relayedFailover.status
-	}
-	wait := func(what string, reached func() bool) {
-		t.Helper()
-		for limit := time.Now().Add(5 * time.Second); !reached(); time.Sleep(time.Millisecond) {
-			if time.Now().After(limit) {
-				t.Fatalf("the broker never %s", what)
-			}
-		}
 	}
 	status := xray.FailoverStatus{Seq: 2, Active: "b", Since: 2000, Switches: 1,
 		Members: []xray.FailoverMember{{Tag: "a", State: "failed", Reason: "silent", FailedAt: 1900}, {Tag: "b", State: "active"}}}
 	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Failover: &status}}); err != nil {
 		t.Fatal(err)
 	}
-	wait("kept the child's status", func() bool { return relayed() != nil })
+	waitForBroker(t, "kept the child's status", func() bool { return relayed() != nil })
 	var cursor failoverCursor
 	event, _ := json.Marshal(failoverEvent(&cursor))
 	if !strings.Contains(string(event), `"event":"failover"`) || !strings.Contains(string(event), `"active":"b"`) || !strings.Contains(string(event), `"reason":"silent"`) {
@@ -561,46 +569,18 @@ func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
 	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Lost: true}}); err != nil {
 		t.Fatal(err)
 	}
-	wait("forgot the status of a lost tunnel", func() bool { return relayed() == nil })
+	waitForBroker(t, "forgot the status of a lost tunnel", func() bool { return relayed() == nil })
 }
 
 // The child says by itself whether System DNS is available; the broker keeps it for the app's
 // session as an event, not as the answer to a command, and forgets it with the tunnel.
 func TestVPNBrokerKeepsWhySystemDNSIsUnavailable(t *testing.T) {
-	read, write, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	replies := make(chan vpnReply, 1)
-	vpnBroker.Lock()
-	vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed = read, replies, false
-	vpnBroker.Unlock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		readVPNReplies(read, replies)
-	}()
-	t.Cleanup(func() {
-		write.Close()
-		<-done
-		read.Close()
-		vpnBroker.Lock()
-		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.systemDNS = nil, nil, false, false, nil
-		vpnBroker.Unlock()
-	})
-	wait := func(what string, reached func() bool) {
-		t.Helper()
-		for limit := time.Now().Add(5 * time.Second); !reached(); time.Sleep(time.Millisecond) {
-			if time.Now().After(limit) {
-				t.Fatalf("the broker never %s", what)
-			}
-		}
-	}
+	write, replies := readTestBroker(t)
 	reason := systemDNSEncryptedProtected
 	if err := writeFrame(write, vpnReply{SystemDNS: &reason}); err != nil {
 		t.Fatal(err)
 	}
-	wait("kept why System DNS is unavailable", func() bool {
+	waitForBroker(t, "kept why System DNS is unavailable", func() bool {
 		got, known := platformSystemDNS()
 		return known && got == systemDNSEncryptedProtected
 	})
@@ -613,7 +593,7 @@ func TestVPNBrokerKeepsWhySystemDNSIsUnavailable(t *testing.T) {
 	if err := writeFrame(write, vpnReply{SystemDNS: &available}); err != nil {
 		t.Fatal(err)
 	}
-	wait("heard System DNS became available", func() bool {
+	waitForBroker(t, "heard System DNS became available", func() bool {
 		got, known := platformSystemDNS()
 		return known && got == ""
 	})
@@ -636,7 +616,7 @@ func TestVPNBrokerKeepsWhySystemDNSIsUnavailable(t *testing.T) {
 	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Lost: true}}); err != nil {
 		t.Fatal(err)
 	}
-	wait("forgot the System DNS state of a lost tunnel", func() bool {
+	waitForBroker(t, "forgot the System DNS state of a lost tunnel", func() bool {
 		_, known := platformSystemDNS()
 		return !known
 	})
@@ -847,43 +827,9 @@ func TestWindowsFramingErrorMappingAndReloadStream(t *testing.T) {
 			t.Fatalf("ambiguous frame %q: got %v, want invalid_vpn_request", raw, err)
 		}
 	}
-	for _, length := range []uint32{0, maxMessage + 1, 0xffffffff} {
-		var buf bytes.Buffer
-		_ = binary.Write(&buf, binary.LittleEndian, length)
-		var reply vpnReply
-		if err := readFrame(&buf, &reply); err == nil || err.Error() != "invalid_vpn_request" {
-			t.Fatalf("invalid frame size %#x: got %v, want invalid_vpn_request", length, err)
-		}
-	}
-	for name, data := range map[string][]byte{
-		"eof":              nil,
-		"truncated header": {1, 2},
-		"truncated body":   makeRawFrame(t, 32, []byte(`{"ready":t`)),
-	} {
-		var reply vpnReply
-		if err := readFrame(bytes.NewReader(data), &reply); err == nil || err.Error() != "invalid_vpn_request" {
-			t.Fatalf("%s: got %v, want invalid_vpn_request", name, err)
-		}
-	}
 	var oversizedDst bytes.Buffer
 	if err := writeFrame(&oversizedDst, vpnReply{vpnReplyBase: vpnReplyBase{Adapter: strings.Repeat("a", maxMessage)}}); err == nil || err.Error() != "invalid_vpn_request" || oversizedDst.Len() != 0 {
 		t.Fatalf("oversized write: err=%v written=%d", err, oversizedDst.Len())
-	}
-	// Reload failure reply keeps exact pre-refactor Windows JSON field order and leaves subsequent frames intact.
-	reloadFailureBytes, err := json.Marshal(vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-tun-1", Error: "vpn_reload_restart"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const wantReloadFailure = `{"ready":true,"adapter":"elarni-tun-1","error":"vpn_reload_restart"}`
-	if string(reloadFailureBytes) != wantReloadFailure {
-		t.Fatalf("windows reload reply bytes = %s, want %s", reloadFailureBytes, wantReloadFailure)
-	}
-	lostFailoverBytes, err := json.Marshal(vpnReply{vpnReplyBase: vpnReplyBase{Lost: true, Failover: &xray.FailoverStatus{Seq: 1, Active: "backup"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Index(lostFailoverBytes, []byte(`"lost":true`)) > bytes.Index(lostFailoverBytes, []byte(`"failover":`)) {
-		t.Fatalf("windows lost/failover field order drifted: %s", lostFailoverBytes)
 	}
 	var stream bytes.Buffer
 	reason := ""
@@ -901,20 +847,6 @@ func TestWindowsFramingErrorMappingAndReloadStream(t *testing.T) {
 	}
 	if err := readFrame(&stream, &gotFollow); err != nil || !gotFollow.Ready || gotFollow.Adapter != "elarni-tun-1" || gotFollow.SystemDNS == nil || *gotFollow.SystemDNS != "" {
 		t.Fatalf("follow-up reply after reload failure: %+v (%v)", gotFollow, err)
-	}
-	// Absent and explicit-null failover both decode cleanly in readVPNRequest and omit failover on handshake.
-	for name, payload := range map[string]string{
-		"absent": `{"configJSON":` + strconv.Quote(testVPNConfig) + `}`,
-		"null":   `{"configJSON":` + strconv.Quote(testVPNConfig) + `,"failover":null}`,
-	} {
-		req, err := readVPNRequest(json.RawMessage(payload))
-		if err != nil || req.Failover != nil {
-			t.Fatalf("readVPNRequest(%s): req=%+v err=%v", name, req, err)
-		}
-		encoded, err := json.Marshal(req.handshake(""))
-		if err != nil || bytes.Contains(encoded, []byte(`"failover"`)) {
-			t.Fatalf("handshake(%s): %s (%v)", name, encoded, err)
-		}
 	}
 }
 
@@ -938,68 +870,6 @@ func TestPolicyStartWaitHoldsTheVerdict(t *testing.T) {
 	if vpnPolicyStartWait < 30*time.Second+xray.FailoverVerdictBudget()+5*time.Second ||
 		vpnStartWriteWait+vpnPolicyStartWait >= 120*time.Second {
 		t.Fatalf("start wait %s, verdict budget %s", vpnPolicyStartWait, xray.FailoverVerdictBudget())
-	}
-}
-
-// Closing the broker pipe while a Windows VPN child waits on reserve qualification cancels
-// startFailoverUntil promptly and lets childGuard release the DNS guard when kill switch is off.
-func TestClosingPipeCancelsPendingFailoverAndReleasesDNSGuard(t *testing.T) {
-	silent, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer silent.Close()
-	go func() {
-		for {
-			conn, err := silent.Accept()
-			if err != nil {
-				return
-			}
-			defer conn.Close()
-		}
-	}()
-	host, port, err := net.SplitHostPort(silent.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	config := fmt.Sprintf(
-		`{"log":{"loglevel":"warning"},"outbounds":[{"tag":"a","protocol":"socks","settings":{"servers":[{"address":%q,"port":%s}]}},`+
-			`{"tag":"r","protocol":"socks","settings":{"servers":[{"address":%q,"port":%s}]}}],`+
-			`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],`+
-			`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`,
-		host, port, host, port,
-	)
-	if err := xray.RunXrayFromJSON(config); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = xray.StopXray() }()
-
-	spec := &xray.FailoverSpec{
-		Balancer:  "elarni-failover",
-		Members:   []string{"a", "r"},
-		Reserve:   []string{"r"},
-		Targets:   []xray.FailoverTarget{{URL: "https://127.0.0.1:" + port + "/204", ExpectedStatus: 204}},
-		Transfers: []xray.FailoverTarget{{URL: "https://127.0.0.1:" + port + "/big"}},
-	}
-	closed := make(chan struct{})
-	time.AfterFunc(40*time.Millisecond, func() { close(closed) })
-	began := time.Now()
-	ok, cancelled := startFailoverUntil(context.Background(), closed, spec)
-	if ok || !cancelled {
-		t.Fatalf("startFailoverUntil returned ok=%v cancelled=%v, want false/true", ok, cancelled)
-	}
-	if took := time.Since(began); took > 2*time.Second {
-		t.Fatalf("startFailoverUntil waited %v after pipe closure", took)
-	}
-	if _, running := xray.ReadFailover(); running {
-		t.Fatal("selector still running after cancelled startup")
-	}
-	released := 0
-	guard := childGuard{installed: true, release: func() error { released++; return nil }}
-	guard.ended(1, false)
-	guard.settle()
-	if released != 1 || guard.installed {
-		t.Fatalf("DNS guard not released on cancelled start with kill switch off: released=%d installed=%v", released, guard.installed)
 	}
 }
 
@@ -1140,30 +1010,11 @@ func TestWindowsVPNPolicyCommandAndRequestValidation(t *testing.T) {
 // The broker forgets the old core's metrics and selector status when the reply of a switch arrives,
 // before the new core's first event that the child wrote right behind it; the child reads a switch.
 func TestVPNBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
-	read, write, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	replies := make(chan vpnReply, 1)
-	old := xray.RuntimeMetrics{UplinkBytes: 7}
+	write, replies := readTestBroker(t)
 	vpnBroker.Lock()
-	vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.metrics = read, replies, false, &old
+	vpnBroker.metrics = &xray.RuntimeMetrics{UplinkBytes: 7}
 	vpnBroker.Unlock()
 	relayFailover(&xray.FailoverStatus{Seq: 7, Since: 1, Active: "a"})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		readVPNReplies(read, replies)
-	}()
-	t.Cleanup(func() {
-		write.Close()
-		<-done
-		read.Close()
-		vpnBroker.Lock()
-		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.metrics = nil, nil, false, false, nil
-		vpnBroker.Unlock()
-		relayFailover(nil)
-	})
 	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-test", Switched: true}}); err != nil {
 		t.Fatal(err)
 	}

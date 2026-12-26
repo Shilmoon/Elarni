@@ -16,7 +16,7 @@ data class SettingField(val key: String, val title: String, val initial: Any,
  */
 object DnsChoice {
     /** Only the Custom DNS keys of [value], using the field list owned by Rust `elarni-domain`. */
-    fun customFields(value: JSONObject, fields: List<String> = RoutingPresets.current().customDnsFields) =
+    fun customFields(value: JSONObject, fields: List<String> = RoutingPresets.load().customDnsFields) =
         JSONObject().apply { fields.forEach { key -> if (value.has(key)) put(key, value.get(key)) } }
     /** Custom DNS's resolvers in a line ("1.1.1.1 · UDP", or each one when they differ), as the Routing tab's DNS card names them. */
     fun customSummary(custom: JSONObject): String {
@@ -202,14 +202,11 @@ object PerAppList {
     /**
      * Effective `(packageName, nodeId)` server targets from [settings], preserving Android's shared-UID selection rule:
      * when multiple listed apps share a UID ([uid], null for uninstalled), the first listed app with a target owns the rule.
-     * When [includeWhenOff] is true, stored targets are included for deletion impact preview even while `perAppMode == "off"`.
      */
     fun effectiveServerTargets(
         settings: JSONObject,
         uid: (String) -> Int? = { null },
-        includeWhenOff: Boolean = true,
     ): List<Pair<String, String>> {
-        if (!includeWhenOff && settings.string("perAppMode", "off") == "off") return emptyList()
         val targets = settings.optJSONObject("perAppTargets") ?: return emptyList()
         val seen = HashSet<String>()
         return settings.strings("perAppProcesses").mapNotNull { app ->
@@ -576,15 +573,7 @@ object Settings {
             if (field.initial is Boolean && item !is Boolean || field.initial is Int && item !is Int ||
                 field.initial is String && item !is String || field.choices.isNotEmpty() && item !in field.choices) throw AppFailure("invalid_settings")
         }
-        fun range(key: String, lower: Int, upper: Int) {
-            if (value.getInt(key) !in lower..upper) throw AppFailure("invalid_settings")
-        }
-        range("probeTimeout", 1, 15); range("probeExpectedStatus", 200, 299)
-        val probeURL = value.getString("probeURL")
-        val probeURI = runCatching { java.net.URI(probeURL) }.getOrNull()
-        if (Catalog.safeURL(probeURL) == null || probeURL.toByteArray().size > 4096 || probeURL.any { it.code <= 32 || it.code == 127 } ||
-            probeURI == null || probeURI.port != -1 && probeURI.port !in 1..65535 || value.getString("probeExpectedBody").toByteArray().size > 4096 ||
-            value.getString("probeMethod") == "HEAD" && value.getString("probeExpectedBody").isNotEmpty()) throw AppFailure("invalid_settings")
+        ProbeSettings.validate(value)
         numericAddress(value.getString("bootstrapDNS"))
         value.getString("updateFeedURL").let { if (it.isNotEmpty() && !UpdateCheck.isHttps(it)) throw AppFailure("invalid_update_feed") }
         val (included, excluded) = RoutePlan.canonicalize(value, domain = domain)
@@ -605,9 +594,6 @@ object Settings {
     }
     /** A per-app profile, checked as loaded into [settings] ([PerAppList.profile]). */
     fun perAppProfile(text: String, settings: JSONObject): JSONObject = PerAppList.profile(text, settings, ElarniApplication.instance.packageName)
-    /** A per-app profile. Server targets name servers of this device's catalog, so they stay out. */
-    fun perAppExport(mode: String, processes: List<String>, targets: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): String =
-        PerAppList.encodeProfile(mode, processes, targets, allowEmpty = true, domain = domain)
     fun numericAddress(text: String): InetAddress {
         if (text.isBlank() || !Regex("^[0-9a-fA-F:.]+$").matches(text)) throw AppFailure("invalid_settings")
         // Hex-only names such as abc.de pass the filter; getByName would resolve them instead of failing.
@@ -632,8 +618,6 @@ object RoutePlan {
         val canonicalIncluded: List<String>,
         val canonicalExcluded: List<String>,
         val hasEffectiveRoutes: Boolean,
-        val routesIpv6: Boolean,
-        val requiredRoutes: List<String>,
         val preview: JSONObject?,
         val installed: List<String>,
     )
@@ -658,7 +642,6 @@ object RoutePlan {
         if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
         val ok = reply.opt("ok") as? Boolean ?: throw AppFailure("invalid_settings")
         val hasEffective = reply.opt("hasEffectiveRoutes") as? Boolean ?: throw AppFailure("invalid_settings")
-        val routesIpv6 = reply.opt("routesIpv6") as? Boolean ?: throw AppFailure("invalid_settings")
         val error = if (reply.isNull("error")) null else reply.opt("error") as? String ?: throw AppFailure("invalid_settings")
         fun stringList(source: JSONObject, key: String): List<String> {
             val array = source.optJSONArray(key) ?: throw AppFailure("invalid_settings")
@@ -682,8 +665,6 @@ object RoutePlan {
             canonicalIncluded = stringList(reply, "canonicalIncluded"),
             canonicalExcluded = stringList(reply, "canonicalExcluded"),
             hasEffectiveRoutes = hasEffective,
-            routesIpv6 = routesIpv6,
-            requiredRoutes = stringList(reply, "requiredRoutes"),
             preview = preview,
             installed = stringList(reply, "installed"),
         )

@@ -31,16 +31,6 @@ pub use crate::dns::config::{
 };
 #[cfg(all(feature = "tproxy", target_os = "linux"))]
 use crate::tproxy::inbound::TproxyServer;
-#[cfg(all(
-    feature = "tun",
-    any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows",
-        target_os = "android"
-    )
-))]
-pub mod tun;
 pub use selector::SelectorOutCfg;
 #[cfg(all(
     feature = "tun",

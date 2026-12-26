@@ -252,13 +252,9 @@ func (s *DNS) Start() error {
 	s.system.start()
 	// Elarni: name server connections left on the old path after a network change stalled every query on them.
 	s.stopRetiring = onSocketPathChange(func(grace time.Duration) {
-		for _, client := range s.clients {
-			if server, ok := client.server.(interface{ retire(time.Duration) }); ok {
-				server.retire(grace)
-			}
-		}
+		retireClients(s.clients, grace)
 		if s.parent == nil {
-			s.retireOnPathChange(grace)
+			s.pool.retireOnPathChange(grace)
 		}
 	})
 	// Elarni: and the DNS of every other rule set, each with its own connections to retire.
@@ -278,16 +274,13 @@ func (s *DNS) Close() error {
 	// Elarni: with the DNS of every other rule set and every isolated F5 context.
 	s.Lock()
 	views := s.views
-	pool := s.pool
 	parent := s.parent
 	s.views, s.closed = nil, true
 	s.Unlock()
-	if pool != nil {
-		if parent == nil {
-			pool.closeAll()
-		} else {
-			pool.closeView(s)
-		}
+	if parent == nil {
+		s.pool.closeAll()
+	} else {
+		s.pool.closeView(s)
 	}
 	for _, view := range views {
 		view.Close()
@@ -447,7 +440,7 @@ func skipSystemDNS(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
-	if routing.SkipSystemDNSFromContext(ctx) || routing.DNSEgressPinnedFromContext(ctx) {
+	if routing.SkipSystemDNSFromContext(ctx) {
 		return true
 	}
 	if key, ok := routing.DNSContextFromContext(ctx); ok && key.PinEgress() {
@@ -514,10 +507,6 @@ func (s *DNS) allowedFamilies(option dns.IPOption) dns.IPOption {
 		option.IPv6Enable = option.IPv6Enable && s.ipOption.IPv6Enable
 	}
 	return option
-}
-
-func (s *DNS) sortClients(domain string) []*Client {
-	return s.sortClientsWith(s.ctx, s.clients, domain)
 }
 
 func (s *DNS) sortClientsWith(ctx context.Context, allClients []*Client, domain string) []*Client {
@@ -616,10 +605,6 @@ func mergeQueryErrors(domain string, errs []error) error {
 	return errors.New("returning nil for domain ", domain).Base(noRNF)
 }
 
-func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	return s.serialQueryWith(s.ctx, s.clients, domain, option)
-}
-
 func (s *DNS) serialQueryWith(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var errs []error
 	for _, client := range s.sortClientsWith(ctx, allClients, domain) {
@@ -647,10 +632,6 @@ func (s *DNS) serialQueryWith(ctx context.Context, allClients []*Client, domain 
 		errs = append(errs, err)
 	}
 	return nil, 0, mergeQueryErrors(domain, errs)
-}
-
-func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	return s.parallelQueryWith(s.ctx, s.clients, domain, option)
 }
 
 func (s *DNS) parallelQueryWith(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {

@@ -55,8 +55,8 @@ func (r *targetRecorder) Process(ctx context.Context, _ *transport.Link, _ inter
 // Android runs server tests in the VPN process: the process-wide DNS belongs to
 // whichever core started last, so a target strategy must use its own core's DNS.
 func TestTargetStrategyResolvesWithTheCoresOwnDNS(t *testing.T) {
-	internet.InitSystemDialer(fixedDNS{net.IPAddress([]byte{127, 0, 0, 2}).IP()}, nil)
-	t.Cleanup(func() { internet.InitSystemDialer(nil, nil) })
+	internet.InitSystemDialerOf(nil, fixedDNS{net.IPAddress([]byte{127, 0, 0, 2}).IP()}, nil)
+	t.Cleanup(func() { internet.InitSystemDialerOf(nil, nil, nil) })
 	recorder := &targetRecorder{}
 	h := &Handler{senderSettings: &proxyman.SenderConfig{TargetStrategy: internet.DomainStrategy_FORCE_IP4}, proxy: recorder}
 	ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {

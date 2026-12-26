@@ -87,6 +87,38 @@ func waitReceived(t *testing.T, received *atomic.Int64, sent int64) {
 	}
 }
 
+// upload writes 100 bytes count times, pausing after each, and returns how many it wrote.
+func upload(t *testing.T, conn stat.Connection, count int, pause time.Duration) (sent int64) {
+	t.Helper()
+	b := make([]byte, 100)
+	for range count {
+		if _, err := conn.Write(b); err != nil {
+			t.Fatalf("write failed after %d bytes: %v", sent, err)
+		}
+		sent += int64(len(b))
+		time.Sleep(pause)
+	}
+	return sent
+}
+
+// rejectingServer opens downloads and rejects the posts from the one numbered from on.
+func rejectingServer(t *testing.T, from int) string {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		io.Copy(io.Discard, r.Body)
+		if seq, _ := strconv.Atoi(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]); seq >= from {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.Listener.Addr().String()
+}
+
 // A POST waiting for a slow connection setup must not let later POSTs overtake
 // it by more than the server's reorder window: HTTP/2 and HTTP/3 sessions wait
 // until each post is written, and HTTP/1.1 waited only until it was serialized.
@@ -132,20 +164,7 @@ func TestH1PacketUpKeepsPostsInOrderOverSlowSetup(t *testing.T) {
 
 // A rejected post loses its data, so the session must fail as it does over HTTP/2.
 func TestH1PacketUpFailsOnRejectedPost(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-			<-r.Context().Done()
-			return
-		}
-		io.Copy(io.Discard, r.Body)
-		if seq, _ := strconv.Atoi(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]); seq >= 5 {
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	}))
-	t.Cleanup(server.Close)
-	conn := h1Session(t, server.Listener.Addr().String())
+	conn := h1Session(t, rejectingServer(t, 5))
 	b := make([]byte, 100)
 	for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(20 * time.Millisecond) {
 		if _, err := conn.Write(b); err != nil {
@@ -157,18 +176,7 @@ func TestH1PacketUpFailsOnRejectedPost(t *testing.T) {
 
 // A reader waiting for the reply to a rejected post must not wait for the idle timeout.
 func TestH1PacketUpRejectedPostFailsReads(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-			<-r.Context().Done()
-			return
-		}
-		io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	t.Cleanup(server.Close)
-	conn := h1Session(t, server.Listener.Addr().String())
+	conn := h1Session(t, rejectingServer(t, 0))
 	if _, err := conn.Write(make([]byte, 100)); err != nil {
 		t.Fatal(err)
 	}
@@ -205,14 +213,7 @@ func TestH1PacketUpSurvivesKeepAliveClose(t *testing.T) {
 	// The round trip keeps several posts in flight behind the closing response.
 	relay, _ := delayRelay(t, server.Listener.Addr().String(), 50*time.Millisecond)
 	conn := h1Session(t, relay)
-	var sent int64
-	b := make([]byte, 100)
-	for start := time.Now(); time.Since(start) < 3*time.Second; time.Sleep(5 * time.Millisecond) {
-		if _, err := conn.Write(b); err != nil {
-			t.Fatalf("write failed after %d bytes: %v", sent, err)
-		}
-		sent += int64(len(b))
-	}
+	sent := upload(t, conn, 600, 5*time.Millisecond)
 	waitReceived(t, received, sent)
 }
 
@@ -222,15 +223,7 @@ func TestH1PacketUpSurvivesIdleClose(t *testing.T) {
 	backend, received, _ := countingXHTTP(t)
 	server := front(t, backend, func(s *httptest.Server) { s.Config.IdleTimeout = 100 * time.Millisecond })
 	conn := h1Session(t, server.Listener.Addr().String())
-	var sent int64
-	b := make([]byte, 100)
-	for range 5 {
-		if _, err := conn.Write(b); err != nil {
-			t.Fatalf("write failed after %d bytes: %v", sent, err)
-		}
-		sent += int64(len(b))
-		time.Sleep(300 * time.Millisecond)
-	}
+	sent := upload(t, conn, 5, 300*time.Millisecond)
 	waitReceived(t, received, sent)
 }
 
@@ -250,15 +243,7 @@ func TestH1PacketUpSkipsInterimResponses(t *testing.T) {
 		})
 	})
 	conn := h1Session(t, server.Listener.Addr().String())
-	var sent int64
-	b := make([]byte, 100)
-	for range 20 {
-		if _, err := conn.Write(b); err != nil {
-			t.Fatalf("write failed after %d bytes: %v", sent, err)
-		}
-		sent += int64(len(b))
-		time.Sleep(20 * time.Millisecond)
-	}
+	sent := upload(t, conn, 20, 20*time.Millisecond)
 	waitReceived(t, received, sent)
 }
 

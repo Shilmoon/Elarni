@@ -5,13 +5,10 @@ import UIKit
 final class ElarniImportUITests: XCTestCase {
   @MainActor
   func testMalformedImportKeepsAppUsable() throws {
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "not a configuration")
     XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 10))
     app.alerts.buttons["OK"].tap()
-    XCTAssertFalse(app.textViews["importText"].exists)
     importClipboard(app, text: "  \n ")
     XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
     XCTAssertTrue(app.alerts.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "clipboard is empty")).firstMatch.exists)
@@ -24,9 +21,7 @@ final class ElarniImportUITests: XCTestCase {
   // App Review 5.4: the data notice covers the app before any use, and Continue dismisses it for good.
   @MainActor
   func testPrivacyNoticeShowsOnceBeforeUse() throws {
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString, "--privacy-notice"]
-    app.launch()
+    let app = launchApp(["--privacy-notice"])
     XCTAssertTrue(app.staticTexts["privacy.title"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.descendants(matching: .any)["privacy.policy"].exists)
     XCTAssertFalse(app.buttons["import"].isHittable)
@@ -42,9 +37,7 @@ final class ElarniImportUITests: XCTestCase {
   // A subscription link can be what opens Elarni for the first time: its import question waits for Continue.
   @MainActor
   func testLinkOpenedUnderThePrivacyNoticeAsksAfterContinue() throws {
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString, "--privacy-notice"]
-    app.launch()
+    let app = launchApp(["--privacy-notice"])
     XCTAssertTrue(app.staticTexts["privacy.title"].waitForExistence(timeout: 10))
     app.open(URL(string: "incy://import/https://127.0.0.1:9/sub")!)
     XCTAssertTrue(app.buttons["privacy.continue"].waitForExistence(timeout: 10))
@@ -57,9 +50,7 @@ final class ElarniImportUITests: XCTestCase {
   // A link is asked about by what it adds and from where, with both answers in sight; Cancel adds nothing, Add adds it once.
   @MainActor
   func testALinkIsAskedAboutBeforeItAddsAnything() throws {
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     XCTAssertTrue(app.buttons["import"].waitForExistence(timeout: 10))
     let link = URL(string: "incy://import/socks://127.0.0.1:1080#Asked")!
     let alert = app.alerts["Add this server?"]
@@ -83,9 +74,7 @@ final class ElarniImportUITests: XCTestCase {
   func testHomeToolbarRefreshesEverySubscription() throws {
     let feed = try FeedFixture(body: "socks://127.0.0.1:1080#Feed%20First\n")
     defer { feed.stop() }
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1081#Own%20server")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 10))
     let refresh = app.buttons["refreshAllSubscriptions"]
@@ -118,9 +107,7 @@ final class ElarniImportUITests: XCTestCase {
   // A pasted or file import that left servers out says so on its own page, as a subscription does.
   @MainActor
   func testALocalImportNamesTheServersItLeftOut() throws {
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1080#Kept\nunknown://broken")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     app.tabBars.buttons["Subscriptions"].tap()
@@ -150,10 +137,7 @@ final class ElarniImportUITests: XCTestCase {
   // Elarni ships no servers, so an empty Home says where one comes from and adds it from there.
   @MainActor
   func testEmptyHomeWalksThroughTheFirstServer() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     let steps = app.staticTexts["Get connected in three steps"]
     XCTAssertTrue(steps.waitForExistence(timeout: 10))
     for text in ["Elarni has no servers of its own", "iOS asks once to allow the VPN configuration"] {
@@ -183,10 +167,7 @@ final class ElarniImportUITests: XCTestCase {
   // adds nothing, and a subscription whose first download fails stays in Subscriptions to retry.
   @MainActor
   func testEnterSubscriptionURLKeepsTheDraftAndAddsOnlyASubscription() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     let enter = app.buttons.matching(NSPredicate(format: "label == 'Enter subscription URL'")).firstMatch
     XCTAssertTrue(enter.waitForExistence(timeout: 10))
     enter.tap()
@@ -229,10 +210,7 @@ final class ElarniImportUITests: XCTestCase {
   // with the draft, and Add stores the server as a pasted link would.
   @MainActor
   func testNewServerAddsOneTypedServer() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     let start = app.buttons.matching(NSPredicate(format: "label == 'New server'")).firstMatch
     XCTAssertTrue(start.waitForExistence(timeout: 10))
     start.tap()
@@ -266,10 +244,7 @@ final class ElarniImportUITests: XCTestCase {
   // Create adds one profile that the choice then lists, without assigning it.
   @MainActor
   func testEmptyRoutingChoiceOffersNewProfile() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     XCTAssertTrue(app.buttons["import"].waitForExistence(timeout: 10))
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
@@ -292,10 +267,7 @@ final class ElarniImportUITests: XCTestCase {
 
   @MainActor
   func testImportedGroupCanBeManagedWithoutRoutingProfiles() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1080#Audit%20fixture")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     app.tabBars.buttons["Subscriptions"].tap()
@@ -317,10 +289,7 @@ final class ElarniImportUITests: XCTestCase {
   // and Save waits for a change.
   @MainActor
   func testServerConfigurationOpensItsJSON() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1080#Config%20fixture")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     app.buttons["selectedServer"].tap()

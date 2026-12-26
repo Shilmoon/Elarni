@@ -12,19 +12,6 @@ import 'server_locations.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart';
 
-const defaultRecoveryPrimaryTarget = AutomationTarget(
-  id: 'target1',
-  url: 'https://www.gstatic.com/generate_204',
-  expectedStatus: 204,
-  expectedBody: '',
-);
-const defaultRecoverySecondTarget = AutomationTarget(
-  id: 'target2',
-  url: 'https://cp.cloudflare.com/generate_204',
-  expectedStatus: 204,
-  expectedBody: '',
-);
-
 AutomationTarget _target(
   String id,
   String url, [
@@ -123,29 +110,6 @@ bool recoveryTargetsAreAutomatic(
   savedTargets: saved,
   domain: domain,
 ).targetsAreAutomatic;
-
-List<AutomationTarget> resolveRecoveryTargets({
-  required bool ownAddress,
-  AutomationTarget? typedTarget,
-  List<AutomationTarget> savedTargets = const [],
-  required bool hasBackups,
-  DomainRequest? domain,
-}) => planRecoveryEditor(
-  savedEnabled: false,
-  savedPolicy: AutomationSelectionPolicy.fixed,
-  savedNodeIds: const [],
-  savedPlanTargets: savedTargets,
-  enabled: true,
-  planEdited: true,
-  fastest: false,
-  ownAddress: ownAddress,
-  draftNodes: hasBackups ? const ['_backup'] : const [],
-  selectedId: '_selected',
-  availableIds: const ['_selected', '_backup'],
-  typedTarget: typedTarget,
-  savedTargets: savedTargets,
-  domain: domain,
-).targets;
 
 AutomationTarget? _parseOwnTarget(
   String rawUrl,

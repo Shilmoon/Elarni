@@ -201,15 +201,10 @@ struct TunnelPlan: Codable, Sendable {
       }
     }
     if let assets {
-      guard Self.validAssetRevision(assets) else {
+      guard AssetRevision.isValid(assets) else {
         throw TunnelPlanError.invalidRoutingRevision
       }
     }
-  }
-
-  /// A 64-hex revision from libXray/geo or a legacy canonical lowercase UUID revision.
-  static func validAssetRevision(_ value: String) -> Bool {
-    AssetRevision.isValid(value)
   }
 
   /// A keychain entry's name.
@@ -435,13 +430,7 @@ struct TunnelPlan: Codable, Sendable {
     return (shared, ruled)
   }
 
-  func runtimeRouteModel(containerURL: () -> URL? = {
-#if os(iOS)
-    IOSPlatform.containerURL
-#else
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")
-#endif
-  }) throws -> [String: Any]? {
+  func runtimeRouteModel(containerURL: () -> URL?) throws -> [String: Any]? {
     guard let routingRevision, let routingDigest else { return nil }
     guard let container = containerURL() else { throw TunnelPlanError.invalidRoutingRevision }
     return try Self.routeModel(revision: routingRevision, digest: routingDigest, container: container)
@@ -457,11 +446,7 @@ struct TunnelPlan: Codable, Sendable {
 
   static func routeModel(revision: String, digest: String, container: URL, maxBytes: Int? = nil) throws -> [String: Any] {
     let data = try Data(contentsOf: routeModelURL(revision: revision, container: container), options: [.mappedIfSafe])
-#if os(iOS)
-    let limit = maxBytes ?? TunnelPolicyBudget.ios.maxEffectiveRouteModelBytes
-#else
-    let limit = maxBytes ?? TunnelPolicyBudget.desktop.maxEffectiveRouteModelBytes
-#endif
+    let limit = maxBytes ?? TunnelPolicyBudget.current.maxEffectiveRouteModelBytes
     guard data.count <= limit,
           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest,
           let model = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -478,15 +463,9 @@ struct TunnelPlan: Codable, Sendable {
 #endif
   }
 
-  func assetDirectory(containerURL: () -> URL? = {
-#if os(iOS)
-    IOSPlatform.containerURL
-#else
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")
-#endif
-  }) throws -> String? {
+  func assetDirectory(containerURL: () -> URL?) throws -> String? {
     guard let assetRevision else { return nil }
-    guard Self.validAssetRevision(assetRevision) else { throw TunnelPlanError.invalidRoutingRevision }
+    guard AssetRevision.isValid(assetRevision) else { throw TunnelPlanError.invalidRoutingRevision }
     guard let container = containerURL() else { throw TunnelPlanError.invalidRoutingRevision }
     let url = container
       .appendingPathComponent("Routing", isDirectory: true)
@@ -822,22 +801,6 @@ struct TunnelPolicyRouting: Codable, Sendable, Equatable {
     return unique.count
   }
 
-  func server(forSlot slot: UInt32) -> Server? {
-    let index = Int(slot)
-    guard servers.indices.contains(index), servers[index].slot == slot else {
-      return servers.first(where: { $0.slot == slot })
-    }
-    return servers[index]
-  }
-
-  func group(forSlot slot: UInt32) -> Group? {
-    let index = Int(slot)
-    guard groups.indices.contains(index), groups[index].slot == slot else {
-      return groups.first(where: { $0.slot == slot })
-    }
-    return groups[index]
-  }
-
   static func canonicalCatalogDigest(
     revision: UInt64,
     primarySecretRef: String,
@@ -856,16 +819,12 @@ struct TunnelPolicyRouting: Codable, Sendable, Equatable {
       ]
     }
     let serverEntries: [[String: Any]] = servers.map { server in
-      var hosts: [String: [String]] = [:]
-      if let rawHosts = server.dnsHosts {
-        for (k, v) in rawHosts { hosts[k] = v }
-      }
       return [
         "slot": server.slot,
         "secretRef": server.secretRef,
         "preferredIP": server.preferredIP ?? "",
         "configDigest": server.configDigest ?? "",
-        "dnsHosts": hosts,
+        "dnsHosts": server.dnsHosts ?? [:],
       ]
     }
     let groupEntries: [[String: Any]] = groups.map { group in
@@ -1009,41 +968,18 @@ struct TunnelPolicyBudget: Equatable, Sendable {
   func validateCombinedInputBytes(
     primarySecretKey: String,
     primarySecretBytes: Int,
-    primaryRouteModelKey: String?,
     primaryRouteModelBytes: Int,
     extraPolicyServers: [(key: String, bytes: Int)],
-    backupServers: [(key: String, bytes: Int)] = [],
-    backupModels: [(key: String?, bytes: Int, sharesStorageWithPrimary: Bool)] = []
   ) throws -> Int {
-    guard primarySecretBytes >= 0, primaryRouteModelBytes >= 0 else {
-      throw TunnelPlanError.invalidBounds
-    }
     if primaryRouteModelBytes > maxEffectiveRouteModelBytes {
       throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
     }
     var total = primarySecretBytes + primaryRouteModelBytes
     var chargedSecrets: Set<String> = [primarySecretKey]
     for server in extraPolicyServers {
-      guard server.bytes >= 0 else { throw TunnelPlanError.invalidBounds }
       if chargedSecrets.insert(server.key).inserted {
         total += server.bytes
       }
-    }
-    for server in backupServers {
-      guard server.bytes >= 0 else { throw TunnelPlanError.invalidBounds }
-      if chargedSecrets.insert(server.key).inserted {
-        total += server.bytes
-      }
-    }
-    for model in backupModels {
-      guard model.bytes >= 0 else { throw TunnelPlanError.invalidBounds }
-      if model.bytes > maxEffectiveRouteModelBytes {
-        throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
-      }
-      if model.sharesStorageWithPrimary, let key = model.key, key == primaryRouteModelKey {
-        continue
-      }
-      total += model.bytes
     }
     guard total <= maxInputBytes else {
       throw TunnelPlanError.budgetExceeded("inputBytes")
@@ -1053,7 +989,6 @@ struct TunnelPolicyBudget: Equatable, Sendable {
 
   /// Rechecks final Xray JSON size and outbound count AFTER inserting helpers.
   func validateFinalConfig(configBytes: Int, outboundsCount: Int) throws {
-    guard configBytes >= 0, outboundsCount >= 0 else { throw TunnelPlanError.invalidBounds }
     guard configBytes <= maxFinalConfigBytes else {
       throw TunnelPlanError.budgetExceeded("finalConfigBytes")
     }

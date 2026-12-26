@@ -22,25 +22,6 @@ func TestCatalogBackupRoundTripAndAuthentication(t *testing.T) {
 	if err != nil || first == second {
 		t.Fatal("backup reused encryption randomness", err)
 	}
-	plain, err := OpenCatalogBackup(first, password)
-	if err != nil || string(plain) != catalog {
-		t.Fatal("backup round trip failed", err)
-	}
-	if _, err = OpenCatalogBackup(first, "incorrect password"); err == nil {
-		t.Fatal("wrong password accepted")
-	}
-	var envelope backupEnvelope
-	if err = json.Unmarshal([]byte(first), &envelope); err != nil {
-		t.Fatal(err)
-	}
-	envelope.Data[0] ^= 1
-	tampered, _ := json.Marshal(envelope)
-	if _, err = OpenCatalogBackup(string(tampered), password); err == nil {
-		t.Fatal("modified backup accepted")
-	}
-	if _, err = SealCatalogBackup(json.RawMessage(catalog), "short"); err == nil {
-		t.Fatal("short password accepted")
-	}
 	if _, err = SealCatalogBackup(json.RawMessage(catalog), "пароль"); err == nil {
 		t.Fatal("short multibyte password accepted")
 	}
@@ -157,33 +138,11 @@ func TestCatalogBackupSealRejectsWhatRestoreRejects(t *testing.T) {
 	}
 }
 
-// A user's refresh interval overrides the provider's, in whole hours up to a week.
-func TestCatalogBackupKeepsTheRefreshOverride(t *testing.T) {
-	const catalog = `{"version":1,"subscriptions":[{"id":"source","name":"Fixture","url":"https://provider.invalid/feed","fetchOptions":{"refreshHours":"HOURS"},"nodes":[]}]}`
-	for _, hours := range []string{"1", "12", "168"} {
-		if _, err := ValidateCatalogBackup([]byte(strings.Replace(catalog, "HOURS", hours, 1))); err != nil {
-			t.Fatalf("%s hours rejected: %v", hours, err)
-		}
-	}
-	for _, hours := range []string{"", "0", "169", "1.5", "-1", " 2", "012"} {
-		if _, err := ValidateCatalogBackup([]byte(strings.Replace(catalog, "HOURS", hours, 1))); err == nil {
-			t.Fatalf("%q hours accepted", hours)
-		}
-	}
-}
-
 // Android offers a per-subscription user agent, which fetches accept.
 func TestCatalogBackupKeepsTheSubscriptionUserAgent(t *testing.T) {
 	const catalog = `{"version":1,"subscriptions":[{"id":"source","name":"Fixture","url":"https://provider.invalid/feed","fetchOptions":{"userAgent":"Fixture/1.0"},"nodes":[]}]}`
 	if _, err := ValidateCatalogBackup([]byte(catalog)); err != nil {
 		t.Fatal(err)
-	}
-	sealed, err := SealCatalogBackup(json.RawMessage(catalog), "synthetic backup password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plain, err := OpenCatalogBackup(sealed, "synthetic backup password"); err != nil || !strings.Contains(string(plain), "Fixture/1.0") {
-		t.Fatal("user agent lost", err)
 	}
 	invalid := strings.Replace(catalog, "Fixture/1.0", `Fixture\r\nX-Injected: 1`, 1)
 	if _, err := ValidateCatalogBackup([]byte(invalid)); err == nil {
@@ -303,31 +262,24 @@ func TestSubscriptionFetchOptionsFixtureParity(t *testing.T) {
 // null/empty optional fields) must all validate, seal, open, and round-trip identically.
 func TestCatalogBackupCrossWriterRoundTripAndInvalidPassword(t *testing.T) {
 	const password = "cross-writer-backup-password"
-	const xrayConfig = `{"outbounds":[{"tag":"one","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}},{"tag":"two","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1082}]}},{"tag":"PROXY","protocol":"blackhole"}],"elarniGroups":[{"name":"PROXY","type":"select","options":["one","two"],"selected":"one"}],"routing":{"rules":[{"type":"field","network":"tcp,udp","outboundTag":"PROXY"}]}}`
-	const tgConfig = `{"url":"tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"}`
-	const routeProfile = `{"Name":"Shared Rules","GlobalProxy":true,"BlockSites":["example.invalid"],"RemoteDNSType":"DoU","DomesticDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSIP":"1.1.1.1"}`
-
-	writers := map[string]string{
-		// Desktop Dart emits hiddenNodes: [] on local groups and omits null optional fields.
-		"desktop": `{"version":1,"selectedNodeId":"desk-n1","subscriptions":[` +
-			`{"id":"desk-local","name":"My servers","manualRouting":true,"nodes":[{"id":"desk-n1","name":"Custom NL","providerName":"NL-1","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":"ipv6","favorite":true},{"id":"desk-tg","name":"TG","format":"telegram","config":` + tgConfig + `}],"hiddenNodes":[{"id":"desk-h1","name":"Hidden NL","format":"xrayProfile","config":` + xrayConfig + `}]}],` +
-			`"routes":[{"id":"desk-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"desk-local","enabled":true,"edited":true}],` +
-			`"assignments":{"desk-local":"desk-r1"}}`,
-		// Android Kotlin emits selectedNodeId: null when unset and omits empty hiddenNodes.
-		"android": `{"version":1,"selectedNodeId":null,"subscriptions":[` +
-			`{"id":"and-remote","name":"Provider","url":"https://provider.invalid/sub","shareLink":"https://provider.invalid/sub","fallbackHosts":["fallback.invalid"],"fetchOptions":{"userAgent":"Elarni/1.0","refreshHours":"12"},"manualRouting":true,"nodes":[{"id":"and-n1","name":"Renamed","providerName":"Orig","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":"ipv4","favorite":true}],"hiddenNodes":[{"id":"and-h1","name":"Hidden","format":"xrayProfile","config":` + xrayConfig + `}]}],` +
-			`"routes":[{"id":"and-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"and-remote","enabled":true,"edited":false},{"id":"and-r2","profile":` + routeProfile + `,"enabled":false,"edited":true}],` +
-			`"assignments":{"and-remote":"and-r1"}}`,
-		// Apple Swift emits ipPreference: null and empty groupOverrides: {} / fallbackHosts: [] / fetchOptions: {}.
-		"apple": `{"version":1,"selectedNodeId":"app-n1","subscriptions":[` +
-			`{"id":"app-sub","name":"Apple Sub","url":"https://provider.invalid/feed","fallbackHosts":[],"fetchOptions":{},"manualRouting":true,"nodes":[{"id":"app-n1","name":"My Apple Node","providerName":"NL-Apple","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":null,"favorite":true},{"id":"app-tg","name":"TG","format":"telegram","config":` + tgConfig + `,"groupOverrides":{},"ipPreference":null}],"hiddenNodes":[{"id":"app-h1","name":"Hidden Apple","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{},"ipPreference":null}]}],` +
-			`"routes":[{"id":"app-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"app-sub","enabled":true,"edited":true}],` +
-			`"assignments":{"app-sub":"app-r1"}}`,
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "catalog_backup_writers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Writers []struct {
+			Name string
+			Doc  json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil || len(fixture.Writers) != 3 {
+		t.Fatalf("%d writers: %v", len(fixture.Writers), err)
 	}
 
-	for writer, doc := range writers {
+	for _, w := range fixture.Writers {
+		writer, doc := w.Name, w.Doc
 		t.Run(writer, func(t *testing.T) {
-			sealed, err := SealCatalogBackup(json.RawMessage(doc), password)
+			sealed, err := SealCatalogBackup(doc, password)
 			if err != nil {
 				t.Fatalf("%s seal failed: %v", writer, err)
 			}

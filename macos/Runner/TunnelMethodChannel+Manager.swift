@@ -1,15 +1,9 @@
 import CryptoKit
-import AppKit
-import Darwin
-import FlutterMacOS
 import Foundation
-import Network
 import NetworkExtension
-import ServiceManagement
 
 // NetworkExtension manager: connection lifecycle, saved plans and provider messages.
 extension TunnelMethodChannel {
-  @MainActor
   func prepareSelectedConnection() async throws {
     invalidateManagerCache()
     let selected: NETunnelProviderManager
@@ -48,7 +42,6 @@ extension TunnelMethodChannel {
 
   /// `automatic` says the app, not the user, asked for this start: under failure protection it never stops a failed
   /// provider that On Demand started meanwhile, so the provider keeps its routes and its Connect rule.
-  @MainActor
   func connect(options: [String: NSObject]? = nil, automatic: Bool) async throws {
     try Task.checkCancellation()
     guard commands.intent == .connected else { throw RunnerTunnelError.connectionIntentRequired }
@@ -141,7 +134,6 @@ extension TunnelMethodChannel {
     }
     throw RunnerTunnelError.invalidState
   }
-  @MainActor
   func disconnect(forChange: Bool = false) async throws {
     bridgeRestartFailed = false
     let stopRequestedAt = Date()
@@ -188,7 +180,6 @@ extension TunnelMethodChannel {
     try? subscriptions?.reclaimRetiredSecrets()
     await reclaimRoutingFiles()
   }
-  @MainActor
   func repairTunnel() async throws {
     guard commands.intent == .disconnected else { throw RunnerTunnelError.invalidState }
     invalidateManagerCache()
@@ -210,12 +201,7 @@ extension TunnelMethodChannel {
         catch { if firstError == nil { firstError = error } }
       }
       do {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-          selected.removeFromPreferences { error in
-            if let error { continuation.resume(throwing: error) }
-            else { continuation.resume(returning: ()) }
-          }
-        }
+        try await selected.removeFromPreferences()
       } catch is CancellationError {
         throw CancellationError()
       } catch {
@@ -228,22 +214,20 @@ extension TunnelMethodChannel {
     rolledBackPlanDigests.removeAll()
     perAppUnresolvedNotified = nil
     clearLivePolicySessionState()
-    let generation = currentManagerCacheGeneration()
+    let generation = managerCacheGeneration
     let remaining = try await loadAllOwnedManagers()
     guard remaining.isEmpty else { throw firstError ?? RunnerTunnelError.invalidState }
-    if currentManagerCacheGeneration() == generation { managerMissing = true }
+    if managerCacheGeneration == generation { managerMissing = true }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
     await reclaimRoutingFiles()
   }
-  @MainActor
   func stopForCatalogChange() async throws {
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { return }
     if selected.connection.status != .invalid { try await disconnect(forChange: true) }
   }
-  @MainActor
   func removeSavedPlan() async throws {
     guard commands.intent == .disconnected else { throw RunnerTunnelError.invalidState }
     invalidateManagerCache()
@@ -254,15 +238,9 @@ extension TunnelMethodChannel {
       (selected.connection.status == .disconnected && !selected.isOnDemandEnabled) else {
       throw RunnerTunnelError.invalidState
     }
-    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      selected.removeFromPreferences { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume(returning: ()) }
-      }
-    }
+    try await selected.removeFromPreferences()
     manager = nil
   }
-  @MainActor
   private func prepareProviderStop(_ selected: NETunnelProviderManager) async throws {
     guard [.connected, .connecting, .reasserting].contains(selected.connection.status) else { return }
     struct Reply: Decodable {
@@ -292,7 +270,6 @@ extension TunnelMethodChannel {
     }
     try Task.checkCancellation()
   }
-  @MainActor
   func reconcileDisconnectedIntent() async throws {
     let armed = commands.intent != .connected && untrustedWiFiArmed
     guard commands.intent == .disconnected || armed else { return }
@@ -336,7 +313,6 @@ extension TunnelMethodChannel {
       recoveryEnabled: automationConfiguration.enabled
     )
   }
-  @MainActor
   func setOnDemand(_ selected: NETunnelProviderManager, enabled: Bool,
                            retainingProtection: Bool = false,
                            configurationChanged: Bool = false,
@@ -373,7 +349,6 @@ extension TunnelMethodChannel {
       throw error
     }
   }
-  @MainActor
   func selectNode(id: String) async throws -> [String: Any] {
     let store = try subscriptionStore()
     let requestedRef = try store.outboundRef(nodeID: id)
@@ -478,7 +453,6 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.invalidState
     }
   }
-  @MainActor
   func synchronizeSelectedPlan(_ store: SubscriptionStore) async throws {
     try Task.checkCancellation()
     guard let nodeID = store.selectedNodeID() else { return }
@@ -487,7 +461,6 @@ extension TunnelMethodChannel {
       routingSubscriptionID: try store.subscriptionID(nodeID: nodeID)
     )
   }
-  @MainActor
   private func installPlan(
     secretRef: String,
     routingSubscriptionID: String? = nil
@@ -498,7 +471,6 @@ extension TunnelMethodChannel {
     try await persistPlan(plan)
   }
   /// `running`: the plan the provider runs when the system has not saved it.
-  @MainActor
   func switchProvider(plan: Data, selected: NETunnelProviderManager, refreshOnly: Bool = false,
                       debugFault: Data? = nil, automatic: Bool = false, rollback: Bool = false, running: Data? = nil,
                       onMutated: () -> Void = {}) async throws {
@@ -704,7 +676,6 @@ extension TunnelMethodChannel {
 
   /// Starts a new core behind the routes a provider kept when its core stopped by itself: a live
   /// switch to the plan it runs, as recovery restarts a dead session. Returns whether a core runs.
-  @MainActor
   func restartFailedCore(_ selected: NETunnelProviderManager) async throws -> Bool {
     guard let plan = Self.liveRestartPlan(selected) else { return false }
     do { try await switchProvider(plan: plan, selected: selected) }
@@ -769,7 +740,6 @@ extension TunnelMethodChannel {
     return ["code": "injected", "id": id.uuidString]
   }
 #endif
-  @MainActor
   func persistPlan(_ plan: Data) async throws {
     try Task.checkCancellation()
     invalidateManagerCache()
@@ -779,7 +749,7 @@ extension TunnelMethodChannel {
     catch RunnerTunnelError.notPrepared { selected = NETunnelProviderManager() }
     try Task.checkCancellation()
     let tunnelProtocol = NETunnelProviderProtocol()
-    settingsStore.current.apply(to: tunnelProtocol)
+    settingsStore.current.protectionSettings.apply(to: tunnelProtocol)
     tunnelProtocol.providerBundleIdentifier = "com.elarni.mac.packet-tunnel"
     tunnelProtocol.serverAddress = "Elarni"
     tunnelProtocol.providerConfiguration = [
@@ -814,11 +784,6 @@ extension TunnelMethodChannel {
       runningPolicyPlanData = nil
     }
   }
-  @MainActor
-  func disconnectAndWait(since stopRequestedAt: Date = Date()) async throws {
-    try await disconnectAndWait(try await loadManager(), since: stopRequestedAt)
-  }
-  @MainActor
   func disconnectAndWait(_ selected: NETunnelProviderManager, since stopRequestedAt: Date = Date()) async throws {
 #if DEBUG
     // Disabling On Demand can itself initiate the orderly provider stop.
@@ -850,10 +815,9 @@ extension TunnelMethodChannel {
   }
   /// Stops the provider for the caller to start again. The system restarts a tunnel stopped under a
   /// Connect rule at once, on the plan it has, so the rule goes first; connect() installs it again.
-  @MainActor
   func stopForRestart(_ selected: NETunnelProviderManager) async throws {
     try await setOnDemand(selected, enabled: false)
-    try await disconnectAndWait()
+    try await disconnectAndWait(selected)
   }
   /// Up to 15 s more for a stop that disconnectAndWait gave up on. Its Connect rule is gone, so once the system
   /// finishes it nothing but its caller starts the tunnel again.
@@ -871,7 +835,6 @@ extension TunnelMethodChannel {
   /// networks, the kill switch, or protectOnFailure in settings, or Include all networks on the installed profile)
   /// stopping the failed provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
   /// the user explicitly disconnects or reconnects.
-  @MainActor
   func allowsAutomaticProviderRestart(_ selected: NETunnelProviderManager) -> Bool {
     AppleProtectionPolicy.allowsAutomaticProviderRestart(
       includeAllNetworks: settingsStore.current.includeAllNetworks,
@@ -879,25 +842,17 @@ extension TunnelMethodChannel {
       installedIncludeAllNetworks: (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true
     )
   }
-  @MainActor
   func canAutoRestartBridge() -> Bool {
     bridgeRestarts.allows(now: bridgeRestartNow())
   }
-  @MainActor
   func takeAutoBridgeRestart() -> Bool {
     let now = bridgeRestartNow()
     guard bridgeRestarts.take(now: now) else { return false }
     bridgeRestarts.save(to: automationDefaults, now: now)
     return true
   }
-  @MainActor
-  func resetBridgeRestarts() {
-    bridgeRestarts = CoreRestartBudget()
-    automationDefaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
-  }
   /// Stops and starts the provider again (with `plan`, if given, else its saved plan) so a new
   /// generation creates a fresh packet bridge.
-  @MainActor
   func fullRestartProvider(_ selected: NETunnelProviderManager, plan: Data? = nil) async throws {
     try settingsStore.current.validateRoutePolicy()
     try settingsStore.current.validate()
@@ -910,7 +865,6 @@ extension TunnelMethodChannel {
     try await connect(automatic: false)
     try await waitForConnected()
   }
-  @MainActor
   func waitForConnected() async throws {
     let selected = try await loadManager()
     // A provider's reserve group connects once its core has a verdict: as long as the provider gives its start.
@@ -925,7 +879,6 @@ extension TunnelMethodChannel {
     }
     throw RunnerTunnelError.invalidState
   }
-  @MainActor
   func loadAllOwnedManagers() async throws -> [NETunnelProviderManager] {
     try Task.checkCancellation()
     let managers = try await loadPreferences()
@@ -935,7 +888,6 @@ extension TunnelMethodChannel {
         "com.elarni.mac.packet-tunnel"
     }
   }
-  @MainActor
   func loadManager() async throws -> NETunnelProviderManager {
     try Task.checkCancellation()
     if let cached = manager {
@@ -943,11 +895,11 @@ extension TunnelMethodChannel {
       manager = nil
     }
     if managerMissing { throw RunnerTunnelError.notPrepared }
-    let generation = currentManagerCacheGeneration()
+    let generation = managerCacheGeneration
     let matching = try await loadAllOwnedManagers()
     guard matching.count <= 1 else { throw RunnerTunnelError.invalidState }
     guard let selected = matching.first else {
-      if currentManagerCacheGeneration() == generation { managerMissing = true }
+      if managerCacheGeneration == generation { managerMissing = true }
       throw RunnerTunnelError.notPrepared
     }
     manager = selected
@@ -957,23 +909,11 @@ extension TunnelMethodChannel {
   private func save(_ manager: NETunnelProviderManager) async throws {
     try Task.checkCancellation()
     invalidateManagerCache()
-    try await withCheckedThrowingContinuation {
-      (continuation: CheckedContinuation<Void, Error>) in
-      manager.saveToPreferences { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume(returning: ()) }
-      }
-    }
+    try await manager.saveToPreferences()
   }
   private func reload(_ manager: NETunnelProviderManager) async throws {
     try Task.checkCancellation()
-    try await withCheckedThrowingContinuation {
-      (continuation: CheckedContinuation<Void, Error>) in
-      manager.loadFromPreferences { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume(returning: ()) }
-      }
-    }
+    try await manager.loadFromPreferences()
   }
   func sendProviderMessage(
     _ message: Data,

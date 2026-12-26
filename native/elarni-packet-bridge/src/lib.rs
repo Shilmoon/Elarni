@@ -15,7 +15,7 @@ use device::{InputRoom, PacketDevice};
 use framing::{FrameAssembler, to_many_at_once, validate_packet};
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
-use tun2proxy::{ArgDns, ArgProxy, Args, CancellationToken};
+use tun2proxy::{ArgProxy, Args, CancellationToken};
 
 pub const ELARNI_PACKET_ABI_VERSION: u32 = 7;
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -106,18 +106,15 @@ pub extern "C" fn elarni_packet_bridge_new(
     queue_packets: usize,
     max_packet_bytes: usize,
 ) -> *mut ElarniPacketBridge {
-    std::panic::catch_unwind(|| {
-        elarni_packet_bridge_new_with_udp_timeout(
-            socks_port,
-            mtu,
-            tcp_max_sessions,
-            udp_max_sessions,
-            queue_packets,
-            max_packet_bytes,
-            UDP_TIMEOUT_SECONDS,
-        )
-    })
-    .unwrap_or(ptr::null_mut())
+    elarni_packet_bridge_new_with_udp_timeout(
+        socks_port,
+        mtu,
+        tcp_max_sessions,
+        udp_max_sessions,
+        queue_packets,
+        max_packet_bytes,
+        UDP_TIMEOUT_SECONDS,
+    )
 }
 
 /// `elarni_packet_bridge_new` whose UDP sessions end after `udp_timeout_seconds` (1-600) without
@@ -213,27 +210,6 @@ fn new_bridge(
     max_packet_bytes: usize,
     udp_timeout: u64,
 ) -> *mut ElarniPacketBridge {
-    create_bridge(
-        proxy,
-        mtu,
-        tcp_max_sessions,
-        udp_max_sessions,
-        queue_packets,
-        max_packet_bytes,
-        udp_timeout,
-    )
-    .map_or(ptr::null_mut(), Box::into_raw)
-}
-
-fn create_bridge(
-    proxy: ArgProxy,
-    mtu: u16,
-    tcp_max_sessions: usize,
-    udp_max_sessions: usize,
-    queue_packets: usize,
-    max_packet_bytes: usize,
-    udp_timeout: u64,
-) -> Option<Box<ElarniPacketBridge>> {
     if proxy.addr.port() == 0
         || !(1..=600).contains(&udp_timeout)
         || usize::from(mtu) < MIN_PACKET_BYTES
@@ -246,7 +222,7 @@ fn create_bridge(
         || queue_packets > MAX_QUEUE_PACKETS
         || !(MIN_PACKET_BYTES..=MAX_PACKET_BYTES).contains(&max_packet_bytes)
     {
-        return None;
+        return ptr::null_mut();
     }
 
     let (sender, receiver) = mpsc::channel(queue_packets);
@@ -272,8 +248,6 @@ fn create_bridge(
     let session_metrics = Arc::new(tun2proxy::SessionMetrics::default());
     let args = Args {
         proxy,
-        ipv6_enabled: true,
-        dns: ArgDns::OverTcp,
         dns_addr: "198.18.0.1".parse().expect("constant DNS listener address"),
         tcp_max_sessions,
         udp_max_sessions,
@@ -316,10 +290,10 @@ fn create_bridge(
             thread_output_ready.notify_all();
         });
     let Ok(worker) = worker else {
-        return None;
+        return ptr::null_mut();
     };
 
-    Some(Box::new(ElarniPacketBridge {
+    Box::into_raw(Box::new(ElarniPacketBridge {
         input: sender,
         input_room,
         submit_wait: SUBMIT_WAIT,

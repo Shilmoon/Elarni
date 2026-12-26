@@ -72,7 +72,7 @@ func systemDNS(t *testing.T, names []string, nameServer func(query []byte) []byt
 		return nameServer(query)
 	})
 	allowed := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
-	d := &DNS{ctx: udpTestContext(t), clients: []*Client{server}, ipOption: &allowed, hosts: &StaticHosts{}, system: mustSystem(t, 300*time.Millisecond, names...)}
+	d := &DNS{ctx: udpTestContext(t), clients: []*Client{server}, ipOption: &allowed, hosts: &StaticHosts{}, system: mustSystem(t, 300*time.Millisecond, names...), pool: newContextPool()}
 	common.Must(d.Start())
 	t.Cleanup(func() { d.Close() })
 	return d, asked
@@ -290,6 +290,7 @@ func TestSystemDNSGivesRealAddressesWhereFakeDNSWouldGiveFakeOnes(t *testing.T) 
 		ctx: udpTestContext(t), ipOption: &both, hosts: &StaticHosts{},
 		clients: []*Client{{server: NewFakeDNSServer(engine), ipOption: &both, timeoutMs: time.Second}},
 		system:  mustSystem(t, 300*time.Millisecond, "*.internal.lan"),
+		pool:    newContextPool(),
 	}
 	common.Must(d.Start())
 	t.Cleanup(func() { d.Close() })

@@ -123,6 +123,9 @@ func fakeFlows(t *testing.T, real func(net.Address) (net.Address, error), write 
 		return nil
 	})
 	handler.fake = func(address net.Address) bool {
+		if !address.Family().IsIP() {
+			return false
+		}
 		ip := address.IP()
 		return len(ip) == 4 && ip[0] == 198 && ip[1]&0xfe == 18
 	}
@@ -392,7 +395,7 @@ func TestUDPFakeNameOfAFlowThatWasNeverRoutedStartsItsOwnFlow(t *testing.T) {
 	}, nil)
 	// As the dispatcher answers: once the flow is routed or over.
 	handler.alike = func(_ context.Context, flow *routing_session.FlowRoute, _ net.Destination) bool {
-		_, _, routed := flow.Wait()
+		_, _, _, routed := flow.WaitOwnership()
 		return routed
 	}
 	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)

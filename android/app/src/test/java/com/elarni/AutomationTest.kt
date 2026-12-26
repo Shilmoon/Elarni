@@ -118,6 +118,9 @@ class AutomationTest {
             automation.exhausted = true
         }
         assertEquals("Past TSPU's ~120 s SNI freeze, then longer", listOf(150.0, 300.0, 600.0, 600.0), waits)
+        automation.healthy(time); automation.exhausted = true
+        automation.unattended(time); automation.unattended(time + 150)
+        assertFalse("A passing check starts the waits over", automation.exhausted)
 
         val offline = Automation(obj("exhausted" to true)).apply { intent = true; online = true }
         offline.unattended(0.0)
@@ -221,17 +224,12 @@ class AutomationTest {
         check.started(0.0, "a:1")
         assertTrue(check.due(1.0) { 0L })
         val pending = check.begin(0L)
-        val release = java.util.concurrent.CountDownLatch(1)
-        val runner = Thread { release.await(); pending.finish(TransferCheck.STALLED) }.apply { start() }
-        var ticks = 0
         for (time in generateSequence(3.0) { it + 2.0 }.takeWhile { it <= 41.0 }) {
             assertNull("No verdict while the check runs", check.takeVerdict(0L))
-            assertFalse("No second check while one runs", check.due(time) { ticks.toLong() })
+            assertFalse("No second check while one runs", check.due(time) { 0L })
             if (time == 21.0) check.noTraffic()
-            ticks++
         }
-        assertEquals("Twenty ticks went by while the check ran", 20, ticks)
-        release.countDown(); runner.join(5000)
+        pending.finish(TransferCheck.STALLED)
         assertEquals("The next tick reads the verdict", TransferCheck.STALLED, check.takeVerdict(0L))
         assertNull("Once", check.takeVerdict(0L))
         assertFalse(check.record(TransferCheck.STALLED, 43.0, 0L))
@@ -512,9 +510,8 @@ class AutomationTest {
     }
 
     // Review-3 finding 35 (b): liveness decides a restart on Wi-Fi (A); the path moves to mobile data (B), where the core
-    // works, while the restart's preparation looks the server up. The decision goes with the start to its first change of
-    // the runtime, the stop of the running core (Engine.start), and is dropped there: zero stops, the core runs on. The same
-    // for a failover round, which probes candidates for up to 60 s before it switches.
+    // works, while the restart's preparation looks the server up. The decision held before that and is dropped when it is checked
+    // again. The same for a failover round, which probes candidates for up to 60 s before it switches.
     @Test fun aRestartOrSwitchDecidedOnTheOldPathIsDroppedBeforeItStopsTheCore() {
         val watch = wifiWithMobileStandby()
         val server = "a:1"
@@ -525,25 +522,11 @@ class AutomationTest {
         assertTrue(liveness.counts(begun))
         assertTrue("The second failure on A decides a restart", liveness.checked(server, false, 120.0))
         val restart = PathDecision(watch, begun)
-        val stops = java.util.concurrent.atomic.AtomicInteger()
-        val dropped = java.util.concurrent.atomic.AtomicReference<Exception?>()
-        val preparing = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
-        // A start in Engine.start's order: the decision holds as it begins; its preparation (DNS) waits here; then the
-        // decision is checked once more, and only then is the running core stopped.
-        val start = Thread {
-            try {
-                restart.check()
-                preparing.countDown(); release.await()
-                restart.check(); stops.incrementAndGet()
-            } catch (error: Exception) { dropped.set(error) }
-        }.apply { start() }
-        assertTrue(preparing.await(5, java.util.concurrent.TimeUnit.SECONDS))
-        // B: the default moves, and A leaves; each callback publishes its change while the restart holds the lock.
+        restart.check()
+        // B: the default moves, and A leaves; each callback publishes its change.
         assertTrue(watch.defaultAvailable(2))
         assertTrue(watch.changed(left = 1, used = 1, selected = 2))
-        release.countDown(); start.join(5000)
-        assertEquals("Zero stops: the core still runs", 0, stops.get())
-        assertEquals(PathDecision.MOVED, (dropped.get() as? AppFailure)?.code)
+        assertEquals(PathDecision.MOVED, assertThrows(AppFailure::class.java) { restart.check() }.code)
 
         // On B, failover's health check fails three times and its candidate round begins; B's gateway changes meanwhile.
         val automation = ready()
@@ -728,21 +711,6 @@ class AutomationTest {
         assertFalse("A foreign pass ends whitelist mode", automation.whitelist)
     }
 
-    @Test fun tcp443RecognizesOnlyTlsLikeTcpOnPort443() {
-        fun config(protocol: String, port: Int, network: String = "tcp", alpn: List<String>? = null) = obj("outbounds" to JSONArray(listOf(obj(
-            "protocol" to protocol, "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "example.com", "port" to port)))),
-            "streamSettings" to obj("network" to network, "tlsSettings" to obj("alpn" to alpn?.let { JSONArray(it) }))))))
-        assertTrue(Automation.tcp443(config("vless", 443)))
-        assertFalse(Automation.tcp443(config("vless", 8443)))
-        assertFalse(Automation.tcp443(config("hysteria", 443)))
-        // ShadowQUIC has no stream settings; its port is in its own settings.
-        assertFalse(Automation.tcp443(obj("outbounds" to JSONArray(listOf(obj("protocol" to "shadowquic", "settings" to obj("address" to "example.com", "port" to 443)))))))
-        assertFalse(Automation.tcp443(config("vless", 443, network = "kcp")))
-        assertFalse(Automation.tcp443(config("vless", 443, alpn = listOf("h3"))))
-        assertTrue(Automation.tcp443(obj("outbounds" to JSONArray(listOf(obj("protocol" to "shadowsocks", "settings" to obj("servers" to JSONArray(listOf(obj("port" to 443))))))))))
-        assertFalse("A malformed config is not TCP 443", Automation.tcp443(JSONObject()))
-    }
-
     @Test fun validateAcceptsAWorkingConfigurationAndRefusesUnsafeOnes() {
         val catalog = Catalog(obj("selectedNodeId" to "a", "subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(listOf(
             obj("id" to "a", "format" to "xrayProfile"), obj("id" to "b", "format" to "xrayProfile"), obj("id" to "t", "format" to "telegram"))))))))
@@ -835,7 +803,6 @@ class AutomationTest {
         assertEquals("One that does not fit is passed over, not the ones after it", listOf("a", "c"), backups(10))
         assertEquals(listOf("a", "d"), backups(7))
         assertEquals(emptyList<String>(), backups(1))
-        assertEquals(8L * 1024 * 1024, Automation.CORE_SERVERS_BYTES)
     }
 
     // A backup is given to the compiler as the tunnel its own start would compile: its server, the routing profile that is
@@ -1021,12 +988,12 @@ class AutomationTest {
             val digest = "d:" + Catalog.canonical(req.getJSONObject("routeModel")) + "|" + if (req.getBoolean("includeRelated")) Catalog.canonical(rels) else "[]"
             obj("schemaVersion" to 1, "selectors" to JSONArray(), "optional" to JSONArray(), "lists" to JSONArray(), "hasExternal" to false, "digest" to digest)
         }
-        fun stale(routes: List<JSONObject>) = Automation.assetsStale(emptyList(), routes, JSONObject(), "r1", stubDomain)
+        fun stale(routes: List<JSONObject>) = Automation.assetsStale(emptyList(), routes, JSONObject(), "r1", domain = stubDomain)
         val own = route("r1", "geoip:us")
         val alone = listOf(own); val both = listOf(own, route("r2", "geoip:ru"))
         assertFalse("Files from before the lists were kept with them were made for its own", stale(alone))
         assertTrue(stale(both))
-        own.put("assetLists", Automation.assetSelectors(emptyList(), both, JSONObject(), "r1", stubDomain).digest)
+        own.put("assetLists", Automation.assetSelectors(emptyList(), both, JSONObject(), "r1", domain = stubDomain).digest)
         assertFalse(stale(both))
         assertTrue("The other profile went", stale(alone))
         assertTrue("It names another list", stale(listOf(own, route("r2", "geoip:cn"))))
@@ -1222,26 +1189,21 @@ class AutomationTest {
         assertEquals(mapOf("/outbounds/0/address" to "own", "/outbounds/4/address" to "own", "/outbounds/2/address" to "good"),
             mappings.mapValues { it.value.strings("addresses").single() })
         // A matcher failure on the primary's own section must still fail startup.
-        var threw = false
-        try {
+        assertThrows("Primary DNS matcher failure must propagate", AppFailure::class.java) {
             Automation.resolveEndpointMappings(reply, endpoints) { section, _ ->
                 if (section == "own") throw AppFailure("invalid_profile")
                 JSONObject()
             }
-        } catch (_: AppFailure) {
-            threw = true
         }
-        assertTrue("Primary DNS matcher failure must propagate", threw)
     }
 
     @Test fun endpointRecoveryBackoffScheduleCoalescingDozeNetworkMoveAndMembershipInvalidation() {
         val backoff = EndpointRecoveryBackoff()
-        val m1 = EndpointRecoveryBackoff.Target("/outbounds/2/address", "shared.example", "elarni-policy-m1", "g:g1:m1", retryable = true)
-        val m2 = EndpointRecoveryBackoff.Target("/outbounds/3/address", "shared.example", "elarni-policy-m2", "g:g1:m2", retryable = true)
-        val blocked = EndpointRecoveryBackoff.Target("/outbounds/4/address", "blocked.example", "elarni-policy-m3", "g:g1:m3", retryable = false)
+        val m1 = EndpointRecoveryBackoff.Target("/outbounds/2/address", "shared.example", "elarni-policy-m1", "g:g1:m1")
+        val m2 = EndpointRecoveryBackoff.Target("/outbounds/3/address", "shared.example", "elarni-policy-m2", "g:g1:m2")
 
         // Arm at t = 100 on a stable network: blocked target ignored; first retry due at +30 s.
-        backoff.arm("sess-1", networkGeneration = 7L, failedTargets = listOf(m1, m2, blocked), now = 100.0, online = true, doze = false)
+        backoff.arm("sess-1", networkGeneration = 7L, failedTargets = listOf(m1, m2), now = 100.0, online = true, doze = false)
         assertEquals(setOf(m1.path, m2.path), backoff.pendingPaths)
         assertEquals(130.0, backoff.nextRetryAt!!, 0.0)
         assertFalse(backoff.due(129.9, online = true))

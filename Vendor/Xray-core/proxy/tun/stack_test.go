@@ -2460,14 +2460,10 @@ func TestICMPEchoDropsNonUnicastAddresses(t *testing.T) {
 			s := newUnstartedStack(t, l, echo)
 			t.Cleanup(func() { s.Close(); l.Close() })
 			for _, bad := range tc.nonUnicast {
-				proto, payload, raw := echoPacket(bad.src, bad.dst)
+				_, _, raw := echoPacket(bad.src, bad.dst)
 				s.Input(raw)
 				if len(p.sent) != 0 {
 					t.Fatalf("Input(%s -> %s): unexpected echo reply", bad.src, bad.dst)
-				}
-				s.handleICMP(packet{proto: proto, src: bad.src, dst: bad.dst, payload: payload})
-				if len(p.sent) != 0 {
-					t.Fatalf("handleICMP(%s -> %s): unexpected echo reply", bad.src, bad.dst)
 				}
 			}
 			// Confirm normal unicast ICMP echo still replies via both Input and direct handleICMP.

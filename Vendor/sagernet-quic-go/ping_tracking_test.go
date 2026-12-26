@@ -5,7 +5,6 @@ package quic
 import (
 	"context"
 	"crypto/tls"
-	"io"
 	"net"
 	"os"
 	"sync/atomic"
@@ -36,24 +35,7 @@ func (c *rejectingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // dialEchoThrough dials a loopback echo server over pc and returns the connection with a stream that echoed.
 func dialEchoThrough(t *testing.T, pc net.PacketConn) (*Conn, *Stream) {
 	t.Helper()
-	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"t"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept(context.Background())
-			if err != nil {
-				return
-			}
-			go func() {
-				if str, err := conn.AcceptStream(context.Background()); err == nil {
-					io.Copy(str, str)
-				}
-			}()
-		}
-	}()
+	ln := listenEcho(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	conn, err := Dial(ctx, pc, ln.Addr(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"t"}}, &Config{})

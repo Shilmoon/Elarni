@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
+	"time"
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
@@ -57,78 +59,41 @@ type vpnReplyBase struct {
 	Switched bool `json:"switched,omitempty"`
 }
 
-// marshalLinux emits the exact pre-refactor linuxReply JSON field order (including helperPid
-// between adapter and metrics, and error before adapter).
-func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
-	return json.Marshal(struct {
-		Ready          bool                       `json:"ready"`
-		Error          string                     `json:"error,omitempty"`
-		Adapter        string                     `json:"adapter,omitempty"`
-		PID            int                        `json:"helperPid,omitempty"`
-		Metrics        *xray.RuntimeMetrics       `json:"metrics,omitempty"`
-		Logs           []xray.LogEntry            `json:"logs,omitempty"`
-		Connections    *xray.ConnectionsResult    `json:"connections,omitempty"`
-		Failover       *xray.FailoverStatus       `json:"failover,omitempty"`
-		Lost           bool                       `json:"lost,omitempty"`
-		PathGeneration *uint64                    `json:"pathGeneration,omitempty"`
-		Service        string                     `json:"service,omitempty"`
-		Session        string                     `json:"session,omitempty"`
-		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
-		Data           json.RawMessage            `json:"data,omitempty"`
-		Switched       bool                       `json:"switched,omitempty"`
-	}{
-		Ready:          b.Ready,
-		Error:          b.Error,
-		Adapter:        b.Adapter,
-		PID:            pid,
-		Metrics:        b.Metrics,
-		Logs:           b.Logs,
-		Connections:    b.Connections,
-		Failover:       b.Failover,
-		Lost:           b.Lost,
-		PathGeneration: b.PathGeneration,
-		Service:        service,
-		Session:        b.Session,
-		Policy:         b.Policy,
-		Data:           b.Data,
-		Switched:       b.Switched,
-	})
+// vpnReplyError is the error of a refused request. Typed stage and policy codes from the
+// elevated helper never carry config or paths; any other text stays here.
+func vpnReplyError(text string) error {
+	if code := policyErrorFromText(text); code != "" {
+		return errors.New(code)
+	}
+	if text == "invalid_vpn_config" || strings.HasPrefix(text, "vpn_") && len(text) < 96 {
+		return errors.New(text)
+	}
+	return errors.New("vpn_failed")
 }
 
-// marshalWindows emits the exact pre-refactor vpnReply JSON field order (adapter before error,
-// lost before failover, and systemDNS trailing).
-func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
-	return json.Marshal(struct {
-		Ready          bool                       `json:"ready"`
-		Adapter        string                     `json:"adapter,omitempty"`
-		Error          string                     `json:"error,omitempty"`
-		Metrics        *xray.RuntimeMetrics       `json:"metrics,omitempty"`
-		Logs           []xray.LogEntry            `json:"logs,omitempty"`
-		Connections    *xray.ConnectionsResult    `json:"connections,omitempty"`
-		Lost           bool                       `json:"lost,omitempty"`
-		Failover       *xray.FailoverStatus       `json:"failover,omitempty"`
-		PathGeneration *uint64                    `json:"pathGeneration,omitempty"`
-		SystemDNS      *string                    `json:"systemDNS,omitempty"`
-		Session        string                     `json:"session,omitempty"`
-		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
-		Data           json.RawMessage            `json:"data,omitempty"`
-		Switched       bool                       `json:"switched,omitempty"`
-	}{
-		Ready:          b.Ready,
-		Adapter:        b.Adapter,
-		Error:          b.Error,
-		Metrics:        b.Metrics,
-		Logs:           b.Logs,
-		Connections:    b.Connections,
-		Lost:           b.Lost,
-		Failover:       b.Failover,
-		PathGeneration: b.PathGeneration,
-		SystemDNS:      systemDNS,
-		Session:        b.Session,
-		Policy:         b.Policy,
-		Data:           b.Data,
-		Switched:       b.Switched,
-	})
+// vpnStartResult is the app's answer to a start that worked.
+func vpnStartResult(reply vpnReplyBase, pid any) map[string]any {
+	result := map[string]any{"adapter": reply.Adapter, "helperPid": pid}
+	if reply.Session != "" {
+		result["session"] = reply.Session
+	}
+	if reply.Policy != nil {
+		relayPolicy(reply.Policy)
+		result["policy"] = reply.Policy
+	}
+	return result
+}
+
+// controlWait is how long a control command's answer may take. A broker's margin is longer than
+// the supervisor's, which answers it.
+func controlWait(method string, margin time.Duration) time.Duration {
+	switch method {
+	case "reserveProbeStart":
+		return xray.MaxExternalQueueWait + margin
+	case "checkPolicyGroup":
+		return reloadWait
+	}
+	return 3*time.Second + margin
 }
 
 // errInvalidIPCFrame marks an empty, oversized, unmarshalable, or strictly undecodable IPC frame

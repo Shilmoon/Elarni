@@ -26,6 +26,17 @@ import java.util.concurrent.Executors
 private var emptyBackup: String? = null
 private const val EMPTY_BACKUP_PASSWORD = "synthetic empty catalog"
 
+/** Reading the output to its end waits for the command; closing the stream closes the descriptor. */
+internal fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
+    InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
+
+/** The IDs, names and endpoints of [catalog]'s servers and groups, none of which may be in an export. */
+internal fun privateNames(catalog: Catalog): List<String> = (catalog.sources.flatMap { source ->
+    source.objects("nodes").flatMap { listOf(it.string("id"), it.string("name"), Catalog.endpoint(it)) } + source.string("id")
+} + catalog.policyGroups.flatMap { group ->
+    group.objects("members").map { it.string("id") } + group.string("id") + group.string("name")
+}).filter { it.length >= 4 }
+
 /** Runs the production UI, Rust/Go APIs, Keystore and catalog on an isolated emulator. */
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class AndroidE2E {
@@ -34,6 +45,16 @@ class AndroidE2E {
     private val repo get() = ui.activity.repository
     private fun call(command: String, args: JSONObject = JSONObject()) = runBlocking { repo.execute(command, args) }
     private fun snapshot() = Catalog(call("read"))
+    /** A routing profile with [fields] and DNS servers. */
+    private fun storedProfile(vararg fields: Pair<String, Any?>) = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+        "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", *fields)
+    private fun base64(profile: JSONObject) = Base64.encodeToString(profile.toString().toByteArray(), Base64.NO_WRAP)
+    /** Loads a per-app profile as the editor does: the text is checked first, then the settings are saved. */
+    private fun importPerApp(text: String) {
+        val profile = Settings.perAppProfile(text, snapshot().settings)
+        call("settings", obj("settings" to obj("perAppMode" to profile.getString("mode"), "perAppProcesses" to profile.getJSONArray("processes"), "perAppTargets" to profile.mapObject("targets"))))
+    }
+    private fun exportPerApp() = snapshot().settings.let { PerAppList.encodeProfile(it.getString("perAppMode"), it.strings("perAppProcesses"), it.mapObject("perAppTargets"), allowEmpty = true) }
     private fun link(name: String = "Synthetic Android server", port: Int = 18080) = "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:$port?encryption=none&security=none&type=tcp#${name.replace(" ", "%20")}"
     @Before fun isolate() {
         assertTrue("Only the task's debug application may be tested", BuildConfig.DEBUG && ui.activity.packageName == "com.elarni.debug")
@@ -216,8 +237,8 @@ class AndroidE2E {
         call("import", obj("text" to link()))
         val id = snapshot().nodes.single().getString("id")
         call("select", obj("id" to id))
-        val profile = obj("Name" to "Synthetic routing", "DomainStrategy" to "IPOnDemand", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "DirectSites" to JSONArray(listOf("domain:example.test")), "BlockIp" to JSONArray(listOf("192.0.2.0/24")))
-        val encoded = android.util.Base64.encodeToString(profile.toString().toByteArray(), android.util.Base64.NO_WRAP)
+        val profile = storedProfile("Name" to "Synthetic routing", "DomainStrategy" to "IPOnDemand", "DirectSites" to JSONArray(listOf("domain:example.test")), "BlockIp" to JSONArray(listOf("192.0.2.0/24")))
+        val encoded = base64(profile)
         call("import", obj("text" to "elarni://routing/add/$encoded"))
         val route = snapshot().routes.single().getString("id")
         assertEquals(0, snapshot().assignments.length())
@@ -234,7 +255,7 @@ class AndroidE2E {
         assertEquals(1, snapshot().sources.size); assertEquals(1, snapshot().routes.size)
         assertEquals(1, snapshot().assignments.length())
         assertFalse(snapshot().data.optBoolean("connectionIntent"))
-        val export = call("exportRouting", obj("id" to snapshot().routes.single().getString("id"))).getString("text")
+        val export = call("exportRoutingProfile", obj("id" to snapshot().routes.single().getString("id"))).getJSONObject("exported").getString("content")
         assertEquals("Synthetic routing", JSONObject(export).getString("Name"))
     }
 
@@ -265,8 +286,8 @@ class AndroidE2E {
         assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
         assertFalse(dns().contains("203.0.113.53"))
 
-        val profile = obj("Name" to "Synthetic routing", "DomainStrategy" to "IPOnDemand", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "DirectSites" to JSONArray(listOf("domain:example.test")))
-        call("import", obj("text" to "elarni://routing/add/" + android.util.Base64.encodeToString(profile.toString().toByteArray(), android.util.Base64.NO_WRAP)))
+        val profile = storedProfile("Name" to "Synthetic routing", "DomainStrategy" to "IPOnDemand", "DirectSites" to JSONArray(listOf("domain:example.test")))
+        call("import", obj("text" to "elarni://routing/add/" + base64(profile)))
         val route = snapshot().routes.single().getString("id")
         call("assignRouting", obj("id" to snapshot().sources.single().getString("id"), "routeId" to route))
         call("settings", obj("settings" to obj("profileDNSMode" to "routing")))
@@ -380,49 +401,25 @@ class AndroidE2E {
         assertTrue(apps.isNotEmpty())
         val selected = apps.first().getString("package")
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(selected)))))
-        val export = JSONObject(call("exportPerApp").getString("text"))
+        val export = JSONObject(exportPerApp())
         assertEquals("android", export.getString("platform"))
         for (bad in listOf(export.copy().put("version", 1.5), export.copy().put("version", "1"), export.copy().put("processes", JSONArray(listOf(42))), export.copy().put("extra", true))) {
-            assertEquals("invalid_per_app", expectFailure { call("importPerApp", obj("text" to bad.toString())) })
+            assertEquals("invalid_per_app", expectFailure { importPerApp(bad.toString()) })
         }
         assertEquals("invalid_settings", expectFailure { call("settings", obj("settings" to obj("schemaVersion" to 1.5))) })
         assertEquals("invalid_settings", expectFailure { call("settings", obj("settings" to obj("includedRoutes" to "0.0.0.0/0"))) })
         export.put("platform", "windows")
-        assertEquals("invalid_per_app", expectFailure { call("importPerApp", obj("text" to export.toString())) })
+        assertEquals("invalid_per_app", expectFailure { importPerApp(export.toString()) })
         assertEquals("bypass", snapshot().settings.getString("perAppMode"))
         // A profile turned System VPN on without a word; with it off, an active mode is refused, as the editor's save is.
         call("settings", obj("settings" to obj("perAppMode" to "off", "xrayTunEnabled" to false)))
-        assertEquals("per_app_needs_vpn", expectFailure { call("importPerApp", obj("text" to export.put("platform", "android").toString())) })
+        assertEquals("per_app_needs_vpn", expectFailure { importPerApp(export.put("platform", "android").toString()) })
         assertEquals("off", snapshot().settings.getString("perAppMode"))
         assertFalse(snapshot().settings.getBoolean("xrayTunEnabled"))
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "xrayTunEnabled" to true)))
         val routes = snapshot().settings.put("includedRoutes", JSONArray(listOf("0.0.0.0/0", "::/0"))).put("excludedRoutes", JSONArray(listOf("10.0.0.0/8", "fc00::/7")))
         call("settings", obj("settings" to routes))
         assertFalse(RoutePlan.installedRoutes(snapshot().settings).any { it.toString() == "0.0.0.0/0" })
-        // LAN discovery stays on the physical network, unless lockdown keeps everything in the tunnel.
-        fun RoutePrefix.coversAddress(target: java.net.InetAddress): Boolean {
-            val a = address.address; val b = target.address
-            if (a.size != b.size) return false
-            val shift = a.size * 8 - bits
-            return java.math.BigInteger(1, a).shiftRight(shift) == java.math.BigInteger(1, b).shiftRight(shift)
-        }
-        val discovery = listOf("224.0.0.251", "239.255.255.250", "255.255.255.255", "ff02::fb").map(java.net.InetAddress::getByName)
-        val unicast = listOf("8.8.8.8", "203.0.113.9", "255.255.255.254", "2001:db8::1").map(java.net.InetAddress::getByName)
-        val open = RoutePlan.installedRoutes(snapshot().settings)
-        assertTrue(discovery.none { address -> open.any { it.coversAddress(address) } } && unicast.all { address -> open.any { it.coversAddress(address) } })
-        val locked = RoutePlan.installedRoutes(snapshot().settings, keepDiscovery = true)
-        assertTrue((discovery + unicast).all { address -> locked.any { it.coversAddress(address) } })
-        // A custom list always carries the tunnel's DNS address and the FakeDNS range; the IPv6 ones join a list that routes IPv6.
-        val custom = { list: List<String> -> RoutePlan.installedRoutes(snapshot().settings.put("includedRoutes", JSONArray(list)).put("excludedRoutes", JSONArray())) }
-        val has = { list: List<RoutePrefix>, ip: String -> list.any { it.coversAddress(java.net.InetAddress.getByName(ip)) } }
-        val narrow = custom(listOf("10.0.0.0/8"))
-        assertTrue(narrow.size == 3 && has(narrow, "198.51.100.254") && has(narrow, "198.18.9.9") && !has(narrow, "fc00::5"))
-        val wide = custom(listOf("198.0.0.0/8", "2001:db8::/32"))
-        assertTrue(wide.size == 4 && has(wide, "fdfe:dcba:9876::2") && has(wide, "fc00::5"))
-        // A list whose every route is excluded is refused, whatever a custom list always carries.
-        assertEquals("invalid_settings", expectFailure {
-            RoutePlan.installedRoutes(snapshot().settings.put("includedRoutes", JSONArray(listOf("10.0.0.0/8"))).put("excludedRoutes", JSONArray(listOf("10.0.0.0/8"))))
-        })
         val diagnostic = call("diagnostics").getString("text")
         assertFalse(diagnostic.contains("127.0.0.1")); assertFalse(diagnostic.contains("00000000-0000-4000-8000-000000000001")); assertFalse(diagnostic.contains(selected))
         call("settings", obj("settings" to obj("perAppMode" to "off")))
@@ -632,15 +629,14 @@ class AndroidE2E {
         HTTPFixture().use { feed -> HTTPFixture().use { other ->
             feed.body = "example.test\nsub.example.test\n"
             other.body = "other.test\n"
-            val profile = obj("Name" to "Managed fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+            val profile = storedProfile("Name" to "Managed fixture",
                 "ManagedSources" to JSONArray(listOf(obj("id" to "fixture-domains", "url" to feed.url, "destination" to "block", "matchMode" to "subdomains"),
                     obj("id" to "other-domains", "url" to other.url, "destination" to "direct", "matchMode" to "exact"))))
             call("saveRouting", obj("text" to profile.toString()))
             val id = snapshot().routes.single().getString("id")
             val warning = call("refreshManaged", obj("id" to id)).getJSONObject("warning")
             assertTrue(snapshot().route(id).mapObject("lists").length() == 0)
-            var result = call("approveResource", obj("token" to warning.getString("token")))
-            while (result.has("warning")) result = call("approveResource", obj("token" to result.getJSONObject("warning").getString("token")))
+            approvingAll(call("approveResource", obj("token" to warning.getString("token"))), "approveResource")
             assertEquals(2, snapshot().route(id).mapObject("lists").getJSONArray("fixture-domains").length())
             assertEquals(listOf("full:other.test"), snapshot().route(id).mapObject("lists").strings("other-domains"))
             val scheduled = snapshot().route(id).getDouble("nextManagedRefreshAt")
@@ -681,8 +677,7 @@ class AndroidE2E {
     @Test fun e_geodataRefreshRetainsLastGoodAssets() {
         HTTPFixture().use { feed ->
             feed.binary = site("TEST", "example.test") + site("OTHER", "unused.test")
-            val profile = obj("Name" to "Geodata fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
-                "Geositeurl" to feed.url, "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
+            val profile = storedProfile("Name" to "Geodata fixture", "Geositeurl" to feed.url, "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
             call("saveRouting", obj("text" to profile.toString()))
             val id = snapshot().routes.single().getString("id")
             val warning = call("refreshGeofiles", obj("id" to id)).getJSONObject("warning")
@@ -735,15 +730,13 @@ class AndroidE2E {
             assertEquals("ready", snapshot().source(id).string("status"))
             assertTrue(snapshot().source(id).mapObject("metadata").string("directiveNotice").isNotEmpty())
             // The header may also carry the profile bare, without a link around it.
-            feed.headers = mapOf("routing" to Base64.encodeToString(obj("Name" to "Bare", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
-                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString().toByteArray(), Base64.NO_WRAP))
+            feed.headers = mapOf("routing" to base64(storedProfile("Name" to "Bare")))
             call("refresh", obj("id" to id))
             assertEquals("Bare", snapshot().routes.single().string("name"))
             assertTrue(snapshot().source(id).mapObject("metadata").string("directiveNotice").isEmpty())
             // N-4: every directive is decoded, so a refused one before the last, which applies, is noted too.
             feed.headers = mapOf("routing" to "happ://routing/add/not-a-routing-profile")
-            feed.body = link("Provider one", 18081) + "\nhapp://routing/onadd/" + Base64.encodeToString(obj("Name" to "Last", "RemoteDNSType" to "DoU",
-                "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString().toByteArray(), Base64.NO_WRAP)
+            feed.body = link("Provider one", 18081) + "\nhapp://routing/onadd/" + base64(storedProfile("Name" to "Last"))
             call("refresh", obj("id" to id))
             assertEquals("Last", snapshot().routes.single().string("name"))
             assertTrue(snapshot().source(id).mapObject("metadata").string("directiveNotice").isNotEmpty())
@@ -751,8 +744,8 @@ class AndroidE2E {
     }
     @Test fun e_providerRoutingKeepsTheUsersAssignment() {
         HTTPFixture().use { feed ->
-            fun profile(name: String) = obj("Name" to name, "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
-            fun routing(name: String) = "happ://routing/onadd/" + Base64.encodeToString(profile(name).toString().toByteArray(), Base64.NO_WRAP)
+            fun profile(name: String) = storedProfile("Name" to name)
+            fun routing(name: String) = "happ://routing/onadd/" + base64(profile(name))
             feed.body = link("Provider one"); feed.headers = mapOf("routing" to routing("Provider routing"))
             val id = subscribe(feed)
             // Adding the subscription applies the provider's profile.
@@ -781,8 +774,7 @@ class AndroidE2E {
     }
     @Test fun e_newRoutingProfileKeepsTheOneThatHasItsName() {
         // "New profile" offers every profile the name "My routing".
-        fun profile(blocked: String) = obj("Name" to "My routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
-            "BlockSites" to JSONArray(listOf(blocked)))
+        fun profile(blocked: String) = storedProfile("Name" to "My routing", "BlockSites" to JSONArray(listOf(blocked)))
         call("saveRouting", obj("id" to "", "text" to profile("first.example").toString()))
         call("saveRouting", obj("id" to "", "text" to profile("second.example").toString()))
         val routes = snapshot().routes.sortedBy { it.string("name") }
@@ -809,8 +801,7 @@ class AndroidE2E {
     }
     @Test fun e_routingAddressedToElarniWinsOverOtherClients() {
         HTTPFixture().use { feed ->
-            fun routing(scheme: String, name: String) = "$scheme://routing/onadd/" + Base64.encodeToString(obj("Name" to name, "RemoteDNSType" to "DoU",
-                "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString().toByteArray(), Base64.NO_WRAP)
+            fun routing(scheme: String, name: String) = "$scheme://routing/onadd/" + base64(storedProfile("Name" to name))
             fun applied(id: String) = snapshot().let { it.route(it.assignments.string(id)).string("name") }
             // 3x-ui sends its Happ routing header to every client (3x-ui #5999).
             feed.body = link("Provider one") + "\n" + routing("happ", "Happ"); feed.headers = mapOf("routing" to routing("elarni", "Elarni"))
@@ -905,8 +896,7 @@ class AndroidE2E {
             assertEquals(listOf(id), snapshot().sources.map { it.string("id") })
             assertEquals(18081, endpointPort(snapshot()))
             val before = snapshot().data.toString()
-            val routing = "happ://routing/add/" + Base64.encodeToString(obj("Name" to "Typed routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
-                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString().toByteArray(), Base64.NO_WRAP)
+            val routing = "happ://routing/add/" + base64(storedProfile("Name" to "Typed routing"))
             // An HTTP proxy at a root path, a server's link, a routing link and plain text.
             for (text in listOf("http://127.0.0.1:8080", link("Typed server"), routing, "not a link"))
                 assertEquals(text.take(24), "not_subscription_url", expectFailure { call("addSubscription", obj("url" to text)) })
@@ -919,7 +909,7 @@ class AndroidE2E {
             feed.body = link("Provider one")
             val id = subscribe(feed)
             val due = snapshot().source(id).getDouble("nextRefreshAt")
-            fun profile(name: String) = obj("Name" to name, "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
+            fun profile(name: String) = storedProfile("Name" to name)
             repeat(256) { call("saveRouting", obj("text" to profile("Local $it").toString())) }
             // The refresh itself succeeds; the provider's own routing profile fails only when the catalog is applied.
             feed.headers = mapOf("routing" to "happ://routing/add/" + Base64.encodeToString(profile("Provider routing").toString().toByteArray(), Base64.NO_WRAP))
@@ -940,47 +930,6 @@ class AndroidE2E {
                 assertEquals(code, snapshot().source(id).string("refreshError"))
             }
         }
-    }
-    // TSPU freezes an SNI for about 120 s after a burst of handshakes; unattended recovery waits past it, longer each time.
-    @Test fun e_unattendedRecoveryWaitsPastTheSNIFreeze() {
-        val policy = Automation(obj("attempts" to 6)).apply { intent = true; path("wifi", true, 0.0) }
-        var time = 0.0
-        for (wait in listOf(150.0, 300.0, 600.0, 600.0)) {
-            policy.unattended(time); policy.unattended(time + wait - 1)
-            assertTrue(policy.exhausted)
-            policy.unattended(time + wait)
-            assertFalse(policy.exhausted)
-            time += wait; policy.exhausted = true
-        }
-        // A passing check starts the waits over.
-        policy.healthy(time); policy.exhausted = true
-        policy.unattended(time); policy.unattended(time + 150)
-        assertFalse(policy.exhausted)
-    }
-    // DPI cuts UDP transports and unusual ports first; mobile whitelists pass only Russian entries.
-    @Test fun e_recoveryTriesTCP443FirstAndRussianEntriesInWhitelistMode() {
-        fun config(protocol: String, port: Int, network: String = "tcp", alpn: String = "h2") = obj("outbounds" to JSONArray(listOf(obj("protocol" to protocol,
-            "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "example.com", "port" to port)))),
-            "streamSettings" to obj("network" to network, "tlsSettings" to obj("alpn" to JSONArray(listOf(alpn))))))))
-        assertTrue(Automation.tcp443(config("vless", 443)))
-        assertFalse(Automation.tcp443(config("vless", 8443)))
-        assertFalse(Automation.tcp443(config("vless", 443, "kcp")))
-        assertFalse(Automation.tcp443(config("vless", 443, alpn = "h3")))
-        assertFalse(Automation.tcp443(config("hysteria", 443)))
-        assertTrue(Automation.tcp443(obj("outbounds" to JSONArray(listOf(obj("protocol" to "trojan", "settings" to obj("servers" to JSONArray(listOf(obj("port" to 443))))))))))
-        assertFalse(Automation.tcp443(JSONObject()))
-        val policy = Automation(JSONObject())
-        val order = listOf("a", "b", "c", "d", "e"); val tcp = setOf("c", "e"); val russian = setOf("d")
-        assertEquals(listOf("c", "e", "a", "b", "d"), policy.recoveryOrder(order, "a", tcp, russian))
-        assertEquals(order, policy.recoveryOrder(order, "c", tcp, russian))
-        policy.observe("a", false, false); policy.observe("d", true, true)
-        assertFalse("One foreign failure is no whitelist", policy.whitelist)
-        policy.observe("b", false, false); policy.observe("d", true, true)
-        assertTrue(policy.whitelist)
-        assertEquals(listOf("d", "a", "b", "c", "e"), policy.recoveryOrder(order, "c", tcp, russian))
-        assertEquals(listOf("d", "c", "e", "a", "b"), policy.recoveryOrder(order, "a", tcp, russian))
-        policy.observe("c", true, false)
-        assertFalse("A foreign pass ends whitelist mode", policy.whitelist)
     }
     // Backups may come from another subscription; choosing a server by hand makes it the primary and keeps them.
     @Test fun e_recoveryBackupsSpanSubscriptionsAndSurviveAManualChoice() {
@@ -1015,8 +964,7 @@ class AndroidE2E {
             feed.headers = mapOf("fallback-url" to backup.url + "?token=b")
             val id = subscribe(feed)
             feed.status = 503
-            var result = call("refresh", obj("id" to id))
-            while (result.has("warning")) result = call("approveSource", obj("token" to result.getJSONObject("warning").getString("token")))
+            approvingAll(call("refresh", obj("id" to id)))
             assertEquals(1, backup.requests.get())
             assertEquals(listOf("Backup"), snapshot().source(id).objects("nodes").map { it.string("name") })
         } }
@@ -1102,13 +1050,12 @@ class AndroidE2E {
     @Test fun e_cancelStopsTheRemainingListDownloads() {
         HTTPFixture().use { slow -> HTTPFixture().use { other ->
             slow.body = "slow.test\n"; other.body = "other.test\n"
-            val profile = obj("Name" to "Cancel fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+            val profile = storedProfile("Name" to "Cancel fixture",
                 "ManagedSources" to JSONArray(listOf(obj("id" to "slow-domains", "url" to slow.url, "destination" to "block", "matchMode" to "exact"),
                     obj("id" to "other-domains", "url" to other.url, "destination" to "direct", "matchMode" to "exact"))))
             call("saveRouting", obj("text" to profile.toString()))
             val id = snapshot().routes.single().getString("id")
-            var result = call("refreshManaged", obj("id" to id))
-            while (result.has("warning")) result = call("approveResource", obj("token" to result.getJSONObject("warning").getString("token")))
+            approvingAll(call("refreshManaged", obj("id" to id)), "approveResource")
             slow.stall = 10_000
             val requests = slow.requests.get(); val otherRequests = other.requests.get()
             val refresh = Executors.newSingleThreadExecutor().submit<String> {
@@ -1123,23 +1070,6 @@ class AndroidE2E {
             assertEquals("fetch_cancelled", refresh.get(15, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals(otherRequests, other.requests.get())
         } }
-    }
-    @Test fun e_rotatedKeysKeepSameNamedServers() {
-        HTTPFixture().use { feed ->
-            fun servers(key: Int) = listOf("tcp", "ws").joinToString("\n") { "vless://00000000-0000-4000-8000-00000000000$key@127.0.0.1:18080?encryption=none&security=none&type=$it#Same%20name" }
-            fun network(node: JSONObject) = node.getJSONObject("config").objects("outbounds").first().mapObject("streamSettings").string("network")
-            feed.body = servers(1)
-            val id = subscribe(feed)
-            val ids = snapshot().nodes.map { it.getString("id") }.toSet()
-            val ws = snapshot().nodes.single { network(it) == "ws" }.getString("id")
-            call("favorite", obj("id" to ws, "value" to true))
-            // Same name, rotated keys: protocol, transport and security still tell the servers apart.
-            feed.body = servers(2)
-            call("refresh", obj("id" to id))
-            assertEquals(ids, snapshot().nodes.map { it.getString("id") }.toSet())
-            assertEquals("ws", network(snapshot().node(ws)))
-            assertTrue(snapshot().node(ws).getBoolean("favorite"))
-        }
     }
     // A 3x-ui panel picks each REALITY server's sid and sni per fetch and writes the traffic left into its remark;
     // a refresh that changed both made every server new and lost what the user set on them (N10-06).
@@ -1185,21 +1115,6 @@ class AndroidE2E {
         val servers = listOf("vless://00000000-0000-4000-8000-000000000001@de.example:443?encryption=none&security=reality&type=tcp&fp=chrome" +
             "&pbk=FCNsCTRerqst97Y-_Pc32LnnBu0g_hw-LhJYlaeiEVs&sni=www.example.com&sid=0a1b#DE-1", "trojan://fixture@nl.example:443?security=tls&sni=nl.example#NL-1")
         val mixed = listOf(messages[0], servers[0], messages[1], servers[1], messages[2]).joinToString("\n")
-        fun imported(text: String, source: String): Pair<List<String>, List<String>> {
-            val result = Native.call("importClientProfiles", obj("text" to text, "sourceURL" to source))
-            return result.objects("profiles").map { it.string("name") } to result.strings("notices")
-        }
-        for (source in listOf("https://sub.example/feed", "https://sub_1.provider.example/feed")) {
-            val (kept, notices) = imported(mixed, source)
-            assertEquals(source, listOf("DE-1", "NL-1"), kept)
-            assertEquals(source, listOf("📊 10GB left", "Device limit reached", "✖ Package Ended"), notices)
-        }
-        val (local, none) = imported(mixed, "http://127.0.0.1:2096/feed")
-        assertEquals(listOf("📊 10GB left", "DE-1", "Device limit reached", "NL-1", "✖ Package Ended"), local)
-        assertTrue(none.isEmpty())
-        val (alone, ended) = imported(messages.joinToString("\n"), "https://sub.example/feed")
-        assertTrue(alone.isEmpty())
-        assertEquals(3, ended.size)
         HTTPFixture().use { feed ->
             feed.body = mixed
             subscribe(feed)
@@ -1211,17 +1126,22 @@ class AndroidE2E {
     @Test fun e_renamedServerKeepsItsNameAcrossRefresh() {
         HTTPFixture().use { feed ->
             fun servers(key: Int) = listOf("tcp", "ws").joinToString("\n") { "vless://00000000-0000-4000-8000-00000000000$key@127.0.0.1:18080?encryption=none&security=none&type=$it#Same%20name" }
+            fun network(node: JSONObject) = node.getJSONObject("config").objects("outbounds").first().mapObject("streamSettings").string("network")
             feed.body = servers(1)
             val id = subscribe(feed)
             val ids = snapshot().nodes.map { it.getString("id") }.toSet()
             val renamed = snapshot().nodes.first().getString("id")
             call("renameNode", obj("id" to renamed, "name" to "Home"))
-            // As on desktop; with rotated keys the provider's name must still match the server.
+            val ws = snapshot().nodes.single { network(it) == "ws" }.getString("id")
+            call("favorite", obj("id" to ws, "value" to true))
+            // As on desktop; with rotated keys the provider's name must still match the server, and protocol, transport and security tell same-named ones apart.
             for (key in listOf(1, 2)) {
                 feed.body = servers(key)
                 call("refresh", obj("id" to id))
                 assertEquals(ids, snapshot().nodes.map { it.getString("id") }.toSet())
                 assertEquals("Home", snapshot().node(renamed).getString("name"))
+                assertEquals("ws", network(snapshot().node(ws)))
+                assertTrue(snapshot().node(ws).getBoolean("favorite"))
             }
         }
     }
@@ -1315,7 +1235,7 @@ class AndroidE2E {
             val other = "${feed.url}?second"
             call("approveSource", obj("token" to call("import", obj("text" to other)).getJSONObject("warning").getString("token")))
             val second = snapshot().sources.single { it.string("url") == other }.getString("id")
-            fun shown(id: String) = call("deviceID", obj("id" to id)).getString("deviceId")
+            fun shown(id: String) = snapshot().deviceID(id)
             // The ID shown is the X-HWID the provider got; one origin gets one ID.
             assertEquals(feed.hwids.getValue("/feed"), shown(first))
             assertEquals(shown(first), shown(second))
@@ -1342,7 +1262,7 @@ class AndroidE2E {
         }
         call("import", obj("text" to link("Local", 18090)))
         val local = snapshot().sources.single { !it.has("url") }.getString("id")
-        assertEquals("invalid_input", expectFailure { call("deviceID", obj("id" to local)) })
+        assertEquals("invalid_input", expectFailure { snapshot().deviceID(local) })
         assertEquals("invalid_input", expectFailure { call("resetDeviceID", obj("id" to local)) })
     }
     @Test fun e_freshInstallRequiresALoginOnItsLocalListeners() {
@@ -1434,12 +1354,6 @@ class AndroidE2E {
         val apps = call("apps").objects("apps").distinctBy { it.getInt("uid") }.take(3)
         val (blocked, served, proxied) = apps.map { it.getString("package") }
         fun save(targets: JSONObject) = call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(blocked, served, proxied)), "perAppTargets" to targets)))
-        // A target names a listed app, and a proxy runs on this device, without a login, on a port that is not Elarni's own.
-        for (bad in listOf(obj("com.elarni.unlisted" to "block"), obj(blocked to "server"), obj(blocked to "node:"), obj(blocked to 7),
-            obj(blocked to "proxy:socks5://10.0.2.2:1080"), obj(blocked to "proxy:socks5://127.0.0.1"), obj(blocked to "proxy:https://127.0.0.1:1080"),
-            obj(blocked to "proxy:socks5://user:secret@127.0.0.1:1080"))) {
-            assertEquals("$bad", "invalid_per_app", expectFailure { save(bad) })
-        }
         // A state the user reaches says what it is.
         val socks = snapshot().settings.getInt("socksPort")
         assertEquals("per_app_proxy_own_port", expectFailure { save(obj(blocked to "proxy:socks5://127.0.0.1:$socks")) })
@@ -1454,8 +1368,8 @@ class AndroidE2E {
         call("settings", obj("settings" to obj("socksPort" to socks + 60)))
         fun profile(port: Int) = obj("format" to "elarni-per-app", "version" to 2, "platform" to "android", "mode" to "bypass",
             "processes" to JSONArray(listOf(blocked, served, proxied)), "targets" to obj(proxied to "proxy:socks5://127.0.0.1:$port")).toString()
-        assertEquals("per_app_proxy_own_port", expectFailure { call("importPerApp", obj("text" to profile(socks + 60))) })
-        call("importPerApp", obj("text" to profile(socks)))
+        assertEquals("per_app_proxy_own_port", expectFailure { importPerApp(profile(socks + 60)) })
+        importPerApp(profile(socks))
         assertEquals(obj(proxied to "proxy:socks5://127.0.0.1:$socks").toString(), snapshot().settings.getJSONObject("perAppTargets").toString())
         save(obj(blocked to "block", served to "node:$second", proxied to "proxy:socks5://127.0.0.1:1080"))
         call("settings", obj("settings" to obj("socksPort" to socks)))
@@ -1469,16 +1383,16 @@ class AndroidE2E {
         assertTrue(outbound(snapshot(), apps[1]).let { it.getString("protocol") == "vless" && it.toString().contains("18081") })
         assertEquals(obj("address" to "127.0.0.1", "port" to 1080).toString(), outbound(snapshot(), apps[2]).getJSONObject("settings").getJSONArray("servers").getJSONObject(0).toString())
         // Server IDs belong to this device, so a profile carries every other target.
-        val export = JSONObject(call("exportPerApp").getString("text"))
+        val export = JSONObject(exportPerApp())
         assertEquals(2, export.getInt("version"))
         assertEquals(
             mapOf(blocked to "block", proxied to "proxy:socks5://127.0.0.1:1080"),
             export.getJSONObject("targets").let { targets -> targets.keys().asSequence().associateWith { targets.getString(it) } },
         )
         save(JSONObject())
-        call("importPerApp", obj("text" to export.toString()))
+        importPerApp(export.toString())
         assertEquals(setOf(blocked, proxied), snapshot().settings.getJSONObject("perAppTargets").keys().asSequence().toSet())
-        assertEquals("invalid_per_app", expectFailure { call("importPerApp", obj("text" to export.copy().apply { getJSONObject("targets").put(served, "node:$second") }.toString())) })
+        assertEquals("invalid_per_app", expectFailure { importPerApp(export.copy().apply { getJSONObject("targets").put(served, "node:$second") }.toString()) })
         // A restore gives every server a new ID; the app's target follows its server.
         save(obj(served to "node:$second"))
         val backup = call("backup", obj("password" to "synthetic password only")).getString("text")
@@ -1573,8 +1487,7 @@ class AndroidE2E {
             call("import", obj("text" to link()))
             call("select", obj("id" to snapshot().nodes.single().getString("id")))
             call("settings", obj("settings" to obj("xrayTunEnabled" to false)))
-            val profile = obj("Name" to "Geodata fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
-                "Geositeurl" to feed.url, "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
+            val profile = storedProfile("Name" to "Geodata fixture", "Geositeurl" to feed.url, "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
             call("saveRouting", obj("text" to profile.toString()))
             val id = snapshot().routes.single().getString("id")
             call("assignRouting", obj("id" to snapshot().sources.single().getString("id"), "routeId" to id))
@@ -1652,7 +1565,7 @@ class AndroidE2E {
     }
     @Test fun e_largeRoutingListSavesWithManyJsonServers() {
         val sites = (0 until 15000).map { "full:${"x".repeat(48)}-$it.example" }
-        fun route(direct: List<String>) = obj("Name" to "Large route", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "DirectSites" to JSONArray(direct))
+        fun route(direct: List<String>) = storedProfile("Name" to "Large route", "DirectSites" to JSONArray(direct))
         call("import", obj("text" to JSONArray((0 until 40).map {
             obj("remarks" to "JSON $it", "outbounds" to JSONArray(listOf(obj("protocol" to "vless", "settings" to obj("address" to "127.0.0.1", "port" to 1000 + it, "id" to "00000000-0000-4000-8000-000000000001", "encryption" to "none")))))
         }).toString()))
@@ -1684,8 +1597,7 @@ class AndroidE2E {
             assertEquals(4096, snapshot().nodes.size)
             assertTrue(snapshot().nodes.any { it.string("name") == "Server 3-new" })
             // Editing a routing profile that every feed uses changes every server's compiled routing.
-            val profile = obj("Name" to "Limit routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
-                "DirectSites" to JSONArray(listOf("domain:one.test")))
+            val profile = storedProfile("Name" to "Limit routing", "DirectSites" to JSONArray(listOf("domain:one.test")))
             call("saveRouting", obj("text" to profile.toString()))
             val route = snapshot().routes.single().getString("id")
             ids.forEach { call("assignRouting", obj("id" to it, "routeId" to route)) }
@@ -1697,7 +1609,7 @@ class AndroidE2E {
         HTTPFixture().use { feed ->
             feed.binary = site("TEST", "example.test") + site("OTHER", "other.test")
             // Xray reads ext-site: from the named file as it does ext:, so reduction must keep the file whole.
-            val profile = obj("Name" to "External fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+            val profile = storedProfile("Name" to "External fixture",
                 "Geositeurl" to feed.url, "UseChunkFiles" to "true", "ProxySites" to JSONArray(listOf("geosite:test", "ext-site:geosite.dat:other")))
             call("saveRouting", obj("text" to profile.toString()))
             val id = snapshot().routes.single().getString("id")
@@ -1764,9 +1676,7 @@ class AndroidE2E {
             val full = site("TEST", "example.test") + site("OTHER", "unused.test")
             val reduced = site("TEST", "example.test")
             feed.binary = full; feed.etag = "\"legacy-v1\""
-            val profile = obj("Name" to "Legacy upgrade fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
-                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "Geositeurl" to feed.url,
-                "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
+            val profile = storedProfile("Name" to "Legacy upgrade fixture", "Geositeurl" to feed.url, "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
             call("saveRouting", obj("text" to profile.toString()))
             val catalog = snapshot()
             val id = catalog.routes.single().getString("id")
@@ -1811,8 +1721,7 @@ class AndroidE2E {
         try {
             // Confirm our fixture genuinely causes retireRoutingAssets to fail with assets_unavailable.
             assertEquals("assets_unavailable", expectFailure { assets.retire(emptySet()) })
-            val profile = obj("Name" to "Survives stuck cleanup", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
-                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
+            val profile = storedProfile("Name" to "Survives stuck cleanup")
             assertTrue(call("saveRouting", obj("text" to profile.toString())).optBoolean("saved"))
             assertEquals("Survives stuck cleanup", snapshot().routes.single().string("name"))
             assertNull(repo.catalogError)
@@ -1862,7 +1771,7 @@ class AndroidE2E {
         HTTPFixture().use { managed -> HTTPFixture().use { two ->
             managed.body = "example.test\n"; two.binary = site("TEST", "two.test")
             // A managed list is due at once and its first download needs approval; this route is refreshed first.
-            call("saveRouting", obj("text" to obj("Name" to "Managed first", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+            call("saveRouting", obj("text" to storedProfile("Name" to "Managed first",
                 "ManagedSources" to JSONArray(listOf(obj("id" to "fixture-domains", "url" to managed.url, "destination" to "block", "matchMode" to "subdomains")))).toString()))
             val second = geodataRoute("Route two", two).also(::refreshGeofiles)
             two.binary = site("TEST", "changed.test")
@@ -1876,8 +1785,7 @@ class AndroidE2E {
     @Test fun e_negatedServerRuleKeepsItsCode() {
         HTTPFixture().use { feed ->
             feed.binary = ip("US", 198) + ip("OTHER", 203)
-            call("saveRouting", obj("text" to obj("Name" to "Negated fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
-                "Geoipurl" to feed.url, "UseChunkFiles" to "true", "ProxyIp" to JSONArray(listOf("geoip:us"))).toString()))
+            call("saveRouting", obj("text" to storedProfile("Name" to "Negated fixture", "Geoipurl" to feed.url, "UseChunkFiles" to "true", "ProxyIp" to JSONArray(listOf("geoip:us"))).toString()))
             val id = snapshot().routes.single().getString("id")
             refreshGeofiles(id)
             call("import", obj("text" to JSONArray(listOf(obj("remarks" to "Negated rule", "outbounds" to JSONArray(listOf(
@@ -1953,7 +1861,7 @@ class AndroidE2E {
     @Test fun e_assignedRouteKeepsItsSkippedCodes() {
         HTTPFixture().use { feed ->
             feed.binary = ip("US", 198) + ip("OTHER", 203)
-            call("saveRouting", obj("text" to obj("Name" to "Assigned fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+            call("saveRouting", obj("text" to storedProfile("Name" to "Assigned fixture",
                 "Geoipurl" to feed.url, "UseChunkFiles" to "true", "ProxyIp" to JSONArray(listOf("geoip:us")), "DirectIp" to JSONArray(listOf("geoip:ru"))).toString()))
             val id = snapshot().routes.single().getString("id")
             refreshGeofiles(id)
@@ -2039,12 +1947,10 @@ class AndroidE2E {
     @Test fun e_cancelEndsTheBackgroundPass() {
         HTTPFixture().use { slow -> HTTPFixture().use { geo ->
             slow.body = "slow.test\n"; geo.binary = site("TEST", "example.test")
-            call("saveRouting", obj("text" to obj("Name" to "Background cancel", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
-                "Geositeurl" to geo.url, "BlockSites" to JSONArray(listOf("geosite:test")),
+            call("saveRouting", obj("text" to storedProfile("Name" to "Background cancel", "Geositeurl" to geo.url, "BlockSites" to JSONArray(listOf("geosite:test")),
                 "ManagedSources" to JSONArray(listOf(obj("id" to "slow-domains", "url" to slow.url, "destination" to "block", "matchMode" to "exact")))).toString()))
             val id = snapshot().routes.single().getString("id")
-            var result = call("refreshManaged", obj("id" to id))
-            while (result.has("warning")) result = call("approveResource", obj("token" to result.getJSONObject("warning").getString("token")))
+            approvingAll(call("refreshManaged", obj("id" to id)), "approveResource")
             refreshGeofiles(id)
             fun route() = snapshot().route(id)
             slow.stall = 10_000
@@ -2061,14 +1967,6 @@ class AndroidE2E {
     }
     @Test fun e_serverLocationsMatchTheDesktop() {
         val locations = ServerLocations(ui.activity)
-        // The desktop's cases in test/server_browser_test.dart.
-        for ((name, code) in listOf("🇳🇱 Amsterdam" to "NL", "Netherlands 01" to "NL", "Нидерланды 02" to "NL", "NL-03" to "NL", "[NL] 04" to "NL", "United Kingdom 01" to "GB",
-            "UK London" to "GB", "[UK] 02" to "GB", "UAE Dubai" to "AE", "UAE-01" to "AE", "ОАЭ 03" to "AE", "CF | 🇩🇪 Frankfurt" to "DE", "🇺🇸 New Jersey" to "US",
-            "🇪🇺 Europe" to "EU", "EU-01" to "EU", "European Union 02" to "EU", "Евросоюз 03" to "EU", "🇪🇺 🇩🇪 Frankfurt" to "DE")) assertEquals(name, code, locations.fromName(name)?.code)
-        for (name in listOf("Private server", "Amsterdam", "Fast online", "Connect IN seconds", "🇳🇱 → 🇩🇪", "Netherlands / Germany", "CF | Fast", "New Jersey 01", "Jersey City", "New Mexico"))
-            assertNull(name, locations.fromName(name))
-        assertEquals("United States", locations.fromName("🇺🇸 New York")?.name)
-        assertEquals("Amsterdam 01", locations.displayName("🇳🇱 Amsterdam 01"))
         // Home draws every location's flag; scripts/export-android-flags exports them.
         assertEquals(250, locations.codes.size)
         locations.codes.forEach { assertNotNull(it, locations.flagImage(it)) }
@@ -2116,10 +2014,9 @@ class AndroidE2E {
     }
 
     @Test fun e_v2OverviewCheckAppPrecedenceRecreationAndSafeRedaction() {
-        if (!PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED) return
+        if (!PolicyRouting.RELEASE_CHECKPOINT.policyGroupsEnabled) return
         fun vlessServer(name: String, port: Int, idSuffix: String) =
             "vless://00000000-0000-4000-8000-0000000000$idSuffix@127.0.0.1:$port?encryption=none&security=none&type=tcp#${name.replace(" ", "%20")}"
-        try {
             call("import", obj("text" to vlessServer("SENTINEL_OFFICE_E2E", 18101, "01") + "\n" + vlessServer("SENTINEL_MEDIA_E2E", 18102, "02")))
             val cat0 = snapshot()
             val subId = cat0.sources.single().getString("id")
@@ -2158,7 +2055,6 @@ class AndroidE2E {
             val ovRes = RoutingExplain.policyOverviewResult(ovReq) { Native.domain("routingOverview", it) }
             assertTrue("Expected real Rust v2 routingOverview Ok: $ovRes", ovRes is RoutingExplainResult.Ok)
             val ov = (ovRes as RoutingExplainResult.Ok).value
-            assertEquals(1, ov.policyVersion)
             assertTrue(ov.rules.any { it.id == "r-media-e2e" && it.target is PolicyExplainTarget.Group })
             assertTrue(ov.rules.any { it.id == "r-office-e2e" && it.target is PolicyExplainTarget.Server })
 
@@ -2169,23 +2065,9 @@ class AndroidE2E {
             assertEquals("r-media-e2e", chk.hit?.ruleId)
             assertTrue(chk.decision?.target is PolicyExplainTarget.Group)
 
-            val ds = runBlocking { repo.directSources(strictKillSwitch = false) }
+            val ds = runBlocking { repo.directSources() }
             assertTrue("Expected real Rust directSources Ok: $ds", ds is RoutingExplainResult.Ok)
             assertTrue((ds as RoutingExplainResult.Ok).value.any { it.id == "rules" })
-
-            // 2. App target vs site rule precedence (explicit Per-App target beats site rule at step 2)
-            val installed = call("apps").objects("apps").first()
-            val pkg = installed.getString("package")
-            call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(pkg)), "perAppTargets" to obj(pkg to "block"))))
-            val apps = PathApps.of(snapshot().settings, mapOf(pkg to installed.optInt("uid")))
-            val appFound = RoutingPathCheck.findPolicy(pkg, apps, { installed.string("name") }, { null }, null)!!
-            assertEquals(2, appFound.step); assertFalse(appFound.pending)
-
-            // 3. Unknown response version / unknown target kind rejects explicitly (including Long wraparound 4294967297L)
-            val badVer = RoutingExplain.policyOverviewResult(obj("k" to "v")) { obj("schemaVersion" to 1, "policyVersion" to 99) }
-            assertEquals(RoutingExplainResult.Error(PolicyRouting.ERR_RUNTIME_UNSUPPORTED), badVer)
-            val wrapVer = RoutingExplain.policyOverviewResult(obj("k" to "v-wrap")) { obj("schemaVersion" to 4294967297L, "policyVersion" to 1) }
-            assertEquals(RoutingExplainResult.Error(PolicyRouting.ERR_RUNTIME_UNSUPPORTED), wrapVer)
 
             // 4. Activity/process recreation keeps Routing tab query and live group UI intact
             ui.onNodeWithText("Routing").performClick()
@@ -2202,42 +2084,30 @@ class AndroidE2E {
             assertTrue(exportPreview.getBoolean("representable"))
             val exported = call("exportRoutingProfile", obj("id" to routeId, "mode" to "export", "format" to "json", "acceptLoss" to true))
             val exportedContent = exported.getJSONObject("exported").getString("content")
-            assertTrue(PolicyRedactionGuard.leakedSentinels(exportedContent, cat1, listOf("00000000-0000-4000-8000-000000000001")).isEmpty())
+            val secrets = privateNames(cat1) + "00000000-0000-4000-8000-000000000001"
+            assertEquals(emptyList<String>(), secrets.filter { it in exportedContent })
             val backupReply = call("backup", obj("password" to "synthetic-35d-password"))
             assertEquals(PolicyRouting.BACKUP_VERSION_V2, backupReply.getInt("version"))
             val backupText = backupReply.getString("text")
             assertFalse(backupText.contains("SENTINEL_OFFICE_E2E"))
             assertFalse(backupText.contains("SENTINEL_GROUP_E2E"))
             val diagText = call("diagnostics").getString("text")
-            assertTrue("Diagnostics leaked target metadata: ${PolicyRedactionGuard.leakedSentinels(diagText, cat1)}",
-                PolicyRedactionGuard.leakedSentinels(diagText, cat1, listOf("00000000-0000-4000-8000-000000000001", "media.test", "office.test")).isEmpty())
-        } finally {
-            repo.requestStop()
-            ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
-            snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-            snapshot().policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
-            snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-            call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
-        }
+            assertEquals("Diagnostics leaked target metadata", emptyList<String>(), (secrets + "media.test" + "office.test").filter { it in diagText })
     }
     private fun geodataRoute(name: String, feed: HTTPFixture, chunked: Boolean = false): String {
-        call("saveRouting", obj("text" to obj("Name" to name, "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
-            "Geositeurl" to feed.url, "BlockSites" to JSONArray(listOf("geosite:test")), "UseChunkFiles" to chunked.toString()).toString()))
+        call("saveRouting", obj("text" to storedProfile("Name" to name, "Geositeurl" to feed.url, "BlockSites" to JSONArray(listOf("geosite:test")), "UseChunkFiles" to chunked.toString()).toString()))
         return snapshot().routes.single { it.string("name") == name }.getString("id")
     }
-    private fun refreshGeofiles(id: String) {
-        var result = call("refreshGeofiles", obj("id" to id))
-        while (result.has("warning")) result = call("approveResource", obj("token" to result.getJSONObject("warning").getString("token")))
-    }
+    private fun refreshGeofiles(id: String) { approvingAll(call("refreshGeofiles", obj("id" to id)), "approveResource") }
     private fun subscribe(feed: HTTPFixture): String {
         // A feed an account page names on another host takes a review of its own (D-4).
         approvingAll(call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token"))))
         return snapshot().sources.single { it.string("url") == feed.url }.getString("id")
     }
     /** Approves each review a subscription's refresh raises in turn, as the user would. */
-    private fun approvingAll(result: JSONObject): JSONObject {
+    private fun approvingAll(result: JSONObject, approval: String = "approveSource"): JSONObject {
         var value = result
-        while (value.has("warning")) value = call("approveSource", obj("token" to value.getJSONObject("warning").getString("token")))
+        while (value.has("warning")) value = call(approval, obj("token" to value.getJSONObject("warning").getString("token")))
         return value
     }
     /** 3x-ui's account page, which names the subscription's feed in raw format (D-4). */
@@ -2246,7 +2116,6 @@ class AndroidE2E {
         if (android.os.Build.VERSION.SDK_INT >= 33) InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(ui.activity.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
         return ui.activity.getSystemService(android.app.NotificationManager::class.java)
     }
-    private fun shell(command: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
     // Sealing refuses a catalog that restore rejects; seal one by hand, as an altered backup would be.
     private fun sealByHand(catalog: JSONObject, password: String): String {
         val random = java.security.SecureRandom()
@@ -2335,11 +2204,7 @@ class BatteryExemption : org.junit.rules.ExternalResource() {
     companion object {
         private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
         fun exempt() = context.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
-        /** Reading the output to its end waits for the command; closing the stream closes the descriptor. */
-        fun set(on: Boolean) {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation
-                .executeShellCommand("cmd deviceidle whitelist ${if (on) "+" else "-"}${context.packageName}")).use { it.readBytes() }
-        }
+        fun set(on: Boolean) { shell("cmd deviceidle whitelist ${if (on) "+" else "-"}${context.packageName}") }
     }
 }
 

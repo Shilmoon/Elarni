@@ -40,13 +40,6 @@ type cachedReader struct {
 	capped     bool
 }
 
-func (r *cachedReader) cacheLen() int32 {
-	r.Lock()
-	n := r.cache.Len()
-	r.Unlock()
-	return n
-}
-
 func (r *cachedReader) sniffCapped() bool {
 	r.Lock()
 	capped := r.capped || r.cache.Len() >= maxSniffCacheBytes
@@ -111,34 +104,20 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
 
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
 	if mb.IsEmpty() {
-		if mb != nil {
-			buf.ReleaseMulti(mb)
-		}
-		if err != nil {
-			return err
-		}
-		return nil
+		buf.ReleaseMulti(mb)
+		return err
 	}
 
 	r.Lock()
 	remaining := maxSniffCacheBytes - r.cache.Len()
-	if remaining <= 0 {
-		r.overflow, _ = buf.MergeMulti(r.overflow, mb)
-		r.capped = true
-	} else if mb.Len() > remaining {
+	if mb.Len() > remaining {
 		prefix, over := splitMultiBufferPrefix(mb, remaining)
-		if !prefix.IsEmpty() {
-			r.cache, _ = buf.MergeMulti(r.cache, prefix)
-		}
-		if !over.IsEmpty() {
-			r.overflow, _ = buf.MergeMulti(r.overflow, over)
-			r.capped = true
-		}
+		r.cache, _ = buf.MergeMulti(r.cache, prefix)
+		r.overflow, _ = buf.MergeMulti(r.overflow, over)
+		r.capped = true
 	} else {
 		r.cache, _ = buf.MergeMulti(r.cache, mb)
-	}
-	if r.cache.Len() >= maxSniffCacheBytes {
-		r.capped = true
+		r.capped = r.cache.Len() >= maxSniffCacheBytes
 	}
 	if err != nil && r.pendingErr == nil {
 		r.pendingErr = err
@@ -479,7 +458,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	sniffingRequest := content.SniffingRequest
 	inbound, outbound := d.getLink(ctx)
 	if !sniffingRequest.Enabled {
-		go d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
+		go d.routedDispatch(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	} else {
 		go func() {
 			cReader := &cachedReader{
@@ -509,7 +488,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 				}
 			}
 			destination = d.followQUIC(ctx, ob, content, result, err, destination)
-			d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
+			d.routedDispatch(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 		}()
 	}
 	return inbound, nil
@@ -541,7 +520,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
-		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
+		d.routedDispatch(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	} else {
 		cReader := &cachedReader{
 			reader: outbound.Reader.(buf.TimeoutReader),
@@ -570,7 +549,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			}
 		}
 		destination = d.followQUIC(ctx, ob, content, result, err, destination)
-		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
+		d.routedDispatch(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	}
 
 	return nil
@@ -643,12 +622,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
-	reapSeq, finishInFlight := d.beginInFlightDispatch()
-	d.routedDispatchAt(ctx, link, destination, d.generation.Load(), reapSeq, finishInFlight)
-}
-
-func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transport.Link, destination net.Destination, generation, reapSeq uint64, finishInFlight func()) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, generation, reapSeq uint64, finishInFlight func()) {
 	defer finishInFlight()
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
@@ -762,9 +736,6 @@ func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transpor
 }
 
 func isDirectHandler(handler outbound.Handler) bool {
-	if handler == nil {
-		return false
-	}
 	if settings := handler.ProxySettings(); settings != nil {
 		return settings.Type == "xray.proxy.freedom.Config"
 	}
@@ -774,18 +745,10 @@ func isDirectHandler(handler outbound.Handler) bool {
 // buildFlowOwnership captures the immutable pinned logical owner of a single routing hop from
 // ctx's pinned snapshot, the matched route, and the resolved outbound handler.
 func buildFlowOwnership(ctx context.Context, route routing.Route, ruleTag string, handler outbound.Handler, isPickRoute int) routing.FlowOwnership {
-	selectedTag := ""
-	if handler != nil {
-		selectedTag = handler.Tag()
-	}
-	ownership := routing.FlowOwnership{
-		SelectedTag: selectedTag,
-		RuleTag:     ruleTag,
-	}
+	ownership := routing.FlowOwnership{SelectedTag: handler.Tag(), RuleTag: ruleTag}
 	var recoveryBalancer string
 	if pinned := routing.PolicyPinnedFromContext(ctx); pinned != nil {
 		ownership.RuleSet = pinned.RuleSet()
-		ownership.RecoverySequence = pinned.RecoverySequence()
 		ownership.RouteGeneration = pinned.RouteGeneration()
 		if pinned.HasPolicies() {
 			ownership.HasPolicies = true
@@ -794,7 +757,6 @@ func buildFlowOwnership(ctx context.Context, route routing.Route, ruleTag string
 		recoveryBalancer = pinned.RecoveryBalancer()
 	} else if pinned, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && pinned != nil {
 		ownership.RuleSet = pinned.RuleSet()
-		ownership.RecoverySequence = pinned.Move()
 	}
 
 	if pr, ok := route.(routing.PolicyRoute); ok && pr != nil {

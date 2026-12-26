@@ -425,22 +425,7 @@ type held struct {
 
 func (c *failoverCore) hold(host string) *held {
 	c.t.Helper()
-	connection, err := c.dial(host)
-	if err != nil {
-		c.t.Fatal(err)
-	}
-	c.t.Cleanup(func() { _ = connection.Close() })
-	h := &held{t: c.t, connection: connection, reader: bufio.NewReader(connection)}
-	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := connection.Write([]byte("HOLD\n")); err != nil {
-		c.t.Fatal(err)
-	}
-	line, err := h.reader.ReadString('\n')
-	if err != nil {
-		c.t.Fatalf("held connection to %s: %v", host, err)
-	}
-	h.server = strings.TrimSpace(strings.TrimPrefix(line, "ready "))
-	return h
+	return holdThroughSOCKS(c.t, c.port, host)
 }
 
 // echoes reports whether the connection still carries data both ways.
@@ -706,7 +691,7 @@ func TestFailoverKeepsTheConnectionsOfAServerThatDidNotFail(t *testing.T) {
 	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
 	c.a.accept(t)
 	// The network changed: what the server failed before is forgotten.
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 	waitFailover(t, "after the network changed", func(status FailoverStatus) bool {
 		return status.Active == "b" && status.Members[0].State == "standby"
 	})
@@ -855,13 +840,7 @@ func TestFailoverEndsAProbesConnectionWithTheProbe(t *testing.T) {
 	c := newFailoverCore(t)
 	c.start(timings, false, "https://probe.test/")
 	waitFailover(t, "the probe of the idle server", func(status FailoverStatus) bool { return status.Checks >= 1 && c.a.accepted.Load() >= 1 })
-	deadline := time.Now().Add(2 * time.Second)
-	for c.a.left.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("no probe's connection was closed: %d taken", c.a.accepted.Load())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitCondition(t, 2*time.Second, "a probe's connection to close", func() bool { return c.a.left.Load() != 0 })
 }
 
 // The connections the selector opens to one server keep apart, whatever they are for: the next
@@ -898,13 +877,7 @@ func TestFailoverDropsARoundTheNetworkChangedUnder(t *testing.T) {
 		t.Fatalf("the request to the silent server was answered by %q", answer)
 	}
 	// The backup's probe is under way.
-	deadline := time.Now().Add(10 * time.Second)
-	for c.b.accepted.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the backup was not probed")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitCondition(t, 10*time.Second, "the backup's probe", func() bool { return c.b.accepted.Load() != 0 })
 	c.a.silent.Store(false)
 	internet.SocketPathChanged()
 	status := waitFailover(t, "after the network changed", func(status FailoverStatus) bool {
@@ -1101,13 +1074,7 @@ func TestFailoverKeepsTheRetrySpacingForServersItAsked(t *testing.T) {
 	go c.fetch("site.test", "/", time.Second)
 	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
 	// The first round asks b, the second one 50 ms after it; the next one waits 1.5 s.
-	deadline := time.Now().Add(10 * time.Second)
-	for c.b.accepted.Load() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the second round did not ask the second server: %d connections", c.b.accepted.Load())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitCondition(t, 10*time.Second, "the second round to ask the second server", func() bool { return c.b.accepted.Load() >= 2 })
 	asked := c.b.accepted.Load()
 	time.Sleep(time.Second)
 	if again := c.b.accepted.Load() - asked; again != 0 {
@@ -1165,27 +1132,59 @@ func TestFailoverTakesABackupThatComesBackWhileNoServerAnswers(t *testing.T) {
 	}
 }
 
+// redirectTo is an outbound that sends its connections to address.
+func redirectTo(tag, address string) map[string]any {
+	return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": address}}
+}
+
+// runFailoverOutbounds runs a core whose balancer holds outbounds, the first one in use, until the
+// test ends, and returns its configuration.
+func runFailoverOutbounds(t *testing.T, outbounds ...map[string]any) string {
+	t.Helper()
+	config := marshal(t, map[string]any{"log": map[string]any{"loglevel": "none"}, "outbounds": outbounds,
+		"routing": map[string]any{"domainStrategy": "AsIs",
+			"rules":     []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+			"balancers": []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:" + outbounds[0]["tag"].(string)}}}}})
+	if err := RunXrayFromJSON(config); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	return config
+}
+
+// detachedFailover starts a selector and ends its loop, so the test drives its checks and rounds itself.
+func detachedFailover(t *testing.T, spec FailoverSpec, timings failoverTimings) *failover {
+	t.Helper()
+	if err := startFailover(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+	coreServerMu.Lock()
+	f := coreFailover
+	coreFailover = nil
+	coreServerMu.Unlock()
+	f.cancel()
+	<-f.done
+	return f
+}
+
+// testProbeScheduler is a scheduler without spacing for a selector startFailover did not make.
+func testProbeScheduler(t *testing.T) *ProbeScheduler {
+	scheduler := NewProbeScheduler(ProbeSchedulerOptions{AllowZeroSpacing: true})
+	t.Cleanup(scheduler.Stop)
+	return scheduler
+}
+
 // startFailoverGroup starts a core whose balancer holds servers, the first one in use, and a
 // selector over them that probes with page.
 func startFailoverGroup(t *testing.T, timings failoverTimings, page string, servers ...*failoverServer) {
 	t.Helper()
-	var outbounds []any
+	var outbounds []map[string]any
 	var members []string
 	for _, server := range servers {
-		outbounds = append(outbounds, map[string]any{"tag": server.name, "protocol": "freedom", "settings": map[string]any{"redirect": server.address}})
+		outbounds = append(outbounds, redirectTo(server.name, server.address))
 		members = append(members, server.name)
 	}
-	raw, err := json.Marshal(map[string]any{"log": map[string]any{"loglevel": "none"}, "outbounds": outbounds,
-		"routing": map[string]any{"domainStrategy": "AsIs",
-			"rules":     []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
-			"balancers": []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:" + members[0]}}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = StopXray() })
+	runFailoverOutbounds(t, outbounds...)
 	if err := startFailover(FailoverSpec{Balancer: "elarni-failover", Members: members, Targets: []FailoverTarget{{URL: page}}}, timings); err != nil {
 		t.Fatal(err)
 	}
@@ -1218,14 +1217,7 @@ func TestFailoverAsksTheBackupsInTurnWhileNoServerAnswers(t *testing.T) {
 	startFailoverGroup(t, timings, "http://probe.test/drop", group...)
 	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
 	// The first round asks each backup once; then b, c, d and b again.
-	deadline := time.Now().Add(10 * time.Second)
-	for len(servers["b"].arrived()) < 3 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the backups were not asked in turn: b %d, c %d, d %d connections",
-				len(servers["b"].arrived()), len(servers["c"].arrived()), len(servers["d"].arrived()))
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitCondition(t, 10*time.Second, "the backups to be asked in turn", func() bool { return len(servers["b"].arrived()) >= 3 })
 	type arrival struct {
 		server string
 		at     time.Time
@@ -1290,13 +1282,7 @@ func TestFailoverAsksABackupAtItsRevisitAfterAnEarlyRequest(t *testing.T) {
 		arrivals := a.arrived()
 		return arrivals[slices.IndexFunc(append(arrivals, time.Now()), first.Before):]
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for len(retries()) < 5 {
-		if time.Now().After(deadline) {
-			t.Fatalf("only %d retries", len(retries()))
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitCondition(t, 10*time.Second, "five retries", func() bool { return len(retries()) >= 5 })
 	// A retry's connections may bear one time: a clock may step by 15 ms, as on Windows.
 	asked := func(server *failoverServer, from, to time.Time) bool {
 		return slices.ContainsFunc(server.arrived(), func(at time.Time) bool { return !at.Before(from) && at.Before(to) })
@@ -1358,13 +1344,7 @@ func TestFailoverAsksNoOtherServerEarlyWhileNoServerAnswers(t *testing.T) {
 		reserve := reserveTimings()
 		reserve.cooldown, reserve.revisit = time.Hour, time.Hour
 		c.start(reserve)
-		deadline := time.Now().Add(10 * time.Second)
-		for len(c.a.arrived()) < 3 {
-			if time.Now().After(deadline) {
-				t.Fatalf("no retries: %d connections to the server in use", len(c.a.arrived()))
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitCondition(t, 10*time.Second, "the retries of the server in use", func() bool { return len(c.a.arrived()) >= 3 })
 		// Each retry asks the server in use, then b, r and s once each.
 		b, r, s := len(c.b.arrived()), len(c.r.arrived()), len(c.s.arrived())
 		a := len(c.a.arrived())
@@ -1561,8 +1541,7 @@ func TestFailoverKeepsItsServerAcrossARoutingReload(t *testing.T) {
 
 // The selector takes only what the running core has.
 func TestFailoverRefusesWhatTheCoreLacks(t *testing.T) {
-	c := startFailoverCore(t, testFailoverTimings())
-	_ = c
+	startFailoverCore(t, testFailoverTimings())
 	StopFailover()
 	for name, spec := range map[string]FailoverSpec{
 		"no balancer":    {Balancer: "missing", Members: []string{"a", "b"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
@@ -1649,7 +1628,7 @@ func TestFailoverProbeExpirationClosesStalledHTTPProxySocket(t *testing.T) {
 	}, timings); err != nil {
 		t.Fatal(err)
 	}
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 	select {
 	case <-accepted:
 	case <-time.After(2 * time.Second):
@@ -1672,33 +1651,16 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 
 	var onProbeB func()
 	var probeBMu sync.Mutex
-	listenerB, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listenerB.Close() })
-	go func() {
-		for {
-			conn, err := listenerB.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				reader := bufio.NewReader(c)
-				if _, err := http.ReadRequest(reader); err != nil {
-					return
-				}
-				probeBMu.Lock()
-				hook := onProbeB
-				probeBMu.Unlock()
-				if hook != nil {
-					hook()
-				}
-				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb"))
-			}(conn)
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		probeBMu.Lock()
+		hook := onProbeB
+		probeBMu.Unlock()
+		if hook != nil {
+			hook()
 		}
-	}()
+		_, _ = w.Write([]byte("b"))
+	}))
+	t.Cleanup(serverB.Close)
 
 	buildRouter := func(withBalancer bool) *router.Config {
 		t.Helper()
@@ -1722,7 +1684,7 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 		"dns": map[string]any{},
 		"outbounds": []any{
 			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": sa.address}},
-			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": listenerB.Addr().String()}},
+			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": serverB.Listener.Addr().String()}},
 			map[string]any{"tag": "c", "protocol": "freedom", "settings": map[string]any{"redirect": sc.address}},
 		},
 		"routing": map[string]any{
@@ -1764,14 +1726,37 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 	// While b's probe is in flight (after PinTo succeeded), reload set-b without the balancer so
 	// b's probe passes but routes.Select refuses b.
 	dropBalancerFromSetB := func() {
-		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(false)}); err != nil {
+		if err := routes.ReloadPublishingWithPolicy(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(false)}, nil, nil); err != nil {
 			t.Errorf("ReloadRuleSets failed: %v", err)
 		}
 	}
 	restoreBalancerOnSetB := func() {
-		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(true)}); err != nil {
+		if err := routes.ReloadPublishingWithPolicy(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(true)}, nil, nil); err != nil {
 			t.Fatalf("restore ReloadRuleSets failed: %v", err)
 		}
+	}
+
+	scheduler := testProbeScheduler(t)
+	selector := func(tags ...string) *failover {
+		f := &failover{
+			spec: FailoverSpec{
+				Balancer: "elarni-failover",
+				Members:  tags,
+				Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+			},
+			timings:   timings,
+			scheduler: scheduler,
+			server:    server,
+			routes:    routes,
+			open:      open,
+			done:      make(chan struct{}),
+			turn:      make(chan struct{}),
+		}
+		for _, tag := range tags {
+			f.members = append(f.members, &failoverMember{tag: tag, set: map[string]string{"b": "set-b"}[tag], health: healthOf(tag)})
+		}
+		f.observeFromNow()
+		return f
 	}
 
 	// Case 1: candidate b passes probe, Select refuses b -> marked "select", failover continues
@@ -1779,25 +1764,7 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 	probeBMu.Lock()
 	onProbeB = dropBalancerFromSetB
 	probeBMu.Unlock()
-	f := &failover{
-		spec: FailoverSpec{
-			Balancer: "elarni-failover",
-			Members:  []string{"a", "b", "c"},
-			Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
-		},
-		timings: timings,
-		server:  server,
-		routes:  routes,
-		open:    open,
-		done:    make(chan struct{}),
-		turn:    make(chan struct{}),
-		members: []*failoverMember{
-			{tag: "a", health: healthOf("a")},
-			{tag: "b", set: "set-b", health: healthOf("b")},
-			{tag: "c", health: healthOf("c")},
-		},
-	}
-	f.observeFromNow()
+	f := selector("a", "b", "c")
 	f.round(context.Background(), "dial", time.Time{})
 	if f.active != 2 || f.switches != 1 || f.exhausted {
 		t.Fatalf("expected failover to skip refused b and select c: active=%d switches=%d exhausted=%v", f.active, f.switches, f.exhausted)
@@ -1812,24 +1779,7 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 	probeBMu.Lock()
 	onProbeB = dropBalancerFromSetB
 	probeBMu.Unlock()
-	f2 := &failover{
-		spec: FailoverSpec{
-			Balancer: "elarni-failover",
-			Members:  []string{"a", "b"},
-			Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
-		},
-		timings: timings,
-		server:  server,
-		routes:  routes,
-		open:    open,
-		done:    make(chan struct{}),
-		turn:    make(chan struct{}),
-		members: []*failoverMember{
-			{tag: "a", health: healthOf("a")},
-			{tag: "b", set: "set-b", health: healthOf("b")},
-		},
-	}
-	f2.observeFromNow()
+	f2 := selector("a", "b")
 	f2.round(context.Background(), "dial", time.Time{})
 	if f2.active != 0 || !f2.exhausted || f2.retryAt.IsZero() || f2.rounds != 1 {
 		t.Fatalf("expected exhausted round with retryAt set: active=%d exhausted=%v retryAt=%v rounds=%d",
@@ -1864,7 +1814,7 @@ func TestFailoverReapClosesSilentConnectionsAtSameClockTick(t *testing.T) {
 	if heldEqual.server != "a" {
 		t.Fatalf("expected heldEqual on a, got %q", heldEqual.server)
 	}
-	heardEqual := healthA.View(time.Time{}).Heard
+	heardEqual := healthA.ViewOwner(routing.FlowOwnerKey{}, time.Time{}).Heard
 	if heardEqual.IsZero() {
 		t.Fatal("expected non-zero Heard after c.hold")
 	}
@@ -1888,7 +1838,7 @@ func TestFailoverReapClosesSilentConnectionsAtSameClockTick(t *testing.T) {
 	if heldAfter.server != "a" {
 		t.Fatalf("expected heldAfter on a, got %q", heldAfter.server)
 	}
-	heardAfter := healthA.View(time.Time{}).Heard
+	heardAfter := healthA.ViewOwner(routing.FlowOwnerKey{}, time.Time{}).Heard
 	doubtedBefore := heardAfter.Add(-time.Millisecond)
 	fAfter := &failover{
 		timings: timings,
@@ -2175,9 +2125,7 @@ func buildEightSameSNIFailoverFixture(t *testing.T) (members []string, memberKey
 	t.Helper()
 	primary := newFailoverServer(t, "primary")
 	primary.refuse()
-	outbounds := []any{
-		map[string]any{"tag": "primary", "protocol": "freedom", "settings": map[string]any{"redirect": primary.address}},
-	}
+	outbounds := []map[string]any{redirectTo("primary", primary.address)}
 	members = []string{"primary"}
 	memberKeys = map[string][]string{"primary": {"primary-distinct.example"}}
 	for i := 1; i <= 8; i++ {
@@ -2185,31 +2133,12 @@ func buildEightSameSNIFailoverFixture(t *testing.T) (members []string, memberKey
 		srv := newFailoverServer(t, tag)
 		if i < 8 {
 			srv.refuse()
-		} else {
-			c8 = srv
 		}
-		outbounds = append(outbounds, map[string]any{
-			"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": srv.address},
-		})
+		outbounds = append(outbounds, redirectTo(tag, srv.address))
 		members = append(members, tag)
 		memberKeys[tag] = []string{fmt.Sprintf("cand-%d.example", i), "shared-sni.example"}
 	}
-	raw, err := json.Marshal(map[string]any{
-		"log":       map[string]any{"loglevel": "none"},
-		"outbounds": outbounds,
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary"}}},
-			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = StopXray() })
+	runFailoverOutbounds(t, outbounds...)
 	return members, memberKeys, c8
 }
 
@@ -2250,20 +2179,11 @@ func TestFailoverRecoveryTimingEightSameSNICandidatesFakeClock(t *testing.T) {
 		mu.Unlock()
 	}
 
-	if err := startFailover(FailoverSpec{
+	f := detachedFailover(t, FailoverSpec{
 		Balancer: "elarni-failover",
 		Members:  members,
 		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
-	}, timings); err != nil {
-		t.Fatal(err)
-	}
-	// Detach background run loop so we drive round() directly and deterministically.
-	coreServerMu.Lock()
-	f := coreFailover
-	coreFailover = nil
-	coreServerMu.Unlock()
-	f.cancel()
-	<-f.done
+	}, timings)
 
 	done := make(chan struct{})
 	go func() {
@@ -2327,19 +2247,11 @@ func TestFailoverRecoveryTimingEightSameSNICandidatesLoopback(t *testing.T) {
 		mu.Unlock()
 	}
 
-	if err := startFailover(FailoverSpec{
+	f := detachedFailover(t, FailoverSpec{
 		Balancer: "elarni-failover",
 		Members:  members,
 		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
-	}, timings); err != nil {
-		t.Fatal(err)
-	}
-	coreServerMu.Lock()
-	f := coreFailover
-	coreFailover = nil
-	coreServerMu.Unlock()
-	f.cancel()
-	<-f.done
+	}, timings)
 
 	f.round(context.Background(), "dial", time.Time{})
 	selectedAt := time.Now()
@@ -2372,59 +2284,11 @@ func TestFailoverRecoveryTimingEightSameSNICandidatesLoopback(t *testing.T) {
 // Multi-page retries and hedge requests through failover MUST still enforce 500 ms spacing
 // across intersecting keys.
 func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
-	slowSrv := newFailoverServer(t, "a")
+	// /drop closes at once, /slow stalls past the end of the test, /ok answers 200.
+	aSrv := newFailoverServer(t, "a")
+	aSrv.slow = time.Minute
 	bSrv := newFailoverServer(t, "b")
-
-	// Custom loopback server for "a": /drop closes immediately, /slow stalls until closed, /ok answers 200.
-	releaseSlow := make(chan struct{})
-	t.Cleanup(func() { close(releaseSlow) })
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				req, err := http.ReadRequest(bufio.NewReader(conn))
-				if err != nil {
-					return
-				}
-				switch req.URL.Path {
-				case "/drop":
-					return
-				case "/slow":
-					<-releaseSlow
-					return
-				default:
-					_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
-				}
-			}(c)
-		}
-	}()
-	_ = slowSrv
-
-	raw, _ := json.Marshal(map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"outbounds": []any{
-			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": ln.Addr().String()}},
-			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": bSrv.address}},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
-			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
-		},
-	})
-	if err := RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = StopXray() })
+	runFailoverOutbounds(t, redirectTo("a", aSrv.address), redirectTo("b", bSrv.address))
 
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
@@ -2458,7 +2322,7 @@ func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
 		}
 	}
 
-	if err := startFailover(FailoverSpec{
+	f := detachedFailover(t, FailoverSpec{
 		Balancer: "elarni-failover",
 		Members:  []string{"a", "b"},
 		Targets: []FailoverTarget{
@@ -2466,15 +2330,7 @@ func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
 			{URL: "http://probe.test/slow"}, // admitted at t=500ms -> hedge fires at t=700ms -> queued until t=1000ms
 			{URL: "http://probe.test/ok"},   // admitted at t=1000ms -> succeeds!
 		},
-	}, timings); err != nil {
-		t.Fatal(err)
-	}
-	coreServerMu.Lock()
-	f := coreFailover
-	coreFailover = nil
-	coreServerMu.Unlock()
-	f.cancel()
-	<-f.done
+	}, timings)
 
 	done := make(chan ProbeOutcome, 1)
 	go func() {
@@ -2541,7 +2397,7 @@ func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
 
 // A queue timeout from ProbeScheduler MUST never mark a failover server down or trigger a switch.
 func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
-	c := newFailoverCore(t)
+	newFailoverCore(t)
 
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
@@ -2567,19 +2423,11 @@ func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
 	timings.scheduler = sched
 	timings.maxQueueWait = 200 * time.Millisecond
 	timings.memberKeys = map[string][]string{"a": {"busy-b.example"}, "b": {"busy-b.example"}}
-	if err := startFailover(FailoverSpec{
+	f := detachedFailover(t, FailoverSpec{
 		Balancer: "elarni-failover",
 		Members:  []string{"a", "b"},
 		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
-	}, timings); err != nil {
-		t.Fatal(err)
-	}
-	coreServerMu.Lock()
-	f := coreFailover
-	coreFailover = nil
-	coreServerMu.Unlock()
-	f.cancel()
-	<-f.done
+	}, timings)
 
 	// Active check hits queue timeout -> must return ProbeOutcomeQueueTimeout and NOT bump checks or fail member.
 	checkDone := make(chan ProbeOutcome, 1)
@@ -2610,7 +2458,6 @@ func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
 	if f.active != 0 || f.switches != 0 {
 		t.Fatalf("queue timeout unexpectedly switched active server: active=%d switches=%d", f.active, f.switches)
 	}
-	_ = c
 }
 
 // A failover candidate waiting > 3 s in the scheduler queue MUST still receive its full 3 s
@@ -2619,50 +2466,9 @@ func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *te
 	aSrv := newFailoverServer(t, "a")
 	aSrv.refuse()
 
-	acceptedB := make(chan struct{}, 1)
-	releaseB := make(chan struct{})
-	lnB, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = lnB.Close() })
-	go func() {
-		for {
-			conn, err := lnB.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				if _, err := http.ReadRequest(bufio.NewReader(c)); err != nil {
-					return
-				}
-				select {
-				case acceptedB <- struct{}{}:
-				default:
-				}
-				<-releaseB
-				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb"))
-			}(conn)
-		}
-	}()
-
-	raw, _ := json.Marshal(map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"outbounds": []any{
-			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": aSrv.address}},
-			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": lnB.Addr().String()}},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
-			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
-		},
-	})
-	if err := RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = StopXray() })
+	pagesB := newHeldPages(t)
+	pagesB.hold.Store("*")
+	runFailoverOutbounds(t, redirectTo("a", aSrv.address), redirectTo("b", pagesB.address))
 
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
@@ -2695,19 +2501,11 @@ func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *te
 			gotQueueWait = queueWait
 		}
 	}
-	if err := startFailover(FailoverSpec{
+	f := detachedFailover(t, FailoverSpec{
 		Balancer: "elarni-failover",
 		Members:  []string{"a", "b"},
 		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
-	}, timings); err != nil {
-		t.Fatal(err)
-	}
-	coreServerMu.Lock()
-	f := coreFailover
-	coreFailover = nil
-	coreServerMu.Unlock()
-	f.cancel()
-	<-f.done
+	}, timings)
 
 	roundDone := make(chan struct{})
 	go func() {
@@ -2718,14 +2516,12 @@ func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *te
 	waitCondition(t, 2*time.Second, "candidate b queued behind 3.5s reservation", func() bool { return sched.Stats().Queued == 1 })
 	// Advance 3.5 s: permit expires and candidate b is admitted.
 	clock.Advance(3500 * time.Millisecond)
-	select {
-	case <-acceptedB:
-	case <-time.After(2 * time.Second):
+	if !pagesB.next() {
 		t.Fatal("candidate b never dialed after admission")
 	}
 	// Advance 2.5 s post-admission (6.0 s total since enqueue, < 3.0 s network timeout since admission).
 	clock.Advance(2500 * time.Millisecond)
-	close(releaseB)
+	close(pagesB.release)
 	<-roundDone
 
 	if gotQueueWait != 3500*time.Millisecond {
@@ -2740,56 +2536,16 @@ func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *te
 // Regression for P0 Finding #1: cancelling the first pending attempt of a multi-page probe
 // before its hedge launches MUST exit the probe loop immediately and never deadlock StopXray().
 func TestFailoverMultiPageCancelBeforeHedgeDoesNotDeadlockStopXray(t *testing.T) {
-	accepted := make(chan struct{}, 2)
-	releaseConn := make(chan struct{})
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		close(releaseConn)
-		_ = ln.Close()
-	})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				select {
-				case accepted <- struct{}{}:
-				default:
-				}
-				<-releaseConn
-			}(c)
-		}
-	}()
-
-	raw, _ := json.Marshal(map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"outbounds": []any{
-			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": ln.Addr().String()}},
-			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": ln.Addr().String()}},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
-			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
-		},
-	})
-	if err := RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = StopXray() })
+	pages := newHeldPages(t)
+	pages.hold.Store("*")
+	config := runFailoverOutbounds(t, redirectTo("a", pages.address), redirectTo("b", pages.address))
 
 	timings := defaultFailoverTimings
 	timings.hedge = 10 * time.Second // ensure hedge never launches before cancellation
 	timings.probe = 10 * time.Second
 	timings.idle = time.Hour
 	timings.transferDelay = time.Hour
-	if err := startFailover(FailoverSpec{
+	spec := FailoverSpec{
 		Balancer: "elarni-failover",
 		Members:  []string{"a", "b"},
 		Targets: []FailoverTarget{
@@ -2797,7 +2553,8 @@ func TestFailoverMultiPageCancelBeforeHedgeDoesNotDeadlockStopXray(t *testing.T)
 			{URL: "http://probe.test/page2"},
 			{URL: "http://probe.test/page3"},
 		},
-	}, timings); err != nil {
+	}
+	if err := startFailover(spec, timings); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2810,9 +2567,7 @@ func TestFailoverMultiPageCancelBeforeHedgeDoesNotDeadlockStopXray(t *testing.T)
 	go func() {
 		probeDone <- f.probe(probeCtx, f.members[0], ProbePriorityOutage, false)
 	}()
-	select {
-	case <-accepted:
-	case <-time.After(2 * time.Second):
+	if !pages.next() {
 		t.Fatal("first target never connected")
 	}
 	probeCancel()
@@ -2837,23 +2592,13 @@ func TestFailoverMultiPageCancelBeforeHedgeDoesNotDeadlockStopXray(t *testing.T)
 	if err := StopXray(); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunXrayFromJSON(string(raw)); err != nil {
+	if err := RunXrayFromJSON(config); err != nil {
 		t.Fatal(err)
 	}
-	if err := startFailover(FailoverSpec{
-		Balancer: "elarni-failover",
-		Members:  []string{"a", "b"},
-		Targets: []FailoverTarget{
-			{URL: "http://probe.test/page1"},
-			{URL: "http://probe.test/page2"},
-			{URL: "http://probe.test/page3"},
-		},
-	}, stopTimings); err != nil {
+	if err := startFailover(spec, stopTimings); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-accepted:
-	case <-time.After(2 * time.Second):
+	if !pages.next() {
 		t.Fatal("background failover probe never connected")
 	}
 	stopDone := make(chan error, 1)
@@ -2892,30 +2637,10 @@ func TestHTTPOutboundProbeIssuesStrictlyOnePhysicalDialPerAdmission(t *testing.T
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	raw, _ := json.Marshal(map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"outbounds": []any{
-			map[string]any{
-				"tag":      "http-a",
-				"protocol": "http",
-				"settings": map[string]any{"address": "127.0.0.1", "port": port},
-			},
-			map[string]any{
-				"tag":      "http-b",
-				"protocol": "http",
-				"settings": map[string]any{"address": "127.0.0.1", "port": port},
-			},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:http-a"}}},
-			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
-		},
-	})
-	if err := RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
+	proxyTo := func(tag string) map[string]any {
+		return map[string]any{"tag": tag, "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": port}}
 	}
-	t.Cleanup(func() { _ = StopXray() })
+	runFailoverOutbounds(t, proxyTo("http-a"), proxyTo("http-b"))
 
 	var observedDials atomic.Int32
 	timings := defaultFailoverTimings
@@ -2924,19 +2649,11 @@ func TestHTTPOutboundProbeIssuesStrictlyOnePhysicalDialPerAdmission(t *testing.T
 	timings.onDialStart = func(string, time.Time, time.Duration) {
 		observedDials.Add(1)
 	}
-	if err := startFailover(FailoverSpec{
+	f := detachedFailover(t, FailoverSpec{
 		Balancer: "elarni-failover",
 		Members:  []string{"http-a", "http-b"},
 		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
-	}, timings); err != nil {
-		t.Fatal(err)
-	}
-	coreServerMu.Lock()
-	f := coreFailover
-	coreFailover = nil
-	coreServerMu.Unlock()
-	f.cancel()
-	<-f.done
+	}, timings)
 
 	outcome := f.probe(context.Background(), f.members[0], ProbePriorityOutage, false)
 	if outcome != ProbeOutcomeFailed {
@@ -3000,11 +2717,12 @@ func TestFailoverProbesAnXDNSMemberByACompletedAnswerOnly(t *testing.T) {
 	defer func() { _ = server.Close() }()
 	timings := testFailoverTimings()
 	timings.probe, timings.hedge = 400*time.Millisecond, 50*time.Millisecond
+	scheduler := testProbeScheduler(t)
 	probe := func(xdns bool, pages ...string) (bool, string) {
 		mu.Lock()
 		asked = nil
 		mu.Unlock()
-		f := &failover{spec: FailoverSpec{Balancer: "elarni-failover"}, timings: timings, server: server,
+		f := &failover{spec: FailoverSpec{Balancer: "elarni-failover"}, timings: timings, scheduler: scheduler, server: server,
 			routes: server.GetFeature(routing.RouterType()).(*router.Router)}
 		for _, page := range pages {
 			f.spec.Targets = append(f.spec.Targets, FailoverTarget{URL: "http://probe.test" + page})
@@ -3153,7 +2871,7 @@ func (pages *heldPages) selector(t *testing.T, xdns bool) *failover {
 	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	f := &failover{spec: FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "b"},
 		Targets: []FailoverTarget{{URL: "http://probe.test/"}}, Transfers: []FailoverTarget{{URL: "http://probe.test/big"}}},
-		timings: timings, server: server, routes: server.GetFeature(routing.RouterType()).(*router.Router),
+		timings: timings, scheduler: testProbeScheduler(t), server: server, routes: server.GetFeature(routing.RouterType()).(*router.Router),
 		open: server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher), done: make(chan struct{}), turn: make(chan struct{})}
 	for _, tag := range []string{"a", "b"} {
 		f.members = append(f.members, &failoverMember{tag: tag, xdns: tag == "b" && xdns,

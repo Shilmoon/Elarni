@@ -21,7 +21,7 @@ final class LatestRequest<V> extends ChangeNotifier {
 
   Object? _key, _error;
   V? _value, _lastGood;
-  var _hasKey = false, _hasValue = false, _hasLastGood = false;
+  var _hasValue = false;
   var _pending = false, _inFlight = false, _disposed = false;
   var _generation = 0;
   Timer? _timer;
@@ -31,7 +31,6 @@ final class LatestRequest<V> extends ChangeNotifier {
   V? get value => _value;
   bool get hasValue => _hasValue;
   V? get lastGood => _lastGood;
-  bool get hasLastGood => _hasLastGood;
   bool get pending => _pending;
   Object? get error => _error;
 
@@ -44,13 +43,12 @@ final class LatestRequest<V> extends ChangeNotifier {
     bool force = false,
     bool notify = true,
   }) {
-    if (_disposed || (!force && _hasKey && _key == key)) return;
+    if (_disposed || (!force && _key != null && _key == key)) return;
     _timer?.cancel();
     _timer = null;
     _parked = null;
     final generation = ++_generation;
     _key = key;
-    _hasKey = true;
     _value = null;
     _hasValue = false;
     _error = null;
@@ -73,7 +71,7 @@ final class LatestRequest<V> extends ChangeNotifier {
   /// settle timer and invalidating any older in-flight completion.
   void resolve(Object key, V value, {bool notify = true}) {
     if (_disposed) return;
-    if (_hasKey && _key == key && !_pending && _hasValue && _value == value && _error == null) {
+    if (_key != null && _key == key && !_pending && _hasValue && _value == value && _error == null) {
       return;
     }
     _timer?.cancel();
@@ -81,11 +79,9 @@ final class LatestRequest<V> extends ChangeNotifier {
     _parked = null;
     _generation++;
     _key = key;
-    _hasKey = true;
     _value = value;
     _hasValue = true;
     _lastGood = value;
-    _hasLastGood = true;
     _error = null;
     _pending = false;
     if (notify && !_disposed) notifyListeners();
@@ -96,18 +92,16 @@ final class LatestRequest<V> extends ChangeNotifier {
   void clear({bool keepLastGood = false, bool notify = true}) {
     if (_disposed) return;
     final changed =
-        _hasKey || _pending || _hasValue || _error != null || (!keepLastGood && _hasLastGood);
+        _key != null || _pending || _hasValue || _error != null || (!keepLastGood && _lastGood != null);
     _timer?.cancel();
     _timer = null;
     _parked = null;
     _generation++;
     _key = null;
-    _hasKey = false;
     _value = null;
     _hasValue = false;
     if (!keepLastGood) {
       _lastGood = null;
-      _hasLastGood = false;
     }
     _error = null;
     _pending = false;
@@ -115,7 +109,7 @@ final class LatestRequest<V> extends ChangeNotifier {
   }
 
   void _dispatch(Object key, int generation, Future<V> Function() load) {
-    if (_disposed || !_hasKey || _generation != generation || _key != key) return;
+    if (_disposed || _key == null || _generation != generation || _key != key) return;
     if (_inFlight) {
       _parked = (key: key, generation: generation, load: load);
       return;
@@ -140,19 +134,15 @@ final class LatestRequest<V> extends ChangeNotifier {
     required bool hasValue,
   }) {
     _inFlight = false;
-    if (_disposed) {
-      _parked = null;
-      return;
-    }
+    if (_disposed) return;
     final next = _parked;
     _parked = null;
-    if (_hasKey && _generation == generation && _key == key) {
+    if (_key != null && _generation == generation && _key == key) {
       _pending = false;
       if (hasValue) {
         _value = value;
         _hasValue = true;
         _lastGood = value;
-        _hasLastGood = true;
         _error = null;
       } else {
         _value = null;
@@ -161,13 +151,7 @@ final class LatestRequest<V> extends ChangeNotifier {
       }
       notifyListeners();
     }
-    if (!_disposed &&
-        next != null &&
-        _hasKey &&
-        _generation == next.generation &&
-        _key == next.key) {
-      _run(next.key, next.generation, next.load);
-    }
+    if (next != null) _run(next.key, next.generation, next.load);
   }
 
   @override

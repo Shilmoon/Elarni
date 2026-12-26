@@ -1,19 +1,15 @@
 package tls
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/hex"
 	"errors"
-	"math/big"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"golang.org/x/crypto/x509roots/fallback/bundle"
 )
 
@@ -47,40 +43,20 @@ func TestBundledRootsDistrustNewEmSignCertificates(t *testing.T) {
 func TestRootPoolHonoursConstraints(t *testing.T) {
 	now := time.Now()
 	distrustAfter := now.Add(-time.Hour)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	issue := func(serial int64, notBefore time.Time, parent *x509.Certificate) *x509.Certificate {
+	ca, _ := cert.MustGenerate(nil, cert.Authority(true), cert.KeyUsage(x509.KeyUsageCertSign), cert.CommonName("Constrained Root CA"), cert.NotBefore(now.Add(-3*time.Hour)))
+	issue := func(notBefore time.Time) *x509.Certificate {
 		t.Helper()
-		template := &x509.Certificate{
-			SerialNumber: big.NewInt(serial),
-			Subject:      pkix.Name{CommonName: "leaf"},
-			DNSNames:     []string{"server.example"},
-			NotBefore:    notBefore,
-			NotAfter:     now.Add(time.Hour),
-		}
-		if parent == nil {
-			template.Subject.CommonName = "Constrained Root CA"
-			template.KeyUsage = x509.KeyUsageCertSign
-			template.BasicConstraintsValid, template.IsCA = true, true
-			parent = template
-		}
-		der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		certificate, err := x509.ParseCertificate(der)
+		leaf, _ := cert.MustGenerate(ca, cert.DNSNames("server.example"), cert.CommonName("leaf"), cert.NotBefore(notBefore))
+		certificate, err := x509.ParseCertificate(leaf.Certificate)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return certificate
 	}
-	root := issue(1, now.Add(-3*time.Hour), nil)
-	before, after := issue(2, now.Add(-2*time.Hour), root), issue(3, now.Add(-time.Minute), root)
+	before, after := issue(now.Add(-2*time.Hour)), issue(now.Add(-time.Minute))
 
 	pool := rootPool(slices.Values([]bundle.Root{{
-		Certificate: root.Raw,
+		Certificate: ca.Certificate,
 		Constraint: func(chain []*x509.Certificate) error {
 			for _, certificate := range chain {
 				if certificate.NotBefore.After(distrustAfter) {

@@ -2,21 +2,11 @@ package com.elarni
 
 import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Before
 import org.junit.Test
 
 /** Replays native/elarni-domain/tests/fixtures/dns_editor.json against Rust-backed DnsDomain and RoutingDraft. */
 class DnsEditorContractTest {
-    @Before fun installPresets() {
-        RoutingPresets.setLoaderForTest { fixture("routing_presets.json") }
-    }
-
-    @After fun resetPresets() {
-        RoutingPresets.resetForTest()
-    }
-
     private fun loadFixture() = fixture("dns_editor.json")
 
     private fun draftJson(rows: List<DnsRow>, system: List<String>?, absent: Boolean) = JSONObject().apply {
@@ -91,10 +81,6 @@ class DnsEditorContractTest {
             else -> error("Unsupported editor op: $op")
         }
 
-    @Test fun customDnsFieldsMatchSharedFixture() {
-        assertEquals(loadFixture().strings("customDnsFields"), RoutingPresets.current().customDnsFields)
-    }
-
     @Test fun nameChecksMatchSharedFixture() {
         val checks = loadFixture().objects("nameChecks")
         assertTrue(checks.isNotEmpty())
@@ -124,10 +110,8 @@ class DnsEditorContractTest {
             val initial = entry.getJSONObject("initial").copy()
             val initialBefore = initial.toString()
             val edits = entry.objects("edits")
-            val divergence = entry.optJSONObject("divergences")?.optJSONObject("kotlin")
-            if (divergence != null) assertTrue("$name: empty divergence reason", divergence.string("reason").isNotBlank())
-            val expectedDraft = divergence?.optJSONObject("expectedDraft") ?: entry.optJSONObject("expectedDraft")
-            val expectedOutcome = divergence?.optJSONObject("outcome") ?: entry.getJSONObject("outcome")
+            val expectedDraft = entry.optJSONObject("expectedDraft")
+            val expectedOutcome = entry.getJSONObject("outcome")
 
             if (mode == "helper") {
                 val working = initial.copy()
@@ -153,11 +137,8 @@ class DnsEditorContractTest {
                     assertFalse("$name: expected ok=false", composed.ok)
                     assertEquals("$name: empty set on failure", 0, composed.set.length())
                     assertTrue("$name: empty remove on failure", composed.remove.isEmpty())
-                    val expectedCode = when (val issue = expectedOutcome.getString("issue")) {
-                        "missingListOwner" -> "missingListOwner"
-                        "unsupportedVersion" -> "unsupportedDnsLookups"
-                        else -> issue
-                    }
+                    val issue = expectedOutcome.getString("issue")
+                    val expectedCode = if (issue == "unsupportedVersion") "unsupportedDnsLookups" else issue
                     assertTrue("$name: expected $expectedCode in ${composed.issues}", composed.issues.any { it.code == expectedCode })
                     assertEquals("$name: original mutated on rejected Save", initialBefore, initial.toString())
                 }

@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,65 +6,11 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
-
-Object? _sortKeys(Object? value) => switch (value) {
-  final Map map => {
-    for (final key in map.keys.map((k) => '$k').toList()..sort())
-      key: _sortKeys(map[key]),
-  },
-  final List list => [for (final item in list) _sortKeys(item)],
-  _ => value,
-};
-
-String _canonical(Object? value) => jsonEncode(_sortKeys(value));
 
 Matcher _throwsCode(String code) =>
     throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
-
-final class _FakeCore implements Process {
-  _FakeCore(String Function(Map<String, Object?> request) answer) {
-    stdin = _Requests((line) {
-      final decoded = catalogMap(jsonDecode(line));
-      if (!_exit.isCompleted) _output.add(utf8.encode('${answer(decoded)}\n'));
-      kill();
-    }, kill);
-  }
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  @override
-  late final IOSink stdin;
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 1;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      _output.close();
-    }
-    return true;
-  }
-}
-
-final class _Requests implements IOSink {
-  _Requests(this._line, this._closed);
-  final void Function(String) _line;
-  final void Function() _closed;
-  @override
-  void writeln([Object? object = '']) => _line('$object');
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async => _closed();
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
 
 Map<String, Object?> _loadFixture() =>
     jsonDecode(
@@ -101,7 +46,7 @@ void main() {
     expect(desktopCases, isNotEmpty);
     final replies = {
       for (final item in desktopCases)
-        _canonical(item['payload']): catalogMap(item['response']),
+        canonicalJsonEncode(item['payload']): catalogMap(item['response']),
     };
 
     const sourceId = 'sub-1';
@@ -134,14 +79,15 @@ void main() {
     final proxy = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
-      startProcess: (_) async => _FakeCore((request) {
-        expect(request['method'], 'validateSubscriptionFetchOptions');
+      startProcess: (_) async => FakeSessionProcess((request) {
+        // The proxy's own clean-up of routing files asks too.
+        if (request['method'] != 'validateSubscriptionFetchOptions') {
+          return {'success': false, 'error': 'unexpected_method'};
+        }
         goValidations.add(copyCatalog(catalogMap(request['payload'])));
-        return jsonEncode(
-          failGoValidation
-              ? {'success': false, 'error': 'invalid_fetch_options'}
-              : {'success': true, 'data': {'valid': true}},
-        );
+        return failGoValidation
+            ? {'success': false, 'error': 'invalid_fetch_options'}
+            : {'success': true, 'data': {'valid': true}};
       }),
       catalogIO: (method, payload) async => switch (method) {
         'loadCatalog' => {
@@ -167,7 +113,7 @@ void main() {
           return liveDomain(operation, payload);
         }
         if (operation != 'subscriptionFetchOptions') return {};
-        final key = _canonical(payload);
+        final key = canonicalJsonEncode(payload);
         final reply = replies[key];
         if (reply == null) throw StateError('Unexpected payload: $key');
         return copyCatalog(reply);

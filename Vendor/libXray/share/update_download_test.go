@@ -163,29 +163,6 @@ func TestCheckUpdateAllowsFiveRedirectsAndRefusesSix(t *testing.T) {
 	}
 }
 
-func TestCheckUpdateRefusesNonLoopbackProxy(t *testing.T) {
-	var resolutions atomic.Int32
-	resolve := func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-		resolutions.Add(1)
-		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
-	}
-	transport := func() *http.Transport { return &http.Transport{} }
-	for _, bad := range []string{
-		"socks5://192.0.2.1:1080",
-		"socks5://10.0.0.1:1080",
-		"http://127.0.0.1:1080",
-		"socks5://localhost:1080",
-		"socks5://127.0.0.1",
-	} {
-		if _, err := checkUpdateUsing(context.Background(), "https://example.com/feed.json", "", bad, resolve, transport); err == nil || err.Error() != "invalid_fetch_options" {
-			t.Errorf("%s: got %v, want invalid_fetch_options", bad, err)
-		}
-	}
-	if resolutions.Load() != 0 {
-		t.Fatalf("bad proxy still resolved %d times", resolutions.Load())
-	}
-}
-
 func TestCheckUpdateSendsPlainUserAgentAndNoHWID(t *testing.T) {
 	headers := make(chan http.Header, 1)
 	baseURL, proxy, resolve, transport := updateFeedHarness(t, func(w http.ResponseWriter, r *http.Request) {

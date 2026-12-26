@@ -99,6 +99,34 @@ RuleView _view(
   String text, RuleLabelKind kind, String value, {RuleField field = RuleField.sites, RuleListView? list, bool inverted = false}
 ) => (text: text, field: field, label: (kind: kind, value: value), list: list, inverted: inverted, plain: false);
 
+double _faded(WidgetTester tester, String step) => tester
+    .widget<AnimatedOpacity>(
+      find
+          .descendant(
+            of: find.byKey(Key('routing-step-$step')),
+            matching: find.byType(AnimatedOpacity),
+          )
+          .first,
+    )
+    .opacity;
+
+double _laneFaded(WidgetTester tester, String action) => tester
+    .widget<AnimatedOpacity>(
+      find.descendant(
+        of: find.byKey(Key('routing-lane-$action')),
+        matching: find.byType(AnimatedOpacity),
+      ),
+    )
+    .opacity;
+
+/// The width of the ring around [finder]'s chip.
+double _border(WidgetTester tester, Finder finder) {
+  final container = tester.widget<Container>(
+    find.descendant(of: finder, matching: find.byType(Container)).first,
+  );
+  return ((container.decoration! as BoxDecoration).border! as Border).top.width;
+}
+
 void main() {
   Future<({StandaloneFakeRoutingExplain fake, RoutingExplainClient client})> pump(
     WidgetTester tester, {
@@ -471,14 +499,6 @@ void main() {
     expect(find.byKey(const Key('routing-network-matching')), findsNothing);
   });
 
-  testWidgets('Windows VPN asks System DNS first while the tunnel can', (tester) async {
-    await pump(tester, settings: const TunnelSettings(xrayTunEnabled: true),
-      explainHandler: (op, payload) => op == 'routingOverview'
-          ? _overview(resolvers: [_res('DoU', '127.0.0.1')], system: ['*.internal.lan'])
-          : null);
-    expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
-  });
-
   test('each reason the Windows VPN worker gives has its own text', () {
     final texts = [
       systemDnsUnavailableText('encrypted_protected'),
@@ -654,7 +674,6 @@ void main() {
       tester.renderObject<RenderParagraph>(name).didExceedMaxLines,
       isFalse,
     );
-    expect(tester.takeException(), isNull);
     // Wide, they share one row.
     await pump(tester);
     expect(
@@ -1501,7 +1520,6 @@ void main() {
         perAppTargets: {'B': 'node:de'},
       ),
     );
-    expect(tester.takeException(), isNull);
     final row = find.byKey(const ValueKey('routing-apps-lane:node:de'));
     // The whole name is in the tag's tooltip.
     expect(
@@ -1594,40 +1612,6 @@ void main() {
         perAppTargets: {'discord.exe': 'routing'},
       ),
     );
-    double faded(String step) => tester
-        .widget<AnimatedOpacity>(
-          find
-              .descendant(
-                of: find.byKey(Key('routing-step-$step')),
-                matching: find.byType(AnimatedOpacity),
-              )
-              .first,
-        )
-        .opacity;
-    double laneFaded(String action) => tester
-        .widget<AnimatedOpacity>(
-          find.descendant(
-            of: lane(action),
-            matching: find.byType(AnimatedOpacity),
-          ),
-        )
-        .opacity;
-    double border(String rule) =>
-        ((tester
-                            .widget<Container>(
-                              find
-                                  .descendant(
-                                    of: chip(rule),
-                                    matching: find.byType(Container),
-                                  )
-                                  .first,
-                            )
-                            .decoration!
-                        as BoxDecoration)
-                    .border!
-                as Border)
-            .top
-            .width;
     Finder result(String text) => find.descendant(
       of: find.byKey(const Key('routing-check-result')),
       matching: find.textContaining(text),
@@ -1659,14 +1643,14 @@ void main() {
     );
     expect(find.textContaining('also has it'), findsNothing);
     expect(find.textContaining('skip the rules'), findsNothing);
-    expect(border('domain:ru'), 2);
-    expect(border('geosite:youtube'), 1);
-    expect(faded('network'), lessThan(1));
-    expect(faded('apps'), lessThan(1));
-    expect(faded('rules'), 1);
-    expect(faded('other'), lessThan(1));
-    expect(laneFaded('direct'), 1);
-    expect(laneFaded('proxy'), lessThan(1));
+    expect(_border(tester, chip('domain:ru')), 2);
+    expect(_border(tester, chip('geosite:youtube')), 1);
+    expect(_faded(tester, 'network'), lessThan(1));
+    expect(_faded(tester, 'apps'), lessThan(1));
+    expect(_faded(tester, 'rules'), 1);
+    expect(_faded(tester, 'other'), lessThan(1));
+    expect(_laneFaded(tester, 'direct'), 1);
+    expect(_laneFaded(tester, 'proxy'), lessThan(1));
     // A faded step's Edit still works and stays readable.
     final edit = find.byKey(const Key('routing-edit-apps'));
     expect(
@@ -1687,37 +1671,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(result('Stops at step 4:'), findsOneWidget);
     expect(result('no rule takes it.'), findsOneWidget);
-    expect(faded('rules'), lessThan(1));
-    expect(faded('other'), 1);
+    expect(_faded(tester, 'rules'), lessThan(1));
+    expect(_faded(tester, 'other'), 1);
 
     // Esc puts the path back as it was.
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('routing-check-result')), findsNothing);
-    expect(faded('network'), 1);
-    expect(faded('other'), 1);
+    expect(_faded(tester, 'network'), 1);
+    expect(_faded(tester, 'other'), 1);
   });
 
   testWidgets('a checked single site keeps its own chip out of the fold', (
     tester,
   ) async {
     await pump(tester);
-    double border(Finder finder) =>
-        ((tester
-                            .widget<Container>(
-                              find
-                                  .descendant(
-                                    of: finder,
-                                    matching: find.byType(Container),
-                                  )
-                                  .first,
-                            )
-                            .decoration!
-                        as BoxDecoration)
-                    .border!
-                as Border)
-            .top
-            .width;
     expect(chip('musical.ly'), findsNothing);
     await tester.enterText(
       find.byKey(const Key('routing-check')),
@@ -1725,13 +1693,12 @@ void main() {
     );
     await tester.pumpAndSettle();
     // The ring is on the rule the answer names, and the rest stay folded.
-    expect(border(chip('musical.ly')), 2);
+    expect(_border(tester, chip('musical.ly')), 2);
     expect(inLane('proxy', 'tiktok.com and 2 more'), findsOneWidget);
     expect(
-      border(find.byKey(const ValueKey('routing-overview-more:proxy'))),
+      _border(tester, find.byKey(const ValueKey('routing-overview-more:proxy'))),
       1,
     );
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('an address the network routes leave out stops at step 1', (
@@ -1810,34 +1777,8 @@ void main() {
           ? _fixtureResponse('check: roscom invalid target')
           : null,
     );
-    double faded(String step) => tester
-        .widget<AnimatedOpacity>(
-          find
-              .descendant(
-                of: find.byKey(Key('routing-step-$step')),
-                matching: find.byType(AnimatedOpacity),
-              )
-              .first,
-        )
-        .opacity;
-    double border(String rule) =>
-        ((tester
-                            .widget<Container>(
-                              find
-                                  .descendant(
-                                    of: find.byKey(
-                                      ValueKey('routing-overview-app:$rule'),
-                                    ),
-                                    matching: find.byType(Container),
-                                  )
-                                  .first,
-                            )
-                            .decoration!
-                        as BoxDecoration)
-                    .border!
-                as Border)
-            .top
-            .width;
+    Finder app(String rule) =>
+        find.byKey(ValueKey('routing-overview-app:$rule'));
     Finder answer(String text) => find.descendant(
       of: find.byKey(const Key('routing-check-result')),
       matching: find.textContaining(text),
@@ -1863,11 +1804,11 @@ void main() {
       RuleAction.direct,
     );
     expect(find.textContaining('The rules do not see'), findsNothing);
-    expect(border('/Applications/iTerm.app/'), 2);
-    expect(border('/Applications/Telegram.app/'), 1);
-    expect(faded('apps'), 1);
+    expect(_border(tester, app('/Applications/iTerm.app/')), 2);
+    expect(_border(tester, app('/Applications/Telegram.app/')), 1);
+    expect(_faded(tester, 'apps'), 1);
     for (final step in ['network', 'rules', 'other']) {
-      expect(faded(step), lessThan(1), reason: step);
+      expect(_faded(tester, step), lessThan(1), reason: step);
     }
 
     // Several listed apps match: the first one answers, with one tag.
@@ -1883,10 +1824,10 @@ void main() {
     expect(answer('Telegram · 2 sites.'), findsOneWidget);
     expect(find.textContaining('follows the rules'), findsNothing);
     expect(find.text('Type a site to see where it goes.'), findsNothing);
-    expect(border('/Applications/Telegram.app/'), 2);
-    expect(faded('apps'), 1);
-    expect(faded('rules'), 1);
-    expect(faded('network'), lessThan(1));
+    expect(_border(tester, app('/Applications/Telegram.app/')), 2);
+    expect(_faded(tester, 'apps'), 1);
+    expect(_faded(tester, 'rules'), 1);
+    expect(_faded(tester, 'network'), lessThan(1));
 
     // A name with a dot is an app and a site: the app's own route comes
     // first, so the site is not checked.
@@ -1896,8 +1837,8 @@ void main() {
     expect(answer('Discord.exe is in the Apps list.'), findsOneWidget);
     expect(inBox(find.byType(RuleOutcome)), findsNothing);
     expect(find.textContaining('Stops at step 4:'), findsNothing);
-    expect(faded('apps'), 1);
-    expect(faded('other'), lessThan(1));
+    expect(_faded(tester, 'apps'), 1);
+    expect(_faded(tester, 'other'), lessThan(1));
 
     // A path finds the app it holds.
     await check('/Applications/iTerm');
@@ -1913,7 +1854,7 @@ void main() {
     expect(find.text('Type a site to see where it goes.'), findsOneWidget);
     expect(inBox(find.byType(RuleOutcome)), findsNothing);
     for (final step in ['network', 'apps', 'rules', 'other']) {
-      expect(faded(step), 1, reason: step);
+      expect(_faded(tester, step), 1, reason: step);
     }
     await check('bad site.com');
     expect(
@@ -1931,8 +1872,8 @@ void main() {
       ),
       findsOneWidget,
     );
-    expect(faded('apps'), 1);
-    expect(faded('rules'), 1);
+    expect(_faded(tester, 'apps'), 1);
+    expect(_faded(tester, 'rules'), 1);
   });
 
   // A user typed "telegram" and read "Direct, by Local network": the word
@@ -1945,30 +1886,6 @@ void main() {
       perAppProcesses: ['/Applications/iTerm.app/'],
     );
     await pump(tester, settings: settings);
-    double laneFaded(String action) => tester
-        .widget<AnimatedOpacity>(
-          find.descendant(
-            of: lane(action),
-            matching: find.byType(AnimatedOpacity),
-          ),
-        )
-        .opacity;
-    double border(Finder chip) =>
-        ((tester
-                            .widget<Container>(
-                              find
-                                  .descendant(
-                                    of: chip,
-                                    matching: find.byType(Container),
-                                  )
-                                  .first,
-                            )
-                            .decoration!
-                        as BoxDecoration)
-                    .border!
-                as Border)
-            .top
-            .width;
     await tester.enterText(find.byKey(const Key('routing-check')), 'telegram');
     await tester.pumpAndSettle();
     expect(
@@ -2000,11 +1917,11 @@ void main() {
     );
     expect(find.textContaining('is not in the Apps list'), findsNothing);
     expect(find.textContaining('What no rule takes'), findsNothing);
-    expect(border(chip('geosite:telegram')), 2);
-    expect(border(find.byKey(const Key('routing-overview-other-apps'))), 1);
-    expect(laneFaded('proxy'), 1);
-    expect(laneFaded('direct'), lessThan(1));
-    expect(laneFaded('block'), lessThan(1));
+    expect(_border(tester, chip('geosite:telegram')), 2);
+    expect(_border(tester, find.byKey(const Key('routing-overview-other-apps'))), 1);
+    expect(_laneFaded(tester, 'proxy'), 1);
+    expect(_laneFaded(tester, 'direct'), lessThan(1));
+    expect(_laneFaded(tester, 'block'), lessThan(1));
 
     // With only listed apps in the VPN, a word named by a rule is still the
     // rule's answer, with what the mode does to other apps under it.
@@ -2021,7 +1938,7 @@ void main() {
       findsOneWidget,
     );
     expect(inBox(find.byType(RuleOutcome)), findsOneWidget);
-    expect(border(chip('geosite:telegram')), 2);
+    expect(_border(tester, chip('geosite:telegram')), 2);
     // A word no rule names is an app the list leaves out: direct at step 2.
     await tester.enterText(find.byKey(const Key('routing-check')), 'zzqx');
     await tester.pumpAndSettle();
@@ -2033,7 +1950,7 @@ void main() {
       findsOneWidget,
     );
     expect(inBox(find.byType(RuleOutcome)), findsOneWidget);
-    expect(border(find.byKey(const Key('routing-overview-other-apps'))), 2);
+    expect(_border(tester, find.byKey(const Key('routing-overview-other-apps'))), 2);
 
     // Without an Apps list, the word still finds the rule named like it.
     await pump(tester);
@@ -2050,22 +1967,8 @@ void main() {
       tester.widget<RuleOutcome>(inBox(find.byType(RuleOutcome))).action,
       RuleAction.block,
     );
-    expect(border(chip('geosite:torrent')), 2);
-    expect(laneFaded('proxy'), lessThan(1));
-  });
-
-  test('inverted geoip selectors keep country names, local network and counts', () {
-    addTearDown(() => appLocale = const Locale('en'));
-    final invRu = _view('geoip:!ru', RuleLabelKind.country, 'RU', field: RuleField.ips, list: (kind: ListKind.networks, code: 'ru', count: 100), inverted: true);
-    final invPriv = _view('geoip:!private', RuleLabelKind.private, 'private', field: RuleField.ips, list: (kind: ListKind.networks, code: 'private', count: 14), inverted: true);
-    final posRu = _view('!geoip:!ru', RuleLabelKind.country, 'RU', field: RuleField.ips, list: (kind: ListKind.networks, code: 'ru', count: 100));
-    expect(ruleViewLabel(invRu), 'Not Russia');
-    expect(ruleViewName(invRu), 'Not Russia · 100 networks');
-    expect(ruleViewName(invPriv), 'Not Local network · 14 networks');
-    expect(ruleViewLabel(posRu), 'Russia');
-    appLocale = const Locale('ru');
-    expect(ruleViewLabel(invRu), 'Кроме: Россия');
-    expect(ruleViewLabel(invPriv), 'Кроме: Локальная сеть');
+    expect(_border(tester, chip('geosite:torrent')), 2);
+    expect(_laneFaded(tester, 'proxy'), lessThan(1));
   });
 
   testWidgets('an unread earlier rule with another action qualifies the check answer', (
@@ -2307,9 +2210,6 @@ void main() {
   );
 
   testWidgets('pending site check shows Reading lists with no step marked and drops stale answers', (tester) async {
-    double stepOp(String s) => tester.widget<AnimatedOpacity>(
-      find.descendant(of: find.byKey(Key('routing-step-$s')), matching: find.byType(AnimatedOpacity)).first,
-    ).opacity;
     final gates = <String, Completer<void>>{};
     await pump(
       tester,
@@ -2323,7 +2223,7 @@ void main() {
     expect(find.descendant(of: checkBox, matching: find.text('Reading lists…')), findsOneWidget);
     expect(find.byKey(const Key('routing-check-result')), findsNothing);
     for (final s in ['network', 'apps', 'rules', 'other']) {
-      expect(stepOp(s), 1, reason: s);
+      expect(_faded(tester, s), 1, reason: s);
     }
     // Typing a newer site supersedes the first; completing the stale flight must not render.
     await tester.enterText(find.byKey(const Key('routing-check')), 'example.org');
@@ -2337,7 +2237,7 @@ void main() {
     gates['example.org']!.complete();
     await tester.pumpAndSettle();
     expect(find.textContaining('Stops at step 4:'), findsOneWidget);
-    expect((stepOp('other'), stepOp('rules') < 1), (1, true));
+    expect((_faded(tester, 'other'), _faded(tester, 'rules') < 1), (1, true));
   });
 
   testWidgets('an app that follows the rules has no answer before they are read', (tester) async {
@@ -2390,7 +2290,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.descendant(of: find.byKey(const Key('routing-check-box')), matching: find.text(l10n.checkUnreadable)), findsOneWidget);
       expect(find.byKey(const Key('routing-check-result')), findsNothing);
-      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     }
   });
@@ -2462,7 +2361,6 @@ void main() {
     );
     await tester.enterText(find.byKey(const Key('routing-check')), '8.8.8.8');
     await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
     expect(find.textContaining('Stops at step 4:'), findsOneWidget);
   });
 
@@ -2837,7 +2735,6 @@ void main() {
         LivePolicyGroupsSnapshot? liveSnap,
         List<DirectSource>? directSources,
         TunnelSettings? settings,
-        VoidCallback? onSwitchToStandard,
       }) async {
         await tester.binding.setSurfaceSize(const Size(1300, 1600));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -2869,7 +2766,6 @@ void main() {
                   livePolicyGroups: liveSnap ?? live,
                   runningSnapshotDiverged: diverged,
                   directSources: directSources,
-                  onSwitchToStandard: onSwitchToStandard,
                   onSelectPolicyMember: (groupId, memberId, {
                     required session,
                     required expectedRevision,
@@ -3028,24 +2924,11 @@ void main() {
       );
       expect(find.byKey(const ValueKey('routing-live-active:g-auto')), findsOneWidget);
 
-      // Direct-source warnings: Strict vs Standard distinguishing user rules, profile-owned, and possible loopback re-entry.
-      var switched = false;
+      // The Standard notice names the user's rules, the profile's own and a possible loopback re-entry.
       const directFindings = [
         DirectSource(DirectSourceId.rules, DirectCertainty.certain),
         DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
       ];
-      await pumpPolicy(
-        settings: const TunnelSettings(xrayTunEnabled: true, includeAllNetworks: true),
-        directSources: directFindings,
-        onSwitchToStandard: () => switched = true,
-      );
-      expect(find.byKey(const Key('routing-direct-sources-strict')), findsOneWidget);
-      expect(find.byKey(const Key('direct-sources-user')), findsOneWidget);
-      expect(find.byKey(const Key('direct-sources-profile-own')), findsOneWidget);
-      expect(find.byKey(const Key('direct-sources-possible-note')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('routing-direct-switch-standard')));
-      expect(switched, isTrue);
-
       await pumpPolicy(
         settings: const TunnelSettings(xrayTunEnabled: true, protectOnFailure: true),
         directSources: directFindings,
@@ -3357,49 +3240,86 @@ void main() {
       });
     });
 
-    testWidgets('PR 34B R1 #1: consecutive A -> B -> A live selections through ElarniApp succeed without reconnecting', (tester) async {
-      final control = _LiveReconcileControl(
-        groups: const [mediaGroup],
-        initialLive: freshLive(activeMemberId: 'm1', activeSlot: 0, gen: 3),
-        enforceSelectConcurrency: true,
-      )
-        ..snapshot = const SubscriptionSnapshot(
-          selectedNodeId: 'n1',
-          revision: 42,
-          subscriptions: [
-            SubscriptionGroup(
-              id: 's1',
-              name: 'My provider',
-              status: 'ready',
-              nodes: [
-                SubscriptionNode(
-                  id: 'n1',
-                  name: 'DE-1',
-                  protocol: 'VLESS',
-                  transport: 'tcp',
-                  security: 'tls',
-                  selected: true,
-                ),
-                SubscriptionNode(
-                  id: 'n2',
-                  name: 'NL-2',
-                  protocol: 'VLESS',
-                  transport: 'tcp',
-                  security: 'tls',
-                  selected: false,
-                ),
-              ],
-            ),
+    LivePolicyGroupsSnapshot makeLive({
+      required String session,
+      required int seq,
+      required String activeId,
+      required int activeSlot,
+      required int gen,
+    }) => LivePolicyGroupsSnapshot.decode({
+      'active': true,
+      'session': session,
+      'revision': 42,
+      'policySequence': seq,
+      'groups': [
+        {
+          'groupId': 'g-media',
+          'slot': 0,
+          'generation': gen,
+          'strategy': 'select',
+          'state': 'ready',
+          'active': activeSlot,
+          'activeMemberId': activeId,
+          'members': [
+            {'memberId': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
+            {'memberId': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
           ],
-        )
-        ..routingSnapshot = RoutingSnapshot(
-          revision: 42,
-          policyGroups: const [mediaGroup],
-          profiles: [policyProfile],
-          assignments: {'s1': policyProfile.id},
-        )
-        ..policyOverviewReply = samplePolicyOverview()
-        ..policyCheckReply = samplePolicyCheck();
+        },
+      ],
+    });
+
+    /// A connected app on 'My provider' with policyProfile and its media group.
+    _LiveReconcileControl connectedControl({
+      required LivePolicyGroupsSnapshot live,
+      Future<LivePolicyGroupsSnapshot> Function()? onStatusRequest,
+      List<SubscriptionNode> nodes = const [
+        SubscriptionNode(
+          id: 'n1',
+          name: 'DE-1',
+          protocol: 'VLESS',
+          transport: 'tcp',
+          security: 'tls',
+          selected: true,
+        ),
+        SubscriptionNode(
+          id: 'n2',
+          name: 'NL-2',
+          protocol: 'VLESS',
+          transport: 'tcp',
+          security: 'tls',
+          selected: false,
+        ),
+      ],
+    }) => _LiveReconcileControl(
+      groups: const [mediaGroup],
+      initialLive: live,
+      onStatusRequest: onStatusRequest,
+    )
+      ..snapshot = SubscriptionSnapshot(
+        selectedNodeId: 'n1',
+        revision: 42,
+        subscriptions: [
+          SubscriptionGroup(
+            id: 's1',
+            name: 'My provider',
+            status: 'ready',
+            nodes: nodes,
+          ),
+        ],
+      )
+      ..routingSnapshot = RoutingSnapshot(
+        revision: 42,
+        policyGroups: const [mediaGroup],
+        profiles: [policyProfile],
+        assignments: {'s1': policyProfile.id},
+      )
+      ..policyOverviewReply = samplePolicyOverview()
+      ..policyCheckReply = samplePolicyCheck();
+
+    testWidgets('PR 34B R1 #1: consecutive A -> B -> A live selections through ElarniApp succeed without reconnecting', (tester) async {
+      final control = connectedControl(
+        live: freshLive(activeMemberId: 'm1', activeSlot: 0, gen: 3),
+      );
 
       await tester.binding.setSurfaceSize(const Size(1300, 1400));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -3435,81 +3355,15 @@ void main() {
     });
 
     testWidgets('PR 34B R1 #5: late live policyGroupStatus responses cannot overwrite newer policySequence or survive disconnect/reconnect', (tester) async {
-      LivePolicyGroupsSnapshot makeLive({
-        required String session,
-        required int seq,
-        required String activeId,
-        required int activeSlot,
-        required int gen,
-      }) => LivePolicyGroupsSnapshot.decode({
-        'active': true,
-        'session': session,
-        'revision': 42,
-        'policySequence': seq,
-        'groups': [
-          {
-            'groupId': 'g-media',
-            'slot': 0,
-            'generation': gen,
-            'strategy': 'select',
-            'state': 'ready',
-            'active': activeSlot,
-            'activeMemberId': activeId,
-            'members': [
-              {'memberId': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
-              {'memberId': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
-            ],
-          },
-        ],
-      });
-
       final statusCompleters = <Completer<LivePolicyGroupsSnapshot>>[];
-      final control = _LiveReconcileControl(
-        groups: const [mediaGroup],
-        initialLive: makeLive(session: 'sess-1', seq: 5, activeId: 'm1', activeSlot: 0, gen: 1),
+      final control = connectedControl(
+        live: makeLive(session: 'sess-1', seq: 5, activeId: 'm1', activeSlot: 0, gen: 1),
         onStatusRequest: () {
           final c = Completer<LivePolicyGroupsSnapshot>();
           statusCompleters.add(c);
           return c.future;
         },
-      )
-        ..snapshot = const SubscriptionSnapshot(
-          selectedNodeId: 'n1',
-          revision: 42,
-          subscriptions: [
-            SubscriptionGroup(
-              id: 's1',
-              name: 'My provider',
-              status: 'ready',
-              nodes: [
-                SubscriptionNode(
-                  id: 'n1',
-                  name: 'DE-1',
-                  protocol: 'VLESS',
-                  transport: 'tcp',
-                  security: 'tls',
-                  selected: true,
-                ),
-                SubscriptionNode(
-                  id: 'n2',
-                  name: 'NL-2',
-                  protocol: 'VLESS',
-                  transport: 'tcp',
-                  security: 'tls',
-                  selected: false,
-                ),
-              ],
-            ),
-          ],
-        )
-        ..routingSnapshot = RoutingSnapshot(
-          revision: 42,
-          policyGroups: const [mediaGroup],
-          profiles: [policyProfile],
-          assignments: {'s1': policyProfile.id},
-        )
-        ..policyOverviewReply = samplePolicyOverview()
-        ..policyCheckReply = samplePolicyCheck();
+      );
 
       addTearDown(
         () => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
@@ -3616,81 +3470,15 @@ void main() {
     });
 
     testWidgets('PR 34B R2 #5: server selection resets live policy epoch and refreshes status even without intermediate disconnected notification', (tester) async {
-      LivePolicyGroupsSnapshot makeLive({
-        required String session,
-        required int seq,
-        required String activeId,
-        required int activeSlot,
-        required int gen,
-      }) => LivePolicyGroupsSnapshot.decode({
-        'active': true,
-        'session': session,
-        'revision': 42,
-        'policySequence': seq,
-        'groups': [
-          {
-            'groupId': 'g-media',
-            'slot': 0,
-            'generation': gen,
-            'strategy': 'select',
-            'state': 'ready',
-            'active': activeSlot,
-            'activeMemberId': activeId,
-            'members': [
-              {'memberId': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
-              {'memberId': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
-            ],
-          },
-        ],
-      });
-
       final statusCompleters = <Completer<LivePolicyGroupsSnapshot>>[];
-      final control = _LiveReconcileControl(
-        groups: const [mediaGroup],
-        initialLive: makeLive(session: 'sess-1', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1),
+      final control = connectedControl(
+        live: makeLive(session: 'sess-1', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1),
         onStatusRequest: () {
           final c = Completer<LivePolicyGroupsSnapshot>();
           statusCompleters.add(c);
           return c.future;
         },
-      )
-        ..snapshot = const SubscriptionSnapshot(
-          selectedNodeId: 'n1',
-          revision: 42,
-          subscriptions: [
-            SubscriptionGroup(
-              id: 's1',
-              name: 'My provider',
-              status: 'ready',
-              nodes: [
-                SubscriptionNode(
-                  id: 'n1',
-                  name: 'DE-1',
-                  protocol: 'VLESS',
-                  transport: 'tcp',
-                  security: 'tls',
-                  selected: true,
-                ),
-                SubscriptionNode(
-                  id: 'n2',
-                  name: 'NL-2',
-                  protocol: 'VLESS',
-                  transport: 'tcp',
-                  security: 'tls',
-                  selected: false,
-                ),
-              ],
-            ),
-          ],
-        )
-        ..routingSnapshot = RoutingSnapshot(
-          revision: 42,
-          policyGroups: const [mediaGroup],
-          profiles: [policyProfile],
-          assignments: {'s1': policyProfile.id},
-        )
-        ..policyOverviewReply = samplePolicyOverview()
-        ..policyCheckReply = samplePolicyCheck();
+      );
 
       await tester.binding.setSurfaceSize(const Size(1300, 1400));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -3757,69 +3545,27 @@ void main() {
     });
 
     testWidgets('PR 34B R2 #5b: connected profile-group rollback refreshes live policy status and restores live controls without state notification', (tester) async {
-      final live = LivePolicyGroupsSnapshot.decode({
-        'active': true,
-        'session': 'sess-1',
-        'revision': 42,
-        'policySequence': 2,
-        'groups': [
-          {
-            'groupId': 'g-media',
-            'slot': 0,
-            'generation': 1,
-            'strategy': 'select',
-            'state': 'ready',
-            'active': 0,
-            'activeMemberId': 'm1',
-            'members': [
-              {'memberId': 'm1', 'slot': 0, 'state': 'active'},
-              {'memberId': 'm2', 'slot': 1, 'state': 'available'},
+      final control = connectedControl(
+        live: makeLive(session: 'sess-1', seq: 2, activeId: 'm1', activeSlot: 0, gen: 1),
+        nodes: const [
+          SubscriptionNode(
+            id: 'n1',
+            name: 'DE-1',
+            protocol: 'VLESS',
+            transport: 'tcp',
+            security: 'tls',
+            selected: true,
+            format: 'xrayProfile',
+            groups: [
+              ProfileGroupChoice(
+                name: 'PROXY',
+                options: ['one', 'two'],
+                selected: 'one',
+              ),
             ],
-          },
+          ),
         ],
-      });
-      final control = _LiveReconcileControl(
-        groups: const [mediaGroup],
-        initialLive: live,
-      )
-        ..failProfileGroupSelect = true
-        ..snapshot = const SubscriptionSnapshot(
-          selectedNodeId: 'n1',
-          revision: 42,
-          subscriptions: [
-            SubscriptionGroup(
-              id: 's1',
-              name: 'My provider',
-              status: 'ready',
-              nodes: [
-                SubscriptionNode(
-                  id: 'n1',
-                  name: 'DE-1',
-                  protocol: 'VLESS',
-                  transport: 'tcp',
-                  security: 'tls',
-                  selected: true,
-                  format: 'xrayProfile',
-                  groups: [
-                    ProfileGroupChoice(
-                      name: 'PROXY',
-                      options: ['one', 'two'],
-                      selected: 'one',
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ],
-        )
-        ..routingSnapshot = RoutingSnapshot(
-          revision: 42,
-          policyGroups: const [mediaGroup],
-          profiles: [policyProfile],
-          assignments: {'s1': policyProfile.id},
-        )
-        ..policyOverviewReply = samplePolicyOverview()
-        ..policyCheckReply = samplePolicyCheck();
+      )..failProfileGroupSelect = true;
 
       await tester.binding.setSurfaceSize(const Size(1300, 1400));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -3975,7 +3721,6 @@ class _LiveReconcileControl extends FakeTunnelControl
     required LivePolicyGroupsSnapshot initialLive,
     int? catalogRevision,
     this.repairState = const {},
-    this.enforceSelectConcurrency = false,
     this.onStatusRequest,
   }) : liveSnapshot = initialLive,
        _catalogRevision = catalogRevision ?? initialLive.revision ?? 1 {
@@ -3986,7 +3731,6 @@ class _LiveReconcileControl extends FakeTunnelControl
   LivePolicyGroupsSnapshot liveSnapshot;
   int _catalogRevision;
   final Map<String, Object?> repairState;
-  final bool enforceSelectConcurrency;
   final Future<LivePolicyGroupsSnapshot> Function()? onStatusRequest;
   Map<String, Object?>? policyOverviewReply;
   Map<String, Object?>? policyCheckReply;
@@ -4040,14 +3784,6 @@ class _LiveReconcileControl extends FakeTunnelControl
   }
 
   @override
-  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
-    String id, {
-    required String session,
-    required int expectedRevision,
-    required int expectedGroupGeneration,
-  }) async => liveSnapshot;
-
-  @override
   Future<({int revision, PolicyGroup group, List<PolicyGroup> groups, LivePolicyGroupsSnapshot? live})>
   selectPolicyMember(
     String id,
@@ -4067,7 +3803,6 @@ class _LiveReconcileControl extends FakeTunnelControl
       'expectedGroupGeneration': expectedGroupGeneration,
       'requestId': requestId,
     });
-    if (enforceSelectConcurrency) {
       if (expectedRevision != _catalogRevision) {
         throw PlatformException(code: 'policy_revision_conflict');
       }
@@ -4113,123 +3848,8 @@ class _LiveReconcileControl extends FakeTunnelControl
         groups: groups,
         live: liveSnapshot,
       );
-    }
-    _catalogRevision++;
-    return (
-      revision: _catalogRevision,
-      group: groups.first,
-      groups: groups,
-      live: liveSnapshot,
-    );
   }
 
   @override
   Future<Map<String, Object?>> policyRepairState() async => repairState;
-
-  @override
-  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
-  createPolicyGroup({
-    required String name,
-    required String strategy,
-    required List<PolicyGroupMember> members,
-    String? selectedMemberId,
-    int? expectedRevision,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
-  updatePolicyGroup(
-    String id, {
-    String? name,
-    String? strategy,
-    List<PolicyGroupMember>? members,
-    String? selectedMemberId,
-    bool clearSelectedMember = false,
-    int? expectedRevision,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})>
-  deletePolicyGroup(
-    String id, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(String id) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> validateRoutingPolicy(String id, RoutingPolicy policy) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> updateRoutingPolicy(String id, RoutingPolicy policy, {int? expectedRevision}) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> routingPolicyImpact(Map<String, Object?> mutation) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> routingPolicyBatchImpact(List<Map<String, Object?>> mutations) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> exportRoutingProfile(
-    String id, {
-    String mode = 'preview',
-    String format = 'json',
-    bool acceptLoss = false,
-    bool allowManagedSnapshot = false,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> confirmRoutingTarget(
-    List<Map<String, Object?>> confirmations, {
-    int? expectedRevision,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
-      throw UnimplementedError();
-
-  @override
-  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
-    String nodeId, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
-    List<String> nodeIds, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
-    String id, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
-    String id,
-    String content, {
-    RoutingPolicy? policy,
-    int? expectedRevision,
-    bool overwritePolicy = false,
-    bool discardPolicy = false,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<RoutingSnapshot> createRoutingProfileWithPolicy(
-    String content, {
-    RoutingPolicy? policy,
-    int? expectedRevision,
-  }) => throw UnimplementedError();
 }

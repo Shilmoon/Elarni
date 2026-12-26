@@ -338,13 +338,7 @@ func TestTCPWriterAsyncInterruptUnblocksProducerAndResets(t *testing.T) {
 	}
 
 	// Reach threshold synchronously while writer is unblocked (pipe not started yet).
-	for range tcpAsyncThreshold / 8192 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size)
 	dst.mu.Lock()
 	dst.block = block
 	dst.entered = entered
@@ -381,6 +375,16 @@ func TestTCPWriterAsyncInterruptUnblocksProducerAndResets(t *testing.T) {
 	w.finish()
 }
 
+// writeFull writes n full buffers to w, one by one.
+func writeFull(t *testing.T, w *TCPWriter, n int) {
+	t.Helper()
+	for range n {
+		if err := w.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, buf.Size))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Draining holds only while the async pipe holds or writes data the app has not taken, so a Mux carrier
 // ends every other session on its reader as before.
 func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
@@ -388,16 +392,8 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 	dst := &recordingWriter{}
 	w := &TCPWriter{Writer: dst, Async: true}
 	defer w.finish()
-	write := func() {
-		t.Helper()
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for range tcpAsyncThreshold / 8192 {
-		write()
+	for range tcpAsyncThreshold / buf.Size {
+		writeFull(t, w, 1)
 		if w.Draining() {
 			t.Fatal("a synchronous write reported draining")
 		}
@@ -405,7 +401,7 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 	dst.mu.Lock()
 	dst.block, dst.entered = block, entered
 	dst.mu.Unlock()
-	write()
+	writeFull(t, w, 1)
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
@@ -414,7 +410,7 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 	if !w.Draining() {
 		t.Fatal("a write the app holds is not draining")
 	}
-	write()
+	writeFull(t, w, 1)
 	dst.mu.Lock()
 	dst.block, dst.entered = nil, nil
 	dst.mu.Unlock()
@@ -440,13 +436,7 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 func TestTCPWriterFinishCleansUpUnclosedAsyncPipe(t *testing.T) {
 	dst := &recordingWriter{}
 	w := &TCPWriter{Writer: dst, Async: true}
-	for range (tcpAsyncThreshold / 8192) + 4 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size+4)
 	p := w.pipe.Load()
 	if p == nil {
 		t.Fatal("expected async pipe to be active")
@@ -470,22 +460,12 @@ func TestTCPWriterAsyncCloseResetsOnDrainError(t *testing.T) {
 		CloseWrite: func() error { closeWrites.Add(1); return nil },
 	}
 	// Reach threshold synchronously before failing the async drain.
-	for range tcpAsyncThreshold / 8192 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size)
 	dst.mu.Lock()
 	dst.err = wantErr
 	dst.mu.Unlock()
 
-	b := buf.New()
-	_, _ = b.Write(make([]byte, 8192))
-	if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-		t.Fatalf("enqueuing first async chunk failed: %v", err)
-	}
+	writeFull(t, w, 1) // the first async chunk
 	err := w.Close()
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("Close error = %v, want %v", err, wantErr)
@@ -507,13 +487,7 @@ func TestTCPWriterInterruptAfterCloseKeepsFIN(t *testing.T) {
 		Reset:      func() { resets.Add(1) },
 		CloseWrite: func() error { closeWrites.Add(1); return nil },
 	}
-	for range (tcpAsyncThreshold / 8192) + 2 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size+2)
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -530,13 +504,7 @@ func TestTCPWriterAsyncBackpressureCountsBufferCapacityAndSplitsBatches(t *testi
 	block, entered := make(chan struct{}), make(chan struct{}, 1)
 	dst, counter := &recordingWriter{}, new(testCounter)
 	w := &TCPWriter{Writer: dst, Counter: counter, Async: true}
-	for range tcpAsyncThreshold / buf.Size {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, buf.Size))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size)
 	dst.mu.Lock()
 	dst.block, dst.entered = block, entered
 	dst.mu.Unlock()
@@ -621,28 +589,14 @@ func TestHandlerZeroWindowCancellationReleasesAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := rawStack.(*stack)
-			src, dst := netip.MustParseAddrPort("198.51.100.2:41000"), netip.MustParseAddrPort("44.31.250.1:5201")
-			makeSeg := func(seq, ack uint32, flags byte, win uint16, opts []byte) []byte {
-				var b [ipv4HeaderSize + tcpHeaderSize + 12]byte
-				n := putIPHeader(b[:], protoTCP, src.Addr(), dst.Addr())
-				tcHdr := b[n : n+tcpHeaderSize+len(opts)]
-				binary.BigEndian.PutUint16(tcHdr, src.Port())
-				binary.BigEndian.PutUint16(tcHdr[2:], dst.Port())
-				binary.BigEndian.PutUint32(tcHdr[4:], seq)
-				binary.BigEndian.PutUint32(tcHdr[8:], ack)
-				tcHdr[12], tcHdr[13] = byte(len(tcHdr)/4)<<4, flags
-				binary.BigEndian.PutUint16(tcHdr[14:], win)
-				copy(tcHdr[tcpHeaderSize:], opts)
-				setIPLength(b[:n], n+len(tcHdr))
-				binary.BigEndian.PutUint16(tcHdr[16:], transportChecksum(b[:n], protoTCP, tcHdr, nil))
-				return append([]byte(nil), b[:n+len(tcHdr)]...)
-			}
-			s.Input(makeSeg(100, 0, tcpSyn, 0xffff, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}))
+			app := &peer{src: netip.MustParseAddrPort("198.51.100.2:41000"), dst: netip.MustParseAddrPort("44.31.250.1:5201"), window: 0xffff}
+			s.Input(app.bytes(100, tcpSyn, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}, nil))
 			dev.mu.Lock()
 			serverSeq := binary.BigEndian.Uint32(dev.packets[0][ipv4HeaderSize+4:])
 			dev.packets = nil
 			dev.mu.Unlock()
-			s.Input(makeSeg(101, serverSeq+1, tcpAck, 0xffff, nil))
+			app.ack = serverSeq + 1
+			s.Input(app.bytes(101, tcpAck, nil, nil))
 			conn := (<-conns).(*tcpConn)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -660,7 +614,8 @@ func TestHandlerZeroWindowCancellationReleasesAdmission(t *testing.T) {
 						}
 					}
 					// Peer ACKs all outstanding bytes and advertises a zero TCP window.
-					s.Input(makeSeg(101, serverSeq+1+tcpAsyncThreshold, tcpAck, 0, nil))
+					app.ack, app.window = serverSeq+1+tcpAsyncThreshold, 0
+					s.Input(app.bytes(101, tcpAck, nil, nil))
 					b := buf.New()
 					_, _ = b.Write(make([]byte, buf.Size))
 					if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {

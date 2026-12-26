@@ -374,8 +374,7 @@ func ImportClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			// ImportFeedProfiles knows whether it is one.
 			profile.Name = withoutServerDescription(profile.Name)
 			if !profile.notice {
-				result.Profiles[index].generated = !explicitServerName(profile)
-				profile.Name = cleanServerName(profile)
+				profile.Name, result.Profiles[index].generated = cleanServerName(profile)
 			}
 			result.Profiles[index].Name = profile.Name
 		}
@@ -488,9 +487,6 @@ func ImportFeedProfiles(text, sourceURL string) (*ClientImport, error) {
 
 // ImportFeedProfilesWithOptions runs ImportFeedProfiles with trusted caller-supplied F7 options.
 func ImportFeedProfilesWithOptions(text, sourceURL string, opts ClientImportOptions) (*ClientImport, error) {
-	if err := opts.validate(); err != nil {
-		return nil, err
-	}
 	result, err := ImportClientProfilesWithOptions(text, opts)
 	if err != nil {
 		return result, err
@@ -498,8 +494,7 @@ func ImportFeedProfilesWithOptions(text, sourceURL string, opts ClientImportOpti
 	if !noticesApply(sourceURL) {
 		for index, profile := range result.Profiles {
 			if profile.notice {
-				result.Profiles[index].generated = !explicitServerName(profile)
-				result.Profiles[index].Name = cleanServerName(profile)
+				result.Profiles[index].Name, result.Profiles[index].generated = cleanServerName(profile)
 			}
 		}
 		return result, nil
@@ -595,6 +590,9 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			profiles = []json.RawMessage{json.RawMessage(text)}
 		}
 		for index, raw := range profiles {
+			if len(result.Profiles) > maxImportedProfiles {
+				break
+			}
 			var root map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &root); err != nil || root == nil {
 				err := fmt.Errorf("profile %d is not an object", index+1)
@@ -632,15 +630,15 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			// An unnamed profile is named by its protocol, transport and security (cleanServerName),
 			// not its place in the feed, which a provider may change.
 			result.Profiles = append(result.Profiles, ClientProfile{Format: "xrayProfile", Name: name, Config: raw, notice: notice})
-			if len(result.Profiles) > maxImportedProfiles {
-				return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-			}
 		}
 	} else if hasTopLevelClashProxiesKey(text) {
 		return importClashProfilesWithOptions(text, opts)
 	} else {
 		processed, amneziaBudget := 0, maxAmneziaKeys
 		for index, line := range strings.Split(text, "\n") {
+			if len(result.Profiles) > maxImportedProfiles {
+				break
+			}
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
@@ -655,9 +653,6 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			}
 			if telegramURL, ok := TelegramProxyURL(line); ok {
 				result.Profiles = append(result.Profiles, ClientProfile{Format: "telegram", Name: "Telegram proxy", URL: telegramURL})
-				if len(result.Profiles) > maxImportedProfiles {
-					return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-				}
 				continue
 			}
 			if strings.HasPrefix(line, "vpn://") || strings.HasPrefix(line, "wireguard://") {
@@ -670,9 +665,6 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 					continue
 				}
 				result.Profiles = append(result.Profiles, profile)
-				if len(result.Profiles) > maxImportedProfiles {
-					return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-				}
 				continue
 			}
 			u, err := parseClientLink(line)
@@ -717,15 +709,12 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 				continue
 			}
 			result.Profiles = append(result.Profiles, ClientProfile{Format: "xrayProfile", Name: name, Config: raw, notice: notice})
-			if len(result.Profiles) > maxImportedProfiles {
-				return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-			}
 		}
 	}
 	if len(result.Profiles) == 0 && skipped.first != nil {
 		return nil, skipped.failure()
 	}
-	if len(result.Profiles) == 0 || len(result.Profiles) > 1024 {
+	if len(result.Profiles) == 0 || len(result.Profiles) > maxImportedProfiles {
 		return nil, fmt.Errorf("expected 1 to 1024 client profiles")
 	}
 	skipped.report(result)
@@ -744,9 +733,6 @@ func checkClientProfile(raw json.RawMessage) (notice bool, err error) {
 }
 
 func checkClientProfileWithOptions(raw json.RawMessage, opts ClientImportOptions) (notice bool, err error) {
-	if err := opts.validate(); err != nil {
-		return false, err
-	}
 	if err := validateImportClientPolicyWithOptions(raw, opts); err != nil {
 		return false, err
 	}
@@ -797,9 +783,6 @@ func validateImportClientPolicy(raw []byte) error {
 }
 
 func validateImportClientPolicyWithOptions(raw []byte, opts ClientImportOptions) error {
-	if err := opts.validate(); err != nil {
-		return err
-	}
 	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
 		if rawJSONMentionsElarniGroupsOrCapabilities(raw) {
@@ -811,17 +794,6 @@ func validateImportClientPolicyWithOptions(raw []byte, opts ClientImportOptions)
 		ignoreTopLevelInbounds:   true,
 		policyGroupImportVersion: opts.PolicyGroupImportVersion,
 	})
-}
-
-// envField returns the envFields name key decodes into, or "". Xray's JSON decoder
-// matches names by Unicode case folding, so "addreſs" fills Address too.
-func envField(key string) string {
-	for name := range envFields {
-		if strings.EqualFold(key, name) {
-			return name
-		}
-	}
-	return ""
 }
 
 // Telegram links are data until the user explicitly activates the handoff.

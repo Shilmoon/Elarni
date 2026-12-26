@@ -2,12 +2,10 @@ package dns
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,25 +18,16 @@ import (
 )
 
 var (
-	resolverMu              sync.Mutex
-	installOnce             sync.Once
-	installed               *net.Resolver
-	fallbackResolver        *net.Resolver
-	fallbackDialer          *net.Dialer
-	activeConfig            atomic.Pointer[resolverConfig]
-	useAndroidFallback      atomic.Bool
-	fallbackDialOverride    atomic.Pointer[func(ctx context.Context, network, address string) (net.Conn, error)]
-	androidFallbackResolver atomic.Pointer[net.Resolver]
+	resolverMu       sync.Mutex
+	installOnce      sync.Once
+	installed        *net.Resolver
+	fallbackResolver atomic.Pointer[net.Resolver]
+	activeConfig     atomic.Pointer[resolverConfig]
 )
-
-func init() {
-	useAndroidFallback.Store(runtime.GOOS == "android")
-}
 
 func installWrapperOnce() {
 	installOnce.Do(func() {
-		fallbackResolver = net.DefaultResolver
-		fallbackDialer = &net.Dialer{Timeout: resolverTimeout, Resolver: fallbackResolver}
+		fallbackResolver.Store(net.DefaultResolver)
 		installed = &net.Resolver{
 			PreferGo: true,
 			Dial:     dispatchDial,
@@ -53,24 +42,11 @@ func dispatchDial(ctx context.Context, network, address string) (net.Conn, error
 	if cfg := activeConfig.Load(); cfg != nil {
 		return cfg.dial(ctx, network, address)
 	}
-	if override := fallbackDialOverride.Load(); override != nil {
-		return (*override)(ctx, network, address)
-	}
-	if useAndroidFallback.Load() {
-		r := androidFallbackResolver.Load()
-		if r == nil {
-			r = fallbackResolver
-		}
-		// streamConn does not implement net.PacketConn, so Go's pure-Go resolver frames both
-		// "udp" and "tcp" exchanges with the 2-byte RFC 1035/7766 length prefix streamConn expects.
-		return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
-			return resolveViaFallback(ctx, r, query, key, id)
-		}}, nil
-	}
-	if fallbackResolver != nil && fallbackResolver.Dial != nil {
-		return fallbackResolver.Dial(ctx, network, address)
-	}
-	return fallbackDialer.DialContext(ctx, network, address)
+	// streamConn does not implement net.PacketConn, so Go's pure-Go resolver frames both
+	// "udp" and "tcp" exchanges with the 2-byte RFC 1035/7766 length prefix streamConn expects.
+	return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
+		return resolveViaFallback(ctx, fallbackResolver.Load(), query, key, id)
+	}}, nil
 }
 
 // setDNS installs the immutable wrapper resolver once and swaps its active server list atomically.
@@ -151,18 +127,12 @@ func ensureFQDN(name string) string {
 }
 
 func splitTXTChunks(text string) []string {
-	if len(text) == 0 {
-		return []string{""}
-	}
-	chunks := make([]string, 0, (len(text)+254)/255)
+	var chunks []string
 	for len(text) > 255 {
 		chunks = append(chunks, text[:255])
 		text = text[255:]
 	}
-	if len(text) > 0 {
-		chunks = append(chunks, text)
-	}
-	return chunks
+	return append(chunks, text)
 }
 
 // reversePTRToIP converts an in-addr.arpa. or ip6.arpa. PTR query name back to its IP string
@@ -228,9 +198,6 @@ func buildFallbackReply(id uint16, name dnsmessage.Name, key question, rcode dns
 	if err != nil {
 		return nil, err
 	}
-	if len(reply) >= 2 {
-		binary.BigEndian.PutUint16(reply[:2], id)
-	}
 	return reply, nil
 }
 
@@ -258,6 +225,12 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 		return nil, err
 	}
 	hdr := dnsmessage.ResourceHeader{Name: name, Type: key.qtype, Class: key.class, TTL: 60}
+	failed := func(err error) ([]byte, error) {
+		if isNotFoundDNSError(err) {
+			return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
+		}
+		return nil, err
+	}
 	switch key.qtype {
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
 		network := "ip4"
@@ -266,10 +239,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 		}
 		ips, err := r.LookupNetIP(ctx, network, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, ip := range ips {
@@ -289,10 +259,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeTXT:
 		records, err := r.LookupTXT(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -305,10 +272,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeSRV:
 		_, records, err := r.LookupSRV(ctx, "", "", host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -330,10 +294,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeMX:
 		records, err := r.LookupMX(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -350,10 +311,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeNS:
 		records, err := r.LookupNS(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -370,10 +328,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeCNAME:
 		cname, err := r.LookupCNAME(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		fqdn := ensureFQDN(cname)
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
@@ -393,10 +348,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 		}
 		names, err := r.LookupAddr(ctx, ip)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, ptr := range names {

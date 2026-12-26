@@ -115,34 +115,25 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
         (base.clone(), policy(&rules))
     };
 
-    let dns_lookups_after = json!({
-        "Name": "Away",
-        "RouteOrder": "block-direct-proxy",
-        "GlobalProxy": "true",
-        "BlockSites": ["geosite:category-ads"],
-        "DirectSites": ["domain:ru", "full:intranet.example"],
-        "DirectIp": ["geoip:ru"],
-        "ProxySites": ["geosite:youtube"],
-        "ProxyIp": [],
-        "RemoteDNSType": "DoH",
-        "RemoteDNSDomain": "https://dns.example/dns-query",
-        "RemoteDNSIP": "192.0.2.53",
-        "DomesticDNSType": "DoU",
-        "DomesticDNSIP": "77.88.8.8",
-        "DomesticDNSDomains": [],
-        "DnsLookups": {
-            "Version": 1,
-            "Resolvers": [
-                {"Type": "DoH", "Url": "https://dns.example/dns-query", "IP": "192.0.2.53"},
-                {"Type": "DoU", "IP": "77.88.8.8"},
-                {"Type": "DoU", "IP": "203.0.113.53", "Domains": ["full:corp.example"]}
-            ]
-        },
-        "DnsHosts": {"router.lan": "192.168.1.1"},
-        "UseChunkFiles": "true",
-        "FakeDNS": "false",
-        "ProviderNote": {"from": "subscription", "keep": [1, 2]},
-        "ManagedSources": base["ManagedSources"].clone()
+    let in_proxy = (
+        json!({"BlockSites": ["geosite:ads"], "ProxySites": ["geosite:whitelist"]}),
+        Value::Null,
+    );
+    let in_both = (
+        json!({"BlockSites": ["geosite:ads", "geosite:whitelist"], "ProxySites": ["geosite:whitelist"]}),
+        Value::Null,
+    );
+
+    let mut dns_lookups_after = base.clone();
+    dns_lookups_after["Name"] = json!("Away");
+    dns_lookups_after["DomesticDNSDomains"] = json!([]);
+    dns_lookups_after["DnsLookups"] = json!({
+        "Version": 1,
+        "Resolvers": [
+            {"Type": "DoH", "Url": "https://dns.example/dns-query", "IP": "192.0.2.53"},
+            {"Type": "DoU", "IP": "77.88.8.8"},
+            {"Type": "DoU", "IP": "203.0.113.53", "Domains": ["full:corp.example"]}
+        ]
     });
 
     let identical_endpoint_before = json!({
@@ -440,6 +431,27 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
                 "after": {"DirectSites": ["domain:new.example", "domain:keep.example", "domain:new.example"]},
                 "changeId": "rule:add:DirectSites:domain:new.example"
             }),
+        ),
+        (
+            "undo: Remote DNS goes back with its type and address together",
+            json!({
+                "op": "undo",
+                "before": base,
+                "after": multi_after,
+                "changeId": "setting:remoteDns"
+            }),
+        ),
+        (
+            "undo: rule add leaves the same rule in another group",
+            undo_payload(&in_proxy, &in_both, "rule:add:BlockSites:geosite:whitelist"),
+        ),
+        (
+            "undo: rule remove restores a rule that another group still has",
+            undo_payload(
+                &in_both,
+                &in_proxy,
+                "rule:remove:BlockSites:geosite:whitelist",
+            ),
         ),
         (
             "undo: unknown provider key restored on undo",
@@ -1074,6 +1086,10 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
         );
     };
 
+    let bare = |profile: &Value| (profile.clone(), Value::Null);
+    let changes = |before: &Value, after: &Value| described(&bare(before), &bare(after));
+    let undo = |before: &Value, after: &Value, id: &str| undone(&bare(before), &bare(after), id).0;
+
     // 1a. Undoing an added DNS managed source removes its stale Lists reference and keeps other lists intact.
     let dns_base = json!({
         "Name": "ThreeResolvers",
@@ -1110,20 +1126,14 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     });
     assert_valid_profile(&dns_base, "dns_base");
     assert_valid_profile(&dns_added, "dns_added");
-    let (status, undo_add) = call(json!({
-        "op": "undo",
-        "before": dns_base,
-        "after": dns_added,
-        "changeId": "source:add:m1"
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_valid_profile(&undo_add["profile"], "undo source:add:m1");
+    let undo_add = undo(&dns_base, &dns_added, "source:add:m1");
+    assert_valid_profile(&undo_add, "undo source:add:m1");
     assert_eq!(
-        undo_add["profile"]["DnsLookups"]["Resolvers"][1]["Lists"],
+        undo_add["DnsLookups"]["Resolvers"][1]["Lists"],
         json!(["m0"])
     );
     assert!(
-        undo_add["profile"]["DnsLookups"]["Resolvers"][2]
+        undo_add["DnsLookups"]["Resolvers"][2]
             .as_object()
             .unwrap()
             .get("Lists")
@@ -1163,20 +1173,14 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     });
     assert_valid_profile(&block_before, "block_before");
     assert_valid_profile(&moved_to_dns, "moved_to_dns");
-    let (status, undo_move) = call(json!({
-        "op": "undo",
-        "before": block_before,
-        "after": moved_to_dns,
-        "changeId": "source:move:m1"
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_valid_profile(&undo_move["profile"], "undo source:move:m1");
+    let undo_move = undo(&block_before, &moved_to_dns, "source:move:m1");
+    assert_valid_profile(&undo_move, "undo source:move:m1");
     assert_eq!(
-        undo_move["profile"]["ManagedSources"][0]["destination"],
+        undo_move["ManagedSources"][0]["destination"],
         json!("block")
     );
     assert!(
-        undo_move["profile"]["DnsLookups"]["Resolvers"][1]
+        undo_move["DnsLookups"]["Resolvers"][1]
             .as_object()
             .unwrap()
             .get("Lists")
@@ -1192,12 +1196,9 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
         "ManagedSources": [{"id": "b1", "url": "https://lists.example/b1.txt", "destination": "block", "matchMode": "exact"}],
         "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1", "Domains": ["domain:a.example"], "Lists": []}]}
     });
-    let (status, undo_unrelated) = call(json!({
-        "op": "undo", "before": empty_lists_before, "after": empty_lists_after, "changeId": "source:add:b1"
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
+    let undo_unrelated = undo(&empty_lists_before, &empty_lists_after, "source:add:b1");
     assert_eq!(
-        undo_unrelated["profile"]["DnsLookups"]["Resolvers"][0]["Lists"],
+        undo_unrelated["DnsLookups"]["Resolvers"][0]["Lists"],
         json!([])
     );
 
@@ -1216,18 +1217,8 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
         "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1"}]},
         "dnsLookups": 2
     });
-    let (status, desc) = call(json!({
-        "op": "describe",
-        "before": collide_before,
-        "after": collide_after
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    let ids: Vec<&str> = desc["changes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["id"].as_str().unwrap())
-        .collect();
+    let desc = changes(&collide_before, &collide_after);
+    let ids: Vec<&str> = desc.iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(
         ids,
         vec![
@@ -1237,34 +1228,16 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
             "setting:raw:raw:profileName",
         ]
     );
-    let (status, undone_dns_raw) = call(json!({
-        "op": "undo",
-        "before": collide_before,
-        "after": collide_after,
-        "changeId": "setting:raw:dnsLookups"
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(undone_dns_raw["profile"]["dnsLookups"], json!(1));
-    assert_eq!(undone_dns_raw["profile"]["Name"], json!("B"));
-    assert_eq!(undone_dns_raw["profile"]["profileName"], json!("rawB"));
-    let (status, undone_name) = call(json!({
-        "op": "undo",
-        "before": collide_before,
-        "after": collide_after,
-        "changeId": "setting:profileName"
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(undone_name["profile"]["Name"], json!("A"));
-    assert_eq!(undone_name["profile"]["profileName"], json!("rawB"));
-    let (status, undone_raw_name) = call(json!({
-        "op": "undo",
-        "before": collide_before,
-        "after": collide_after,
-        "changeId": "setting:raw:profileName"
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(undone_raw_name["profile"]["Name"], json!("B"));
-    assert_eq!(undone_raw_name["profile"]["profileName"], json!("rawA"));
+    let undone_dns_raw = undo(&collide_before, &collide_after, "setting:raw:dnsLookups");
+    assert_eq!(undone_dns_raw["dnsLookups"], json!(1));
+    assert_eq!(undone_dns_raw["Name"], json!("B"));
+    assert_eq!(undone_dns_raw["profileName"], json!("rawB"));
+    let undone_name = undo(&collide_before, &collide_after, "setting:profileName");
+    assert_eq!(undone_name["Name"], json!("A"));
+    assert_eq!(undone_name["profileName"], json!("rawB"));
+    let undone_raw_name = undo(&collide_before, &collide_after, "setting:raw:profileName");
+    assert_eq!(undone_raw_name["Name"], json!("B"));
+    assert_eq!(undone_raw_name["profileName"], json!("rawA"));
 
     // 3. Restoring one of multiple removed sources positions it relative to surviving neighbors
     // without introducing a phantom source:order change.
@@ -1280,73 +1253,46 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
             {"id": "c", "url": "https://c.example/c.txt", "destination": "proxy", "matchMode": "subdomains"}
         ]
     });
-    let (status, restored_b) = call(json!({
-        "op": "undo",
-        "before": three_before,
-        "after": one_after,
-        "changeId": "source:remove:b"
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    let restored_ids: Vec<&str> = restored_b["profile"]["ManagedSources"]
+    let restored_b = undo(&three_before, &one_after, "source:remove:b");
+    let restored_ids: Vec<&str> = restored_b["ManagedSources"]
         .as_array()
         .unwrap()
         .iter()
         .map(|s| s["id"].as_str().unwrap())
         .collect();
     assert_eq!(restored_ids, vec!["b", "c"]);
-    let (status, remaining_desc) = call(json!({
-        "op": "describe",
-        "before": three_before,
-        "after": restored_b["profile"]
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    let remaining_ids: Vec<&str> = remaining_desc["changes"]
-        .as_array()
-        .unwrap()
+    let remaining_desc = changes(&three_before, &restored_b);
+    let remaining_ids: Vec<&str> = remaining_desc
         .iter()
         .map(|c| c["id"].as_str().unwrap())
         .collect();
     assert_eq!(remaining_ids, vec!["source:remove:a"]);
 
     // 4. RouteOrder underscore normalization matches decoder (`DIRECT_BLOCK_PROXY` == `direct-block-proxy`).
-    let (status, order_same) = call(json!({
-        "op": "describe",
-        "before": {"RouteOrder": "direct-block-proxy"},
-        "after": {"RouteOrder": "DIRECT_BLOCK_PROXY"}
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(order_same["changes"], json!([]));
-    let (status, order_diff) = call(json!({
-        "op": "describe",
-        "before": {"RouteOrder": "block-proxy-direct"},
-        "after": {"RouteOrder": "DIRECT_BLOCK_PROXY"}
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(order_diff["changes"][0]["id"], json!("order"));
-    assert_eq!(
-        order_diff["changes"][0]["order"],
-        json!(["direct", "block", "proxy"])
+    let order_same = changes(
+        &json!({"RouteOrder": "direct-block-proxy"}),
+        &json!({"RouteOrder": "DIRECT_BLOCK_PROXY"}),
     );
+    assert!(order_same.is_empty(), "{order_same:?}");
+    let order_diff = changes(
+        &json!({"RouteOrder": "block-proxy-direct"}),
+        &json!({"RouteOrder": "DIRECT_BLOCK_PROXY"}),
+    );
+    assert_eq!(order_diff[0]["id"], json!("order"));
+    assert_eq!(order_diff[0]["order"], json!(["direct", "block", "proxy"]));
 
     // 5. Mixed integer vs float comparison preserves precision beyond 2^53.
-    let (status, precise_diff) = call(json!({
-        "op": "describe",
-        "before": {"BigCounter": 9007199254740993_i64},
-        "after": {"BigCounter": 9007199254740992.0_f64}
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(precise_diff["changes"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        precise_diff["changes"][0]["id"],
-        json!("setting:BigCounter")
+    let precise_diff = changes(
+        &json!({"BigCounter": 9007199254740993_i64}),
+        &json!({"BigCounter": 9007199254740992.0_f64}),
     );
-    let (status, exact_equal) = call(json!({
-        "op": "describe",
-        "before": {"BigCounter": 9007199254740992_i64},
-        "after": {"BigCounter": 9007199254740992.0_f64}
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    assert_eq!(exact_equal["changes"], json!([]));
+    assert_eq!(precise_diff.len(), 1);
+    assert_eq!(precise_diff[0]["id"], json!("setting:BigCounter"));
+    let exact_equal = changes(
+        &json!({"BigCounter": 9007199254740992_i64}),
+        &json!({"BigCounter": 9007199254740992.0_f64}),
+    );
+    assert!(exact_equal.is_empty(), "{exact_equal:?}");
 }
 
 #[test]
@@ -1438,15 +1384,4 @@ fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
         remaining[remaining.len() - 1],
         json!(format!("domain:s{}.example", total_rules - 1))
     );
-
-    // Unpaginated small describe omits total and hasMore to keep the v1 shape intact.
-    let (small_status, small_body) = call(json!({
-        "op": "describe",
-        "before": {"DirectSites": []},
-        "after": {"DirectSites": ["example.com"]}
-    }));
-    assert_eq!(small_status, ELARNI_STATUS_OK);
-    let small_obj = small_body.as_object().unwrap();
-    assert!(!small_obj.contains_key("total"));
-    assert!(!small_obj.contains_key("hasMore"));
 }

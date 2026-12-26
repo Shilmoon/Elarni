@@ -9,7 +9,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 HEADER = ROOT / 'native/shared/version_folder.h'
-FIXTURE_JSON_HEADER = ROOT / 'native/shared/version_folder_fixture_json.h'
 FIXTURE = ROOT / 'native/elarni-domain/tests/fixtures/version_folder_cases.json'
 
 
@@ -52,11 +51,8 @@ def cpp_wide_literal(text):
 def build_harness_source(fixture):
     lines = [
         f'#include "{HEADER.as_posix()}"',
-        f'#include "{FIXTURE_JSON_HEADER.as_posix()}"',
         '#include <cstdlib>',
-        '#include <fstream>',
         '#include <iostream>',
-        '#include <sstream>',
         '#include <string>',
         '#include <vector>',
         '',
@@ -104,16 +100,16 @@ def build_harness_source(fixture):
     options_for = {
         'windows': 'vf::WindowsOptions()',
         'linux': 'vf::LinuxOptions()',
-        'macos': 'vf::MacOSOptions()',
     }
     for case in fixture['folderRuleCases']:
         platform = case['platform']
+        if platform == 'macos':
+            continue  # The Mac app uses the Rust rule; NativeControlChecks.swift replays these.
         status = case['directory']['status']
         has_entries = 'true' if status == 'entries' else 'false'
         entries = case['directory'].get('entries', [])
         expected_root = case['expectedCandidateRoot'] or ''
-        # macOS App Sandbox permissionDenied exception lives in Rust FFI; pure C++ header returns empty on unlistable dirs.
-        expected_folder = '' if (platform == 'macos' and status == 'permissionDenied') else (case['expectedFolder'] or '')
+        expected_folder = case['expectedFolder'] or ''
         narrow_entries = ', '.join(cpp_narrow_literal(e) for e in entries)
         wide_entries = ', '.join(cpp_wide_literal(e) for e in entries)
         case_name = json.dumps(case['name'])
@@ -127,15 +123,6 @@ def build_harness_source(fixture):
             f'{has_entries}, std::vector<std::wstring>{{{wide_entries}}}, '
             f'{cpp_wide_literal(expected_root)}, {cpp_wide_literal(expected_folder)});'
         )
-    lines.append(
-        f'  std::ifstream in({cpp_narrow_literal(FIXTURE.as_posix())});'
-        ' std::ostringstream ss; ss << in.rdbuf(); std::string raw = ss.str();'
-        ' std::size_t pos = 0; elarni::test_fixture::FixtureJson parsed;'
-        ' if (!elarni::test_fixture::Parse(raw, pos, parsed) ||'
-        '     parsed.kind != elarni::test_fixture::FixtureJson::Kind::kObject ||'
-        '     parsed.fields.at("folderRuleCases").items.size() < 40) {'
-        ' std::cerr << "FAIL shared FixtureJson parser\\n"; return 1; }'
-    )
     lines.append('  return 0;')
     lines.append('}')
     return '\n'.join(lines) + '\n'
@@ -165,10 +152,10 @@ class VersionFolderHeaderTest(unittest.TestCase):
     def test_cpp14_header_matches_shared_fixture_for_char_and_wchar_t(self):
         fixture = json.loads(FIXTURE.read_text(encoding='utf-8'))
         self.assertGreaterEqual(len(fixture['versionNameCases']), 20)
-        self.assertGreater(len(fixture['folderRuleCases']), 0)
+        self.assertLessEqual({'windows', 'linux'}, {case['platform'] for case in fixture['folderRuleCases']})
         compilers = find_compilers()
         if not compilers and os.name == 'nt':
-            self.skipTest('no C++ compiler on PATH on Windows (covered by cmake elarni_routing_checks)')
+            self.skipTest('no C++ compiler on PATH on Windows (the Linux and macOS runs cover it)')
         self.assertTrue(compilers, 'expected a C++14 compiler (clang++, g++, or c++) on PATH')
         source = build_harness_source(fixture)
         with tempfile.TemporaryDirectory(prefix='elarni-version-folder-') as tmp:

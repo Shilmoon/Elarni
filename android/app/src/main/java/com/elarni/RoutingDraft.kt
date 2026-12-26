@@ -202,23 +202,18 @@ object RoutingPresets {
     @Volatile private var cached: RoutingPresetsData? = null
     @Volatile private var loader: () -> JSONObject = { Native.domain("routingPresets", JSONObject()) }
 
-    private fun JSONObject.strictStrings(key: String): List<String> {
-        val array = opt(key) as? JSONArray ?: throw AppFailure("invalid_input")
-        if (array.length() == 0) throw AppFailure("invalid_input")
-        return List(array.length()) { index ->
-            (array.opt(index) as? String)?.takeIf(String::isNotEmpty) ?: throw AppFailure("invalid_input")
-        }
-    }
+    private fun JSONObject.nonEmptyStrings(key: String): List<String> =
+        strictStringList(key).also { if (it.isEmpty() || "" in it) throw AppFailure("invalid_input") }
 
     /** Strictly decodes a v1 `routingPresets` response from `elarni-domain`. */
     fun decode(response: JSONObject): RoutingPresetsData {
         if (response.opt("schemaVersion") != 1) throw AppFailure("invalid_input")
         val presets = response.opt("presets") as? JSONObject ?: throw AppFailure("invalid_input")
-        val russianSites = presets.strictStrings("russianSites")
+        val russianSites = presets.nonEmptyStrings("russianSites")
         val defaults = response.opt("defaults") as? JSONObject ?: throw AppFailure("invalid_input")
         val profileDefaults = defaults.opt("profile") as? JSONObject ?: throw AppFailure("invalid_input")
         val customDnsDefaults = defaults.opt("customDns") as? JSONObject ?: throw AppFailure("invalid_input")
-        val customDnsFields = defaults.strictStrings("customDnsFields")
+        val customDnsFields = defaults.nonEmptyStrings("customDnsFields")
         return RoutingPresetsData(russianSites, profileDefaults, customDnsDefaults, customDnsFields)
     }
 
@@ -235,8 +230,6 @@ object RoutingPresets {
             return decoded
         }
     }
-
-    fun current(): RoutingPresetsData = load()
 
     internal fun setLoaderForTest(testLoader: () -> JSONObject) {
         synchronized(lock) {
@@ -299,7 +292,6 @@ data class RoutingDraftChange(
     val fromTarget: PolicyDestination? = null,
     val toTarget: PolicyDestination? = null,
     val matchers: List<String> = emptyList(),
-    val orderHosts: List<String> = emptyList(),
     val order: List<PathAction> = emptyList(),
     val proxy: Boolean = false,
     val settingId: String? = null,
@@ -321,7 +313,6 @@ object RoutingDraftDomain {
 
     internal data class DescribePage(
         val changes: List<RoutingDraftChange>,
-        val total: Int,
         val hasMore: Boolean,
     )
 
@@ -413,10 +404,9 @@ object RoutingDraftDomain {
 
     internal fun decodeDescribePage(response: JSONObject): DescribePage = strictReply {
         response.requireSchemaV1()
-        val total = response.strictNonNegativeInt("total")
         val hasMore = response.strictBoolean("hasMore")
         val changes = response.strictArray("changes").strictObjects().map(::decodeChange)
-        DescribePage(changes, total, hasMore)
+        DescribePage(changes, hasMore)
     }
 
     internal fun decodeUndo(response: JSONObject): RoutingDraftState = strictReply {
@@ -497,10 +487,6 @@ object RoutingDraftDomain {
                 from = strictIn(item.strictString("from"), destinations),
                 fromTarget = strictTarget(item, "fromTarget"),
             )
-            "managedSourcesOrder" -> RoutingDraftChange(
-                id = id, sign = sign, kind = kind,
-                orderHosts = item.strictArray("orderHosts").strictStrings(),
-            )
             "customAdded", "customMoved", "customEdited", "customRemoved" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
                 matchers = item.strictArray("matchers").strictStrings(),
@@ -509,7 +495,7 @@ object RoutingDraftDomain {
                 fromTarget = strictTarget(item, "fromTarget"),
                 toTarget = strictTarget(item, "toTarget"),
             )
-            "ruleOrder" -> RoutingDraftChange(id = id, sign = sign, kind = kind)
+            "ruleOrder", "managedSourcesOrder" -> RoutingDraftChange(id = id, sign = sign, kind = kind)
             "order" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
                 order = strictRouteOrder(item.strictArray("order")),
@@ -543,13 +529,6 @@ object RoutingDraftDomain {
     private fun strictIn(value: String, allowed: Set<String>): String =
         if (value in allowed) value else throw AppFailure("invalid_input")
 
-    private fun JSONObject.strictNonNegativeInt(key: String): Int {
-        val raw = opt(key)
-        if (raw !is Int && raw !is Long) throw AppFailure("invalid_input")
-        val value = (raw as Number).toLong()
-        if (value < 0L || value > Int.MAX_VALUE.toLong()) throw AppFailure("invalid_input")
-        return value.toInt()
-    }
 }
 
 /** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), its
@@ -575,10 +554,6 @@ class RoutingDraft private constructor(
         val LIST_KEYS = listOf("DirectSites", "DirectIp", "ProxySites", "ProxyIp", "BlockSites", "BlockIp")
         /** The most downloaded lists the decoder accepts. */
         const val MAX_SOURCES = 125
-        /** The most resolvers a profile lists (`MAX_DNS_LOOKUPS`). */
-        const val MAX_DNS_LOOKUPS = DnsDomain.MAX_ROWS
-        /** The most System DNS names a profile lists (`MAX_SYSTEM_DNS_NAMES`). */
-        const val MAX_SYSTEM_DNS_NAMES = DnsDomain.MAX_SYSTEM_NAMES
         /** The flags the decoder reads as true or false, and what it takes when one is missing. */
         private val FLAGS = mapOf("GlobalProxy" to true, "UseChunkFiles" to true, "FakeDNS" to false)
 
@@ -595,7 +570,7 @@ class RoutingDraft private constructor(
             customDns: Boolean = false,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
         ): RoutingDraft {
-            val raw = (original ?: defaults ?: if (customDns) RoutingPresets.current().customDnsDefaults else RoutingPresets.current().profileDefaults).copy()
+            val raw = (original ?: defaults ?: if (customDns) RoutingPresets.load().customDnsDefaults else RoutingPresets.load().profileDefaults).copy()
             val normalized = RoutingDraftDomain.normalize(raw, domain)
             val profile = normalized.profile
             val originalDns = DnsDomain.dnsSnapshot(raw)
@@ -666,30 +641,22 @@ class RoutingDraft private constructor(
             })
         }
 
-        /** Decodes a saved draft from [encode], remaining backward-compatible with older saved drafts that omit
-         *  `id`, `implicitOwnerId`, `unsupported`, `originalDns`, `importedHosts`, `customDns`, or `nextRowId`. */
+        /** Decodes a draft from [encode]. */
         fun decode(
             text: String,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
         ): RoutingDraft {
             val value = JSONObject(text)
-            val hosts = value.optJSONArray("hosts")?.let { rows -> (0 until rows.length()).map { rows.getJSONArray(it).let { row -> row.optString(0) to row.optString(1) } } } ?: emptyList()
-            val profile = value.getJSONObject("profile")
-            val originalDns = value.optJSONObject("originalDns")?.copy() ?: DnsDomain.dnsSnapshot(profile)
-            val importedHosts = value.optJSONArray("importedHosts")?.strings() ?: originalDns.mapObject("DnsHosts").keys().asSequence().toList().sorted()
-            val customDns = value.optBoolean("customDns", false)
-            val dns = value.optJSONObject("dns")?.let { saved ->
-                DnsLookupsDraft(saved.objects("rows").mapIndexed { index, row ->
-                    DnsRow(row.string("id").ifEmpty { "r$index" }, if (row.isNull("type")) null else row.opt("type") as? String, row.string("url"), row.string("ip"),
-                        row.optJSONArray("domains")?.let { row.strings("domains") }, row.strings("lists"), row.strings("stash"), row.string("pending"))
-                }, saved.optJSONArray("system")?.let { saved.strings("system") }, saved.optBoolean("domesticDomainsAbsent"),
-                    if (saved.isNull("implicitOwnerId")) null else saved.opt("implicitOwnerId") as? String, saved.optBoolean("unsupported", false))
-            } ?: stashed(DnsDomain.dnsDraft(profile, domain = domain), null, domain)
-            val policy = value.optJSONObject("policy")?.copy()
-            return RoutingDraft(profile, hosts, dns, originalDns, importedHosts, customDns, maxOf(value.optInt("nextRowId", 0), nextRowIdFor(dns.rows)), domain,
-                transportFailed = value.optBoolean("transportFailed", false), policyJson = policy)
+            val saved = value.getJSONObject("dns")
+            val dns = DnsLookupsDraft(saved.objects("rows").map { row ->
+                DnsRow(row.string("id"), row.opt("type") as? String, row.string("url"), row.string("ip"),
+                    row.optJSONArray("domains")?.strings(), row.strings("lists"), row.strings("stash"), row.string("pending"))
+            }, saved.optJSONArray("system")?.strings(), saved.getBoolean("domesticDomainsAbsent"), saved.opt("implicitOwnerId") as? String, saved.getBoolean("unsupported"))
+            val hosts = value.getJSONArray("hosts").let { rows -> (0 until rows.length()).map { rows.getJSONArray(it).let { row -> row.getString(0) to row.getString(1) } } }
+            return RoutingDraft(value.getJSONObject("profile"), hosts, dns, value.getJSONObject("originalDns"), value.getJSONArray("importedHosts").strings(),
+                value.getBoolean("customDns"), value.getInt("nextRowId"), domain, transportFailed = value.optBoolean("transportFailed"), policyJson = value.optJSONObject("policy"))
         }
-        /** Fail-closed draft preserving the opening profile when Rust `dnsDraft` fails on open/decode. */
+        /** Fail-closed draft preserving the opening profile when Rust `dnsDraft` fails on open. */
         internal fun transportFailedDraft(
             original: JSONObject?,
             policy: JSONObject? = null,
@@ -805,11 +772,12 @@ class RoutingDraft private constructor(
         val cleanDomains = domains.map(String::trim).filter(String::isNotEmpty).distinct()
         val cleanIps = ips.map(String::trim).filter(String::isNotEmpty).distinct()
         if (cleanDomains.isEmpty() && cleanIps.isEmpty()) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-        if (cleanDomains.any { !PolicyRouting.validMatcher(it, false) } || cleanIps.any { !PolicyRouting.validMatcher(it, true) }) {
-            throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-        }
+        if (PolicyRouting.refusedMatcher(cleanDomains, cleanIps) != null) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
         return cleanDomains to cleanIps
     }
+
+    private fun customRule(id: String, domains: List<String>, ips: List<String>, target: PolicyDestination) =
+        obj("kind" to "custom", "id" to id, "domains" to JSONArray(domains), "ips" to JSONArray(ips), "target" to target.toJson())
 
     /** Adds a custom policy rule with unique [id] and validated domain/IP matchers; materializes local policy on first edit. */
     fun addCustomRule(
@@ -825,15 +793,8 @@ class RoutingDraft private constructor(
         val rules = next.objects("rules").toMutableList()
         if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
         if (rules.any { it.string("kind") == "custom" && it.string("id") == id }) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-        val entry = obj(
-            "kind" to "custom",
-            "id" to id,
-            "domains" to JSONArray(cleanDomains),
-            "ips" to JSONArray(cleanIps),
-            "target" to target.toJson(),
-        )
         val defaultPos = rules.indexOfFirst { it.string("kind") == "managed" }.let { if (it < 0) rules.size else it }
-        rules.add((insertAt ?: defaultPos).coerceIn(0, rules.size), entry)
+        rules.add((insertAt ?: defaultPos).coerceIn(0, rules.size), customRule(id, cleanDomains, cleanIps, target))
         next.put("rules", JSONArray(rules))
         return withPolicy(next)
     }
@@ -846,13 +807,7 @@ class RoutingDraft private constructor(
         val rules = current.objects("rules").toMutableList()
         val at = rules.indexOfFirst { it.string("kind") == "custom" && it.string("id") == ruleId }
         if (at < 0) return this
-        rules[at] = obj(
-            "kind" to "custom",
-            "id" to ruleId,
-            "domains" to JSONArray(cleanDomains),
-            "ips" to JSONArray(cleanIps),
-            "target" to target.toJson(),
-        )
+        rules[at] = customRule(ruleId, cleanDomains, cleanIps, target)
         return withPolicy(current.copy().put("rules", JSONArray(rules)))
     }
 
@@ -897,13 +852,7 @@ class RoutingDraft private constructor(
         if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
         val section = rules.indexOfFirst { it.string("kind") == "builtin" && it.string("action") == from.name.lowercase() }
             .let { if (it < 0) rules.size else it }
-        rules.add(section, obj(
-            "kind" to "custom",
-            "id" to customRuleId,
-            "domains" to JSONArray(cleanDomains),
-            "ips" to JSONArray(cleanIps),
-            "target" to target.toJson(),
-        ))
+        rules.add(section, customRule(customRuleId, cleanDomains, cleanIps, target))
         next.put("rules", JSONArray(rules))
         return withPolicy(next) {
             for (net in listOf(false, true)) {
@@ -983,8 +932,11 @@ class RoutingDraft private constructor(
     /** The group's rules as typed, one per line. */
     fun text(action: PathAction, sites: String, networks: String) = edit { put(key(action, false), JSONArray(lines(sites))); put(key(action, true), JSONArray(lines(networks))) }
     /** Adds the Russian sites preset to Direct: the user's lines stay first and each site is added once. */
-    fun addRussianSites(sites: List<String> = RoutingPresets.current().russianSites) =
-        edit { put("DirectSites", JSONArray(lines(withSites(strings("DirectSites").joinToString("\n"), sites)))) }
+    fun addRussianSites(sites: List<String> = RoutingPresets.load().russianSites) =
+        edit {
+            val current = lines(strings("DirectSites").joinToString("\n"))
+            put("DirectSites", JSONArray(current + sites.filter { it !in current }))
+        }
 
     val proxyFallback: Boolean get() = cachedFallback ?: normalizedLazy.proxyFallback ?: true
 
@@ -1007,7 +959,7 @@ class RoutingDraft private constructor(
         }))
     /** One more resolver (DoU, no address yet), asked after the others; null when no more fit or unsupported. */
     fun addDnsRow(): RoutingDraft? =
-        if (dns.unsupported || dns.rows.size >= MAX_DNS_LOOKUPS) null else rows(nextRowId + 1) { add(DnsRow(id = "r$nextRowId", type = "DoU")) }
+        if (dns.unsupported || dns.rows.size >= DnsDomain.MAX_ROWS) null else rows(nextRowId + 1) { add(DnsRow(id = "r$nextRowId", type = "DoU")) }
     /** Removes resolver [index]; its DNS lists go to the first resolver left with sites of its own. */
     fun removeDnsRow(index: Int) = if (dns.unsupported || index !in dns.rows.indices || dns.rows.size == 1) this else rows { removeAt(index) }
     /** Moves resolver [index] by [step]: up is -1. */
@@ -1246,10 +1198,6 @@ internal object DnsEditorBoundary {
         try { RoutingDraft.open(original, policy = policy, defaults = defaults, customDns = customDns, domain = domain) }
         catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, policy = policy, defaults = defaults, customDns = customDns, domain = domain) }
 
-    fun decode(encoded: String, original: JSONObject?, policy: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
-        try { RoutingDraft.decode(encoded, domain) }
-        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, policy = policy, customDns = customDns, domain = domain) }
-
     fun load(composed: JSONObject, previous: RoutingDraft, policy: JSONObject? = previous.policy, domain: (String, JSONObject) -> JSONObject = previous.domain): RoutingDraft? =
         try { RoutingDraft.load(composed, previous, domain = domain, policy = policy) }
         catch (_: AppFailure) { null }
@@ -1318,18 +1266,6 @@ class RoutingChange(
 }
 
 object RoutingChanges {
-    /** The groups in the order [profile] checks them, resolved by Rust `routingDraft` `op: "normalize"`. */
-    fun routeOrder(
-        profile: JSONObject,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): List<PathAction> = RoutingDraftDomain.normalize(profile, domain).routeOrder
-
-    /** Where what no rule takes goes: true to the server; null when the decoder would refuse the value. */
-    fun proxyFallback(
-        profile: JSONObject,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): Boolean? = RoutingDraftDomain.normalize(profile, domain).proxyFallback
-
     /** What saving [after] with [afterPolicy] changes in [before] with [beforePolicy], computed by Rust `routingDraft`
      *  `op: "describe"`, each with independent undo via `op: "undo"`. [labelTarget] names a server or group. */
     fun describe(
@@ -1376,6 +1312,4 @@ object RoutingChanges {
             else -> throw AppFailure("invalid_input")
         }
     }
-
-    fun same(a: Any?, b: Any?): Boolean = DnsDomain.sameJson(a, b)
 }

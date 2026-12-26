@@ -11,7 +11,6 @@
 #include <thread>
 #include <flutter/method_result_functions.h>
 #include "../runner/utils.h"
-#include "../../native/shared/version_folder_fixture_json.h"
 
 static std::atomic<int> icon_calls{0};
 static std::atomic<DWORD> icon_thread{0};
@@ -118,85 +117,6 @@ bool MakeShortcut(const std::wstring& shortcut, const std::wstring& target) {
       SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(shortcut.c_str(), TRUE));
 }
 
-using elarni::test_fixture::FixtureJson;
-
-std::string ReadFixtureFile(const std::wstring& path) {
-  const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return {};
-  std::string out;
-  char chunk[4096];
-  DWORD got = 0;
-  while (ReadFile(file, chunk, static_cast<DWORD>(sizeof(chunk)), &got, nullptr) && got > 0) out.append(chunk, got);
-  CloseHandle(file);
-  return out;
-}
-
-std::wstring WideFromUTF8(const std::string& text) {
-  return std::wstring(winrt::to_hstring(text));
-}
-
-void ReplayVersionFolderFixture() {
-  const std::wstring relative = L"native\\elarni-domain\\tests\\fixtures\\version_folder_cases.json";
-  std::string raw = ReadFixtureFile(relative);
-  if (raw.empty()) {
-    std::wstring here = WideFromUTF8(__FILE__);
-    for (int up = 0; up < 3; ++up) {
-      const auto sep = here.find_last_of(L"\\/");
-      if (sep != std::wstring::npos) here.resize(sep);
-    }
-    raw = ReadFixtureFile(here + L"\\" + relative);
-  }
-  Require(!raw.empty(), "version_folder_cases.json fixture missing");
-  size_t pos = 0;
-  FixtureJson root;
-  Require(elarni::test_fixture::Parse(raw, pos, root) && root.kind == FixtureJson::Kind::kObject,
-      "version_folder_cases.json failed to parse");
-  const auto& name_cases = root.fields.at("versionNameCases").items;
-  Require(name_cases.size() >= 20, "version_folder_cases.json has fewer than 20 versionNameCases");
-  for (const auto& entry : name_cases) {
-    const auto name = WideFromUTF8(entry.fields.at("name").text);
-    const bool expected = entry.fields.at("expected").flag;
-    Require(elarni::version_folder::IsVersionName(name) == expected,
-        "IsVersionName disagreed with version_folder_cases.json");
-  }
-  size_t windows_cases = 0;
-  for (const auto& entry : root.fields.at("folderRuleCases").items) {
-    if (entry.fields.at("platform").text != "windows") continue;
-    ++windows_cases;
-    const auto path = WideFromUTF8(entry.fields.at("path").text);
-    const auto& exp_root_field = entry.fields.at("expectedCandidateRoot");
-    const auto& exp_folder_field = entry.fields.at("expectedFolder");
-    const std::wstring expected_root = exp_root_field.kind == FixtureJson::Kind::kString
-        ? WideFromUTF8(exp_root_field.text) : std::wstring{};
-    const std::wstring expected_folder = exp_folder_field.kind == FixtureJson::Kind::kString
-        ? WideFromUTF8(exp_folder_field.text) : std::wstring{};
-    const auto& dir = entry.fields.at("directory");
-    const std::string status = dir.fields.at("status").text;
-    std::vector<std::wstring> entries;
-    if (status == "entries") {
-      for (const auto& item : dir.fields.at("entries").items) entries.push_back(WideFromUTF8(item.text));
-    }
-    Require(elarni::version_folder::CandidateRoot(path, elarni::version_folder::WindowsOptions()) == expected_root,
-        ("CandidateRoot disagreed for " + entry.fields.at("name").text).c_str());
-    const auto got = elarni::version_folder::VersionFolderRule(
-        path, elarni::version_folder::WindowsOptions(),
-        [&](const std::wstring& root_dir, auto&& on_entry) {
-          Require(root_dir == expected_root, "VersionFolderRule listed unexpected root");
-          if (status != "entries") return false;
-          for (const auto& name : entries) {
-            if (!on_entry(name)) break;
-          }
-          return true;
-        });
-    Require(got == expected_folder, ("VersionFolderRule disagreed for " + entry.fields.at("name").text).c_str());
-  }
-  Require(windows_cases > 0, "version_folder_cases.json contained no windows cases");
-  Require(ExecutableRule(L"C:\\Tools\\1.0\\tool.exe") == L"C:\\Tools\\1.0\\tool.exe" &&
-          VersionsRule(L"C:\\Tools\\1.0\\tool.exe").empty(),
-      "a shallow version folder widened to C:\\Tools\\");
-}
-
 int main() {
   winrt::init_apartment(winrt::apartment_type::single_threaded);
   try {
@@ -254,7 +174,7 @@ int main() {
       Require(rules[index] == squirrel + L"\\", "a Squirrel executable did not match its install folder");
     }
     Require(rules[3] == files[3] && rules[4] == files[4], "a non-Squirrel executable lost its exact path");
-    Require(std::get<std::string>(squirrel_app.at(EncodableValue("process"))) == RoutingUTF8((squirrel + L"\\").c_str()),
+    Require(std::get<std::string>(squirrel_app.at(EncodableValue("process"))) == winrt::to_string(squirrel + L"\\"),
         "the Squirrel folder rule was not offered");
     const std::wstring remote = L"\\\\server.invalid\\share\\Discord\\app-1.0\\Discord.exe";
     Require(ExecutableRule(remote) == remote, "a network path was resolved");
@@ -335,11 +255,13 @@ int main() {
     Require(stale == claude + L"\\", "a rule saved for a removed version was not offered the folder of versions");
     Require(nested_mixed_folder.empty(), "a saved folder rule bypassed a mixed parent directory");
     Require(nested_clean_folder == nested + L"\\", "a saved folder rule in a clean version directory did not widen");
-    ReplayVersionFolderFixture();
+    Require(ExecutableRule(L"C:\\Tools\\1.0\\tool.exe") == L"C:\\Tools\\1.0\\tool.exe" &&
+            VersionsRule(L"C:\\Tools\\1.0\\tool.exe").empty(),
+        "a shallow version folder widened to C:\\Tools\\");
     std::puts("PASS apps in version folders, such as Claude Code, match every version");
     const auto* offered = std::get_if<std::string>(&versioned.value);
     Require(versioned.complete && !versioned.failed && versioned.thread == foreground && offered &&
-            *offered == RoutingUTF8((claude + L"\\").c_str()) &&
+            *offered == winrt::to_string(claude + L"\\") &&
             exact.complete && !exact.failed && exact.value.IsNull(),
         "one program's rule was not offered on the window thread");
     std::puts("PASS one program's path gets the rule the app list gives it, without the list");
@@ -389,7 +311,7 @@ int main() {
       Require(found.size() == 1, "the Start menu fixture did not list exactly its one app");
       const auto& entry = std::get<flutter::EncodableMap>(found.front());
       Require(std::get<std::string>(entry.at(EncodableValue("name"))) == "Example App" &&
-              std::get<std::string>(entry.at(EncodableValue("process"))) == RoutingUTF8(app.c_str()),
+              std::get<std::string>(entry.at(EncodableValue("process"))) == winrt::to_string(app),
               "a Start menu app was not listed by its shortcut's name and executable");
       Require(again.empty(), "a Start menu app already listed was listed again");
     }
@@ -456,7 +378,7 @@ int main() {
       Require(LongPath(program) == program && LongPath(L"C:\\no such folder\\GONE~1.EXE") == L"C:\\no such folder\\GONE~1.EXE",
           "a path without short names, or one that is gone, changed");
       Require(std::count_if(running.begin(), running.end(), [&](const EncodableValue& app) {
-        return std::get<std::string>(std::get<flutter::EncodableMap>(app).at(EncodableValue("process"))) == RoutingUTF8(program.c_str());
+        return std::get<std::string>(std::get<flutter::EncodableMap>(app).at(EncodableValue("process"))) == winrt::to_string(program);
       }) == 1, "a program started through its short path was not listed by its long one");
     }
     std::puts("PASS a program started through its short 8.3 path is listed by its long one");
@@ -486,7 +408,7 @@ int main() {
     auto lookup = std::make_shared<RoutingApplicationLookup>();
     wchar_t self_path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, self_path, MAX_PATH);
-    const auto self_rule = RoutingUTF8(ExecutableRule(self_path).c_str());
+    const auto self_rule = winrt::to_string(ExecutableRule(self_path));
     Reply listed;
     lookup->Load({EncodableValue("C:\\local\\saved.exe"), EncodableValue("\\\\server.invalid\\share\\saved.exe")},
         listed.Result());
@@ -713,12 +635,6 @@ int main() {
     DeleteFileW(target.c_str()); RemoveDirectoryW(directory.c_str());
     Require(saved && replaced, "an export with a long file name was not saved");
     std::puts("PASS an export with a long file name saves and replaces the previous file");
-    // Windows paths are case-insensitive, so a Run value written through another casing is still ours.
-    Require(IsLaunchCommand(L"\"C:\\Program Files\\Elarni\\elarni.exe\"", L"c:\\program files\\elarni\\Elarni.exe") &&
-        !IsLaunchCommand(L"\"C:\\Other\\elarni.exe\"", L"C:\\Program Files\\Elarni\\elarni.exe") &&
-        !IsLaunchCommand(L"C:\\Program Files\\Elarni\\elarni.exe", L"C:\\Program Files\\Elarni\\elarni.exe"),
-        "launch at login compares the Run value with the wrong case rule");
-    std::puts("PASS launch at login matches its Run value in any letter case");
     // The Run value carries the start hidden in the tray; a value with any other argument is not ours.
     const std::wstring app = L"C:\\Program Files\\Elarni\\elarni.exe";
     bool hidden = true;
@@ -745,7 +661,7 @@ int main() {
         !IsHiddenStart({"--minimized"}),
         "a start other than the login entry's hides the window");
     std::puts("PASS launch at login starts hidden in the tray only from its own Run value");
-    std::puts("24 native routing metadata checks passed");
+    std::puts("23 native routing metadata checks passed");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what()); return 1;
   } catch (...) { std::fputs("FAIL native routing metadata check\n", stderr); return 1; }

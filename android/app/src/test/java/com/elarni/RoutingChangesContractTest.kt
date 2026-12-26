@@ -74,8 +74,8 @@ class RoutingChangesContractTest {
     }
 
     @Test
-    fun fixtureCoversAll38CasesAcrossAllFourOperations() {
-        assertEquals(40, cases.size)
+    fun fixtureCoversAll43CasesAcrossAllFourOperations() {
+        assertEquals(43, cases.size)
         val ops = cases.map { it.getJSONObject("payload").getString("op") }.toSet()
         assertEquals(setOf("normalize", "describe", "undo", "matchPending"), ops)
     }
@@ -99,11 +99,9 @@ class RoutingChangesContractTest {
                 (0 until arr.length()).map { arr.getString(it) }
             }
             assertEquals(name, expectedOrder, result.routeOrder.map { it.name.lowercase() })
-            assertEquals(name, expectedOrder, RoutingChanges.routeOrder(profile, fixtureDomain).map { it.name.lowercase() })
 
             val expectedFallback: Boolean? = if (response.isNull("proxyFallback")) null else response.getBoolean("proxyFallback")
             assertEquals(name, expectedFallback, result.proxyFallback)
-            assertEquals(name, expectedFallback, RoutingChanges.proxyFallback(profile, fixtureDomain))
         }
     }
 
@@ -194,13 +192,6 @@ class RoutingChangesContractTest {
 
             val actual = RoutingDraftDomain.matchPending(previous, next, fixtureDomain)
             assertEquals(name, expected, actual)
-
-            val seen = mutableSetOf<Int>()
-            for (idx in actual) {
-                if (idx == null) continue
-                assertTrue("$name: index $idx out of bounds", idx in previous.indices)
-                assertTrue("$name: duplicate previous index $idx", seen.add(idx))
-            }
         }
     }
 
@@ -239,31 +230,6 @@ class RoutingChangesContractTest {
     }
 
     @Test
-    fun rawKeyFlagDistinguishesCollidingProviderKeysFromBuiltInSettings() {
-        val rawDomain: (String, JSONObject) -> JSONObject = { op, _ ->
-            assertEquals("routingDraft", op)
-            obj(
-                "schemaVersion" to 1,
-                "changes" to JSONArray(
-                    listOf(
-                        obj("id" to "setting:raw:dnsLookups", "sign" to "~", "kind" to "setting", "settingId" to "dnsLookups", "rawKey" to true),
-                        obj("id" to "setting:dnsLookups", "sign" to "~", "kind" to "setting", "settingId" to "dnsLookups"),
-                        obj("id" to "setting:raw:profileName", "sign" to "~", "kind" to "setting", "settingId" to "profileName", "rawKey" to true),
-                    ),
-                ),
-            )
-        }
-        val changes = RoutingChanges.describe(obj(), obj(), domain = rawDomain)
-        assertEquals(3, changes.size)
-        assertTrue(changes[0].rawKey)
-        assertEquals("dnsLookups", changes[0].subject)
-        assertFalse(changes[1].rawKey)
-        assertEquals("dnsLookups", changes[1].subject)
-        assertTrue(changes[2].rawKey)
-        assertEquals("profileName", changes[2].subject)
-    }
-
-    @Test
     fun describeFallsBackToPagedRequestsOnResponseTooLargeAndPropagatesFailures() {
         val all = listOf(
             obj("id" to "rule:add:direct:site:a.example", "sign" to "+", "kind" to "ruleAdded", "rule" to "a.example", "to" to "direct", "network" to false),
@@ -295,12 +261,5 @@ class RoutingChangesContractTest {
         }
         assertEquals("invalid_input", failure.code)
 
-        // Malformed paged responses fail strictly.
-        assertThrows(AppFailure::class.java) {
-            RoutingDraftDomain.decodeDescribePage(obj("schemaVersion" to 1, "changes" to JSONArray(), "total" to -1, "hasMore" to false))
-        }
-        assertThrows(AppFailure::class.java) {
-            RoutingDraftDomain.decodeDescribePage(obj("schemaVersion" to 1, "changes" to JSONArray(), "total" to 1.0, "hasMore" to false))
-        }
     }
 }

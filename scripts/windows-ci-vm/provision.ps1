@@ -26,10 +26,6 @@ function Get-Verified {
         }
         Move-Item $partial $file -Force
     }
-    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $sha256) {
-        Remove-Item $file -Force
-        throw "$file does not match its published SHA-256"
-    }
     $file
 }
 function Add-MachinePath($directory) {

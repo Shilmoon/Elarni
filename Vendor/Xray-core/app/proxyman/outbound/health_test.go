@@ -20,6 +20,9 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
+// anyOwner reads the account of every owner together.
+var anyOwner routing.FlowOwnerKey
+
 // watchedPipe is a connection the account watches, and the server's end of it.
 func watchedPipe(t *testing.T, health *Health) (*stat.CounterConnection, net.Conn) {
 	t.Helper()
@@ -28,7 +31,7 @@ func watchedPipe(t *testing.T, health *Health) (*stat.CounterConnection, net.Con
 		_ = near.Close()
 		_ = far.Close()
 	})
-	return health.watch(context.Background(), near, nil, nil, false, nil).(*stat.CounterConnection), far
+	return health.watch(context.Background(), near, nil, nil, nil).(*stat.CounterConnection), far
 }
 
 // ended reports whether the other end of a pipe was closed.
@@ -58,18 +61,18 @@ func TestHealthCountsARequestSentThroughABufferedWriter(t *testing.T) {
 	}
 	defer far.Close()
 	health := &Health{}
-	connection := health.watch(context.Background(), near, nil, nil, false, nil)
+	connection := health.watch(context.Background(), near, nil, nil, nil)
 	writer := buf.NewBufferedWriter(buf.NewWriter(connection))
 	if _, err := writer.Write([]byte("header and request")); err != nil {
 		t.Fatal(err)
 	}
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("bytes that were not sent yet are a wait: %+v", view)
 	}
 	if err := writer.SetBuffered(false); err != nil {
 		t.Fatal(err)
 	}
-	if view := health.View(time.Time{}); view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); view.Asked.IsZero() {
 		t.Fatalf("the request that was flushed is no wait: %+v", view)
 	}
 	if _, err := far.Write([]byte("answer")); err != nil {
@@ -78,14 +81,14 @@ func TestHealthCountsARequestSentThroughABufferedWriter(t *testing.T) {
 	if _, err := connection.Read(make([]byte, 16)); err != nil {
 		t.Fatal(err)
 	}
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("an answered connection still waits: %+v", view)
 	}
 	// Once it buffers no more, the writer passes plain writes on the same way.
 	if _, err := writer.Write([]byte("next request")); err != nil {
 		t.Fatal(err)
 	}
-	if view := health.View(time.Time{}); view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); view.Asked.IsZero() {
 		t.Fatalf("the next request is no wait: %+v", view)
 	}
 }
@@ -102,12 +105,12 @@ func TestHealthCountsAConnectionGivenToTheServerAsUse(t *testing.T) {
 	handler := &Handler{proxy: ownCarrier{}}
 	health := handler.Health()
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.DomainAddress("site.test"), 80)}})
-	handler.Dispatch(ContextWithProbe(ctx), &transport.Link{})
-	if view := health.View(time.Time{}); !view.Used.IsZero() {
+	handler.Dispatch(session.ContextWithProbe(ctx), &transport.Link{})
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Used.IsZero() {
 		t.Fatalf("a probe counts as use: %+v", view)
 	}
 	handler.Dispatch(ctx, &transport.Link{})
-	if view := health.View(time.Time{}); view.Used.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); view.Used.IsZero() {
 		t.Fatalf("a connection given to the server is no use of it: %+v", view)
 	}
 }
@@ -132,9 +135,9 @@ func TestHealthReadsAGivenUpWaitWithItsLength(t *testing.T) {
 	}()
 	for range 20000 {
 		health.mu.Lock()
-		health.left(healthNow() - int64(time.Second))
+		health.ownerStateLocked(anyOwner).left(healthNow() - int64(time.Second))
 		health.mu.Unlock()
-		if view := health.View(time.Time{}); !view.Left.IsZero() && view.LeftFor < time.Second {
+		if view := health.ViewOwner(anyOwner, time.Time{}); !view.Left.IsZero() && view.LeftFor < time.Second {
 			close(stop)
 			<-done
 			t.Fatalf("a wait that was given up after a second is read as %v long", view.LeftFor)
@@ -148,31 +151,31 @@ func TestHealthReadsAGivenUpWaitWithItsLength(t *testing.T) {
 // its own connection gave up says nothing about the server but how long it was waited for.
 func TestHealthCountsDialsThatSayWhatTheServerDid(t *testing.T) {
 	health := &Health{}
-	hanging := health.dialBegan(context.Background(), false, func() {})
-	if view := health.View(time.Time{}); view.Asked.IsZero() || view.DialFailures != 0 {
+	hanging := health.dialBegan(context.Background(), func() {})
+	if view := health.ViewOwner(anyOwner, time.Time{}); view.Asked.IsZero() || view.DialFailures != 0 {
 		t.Fatalf("with a dial in flight: %+v", view)
 	}
 	// The caller saw the server answer after that dial began: it is no evidence any more.
-	if view := health.View(time.Now()); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Now()); !view.Asked.IsZero() {
 		t.Fatalf("a dial from before the cutoff still counts: %+v", view)
 	}
 	time.Sleep(20 * time.Millisecond)
 	health.dialEnded(hanging, false, false)
-	view := health.View(time.Time{})
+	view := health.ViewOwner(anyOwner, time.Time{})
 	if !view.Asked.IsZero() || view.DialFailures != 0 {
 		t.Fatalf("after its connection gave the dial up: %+v", view)
 	}
 	if view.Left.IsZero() || view.LeftFor < 20*time.Millisecond || view.LeftFor > 10*time.Second {
 		t.Fatalf("the wait that was given up: %+v", view)
 	}
-	health.dialEnded(health.dialBegan(context.Background(), false, func() {}), true, false)
-	health.dialEnded(health.dialBegan(context.Background(), false, func() {}), true, false)
-	view = health.View(time.Time{})
+	health.dialEnded(health.dialBegan(context.Background(), func() {}), true, false)
+	health.dialEnded(health.dialBegan(context.Background(), func() {}), true, false)
+	view = health.ViewOwner(anyOwner, time.Time{})
 	if view.DialFailures != 2 || view.FailedAt.IsZero() || !view.Asked.IsZero() {
 		t.Fatalf("after two failed dials: %+v", view)
 	}
-	health.dialEnded(health.dialBegan(context.Background(), false, func() {}), true, true)
-	if view := health.View(time.Time{}); view.DialFailures != 0 || !view.FailedAt.IsZero() {
+	health.dialEnded(health.dialBegan(context.Background(), func() {}), true, true)
+	if view := health.ViewOwner(anyOwner, time.Time{}); view.DialFailures != 0 || !view.FailedAt.IsZero() {
 		t.Fatalf("after a dial that connected: %+v", view)
 	}
 }
@@ -184,62 +187,26 @@ func TestHealthWaitsFromTheFirstBytesSentToTheNextReceived(t *testing.T) {
 	connection, _ := watchedPipe(t, health)
 	sent, received := connection.WriteCounter, connection.ReadCounter
 	sent.Add(0)
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("nothing was sent: %+v", view)
 	}
 	sent.Add(10)
-	first := health.View(time.Time{}).Asked
+	first := health.ViewOwner(anyOwner, time.Time{}).Asked
 	if first.IsZero() {
 		t.Fatal("bytes were sent and the server owes nothing")
 	}
 	time.Sleep(2 * time.Millisecond)
 	sent.Add(10)
-	if again := health.View(time.Time{}).Asked; !again.Equal(first) {
+	if again := health.ViewOwner(anyOwner, time.Time{}).Asked; !again.Equal(first) {
 		t.Fatalf("the wait began at %v, then at %v", first, again)
 	}
 	received.Add(0)
-	if view := health.View(time.Time{}); view.Asked.IsZero() || !view.Heard.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); view.Asked.IsZero() || !view.Heard.IsZero() {
 		t.Fatalf("nothing was received: %+v", view)
 	}
 	received.Add(1)
-	if view := health.View(time.Time{}); !view.Asked.IsZero() || view.Heard.IsZero() || view.Used.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() || view.Heard.IsZero() || view.Used.IsZero() {
 		t.Fatalf("after bytes were received: %+v", view)
-	}
-}
-
-// The selector's own probes prove the server alive, and that is all they say: a probe that hangs
-// or is given up is the selector's to judge, not evidence from an app, and its bytes are no use
-// of the server.
-func TestHealthLeavesProbesOutOfTheEvidence(t *testing.T) {
-	health := &Health{}
-	dial := health.dialBegan(context.Background(), true, nil)
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
-		t.Fatalf("with a probe's dial in flight: %+v", view)
-	}
-	time.Sleep(5 * time.Millisecond)
-	health.dialEnded(dial, false, false)
-	if view := health.View(time.Time{}); !view.Left.IsZero() {
-		t.Fatalf("after a probe's dial was given up: %+v", view)
-	}
-	near, far := net.Pipe()
-	defer far.Close()
-	probe := health.watch(context.Background(), near, nil, nil, true, nil).(*stat.CounterConnection)
-	probe.WriteCounter.Add(10)
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
-		t.Fatalf("with a probe that waits: %+v", view)
-	}
-	_ = probe.Close()
-	if view := health.View(time.Time{}); !view.Left.IsZero() {
-		t.Fatalf("after a probe that waited was closed: %+v", view)
-	}
-	probe.ReadCounter.Add(10)
-	if view := health.View(time.Time{}); view.Heard.IsZero() || !view.Used.IsZero() {
-		t.Fatalf("after a probe was answered: %+v", view)
-	}
-	// A dial of a probe that fails or connects says what the server did, like any other.
-	health.dialEnded(health.dialBegan(context.Background(), true, nil), true, false)
-	if view := health.View(time.Time{}); view.DialFailures != 1 {
-		t.Fatalf("after a probe's dial failed: %+v", view)
 	}
 }
 
@@ -251,20 +218,20 @@ func TestHealthKeepsAConnectionsWaitWhileAnotherIsAnswered(t *testing.T) {
 	frozen, _ := watchedPipe(t, health)
 	other, _ := watchedPipe(t, health)
 	frozen.WriteCounter.Add(10)
-	asked := health.View(time.Time{}).Asked
+	asked := health.ViewOwner(anyOwner, time.Time{}).Asked
 	time.Sleep(2 * time.Millisecond)
 	other.WriteCounter.Add(10)
 	other.ReadCounter.Add(10)
-	view := health.View(time.Time{})
+	view := health.ViewOwner(anyOwner, time.Time{})
 	if !view.Asked.Equal(asked) || view.Heard.IsZero() {
 		t.Fatalf("after another connection was answered: %+v, asked at %v", view, asked)
 	}
 	// What the caller has seen the server answer since is left out, here too.
-	if view := health.View(time.Now()); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Now()); !view.Asked.IsZero() {
 		t.Fatalf("a wait from before the cutoff still counts: %+v", view)
 	}
 	frozen.ReadCounter.Add(1)
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("after the waiting connection was answered: %+v", view)
 	}
 }
@@ -275,26 +242,26 @@ func TestHealthRemembersAWaitThatWasGivenUp(t *testing.T) {
 	health := &Health{}
 	connection, _ := watchedPipe(t, health)
 	connection.WriteCounter.Add(10)
-	asked := health.View(time.Time{}).Asked
+	asked := health.ViewOwner(anyOwner, time.Time{}).Asked
 	time.Sleep(20 * time.Millisecond)
 	_ = connection.Close()
 	_ = connection.Close()
-	view := health.View(time.Time{})
+	view := health.ViewOwner(anyOwner, time.Time{})
 	if !view.Asked.IsZero() || !view.Left.Equal(asked) || view.LeftFor < 20*time.Millisecond {
 		t.Fatalf("after the waiting connection was closed: %+v, asked at %v", view, asked)
 	}
-	if view := health.View(time.Now()); !view.Left.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Now()); !view.Left.IsZero() {
 		t.Fatalf("a wait given up before the cutoff still counts: %+v", view)
 	}
 	// A connection that owed nothing when it closed leaves nothing.
 	quiet, _ := watchedPipe(t, health)
 	quiet.WriteCounter.Add(10)
 	quiet.ReadCounter.Add(10)
-	if view := health.View(time.Time{}); !view.Left.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Left.IsZero() {
 		t.Fatalf("after the server was heard: %+v", view)
 	}
 	_ = quiet.Close()
-	if view := health.View(time.Time{}); !view.Left.IsZero() || !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Left.IsZero() || !view.Asked.IsZero() {
 		t.Fatalf("after a connection that owed nothing was closed: %+v", view)
 	}
 }
@@ -304,7 +271,7 @@ func TestHealthRemembersAWaitThatWasGivenUp(t *testing.T) {
 func TestHealthClosesTheConnectionsThatStalled(t *testing.T) {
 	health := &Health{}
 	waiting, waitingFar := watchedPipe(t, health)
-	idle, idleFar := watchedPipe(t, health)
+	_, idleFar := watchedPipe(t, health)
 	live, liveFar := watchedPipe(t, health)
 	waiting.WriteCounter.Add(10)
 	time.Sleep(5 * time.Millisecond)
@@ -312,25 +279,24 @@ func TestHealthClosesTheConnectionsThatStalled(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	live.WriteCounter.Add(10)
 	live.ReadCounter.Add(10)
-	if closed := health.CloseStalled(since, false); closed != 1 {
+	if closed := health.CloseStalledOlderThanForOwner(anyOwner, since, 0, false); closed != 1 {
 		t.Fatalf("closed %d connections that waited", closed)
 	}
 	if !ended(waitingFar) || ended(idleFar) || ended(liveFar) {
 		t.Fatal("not only the waiting connection was closed")
 	}
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("after the waiting connection was closed: %+v", view)
 	}
-	if closed := health.CloseStalled(since, false); closed != 0 {
+	if closed := health.CloseStalledOlderThanForOwner(anyOwner, since, 0, false); closed != 0 {
 		t.Fatalf("closed %d connections again", closed)
 	}
-	if closed := health.CloseStalled(since, true); closed != 1 {
+	if closed := health.CloseStalledOlderThanForOwner(anyOwner, since, 0, true); closed != 1 {
 		t.Fatalf("closed %d connections the server sent nothing on", closed)
 	}
 	if !ended(idleFar) || ended(liveFar) {
 		t.Fatal("not only the silent connection was closed")
 	}
-	_ = idle
 }
 
 func TestHealthMonotonicCloseStalledOlderThanAndViewCutoff(t *testing.T) {
@@ -342,63 +308,18 @@ func TestHealthMonotonicCloseStalledOlderThanAndViewCutoff(t *testing.T) {
 	time.Sleep(25 * time.Millisecond)
 	fresh.WriteCounter.Add(10)
 
-	// CloseStalledOlderThan computes monotonic cutoff without stripping the monotonic clock.
-	if closed := health.CloseStalledOlderThan(time.Now(), 15*time.Millisecond, false); closed != 1 {
-		t.Fatalf("CloseStalledOlderThan closed %d connections, want 1", closed)
+	// CloseStalledOlderThanForOwner computes monotonic cutoff without stripping the monotonic clock.
+	if closed := health.CloseStalledOlderThanForOwner(anyOwner, time.Now(), 15*time.Millisecond, false); closed != 1 {
+		t.Fatalf("CloseStalledOlderThanForOwner closed %d connections, want 1", closed)
 	}
 	if !ended(stalledFar) || ended(freshFar) {
 		t.Fatal("expected only the older stalled connection to be closed")
 	}
 
-	// Wall-only cutoff stripped via Round(0) still works consistently with View().
+	// Wall-only cutoff stripped via Round(0) still works consistently with ViewOwner().
 	wallOnlyFuture := time.Now().Add(time.Second).Round(0)
-	if view := health.View(wallOnlyFuture); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, wallOnlyFuture); !view.Asked.IsZero() {
 		t.Fatalf("expected future wall-only cutoff to filter out wait, got %+v", view)
-	}
-}
-
-func TestHealthFastReplyBeforeWriteCompletionDoesNotMarkConnectionWaiting(t *testing.T) {
-	health := &Health{}
-	conn, far := watchedPipe(t, health)
-
-	type writeSpan interface {
-		BeginWrite() uint64
-		AddAfter(seq uint64, bytes int64) int64
-		UncountedAfter(seq uint64, bytes int64)
-	}
-	span, ok := conn.WriteCounter.(writeSpan)
-	if !ok {
-		t.Fatal("watched WriteCounter does not implement writeSpan")
-	}
-
-	// Simulate a fast loopback reply read before the writer goroutine records its write completion.
-	seq := span.BeginWrite()
-	conn.ReadCounter.Add(16)
-	span.AddAfter(seq, 16)
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
-		t.Fatalf("AddAfter following a read left connection waiting: %+v", view)
-	}
-
-	seq = span.BeginWrite()
-	conn.ReadCounter.Add(8)
-	span.UncountedAfter(seq, 8)
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
-		t.Fatalf("UncountedAfter following a read left connection waiting: %+v", view)
-	}
-
-	time.Sleep(25 * time.Millisecond)
-	if closed := health.CloseStalledOlderThan(time.Now(), 10*time.Millisecond, false); closed != 0 {
-		t.Fatalf("CloseStalledOlderThan closed %d idle connections", closed)
-	}
-	if ended(far) {
-		t.Fatal("idle connection was closed after fast reply")
-	}
-
-	// Without an intervening read, BeginWrite + AddAfter marks the connection waiting normally.
-	seq = span.BeginWrite()
-	span.AddAfter(seq, 12)
-	if view := health.View(time.Time{}); view.Asked.IsZero() {
-		t.Fatal("AddAfter without intervening read did not mark connection waiting")
 	}
 }
 
@@ -452,14 +373,14 @@ func TestHealthTakesAnAnswerThatCameWhileTheWriteWasUnderWay(t *testing.T) {
 					connection.ReadCounter.Add(int64(len("answer")))
 				}
 			}}
-			connection = health.watch(context.Background(), conn, nil, nil, false, nil).(*stat.CounterConnection)
+			connection = health.watch(context.Background(), conn, nil, nil, nil).(*stat.CounterConnection)
 			if err := write(connection); err != nil {
 				t.Fatal(err)
 			}
-			if view := health.View(time.Time{}); !view.Asked.IsZero() {
+			if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() {
 				t.Fatalf("the server answered during the write and still owes: %+v", view)
 			}
-			if closed := health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false); closed != 0 {
+			if closed := health.CloseStalledOlderThanForOwner(anyOwner, time.Now().Add(time.Hour), 0, false); closed != 0 {
 				t.Fatalf("%d answered connections were ended as stalled", closed)
 			}
 
@@ -469,7 +390,7 @@ func TestHealthTakesAnAnswerThatCameWhileTheWriteWasUnderWay(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := time.Now()
-			if asked := health.View(time.Time{}).Asked; asked.Before(began) || asked.After(done) {
+			if asked := health.ViewOwner(anyOwner, time.Time{}).Asked; asked.Before(began) || asked.After(done) {
 				t.Fatalf("an unanswered write from %v to %v waits since %v", began, done, asked)
 			}
 		})
@@ -498,7 +419,7 @@ func TestHealthTakesAnAnswerToWritesThatOverlapped(t *testing.T) {
 		_ = far.Close()
 	})
 	conn := heldConn{Conn: near, entered: make(chan struct{}), release: make(chan struct{})}
-	connection := health.watch(context.Background(), conn, nil, nil, false, nil).(*stat.CounterConnection)
+	connection := health.watch(context.Background(), conn, nil, nil, nil).(*stat.CounterConnection)
 	var writes sync.WaitGroup
 	for range 2 {
 		writes.Go(func() { _, _ = connection.Write([]byte("request")) })
@@ -509,7 +430,7 @@ func TestHealthTakesAnAnswerToWritesThatOverlapped(t *testing.T) {
 	conn.release <- struct{}{}
 	conn.release <- struct{}{}
 	writes.Wait()
-	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("the server answered both writes and still owes: %+v", view)
 	}
 }
@@ -517,26 +438,25 @@ func TestHealthTakesAnAnswerToWritesThatOverlapped(t *testing.T) {
 // Health isolates waits, given-up waits, usage, dial failures, probes, and stalled connection
 // closures per logical owner even when two owners share the same outbound handler.
 func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
-	health := &Health{}
+	server := &testServer{dials: make(chan *testDial)}
+	handler := testHandler(server)
+	health := handler.Health()
 	recOwner := RecoveryHealthOwner("elarni-failover")
 	g1Owner := PolicyGroupHealthOwner("elarni-policy-g1")
 	g2Owner := PolicyGroupHealthOwner("elarni-policy-g2")
 	perAppOwner := routing.FlowOwnerKey{Role: routing.FlowOwnerPerApp}
 
-	watchAs := func(owner routing.FlowOwnerKey, probe bool) (*stat.CounterConnection, net.Conn) {
+	watchAs := func(owner routing.FlowOwnerKey) (*stat.CounterConnection, net.Conn) {
 		near, far := net.Pipe()
 		t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
 		ctx := routing.ContextWithFlowOwner(context.Background(), owner)
-		if probe {
-			ctx = ContextWithProbe(ctx)
-		}
-		return health.watch(ctx, near, nil, nil, probe, nil).(*stat.CounterConnection), far
+		return health.watch(ctx, near, nil, nil, nil).(*stat.CounterConnection), far
 	}
 
-	g1Conn, g1Far := watchAs(g1Owner, false)
-	g2Conn, g2Far := watchAs(g2Owner, false)
-	recConn, recFar := watchAs(recOwner, false)
-	perAppConn, perAppFar := watchAs(perAppOwner, false)
+	g1Conn, g1Far := watchAs(g1Owner)
+	g2Conn, g2Far := watchAs(g2Owner)
+	recConn, recFar := watchAs(recOwner)
+	perAppConn, perAppFar := watchAs(perAppOwner)
 
 	// G1 stalls; G2, Recovery, and Per-App must see zero Asked/Left/Used from G1.
 	g1Conn.WriteCounter.Add(16)
@@ -562,7 +482,7 @@ func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
 	dialing := func(owner routing.FlowOwnerKey) context.Context {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		health.dialBegan(routing.ContextWithFlowOwner(context.Background(), owner), false, cancel)
+		health.dialBegan(routing.ContextWithFlowOwner(context.Background(), owner), cancel)
 		return ctx
 	}
 	g1Dial, perAppDial := dialing(g1Owner), dialing(perAppOwner)
@@ -575,7 +495,7 @@ func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
 	}
 
 	// Recovery stalls and closes only Recovery, sparing Per-App, G2, and unowned (unknown) flows.
-	unknownConn, unknownFar := watchAs(routing.FlowOwnerKey{}, false)
+	unknownConn, unknownFar := watchAs(routing.FlowOwnerKey{})
 	recConn.WriteCounter.Add(16)
 	perAppConn.WriteCounter.Add(16)
 	g2Conn.WriteCounter.Add(16)
@@ -591,29 +511,20 @@ func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
 		t.Fatal("Recovery owner filter must never match FlowOwnerUnknown")
 	}
 
-	// Active probes (both failed dials and successful reads) MUST NOT mutate passive per-owner
-	// observations (ViewOwner: DialFailures, FailedAt, Heard, Used, Left), while leaving legacy
-	// handler-wide View behavior intact.
-	fresh := &Health{}
-	recProbeCtx := ContextWithProbe(routing.ContextWithFlowOwner(context.Background(), recOwner))
-	fresh.dialEnded(fresh.dialBegan(recProbeCtx, true, nil), true, false)
-	if v := fresh.ViewOwner(recOwner, time.Time{}); v.DialFailures != 0 || !v.FailedAt.IsZero() || !v.Heard.IsZero() || !v.Used.IsZero() || !v.Left.IsZero() {
-		t.Fatalf("failed active probe mutated passive ViewOwner on fresh health: %+v", v)
-	}
-	if gv := fresh.View(time.Time{}); gv.DialFailures != 1 {
-		t.Fatalf("legacy global View DialFailures = %d, want 1", gv.DialFailures)
-	}
-
 	// On health where Recovery already recorded a passive given-up wait (Left) from app traffic,
-	// a successful Recovery probe read and dial must NOT update ViewOwner.Heard or clear Left.
+	// a successful Recovery probe read and dial must NOT update ViewOwner.Heard or clear Left, and
+	// a failed one is no DialFailure.
 	beforeProbe := health.ViewOwner(recOwner, time.Time{})
 	if beforeProbe.Left.IsZero() || !beforeProbe.Heard.IsZero() {
 		t.Fatalf("expected passive Left and zero Heard before probe, got %+v", beforeProbe)
 	}
-	probeConn, _ := watchAs(recOwner, true)
-	probeConn.ReadCounter.Add(8)
-	health.dialEnded(health.dialBegan(recProbeCtx, true, nil), true, true)
-	health.dialEnded(health.dialBegan(recProbeCtx, true, nil), true, false)
+	recProbeCtx := session.ContextWithProbe(routing.ContextWithFlowOwner(context.Background(), recOwner))
+	probeConn, probeFar := server.connect(t, handler, recProbeCtx, nil)
+	go func() { _, _ = probeFar.Write([]byte("answer")) }()
+	if _, err := probeConn.Read(make([]byte, 8)); err != nil {
+		t.Fatal(err)
+	}
+	server.connect(t, handler, recProbeCtx, errors.New("refused"))
 	afterProbe := health.ViewOwner(recOwner, time.Time{})
 	if !afterProbe.Heard.IsZero() || !afterProbe.Used.IsZero() || afterProbe.DialFailures != 0 || afterProbe.Left != beforeProbe.Left || afterProbe.LeftFor != beforeProbe.LeftFor {
 		t.Fatalf("active probe mutated passive Recovery ViewOwner: before=%+v after=%+v", beforeProbe, afterProbe)
@@ -674,6 +585,72 @@ func testHandler(server *testServer) *Handler {
 
 var testDestination = xnet.TCPDestination(xnet.LocalHostIP, 443)
 
+// connect dials through handler and answers the dial, and returns both ends of the connection.
+func (s *testServer) connect(t *testing.T, handler *Handler, ctx context.Context, answer error) (stat.Connection, net.Conn) {
+	t.Helper()
+	dials := make(chan *testDial, 1)
+	go func() {
+		dial := <-s.dials
+		dial.answer <- answer
+		dials <- dial
+	}()
+	connection, err := handler.Dial(ctx, testDestination)
+	if err != answer {
+		t.Fatalf("the dial ended with %v, want %v", err, answer)
+	}
+	return connection, (<-dials).far
+}
+
+// A probe that hangs, fails, is given up or is answered is the selector's to judge, not evidence from
+// an app, and its bytes are no use of the server.
+func TestHealthLeavesProbesOutOfTheEvidence(t *testing.T) {
+	server := &testServer{dials: make(chan *testDial)}
+	handler := testHandler(server)
+	health := handler.Health()
+	untouched := func(when string) {
+		t.Helper()
+		if view := health.ViewOwner(anyOwner, time.Time{}); view != (HealthView{}) {
+			t.Fatalf("%s: %+v", when, view)
+		}
+	}
+	ctx, giveUp := context.WithCancel(session.ContextWithProbe(context.Background()))
+	defer giveUp()
+	givenUp := make(chan error, 1)
+	go func() {
+		_, err := handler.Dial(ctx, testDestination)
+		givenUp <- err
+	}()
+	<-server.dials
+	untouched("with a probe's dial in flight")
+	giveUp()
+	if err := <-givenUp; err == nil {
+		t.Fatal("a probe's dial that was given up connected")
+	}
+	untouched("after a probe's dial was given up")
+	ctx = session.ContextWithProbe(context.Background())
+	server.connect(t, handler, ctx, errors.New("refused"))
+	untouched("after a probe's dial failed")
+	probe, far := server.connect(t, handler, ctx, nil)
+	go func() {
+		_, _ = far.Read(make([]byte, 8))
+		_, _ = far.Write([]byte("answer"))
+		_, _ = far.Read(make([]byte, 8))
+	}()
+	if _, err := probe.Write([]byte("question")); err != nil {
+		t.Fatal(err)
+	}
+	untouched("with a probe that waits")
+	if _, err := probe.Read(make([]byte, 8)); err != nil {
+		t.Fatal(err)
+	}
+	untouched("after a probe was answered")
+	if _, err := probe.Write([]byte("question")); err != nil {
+		t.Fatal(err)
+	}
+	_ = probe.Close()
+	untouched("after a probe that waited was closed")
+}
+
 // A dial that has waited since before the cutoff, on a server the failover left, is ended, and a
 // proxy's retry takes that end as final: another attempt on that server is futile. It is no
 // evidence against the server. A younger dial and a probe's wait on.
@@ -694,14 +671,14 @@ func TestHealthEndsTheDialsThatStalled(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	waiting := make(chan error, 2)
 	var young []*testDial
-	for _, ctx := range []context.Context{context.Background(), ContextWithProbe(context.Background())} {
+	for _, ctx := range []context.Context{context.Background(), session.ContextWithProbe(context.Background())} {
 		go func() {
 			_, err := handler.Dial(ctx, testDestination)
 			waiting <- err
 		}()
 		young = append(young, <-server.dials)
 	}
-	closed := health.CloseStalledOlderThan(time.Now(), 10*time.Millisecond, false)
+	closed := health.CloseStalledOlderThanForOwner(anyOwner, time.Now(), 10*time.Millisecond, false)
 	select {
 	case err := <-ended:
 		if err == nil || attempts != 1 {
@@ -713,7 +690,7 @@ func TestHealthEndsTheDialsThatStalled(t *testing.T) {
 	if closed != 1 {
 		t.Fatalf("the cleanup ended %d dials", closed)
 	}
-	if view := health.View(time.Time{}); view.DialFailures != 0 || !view.Left.IsZero() || view.Asked.IsZero() {
+	if view := health.ViewOwner(anyOwner, time.Time{}); view.DialFailures != 0 || !view.Left.IsZero() || view.Asked.IsZero() {
 		t.Fatalf("after the dial that stalled was ended: %+v", view)
 	}
 	select {
@@ -745,12 +722,12 @@ func TestHealthEndsTheDialsBeforeItClosesConnections(t *testing.T) {
 	near, far := net.Pipe()
 	defer far.Close()
 	slow := slowClose{Conn: near, closing: make(chan struct{}), release: make(chan struct{})}
-	health.watch(context.Background(), slow, nil, nil, false, nil).(*stat.CounterConnection).WriteCounter.Add(10)
+	health.watch(context.Background(), slow, nil, nil, nil).(*stat.CounterConnection).WriteCounter.Add(10)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	health.dialBegan(context.Background(), false, cancel)
+	health.dialBegan(context.Background(), cancel)
 	cleaned := make(chan int, 1)
-	go func() { cleaned <- health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false) }()
+	go func() { cleaned <- health.CloseStalledOlderThanForOwner(anyOwner, time.Now().Add(time.Hour), 0, false) }()
 	<-slow.closing
 	ended := ctx.Err() != nil
 	close(slow.release)
@@ -780,7 +757,7 @@ func TestHealthKeepsTheConnectionOfADialThatConnected(t *testing.T) {
 	if connection == nil {
 		t.FailNow()
 	}
-	if closed := health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false); closed != 0 || dial.ctx.Err() != nil {
+	if closed := health.CloseStalledOlderThanForOwner(anyOwner, time.Now().Add(time.Hour), 0, false); closed != 0 || dial.ctx.Err() != nil {
 		t.Fatalf("the cleanup ended %d, and the context of the dial that connected: %v", closed, dial.ctx.Err())
 	}
 	go func() { _, _ = connection.Write([]byte("x")) }()
@@ -813,7 +790,7 @@ func TestHealthEndsADialThatConnectedAfterTheCleanupEndedIt(t *testing.T) {
 		return <-server.dials
 	}
 	given := dial()
-	health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false)
+	health.CloseStalledOlderThanForOwner(anyOwner, time.Now().Add(time.Hour), 0, false)
 	select {
 	case <-given.ctx.Done():
 	case <-time.After(2 * time.Second):
@@ -826,7 +803,7 @@ func TestHealthEndsADialThatConnectedAfterTheCleanupEndedIt(t *testing.T) {
 	for range 200 {
 		raced := dial()
 		go func() { raced.answer <- nil }()
-		health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false)
+		health.CloseStalledOlderThanForOwner(anyOwner, time.Now().Add(time.Hour), 0, false)
 		got := <-results
 		switch {
 		case got.err == nil && raced.ctx.Err() != nil:

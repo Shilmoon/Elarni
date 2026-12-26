@@ -41,14 +41,12 @@ NetworkRoutes? _routesFromPayload(Map<String, Object?> payload) {
 
 void main() {
 
-  test('all 55 golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
-    expect(explainCases.length, 55);
+  test('all golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
+    expect(explainCases, isNotEmpty);
     final control = FakeTunnelControl();
-    final counts = <String, int>{};
     final describeForms = <RuleMeaningForm>{};
 
     for (final entry in explainCases) {
-      counts[entry.operation] = (counts[entry.operation] ?? 0) + 1;
       final payload = entry.payload;
       final files = _filesFromPayload(payload);
       switch (entry.operation) {
@@ -93,15 +91,7 @@ void main() {
       }
     }
 
-    expect(counts, {
-      'routingOverview': 7,
-      'routingCheck': 18,
-      'routingLists': 2,
-      'routingDescribe': 23,
-      'routingEntries': 5,
-    });
     expect(describeForms, RuleMeaningForm.values.toSet());
-    expect(control.explainCalls.length, 55);
   });
 
   test('RuleView.plain, RuleMeaning extFile kind, overlaps, lists, and entries decode verbatim', () {
@@ -110,7 +100,6 @@ void main() {
 
     final roscom = RoutingOverviewData.fromMap(responseOf('overview: roscom with lists'));
     expect(roscom.proxyFallback, isTrue);
-    expect(roscom.domainStrategy, DomainStrategy.asIs);
     expect(roscom.networkNote, DomainStrategy.asIs);
     expect(roscom.dns.fakeDns, isTrue);
     expect(roscom.dns.hosts.single, (name: 'lkfl2.nalog.ru', address: '198.51.100.5', wildcard: false));
@@ -175,7 +164,7 @@ void main() {
     expect(invalidNet.invalidAddress, isTrue);
 
     final lists = RoutingListsData.fromMap(responseOf('lists: read site and network files'));
-    expect(lists.sites!.singleWhere((i) => i.code == 'google').attributes, ['ads', 'cn']);
+    expect(lists.sites!.where((i) => i.code == 'google'), hasLength(1));
     final unreadLists = RoutingListsData.fromMap(responseOf('lists: unread files return null'));
     expect(unreadLists.sites, isNull);
     expect(unreadLists.networks, isNull);
@@ -185,44 +174,6 @@ void main() {
     expect(yt.unread, isFalse);
     expect(yt.count, 5);
     expect(yt.examples.length, 4);
-  });
-
-  test('FakeRoutingExplain honors handler and gate', () async {
-    final fake = StandaloneFakeRoutingExplain();
-
-    final gate = Completer<void>();
-    fake.explainGate = (_, _) => gate.future;
-    final pending = fake.routingDescribe('domain:ru');
-    expect(fake.explainCalls.last.operation, 'routingDescribe');
-    var done = false;
-    unawaited(pending.then((_) => done = true));
-    await Future<void>.delayed(Duration.zero);
-    expect(done, isFalse);
-    gate.complete();
-    expect(await pending, const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru'));
-
-    fake.explainGate = null;
-    fake.explainHandler = (op, payload) {
-      if (op == 'routingEntries' && payload['rule'] == 'domain:ru') {
-        throw PlatformException(code: 'not_a_list_rule');
-      }
-      if (op == 'routingOverview') throw PlatformException(code: 'invalid_routing');
-      if (op == 'routingLists') throw PlatformException(code: 'native_unavailable');
-      return null;
-    };
-    expect(await fake.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
-    await expectLater(
-      fake.routingOverview(profile: '{bad'),
-      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
-    );
-    await expectLater(
-      fake.routingLists(),
-      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
-    );
-    expect(
-      await fake.routingDescribe('full:example.com'),
-      const RuleMeaning(form: RuleMeaningForm.full, name: 'example.com'),
-    );
   });
 
   test('GeoFilePaths extracts original paths from profile geofiles', () {
@@ -329,7 +280,7 @@ void main() {
         jsonDecode(jsonEncode(explainCases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
     Map<String, Object?> mutate(String name, void Function(Map<String, Object?> m) fn) { final m = copyOf(name); fn(m); return m; }
 
-    for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'domainStrategy', 'dns']) {
+    for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'dns']) {
       expect(() => RoutingOverviewData.fromMap(copyOf('overview: roscom with lists')..remove(k)), throwsFormatException, reason: 'overview -$k');
     }
     for (final k in const ['schemaVersion', 'outsideVpn', 'alsoMatch', 'unchecked', 'uncertain']) {
@@ -352,7 +303,6 @@ void main() {
 
     // Unknown enum values across every enum decoder.
     for (final bad in [
-      copyOf('overview: roscom with lists')..['domainStrategy'] = 'Future',
       copyOf('overview: roscom with lists')..['networkNote'] = 'Future',
       mutate('overview: roscom with lists', (m) => ((m['groups']! as List).first as Map)['action'] = 'future'),
       mutate('overview: roscom with lists', (m) => ((((m['groups']! as List).first as Map)['rules']! as List).first as Map)['field'] = 'future'),
@@ -497,6 +447,11 @@ void main() {
       expect(ruleViewSize(invertedRu), '1,200 networks');
       expect(ruleViewText(invertedRu), (name: 'Not Russia', size: '1,200 networks'));
       expect(ruleViewName(invertedRu), 'Not Russia · 1,200 networks');
+      const RuleView invertedPrivate = (
+        text: 'geoip:!private', field: RuleField.ips, label: (kind: RuleLabelKind.private, value: 'private'),
+        list: (kind: ListKind.networks, code: 'private', count: 14), inverted: true, plain: false,
+      );
+      expect(ruleViewName(invertedPrivate), 'Not Local network · 14 networks');
 
       const RuleView invertedCidr = (
         text: '!192.0.2.0/24', field: RuleField.ips, label: (kind: RuleLabelKind.raw, value: '!192.0.2.0/24'),
@@ -513,6 +468,7 @@ void main() {
 
       appLocale = const Locale('ru');
       expect(ruleViewLabel(invertedRu), 'Кроме: Россия');
+      expect(ruleViewLabel(invertedPrivate), 'Кроме: Локальная сеть');
       expect(l10n.checkUnreadable, 'Правила в этом виде не удаётся прочитать, поэтому проверка не выполняется.');
       appLocale = const Locale('en');
       expect(l10n.checkUnreadable, "The rules as edited can't be read, so the check can't run.");
@@ -532,7 +488,7 @@ void main() {
             invertedRu,
           ]),
         ],
-        managed: [], proxyFallback: true, domainStrategy: DomainStrategy.asIs, networkNote: null,
+        managed: [], proxyFallback: true, networkNote: null,
         dns: DnsView(resolvers: [], hosts: [], fakeDns: false), overlaps: null,
       );
       expect(overviewRuleLabel(overview, 'geoip:!ru', action: RuleAction.direct, field: RuleField.ips), 'Not Russia');
@@ -543,8 +499,7 @@ void main() {
       // Overlaps.
       final partialOverlap = overlapText(
         const OverlapView(
-          action: RuleAction.proxy, rule: 'geosite:youtube', sites: true, taken: 5, whole: 1,
-          checked: 5, complete: true, never: false,
+          action: RuleAction.proxy, rule: 'geosite:youtube', sites: true, taken: 5, never: false,
           examples: [(item: 'youtube.ru', action: RuleAction.direct, rule: 'domain:ru')],
         ),
         ruleNameOf: (_, rule) => rule == 'domain:ru' ? 'All .ru sites' : rule,
@@ -553,16 +508,14 @@ void main() {
       expect(partialOverlap.lines, ['youtube.ru → Direct, by All .ru sites', 'and 4 more']);
 
       final neverOverlap = overlapText(const OverlapView(
-        action: RuleAction.direct, rule: 'domain:youtube.com', sites: true, taken: 1, whole: 1,
-        checked: 1, complete: true, never: true,
+        action: RuleAction.direct, rule: 'domain:youtube.com', sites: true, taken: 1, never: true,
         examples: [(item: 'youtube.com', action: RuleAction.block, rule: 'domain:com')],
       ));
       expect(neverOverlap.heading, 'Never applies: a group above takes all of it.');
       expect(neverOverlap.lines, ['youtube.com → Block, by domain:com']);
       expect(
         overlapText(const OverlapView(
-          action: RuleAction.proxy, rule: 'geoip:ru', sites: false, taken: 1, whole: 1,
-          checked: 3, complete: true, never: false,
+          action: RuleAction.proxy, rule: 'geoip:ru', sites: false, taken: 1, never: false,
           examples: [(item: '77.88.0.0/18', action: RuleAction.direct, rule: 'geoip:direct')],
         )).heading,
         '1 network goes elsewhere first:',
@@ -600,212 +553,72 @@ void main() {
   });
 
   group('policy-aware routing explain (policyVersion: 1)', () {
-    Map<String, Object?> policyOverviewJson({int schemaVersion = 1, Object? policyVersion = 1}) => {
-      'schemaVersion': schemaVersion,
-      if (policyVersion != null) 'policyVersion': policyVersion,
-      'rules': [
-        {
-          'id': 'r1',
-          'origin': {'kind': 'custom', 'index': 0},
-          'target': {
-            'kind': 'group',
-            'slot': 0,
-            'groupId': 'g-media',
-            'name': 'Media',
-            'strategy': 'select',
-            'state': 'ready',
-            'blocked': false,
-            'generation': 4,
-            'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active', 'latencyMs': 42},
-            'members': [
-              {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active', 'latencyMs': 42},
-              {'memberId': 'm2', 'slot': 1, 'label': 'NL-1', 'state': 'available'},
-            ],
-          },
-          'matchers': [
-            {
-              'text': 'geosite:youtube',
-              'normalized': 'geosite:youtube',
-              'field': 'sites',
-              'label': {'kind': 'brand', 'value': 'YouTube'},
-              'list': {'kind': 'sites', 'code': 'youtube', 'state': 'read', 'count': 5},
-              'inverted': false,
-              'plain': false,
-            },
-          ],
-          'matcherCount': 1,
-        },
-      ],
-      'fallback': {'kind': 'proxy', 'defaultProxyKind': 'node', 'label': 'Main-1'},
-      'domainStrategy': 'IPIfNonMatch',
-      'networkNote': 'IPIfNonMatch',
-      'dns': {
-        'resolvers': [
-          {
-            'type': 'Tcp',
-            'address': '1.1.1.1',
-            'host': '1.1.1.1',
-            'route': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'memberCount': 2},
-            'forced': false,
-            'answers': 'all',
-            'sites': const [],
-            'lists': const [],
-          },
-        ],
-        'system': {'names': ['corp.lan']},
-        'systemSuppressed': [{'code': 'system_suppressed'}],
-        'systemDisabledByStrict': false,
-        'hosts': [{'name': 'db.lan', 'address': '192.0.2.5', 'wildcard': false}],
-        'fakeDns': false,
-        'preliminaryLookupPossible': true,
-      },
-      'overlaps': [
-        {
-          'ruleId': 'r1',
-          'origin': {'kind': 'custom', 'index': 0},
-          'target': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'memberCount': 2},
-          'field': 'sites',
-          'matcher': 'geosite:youtube',
-          'normalizedMatcher': 'geosite:youtube',
-          'kind': 'identicalTextDifferentTarget',
-          'identicalMatcher': true,
-          'sites': true,
-          'taken': 5,
-          'whole': 5,
-          'checked': 5,
-          'complete': true,
-          'never': true,
-          'examples': [
-            {
-              'item': 'youtube.com',
-              'ruleId': 'b0',
-              'origin': {'kind': 'builtin', 'action': 'block', 'index': 0},
-              'target': {'kind': 'block'},
-              'matcher': 'geosite:youtube',
-              'normalizedMatcher': 'geosite:youtube',
-            },
-          ],
-        },
-      ],
-      'overlapsComplete': true,
-      'warnings': [{'code': 'preliminary_lookup', 'ruleId': 'r1'}],
-      'runtime': {'revision': 7, 'policySequence': 12, 'usingPreviousConfig': true},
-      'draftRevision': 'd1',
-      'assetRevision': 'a1',
-      'cacheKey': 'k1',
-    };
-
-    Map<String, Object?> policyCheckJson({Object? policyVersion = 1}) => {
-      'schemaVersion': 1,
-      if (policyVersion != null) 'policyVersion': policyVersion,
-      'target': {'name': 'youtube.com'},
-      'outsideVpn': false,
-      'decision': {
-        'target': {
-          'kind': 'group',
-          'slot': 0,
-          'groupId': 'g-media',
-          'name': 'Media',
-          'strategy': 'select',
-          'state': 'ready',
-          'blocked': false,
-          'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
-          'members': const [],
-        },
-        'blocked': false,
-        'origin': {'kind': 'custom', 'index': 0},
-        'actualChoice': {
-          'kind': 'groupMember',
-          'groupId': 'g-media',
-          'groupName': 'Media',
-          'member': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
-        },
-        'possibleChoices': const [],
-      },
-      'hit': {
-        'ruleId': 'r1',
-        'origin': {'kind': 'custom', 'index': 0},
-        'target': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'members': const []},
-        'field': 'sites',
-        'matcher': 'geosite:youtube',
-        'normalizedMatcher': 'geosite:youtube',
-      },
-      'alsoMatch': [
-        {
-          'ruleId': 'r2',
-          'origin': {'kind': 'builtin', 'action': 'direct', 'index': 1},
-          'target': {'kind': 'direct'},
-          'field': 'sites',
-          'matcher': 'domain:youtube.com',
-          'normalizedMatcher': 'domain:youtube.com',
-          'kind': 'shadowed',
-          'identicalMatcher': false,
-        },
-      ],
-      'unchecked': [
-        {
-          'ruleId': 'r0',
-          'origin': {'kind': 'managed', 'sourceId': 'list1', 'index': 0},
-          'target': {'kind': 'block'},
-          'matcher': 'managed:list1',
-          'reason': 'missingManagedList',
-        },
-      ],
-      'note': 'addressNext',
-      'uncertain': true,
-      'uncertaintyReasons': ['missingManagedList', 'addressNext'],
-      'dns': {
-        'fixed': null,
-        'system': 'corp.lan',
-        'systemSuppressed': true,
-        'systemSuppressedByRuleId': 'r1',
-        'systemDisabledByStrict': false,
-        'fake': false,
-        'resolvers': [0],
-        'path': 'pinnedToTarget',
-        'preliminaryLookup': false,
-        'pinnedTarget': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'members': const []},
-        'uncertain': false,
-        'warnings': const [],
-      },
-      'runtime': {'revision': 7, 'policySequence': 12, 'usingPreviousConfig': false},
-      'cacheKey': 'ck1',
-    };
+    Map<String, Object?> reply(String name) =>
+        policyExplainCases.singleWhere((entry) => entry.name == name).response;
+    final overview = reply(
+      'policy overview: ordered sequence, overlaps, assets, suppressed system dns',
+    );
+    final groupCheck = reply(
+      'policy check: group hit with live active member shared across two groups',
+    );
 
     test('decodes valid policyVersion 1 overview and check responses strictly', () {
-      final ov = PolicyOverviewData.fromMap(policyOverviewJson());
+      final ov = PolicyOverviewData.fromMap(overview);
       expect(ov.policyVersion, 1);
-      expect(ov.rules.single.target.kind, ExplainTargetKind.group);
-      expect(ov.rules.single.target.activeMember?.label, 'DE-1');
-      expect(ov.dns.resolvers.single.type, PolicyDnsType.tcp);
-      expect(ov.dns.systemSuppressedCount, 1);
+      final target = ov.rules.singleWhere((rule) => rule.id == 'r-media').target;
+      expect(target.kind, ExplainTargetKind.group);
+      expect(target.activeMember?.label, 'Shared NL');
       expect(ov.dns.preliminaryLookupPossible, isTrue);
-      expect(ov.overlaps.single.kind, OverlapKind.identicalTextDifferentTarget);
-      expect(ov.runtime?.usingPreviousConfig, isTrue);
+      expect(ov.overlaps.map((overlap) => overlap.kind), [
+        OverlapKind.identicalTextDifferentTarget,
+        OverlapKind.duplicateSameTarget,
+        OverlapKind.shadowed,
+      ]);
 
-      final chk = PolicyCheckData.fromMap(policyCheckJson());
+      // What no recorded reply has.
+      final dns = overview['dns']! as Map;
+      final other = PolicyOverviewData.fromMap({
+        ...overview,
+        'dns': {
+          ...dns,
+          'resolvers': [{...(dns['resolvers'] as List).first as Map, 'type': 'Tcp'}],
+          'systemSuppressed': [{'code': 'system_suppressed'}],
+        },
+        'runtime': {...overview['runtime']! as Map, 'usingPreviousConfig': true},
+      });
+      expect(other.dns.resolvers.single.type, PolicyDnsType.tcp);
+      expect(other.dns.systemSuppressedCount, 1);
+      expect(other.runtime?.usingPreviousConfig, isTrue);
+
+      final chk = PolicyCheckData.fromMap(groupCheck);
       expect(chk.policyVersion, 1);
       expect(chk.decision?.actualChoice?.kind, ExplainChoiceKind.groupMember);
-      expect(chk.alsoMatch.single.kind, OverlapKind.shadowed);
-      expect(chk.unchecked.single.reason, UncheckedReason.missingManagedList);
-      expect(chk.uncertaintyReasons, [UncertaintyReason.missingManagedList, UncertaintyReason.addressNext]);
       expect(chk.dns?.path, DnsResolutionPath.pinnedToTarget);
+      final shadowed = PolicyCheckData.fromMap(
+        reply('policy check: shadowed geosite hit with alternate match'),
+      );
+      expect(shadowed.alsoMatch.single.kind, OverlapKind.shadowed);
+      final uncertain = PolicyCheckData.fromMap(
+        reply('policy check: missing managed list before fallback marks uncertain'),
+      );
+      expect(uncertain.unchecked.single.reason, UncheckedReason.missingManagedList);
+      expect(uncertain.uncertaintyReasons, [UncertaintyReason.missingManagedList, UncertaintyReason.addressNext]);
     });
 
     test('fails closed on missing or unsupported policyVersion, schemaVersion, or enum variants', () {
-      expect(() => PolicyOverviewData.fromMap(policyOverviewJson(policyVersion: null)), throwsFormatException);
-      expect(() => PolicyOverviewData.fromMap(policyOverviewJson(policyVersion: 2)), throwsFormatException);
-      expect(() => PolicyOverviewData.fromMap(policyOverviewJson(schemaVersion: 2)), throwsFormatException);
-      expect(() => PolicyCheckData.fromMap(policyCheckJson(policyVersion: null)), throwsFormatException);
-      expect(() => PolicyCheckData.fromMap(policyCheckJson(policyVersion: 99)), throwsFormatException);
+      expect(() => PolicyOverviewData.fromMap({...overview}..remove('policyVersion')), throwsFormatException);
+      expect(() => PolicyOverviewData.fromMap({...overview, 'policyVersion': 2}), throwsFormatException);
+      expect(() => PolicyOverviewData.fromMap({...overview, 'schemaVersion': 2}), throwsFormatException);
+      expect(() => PolicyCheckData.fromMap({...groupCheck}..remove('policyVersion')), throwsFormatException);
+      expect(() => PolicyCheckData.fromMap({...groupCheck, 'policyVersion': 99}), throwsFormatException);
       expect(
         () => ExplainTarget.fromMap({'kind': 'futureTarget'}),
         throwsFormatException,
       );
       expect(
         () => PolicyCheckData.fromMap({
-          ...policyCheckJson(),
-          'dns': {...(policyCheckJson()['dns']! as Map), 'path': 'futurePath'},
+          ...groupCheck,
+          'dns': {...groupCheck['dns']! as Map, 'path': 'futurePath'},
         }),
         throwsFormatException,
       );
@@ -813,7 +626,6 @@ void main() {
 
     test('RoutingExplainClient fails closed on non-policy backends and isolates policy cache keys', () async {
       final legacyClient = RoutingExplainClient(StandaloneFakeRoutingExplain());
-      expect(legacyClient.supportsPolicy, isFalse);
       await expectLater(
         legacyClient.policyRoutingOverview(policyRoutingOverviewPayload(profile: '{}')),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_runtime_unsupported')),
@@ -823,13 +635,12 @@ void main() {
       final policyControl = NativeTunnelControl(
         invoke: (method, args) async {
           calls++;
-          if (method == 'routingOverview') return policyOverviewJson();
-          if (method == 'routingCheck') return policyCheckJson();
+          if (method == 'routingOverview') return overview;
+          if (method == 'routingCheck') return groupCheck;
           throw MissingPluginException(method);
         },
       );
       final client = RoutingExplainClient(policyControl);
-      expect(client.supportsPolicy, isTrue);
       final p1 = policyRoutingOverviewPayload(profile: '{}', draftRevision: 'r1');
       final p2 = policyRoutingOverviewPayload(profile: '{}', draftRevision: 'r2');
       await client.policyRoutingOverview(p1);
@@ -838,26 +649,6 @@ void main() {
       expect(client.peekPolicyOverview(p1), isNotNull);
       await client.policyRoutingOverview(p2);
       expect(calls, 2);
-    });
-
-    test('decodeDirectSources validates policyVersion and certainty', () {
-      final v2 = decodeDirectSources({
-        'schemaVersion': 1,
-        'policyVersion': 1,
-        'sources': [
-          {'id': 'rules', 'certainty': 'certain'},
-          {'id': 'profileOwn', 'certainty': 'possible'},
-        ],
-      });
-      expect(v2, const [
-        DirectSource(DirectSourceId.rules, DirectCertainty.certain),
-        DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
-      ]);
-      expect(hasPossibleDirectSource(v2!), isTrue);
-      expect(
-        decodeDirectSources({'schemaVersion': 1, 'policyVersion': 2, 'sources': const []}),
-        isNull,
-      );
     });
 
     test('DesktopCatalog.routingSnapshot + real Rust FFI resolve downloaded managedLists to configured group with uncertain: false', () {

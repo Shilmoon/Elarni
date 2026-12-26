@@ -45,8 +45,20 @@ func readReservePolicy(value string) *reservePolicy {
 		return nil
 	}
 	data, err := base64.RawURLEncoding.Strict().DecodeString(value)
-	if err != nil || !utf8.Valid(data) || !validReserveKeys(data) {
+	if err != nil || !utf8.Valid(data) {
 		return nil
+	}
+	// Check exact keys before decoding into a struct. The JSON decoder otherwise accepts
+	// case variants and lets a later field replace the previously decoded server list.
+	parsed, err := decodeStrictJSON(data)
+	fields, ok := parsed.(map[string]any)
+	if err != nil || !ok {
+		return nil
+	}
+	for key := range fields {
+		if key != "v" && key != "primary" && key != "reserve" {
+			return nil
+		}
 	}
 	var policy reservePolicy
 	if json.Unmarshal(data, &policy) != nil || policy.V == nil || *policy.V != 1 ||
@@ -61,34 +73,6 @@ func readReservePolicy(value string) *reservePolicy {
 		seen[name] = true
 	}
 	return &policy
-}
-
-// Check exact keys before decoding into a struct. The JSON decoder otherwise accepts
-// case variants and lets a later field replace the previously decoded server list.
-func validReserveKeys(data []byte) bool {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return false
-	}
-	keys := map[string]bool{}
-	for decoder.More() {
-		token, err := decoder.Token()
-		key, isKey := token.(string)
-		if err != nil || !isKey || keys[key] {
-			return false
-		}
-		switch key {
-		case "v", "primary", "reserve":
-			keys[key] = true
-		default:
-			return false
-		}
-		var skip json.RawMessage
-		if decoder.Decode(&skip) != nil {
-			return false
-		}
-	}
-	return true
 }
 
 // resolveReserve finds the policy's servers among profiles by the name the provider gave each:
@@ -258,10 +242,4 @@ func profileEndpoints(config json.RawMessage) (endpoints []string, ok bool) {
 		}
 	}
 	return endpoints, len(endpoints) > 0
-}
-
-// explicitServerName reports a profile whose own name survives cleanServerName.
-func explicitServerName(profile ClientProfile) bool {
-	name := oneLine(strings.TrimSpace(cleanDisplayText(profile.Name)))
-	return name != "" && utf8.RuneCountInString(name) <= 256
 }

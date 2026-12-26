@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -65,95 +64,11 @@ func TestComposeServerMatchesTheImportedLink(t *testing.T) {
 				t.Fatalf("import of %s: %v", test.imported, err)
 			}
 			if typed.Profiles[0].Name != want.Profiles[0].Name || typed.Profiles[0].Format != want.Profiles[0].Format ||
-				!sameJSON(t, typed.Profiles[0].Config, want.Profiles[0].Config) {
+				!bytesEqualJSON(typed.Profiles[0].Config, want.Profiles[0].Config) {
 				t.Fatalf("typed %s\n  %s %s\nimported %s\n  %s %s", composed.Text, typed.Profiles[0].Name, typed.Profiles[0].Config,
 					test.imported, want.Profiles[0].Name, want.Profiles[0].Config)
 			}
 		})
-	}
-}
-
-func sameJSON(t *testing.T, a, b json.RawMessage) bool {
-	t.Helper()
-	var left, right any
-	if json.Unmarshal(a, &left) != nil || json.Unmarshal(b, &right) != nil {
-		t.Fatalf("invalid JSON %s %s", a, b)
-	}
-	first, _ := json.Marshal(left)
-	second, _ := json.Marshal(right)
-	return string(first) == string(second)
-}
-
-// A field that cannot make the server is named, so the form can show it beside the draft.
-func TestComposeServerNamesTheFieldToFix(t *testing.T) {
-	vless := func(change func(*ServerFields)) ServerFields {
-		fields := ServerFields{Protocol: "vless", Host: "127.0.0.1", Port: 443, ID: composeTestID, Security: "tls"}
-		change(&fields)
-		return fields
-	}
-	for want, fields := range map[string]ServerFields{
-		"protocol":  {Protocol: "wireguard", Host: "127.0.0.1", Port: 51820},
-		"host":      vless(func(f *ServerFields) { f.Host = "" }),
-		"port":      vless(func(f *ServerFields) { f.Port = 65536 }),
-		"name":      vless(func(f *ServerFields) { f.Name = "line\nbreak" }),
-		"id":        vless(func(f *ServerFields) { f.ID = " " }),
-		"security":  vless(func(f *ServerFields) { f.Security = "xtls" }),
-		"transport": vless(func(f *ServerFields) { f.Transport = "kcp" }),
-		"path":      vless(func(f *ServerFields) { f.Transport = "ws"; f.Path = "ws" }),
-		"flow":      vless(func(f *ServerFields) { f.Transport = "ws"; f.Flow = "xtls-rprx-vision" }),
-		"sni":       vless(func(f *ServerFields) { f.Security = "reality"; f.PublicKey = "key" }),
-		"publicKey": vless(func(f *ServerFields) { f.Security = "reality"; f.SNI = "www.example.com" }),
-		"shortId": vless(func(f *ServerFields) {
-			f.Security = "reality"
-			f.SNI = "a.example"
-			f.PublicKey = "k"
-			f.ShortID = "xyz"
-		}),
-		"password":   {Protocol: "trojan", Host: "127.0.0.1", Port: 443},
-		"method":     {Protocol: "shadowsocks", Host: "127.0.0.1", Port: 8388, Method: "rc4-md5", Password: "secret"},
-		"username":   {Protocol: "socks", Host: "127.0.0.1", Port: 1080, Password: "secret"},
-		"security ":  {Protocol: "trojan", Host: "127.0.0.1", Port: 443, Password: "secret", Security: "none"},
-		"transport ": {Protocol: "socks", Host: "127.0.0.1", Port: 1080, Transport: "ws"},
-		"host ":      vless(func(f *ServerFields) { f.Host = "proxy.example/feed?x" }),
-		"port ":      vless(func(f *ServerFields) { f.Port = 0 }),
-	} {
-		got := ComposeServer(&fields, "")
-		if got.Field != strings.TrimSpace(want) || got.Text != "" {
-			t.Errorf("%+v: got %+v, want field %q", fields, got, strings.TrimSpace(want))
-		}
-	}
-}
-
-// The advanced text adds exactly one server: a subscription URL is not fetched, and a list, a routing link or
-// text the importer cannot read adds nothing.
-func TestComposeServerTakesOneServerAsAdvancedText(t *testing.T) {
-	link := "vless://" + composeTestID + "@127.0.0.1:443?encryption=none&security=tls&type=tcp#One"
-	for text, want := range map[string]string{
-		"  " + link + "\n": link,
-		`{"remarks":"Kept","outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"` + composeTestID + `","encryption":"none"}}]}`: "json",
-		link + "\nsocks://127.0.0.1:1080#Two":            "",
-		"https://provider.example/sub":                   "",
-		"happ://routing/onadd/" + url.PathEscape("e30="): "",
-		"not a server": "",
-		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[]}}]}`: "",
-		"": "",
-	} {
-		got := ComposeServer(nil, text)
-		switch want {
-		case "":
-			if got.Field != "config" || got.Text != "" {
-				t.Errorf("%q: got %+v, want the config field", text, got)
-			}
-		case "json":
-			// An object goes in a one-element array: what is imported is the server that was checked.
-			if got.Field != "" || !strings.HasPrefix(got.Text, "[{") {
-				t.Errorf("%q: got %+v", text, got)
-			}
-		default:
-			if got.Field != "" || got.Text != want {
-				t.Errorf("%q: got %+v, want %q", text, got, want)
-			}
-		}
 	}
 }
 

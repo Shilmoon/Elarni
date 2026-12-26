@@ -65,10 +65,6 @@ func Reduce(name string, data []byte, selectors, optional []string, reduce bool)
 // ReduceFile writes Reduce's result for the geofile at source to a new file at target,
 // reading the source one record at a time. A source over MaxSourceBytes and a result over
 // MaxFileBytes fail with input_too_large. A failure leaves no target.
-func ReduceFile(name, source, target string, selectors, optional []string, reduce bool) (status string, skipped []string, err error) {
-	return reduceFile(context.Background(), name, source, target, selectors, optional, reduce, false)
-}
-
 func reduceFile(ctx context.Context, name, source, target string, selectors, optional []string, reduce, dropUnreferenced bool) (status string, skipped []string, err error) {
 	if ctx.Err() != nil {
 		return "", nil, errCanceled

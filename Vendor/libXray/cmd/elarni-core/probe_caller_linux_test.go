@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,12 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 )
 
 // TestLinuxProbeProcessFixture is one of the processes of the test below: the core that starts the
@@ -73,20 +68,8 @@ func TestLinuxProbeAppIsNotALaterProcessWithItsID(t *testing.T) {
 // of the app that started the supervisor and no other program of the account. Another program gets
 // what it can reach itself: here, nothing.
 func TestLinuxProbesServeOnlyTheAppInANamespace(t *testing.T) {
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Skip("a private network namespace needs root:", err)
-	}
-	lo, err := netlink.LinkByName("lo")
-	if err != nil || netlink.LinkSetUp(lo) != nil {
-		t.Fatal("loopback:", err)
-	}
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	testNamespace(t)
+	network := testNetwork(t)
 	defer network.cleanup()
 	server, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

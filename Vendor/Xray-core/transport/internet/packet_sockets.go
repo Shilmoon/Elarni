@@ -3,9 +3,7 @@ package internet
 import (
 	"context"
 	stdnet "net"
-	"sync"
 	"syscall"
-	"time"
 	"weak"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -62,12 +60,7 @@ type packetSocket struct {
 
 var packetSweepInterval = pathSweepInterval
 
-var packetSockets struct {
-	sync.Mutex
-	all     map[*packetSocket]struct{}
-	swept   int         // sockets left by the last sweep
-	sweeper *time.Timer // the next timed sweep while the set is not empty
-}
+var packetSockets = socketSet[*packetSocket]{interval: &packetSweepInterval}
 
 var errPacketSocketLost = errors.New("network change: the interface of the new socket no longer reaches its server")
 
@@ -89,24 +82,14 @@ func trackPacketSocket(ctx context.Context, conn net.PacketConn, dest *stdnet.UD
 	}
 	s := &packetSocket{conn: weak.Make(udp), dest: dest, movable: movableSocket(ctx), lost: PathLossFromContext(ctx)}
 	packetSockets.Lock()
-	if packetSockets.all == nil {
-		packetSockets.all = map[*packetSocket]struct{}{}
-	}
-	packetSockets.all[s] = struct{}{}
-	// A sweep each time the set doubled: a constant cost per socket.
-	if len(packetSockets.all) >= 2*packetSockets.swept+64 {
-		sweepPacketSocketsLocked()
-	}
-	if packetSockets.sweeper == nil {
-		packetSockets.sweeper = time.AfterFunc(packetSweepInterval, sweepPacketSockets)
-	}
+	packetSockets.addLocked(s)
 	packetSockets.Unlock()
 	// The socket may have been bound on the path a change since left, after that change copied the set.
 	if pathGeneration.Load() != generation {
 		if _, lost := s.reconcile(MovePacketSocket); lost {
 			// The caller never gets it: its dial fails as one does on a path that is gone.
 			// Close only when this dial removed it; if movePacketSockets won forget(), it closed it.
-			if s.forget() {
+			if packetSockets.forget(s) {
 				udp.Close()
 			}
 			return errPacketSocketLost
@@ -118,56 +101,15 @@ func trackPacketSocket(ctx context.Context, conn net.PacketConn, dest *stdnet.UD
 	return nil
 }
 
-// sweepPacketSocketsLocked drops the closed sockets; under packetSockets.
-func sweepPacketSocketsLocked() {
-	for s := range packetSockets.all {
-		if s.open() == nil {
-			delete(packetSockets.all, s)
-		}
-	}
-	packetSockets.swept = len(packetSockets.all)
-}
-
-func sweepPacketSockets() {
-	packetSockets.Lock()
-	defer packetSockets.Unlock()
-	sweepPacketSocketsLocked()
-	if len(packetSockets.all) == 0 {
-		packetSockets.sweeper = nil
-		return
-	}
-	packetSockets.sweeper.Reset(packetSweepInterval)
-}
-
-// open returns the socket's connection while it is open.
-func (s *packetSocket) open() *stdnet.UDPConn {
-	conn := s.conn.Value()
-	if conn == nil {
-		return nil
-	}
-	raw, err := conn.SyscallConn()
-	if err != nil || raw.Control(func(uintptr) {}) != nil {
-		return nil
-	}
-	return conn
-}
-
-// forget takes the socket out of the set and reports whether it was there: of a change and a dial that
-// reconcile it together, one ends it.
-func (s *packetSocket) forget() bool {
-	packetSockets.Lock()
-	defer packetSockets.Unlock()
-	_, ok := packetSockets.all[s]
-	delete(packetSockets.all, s)
-	return ok
-}
+func (s *packetSocket) open() *stdnet.UDPConn { return openConn(s.conn) }
+func (s *packetSocket) isOpen() bool          { return s.open() != nil }
 
 // reconcile hands the socket to the mover; outside every lock, as the mover calls controllers and reads the
 // embedder's network state.
 func (s *packetSocket) reconcile(move func(*stdnet.UDPAddr, syscall.RawConn, bool) (bool, bool)) (moved, lost bool) {
 	conn := s.open()
 	if conn == nil {
-		s.forget()
+		packetSockets.forget(s)
 		return false, false
 	}
 	raw, err := conn.SyscallConn() // from the live socket: the set keeps none
@@ -185,19 +127,13 @@ func movePacketSockets() {
 	if move == nil {
 		return
 	}
-	packetSockets.Lock()
-	sockets := make([]*packetSocket, 0, len(packetSockets.all))
-	for s := range packetSockets.all {
-		sockets = append(sockets, s)
-	}
-	packetSockets.Unlock()
 	var movedCount, closed int
-	for _, s := range sockets {
+	for _, s := range packetSockets.snapshot() {
 		moved, lost := s.reconcile(move)
 		if moved {
 			movedCount++
 		}
-		if lost && s.forget() {
+		if lost && packetSockets.forget(s) {
 			if conn := s.conn.Value(); conn != nil {
 				// Its flow learns first, so that the app's next datagram opens a socket on the new path.
 				if s.lost != nil {

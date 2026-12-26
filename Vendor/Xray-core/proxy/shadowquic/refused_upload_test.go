@@ -34,8 +34,9 @@ func TestARefusedUploadAndAWholeReply(t *testing.T) {
 			conn.Write([]byte(refusaltest.Answer))
 			<-given
 		}()
-		c := &Client{config: &ClientConfig{Address: xnet.NewIPOrDomain(xnet.LocalHostIP), Port: 443, ServerName: "localhost"}, policy: refusaltest.Policy{},
-			current: &upstream{address: listener.Addr().String(), native: &stubNativeClient{running: true}}}
+		c := testClient(443)
+		c.policy = refusaltest.Policy{}
+		c.current = &upstream{address: listener.Addr().String(), native: &stubClient{}}
 		t.Cleanup(func() { c.Close() })
 		return xnet.TCPDestination(xnet.LocalHostIP, 80), func(ctx context.Context, link *transport.Link) error {
 			return c.Process(ctx, link, nil)

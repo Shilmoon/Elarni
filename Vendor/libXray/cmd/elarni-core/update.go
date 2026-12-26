@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 
 // The app downloads a release into its user's cache, where that user can change it. An
 // install therefore trusts none of it: the installer copies the files to where only it can
-// write and verifies the copies (update.Stage) before it runs anything.
+// write and verifies the copies (update.StageWith) before it runs anything.
 
 // failedUpdate names the version whose install failed, so the app offers its page
 // instead of installing it again at every start.
@@ -56,29 +57,19 @@ func updateDirectory() (string, error) {
 // privileged walk strict against symlinks and reparse points.
 func resolveUpdateDirectory(directory string) string {
 	clean := filepath.Clean(directory)
-	var suffix []string
+	suffix := ""
 	current := clean
 	for {
 		if resolved, err := filepath.EvalSymlinks(current); err == nil {
-			parts := make([]string, 0, len(suffix)+1)
-			parts = append(parts, resolved)
-			for i := len(suffix) - 1; i >= 0; i-- {
-				parts = append(parts, suffix[i])
-			}
-			return filepath.Clean(filepath.Join(parts...))
+			return filepath.Join(resolved, suffix)
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
 			return clean
 		}
-		suffix = append(suffix, filepath.Base(current))
+		suffix = filepath.Join(filepath.Base(current), suffix)
 		current = parent
 	}
-}
-
-// updateArgument admits a directory that is safe to pass on a command line.
-func updateArgument(directory string) bool {
-	return update.ValidLocalDirectory(directory)
 }
 
 // Test seams; production uses the platform and share implementations.
@@ -101,18 +92,10 @@ func newerFailedUpdate(data []byte, current string) (string, bool) {
 		return "", false
 	}
 	running, ok := update.ParseVersion(current)
-	if !ok {
+	if !ok || slices.Compare(failed[:], running[:]) <= 0 {
 		return "", false
 	}
-	for i := range failed {
-		if failed[i] != running[i] {
-			if failed[i] > running[i] {
-				return fmt.Sprintf("%d.%d.%d", failed[0], failed[1], failed[2]), true
-			}
-			return "", false
-		}
-	}
-	return "", false
+	return fmt.Sprintf("%d.%d.%d", failed[0], failed[1], failed[2]), true
 }
 
 func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
@@ -140,7 +123,7 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 	if err == nil {
 		directory = resolveUpdateDirectory(directory)
 	}
-	if kind == "" || diagnosticsBuild || err != nil || !updateArgument(directory) {
+	if kind == "" || diagnosticsBuild || err != nil || !update.ValidLocalDirectory(directory) {
 		if method == "updateStatus" {
 			return map[string]any{"kind": ""}, nil, true
 		}
@@ -205,11 +188,7 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 	return data, err, true
 }
 
-// stageUpdate is how an installer copies and verifies its caller's download (update.Stage).
-func stageUpdate(kind update.Kind) func(source, target string) (string, error) {
-	return stageUpdateWith(kind, nil)
-}
-
+// stageUpdateWith is how an installer copies and verifies its caller's download (update.StageWith).
 func stageUpdateWith(kind update.Kind, asCaller func(func() error) error) func(source, target string) (string, error) {
 	return func(source, target string) (string, error) {
 		path, _, err := update.StageWith(source, target, kind, share.AppVersion(), asCaller)
@@ -224,7 +203,7 @@ const stagedUpdatePrefix = ".elarni-update-"
 // installStagedUpdateWith installs the verified copy that stage makes in a new directory under
 // root, where only an administrator can create or change entries, and leaves no copy behind.
 func installStagedUpdateWith(root, directory string, stage func(source, target string) (string, error), install func(path string) error) error {
-	if !updateArgument(directory) {
+	if !update.ValidLocalDirectory(directory) {
 		return errors.New("update_invalid")
 	}
 	// A killed install leaves its copy.

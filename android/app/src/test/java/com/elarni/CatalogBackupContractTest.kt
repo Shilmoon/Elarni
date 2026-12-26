@@ -100,70 +100,33 @@ class CatalogBackupContractTest {
     }
 
     @Test fun crossWriterRestorePreservesHiddenNodesProviderProfileManualRoutingAndSkipsIdentityOnDirectHits() {
-        val xrayCfg = compilableXrayConfig()
-        val tgCfg = obj("url" to "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f")
-        val routeProfile = obj("Name" to "Shared Rules", "GlobalProxy" to true, "BlockSites" to JSONArray(listOf("example.invalid")),
-            "RemoteDNSType" to "DoU", "DomesticDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSIP" to "1.1.1.1")
-        data class Writer(val name: String, val doc: JSONObject, val directNodeId: String, val wantName: String, val wantProvider: String,
-                          val wantSelected: Boolean, val wantIp: String, val wantNodes: Int, val wantRoutes: Int, val wantStatus: String)
-        val writers = listOf(
-            Writer("desktop", obj("version" to 1, "selectedNodeId" to "desk-n1",
-                "subscriptions" to JSONArray(listOf(obj("id" to "desk-local", "name" to "My servers", "manualRouting" to true,
-                    "nodes" to JSONArray(listOf(
-                        obj("id" to "desk-n1", "name" to "Custom NL", "providerName" to "NL-1", "format" to "xrayProfile", "config" to xrayCfg.copy(), "groupOverrides" to obj("PROXY" to "two"), "ipPreference" to "ipv6", "favorite" to true),
-                        obj("id" to "desk-tg", "name" to "TG", "format" to "telegram", "config" to tgCfg.copy()),
-                    )),
-                    "hiddenNodes" to JSONArray(listOf(obj("id" to "desk-h1", "name" to "Hidden NL", "format" to "xrayProfile", "config" to xrayCfg.copy())))))),
-                "routes" to JSONArray(listOf(obj("id" to "desk-r1", "profile" to routeProfile.copy(), "providerProfile" to routeProfile.copy(), "providerSubscriptionId" to "desk-local", "enabled" to true, "edited" to true))),
-                "assignments" to obj("desk-local" to "desk-r1")),
-                "desk-n1", "Custom NL", "NL-1", true, "ipv6", 2, 1, "ready"),
-            Writer("android", obj("version" to 1, "selectedNodeId" to JSONObject.NULL,
-                "subscriptions" to JSONArray(listOf(obj("id" to "and-remote", "name" to "Provider", "url" to "https://provider.invalid/sub", "shareLink" to "https://provider.invalid/sub",
-                    "fallbackHosts" to JSONArray(listOf("fallback.invalid")), "fetchOptions" to obj("userAgent" to "Elarni/1.0", "refreshHours" to "12"), "manualRouting" to true,
-                    "nodes" to JSONArray(listOf(obj("id" to "and-n1", "name" to "Renamed", "providerName" to "Orig", "format" to "xrayProfile", "config" to xrayCfg.copy(), "groupOverrides" to obj("PROXY" to "two"), "ipPreference" to "ipv4", "favorite" to true))),
-                    "hiddenNodes" to JSONArray(listOf(obj("id" to "and-h1", "name" to "Hidden", "format" to "xrayProfile", "config" to xrayCfg.copy())))))),
-                "routes" to JSONArray(listOf(
-                    obj("id" to "and-r1", "profile" to routeProfile.copy(), "providerProfile" to routeProfile.copy(), "providerSubscriptionId" to "and-remote", "enabled" to true, "edited" to false),
-                    obj("id" to "and-r2", "profile" to routeProfile.copy(), "enabled" to false, "edited" to true),
-                )),
-                "assignments" to obj("and-remote" to "and-r1")),
-                "and-n1", "Renamed", "Orig", false, "ipv4", 1, 2, "needsApproval"),
-            Writer("apple", obj("version" to 1, "selectedNodeId" to "app-n1",
-                "subscriptions" to JSONArray(listOf(obj("id" to "app-sub", "name" to "Apple Sub", "url" to "https://provider.invalid/feed",
-                    "fallbackHosts" to JSONArray(), "fetchOptions" to JSONObject(), "manualRouting" to true,
-                    "nodes" to JSONArray(listOf(
-                        obj("id" to "app-n1", "name" to "My Apple Node", "providerName" to "NL-Apple", "format" to "xrayProfile", "config" to xrayCfg.copy(), "groupOverrides" to obj("PROXY" to "two"), "ipPreference" to JSONObject.NULL, "favorite" to true),
-                        obj("id" to "app-tg", "name" to "TG", "format" to "telegram", "config" to tgCfg.copy(), "groupOverrides" to JSONObject(), "ipPreference" to JSONObject.NULL),
-                    )),
-                    "hiddenNodes" to JSONArray(listOf(obj("id" to "app-h1", "name" to "Hidden Apple", "format" to "xrayProfile", "config" to xrayCfg.copy(), "groupOverrides" to JSONObject(), "ipPreference" to JSONObject.NULL)))))),
-                "routes" to JSONArray(listOf(obj("id" to "app-r1", "profile" to routeProfile.copy(), "providerProfile" to routeProfile.copy(), "providerSubscriptionId" to "app-sub", "enabled" to true, "edited" to true))),
-                "assignments" to obj("app-sub" to "app-r1")),
-                "app-n1", "My Apple Node", "NL-Apple", true, "", 2, 1, "needsApproval"),
-        )
-
+        val writers = fixture("catalog_backup_writers.json").objects("writers")
+        assertEquals(3, writers.size)
         for (w in writers) {
+            val name = w.getString("name"); val doc = w.getJSONObject("doc")
+            val directNodeId = doc.objects("subscriptions")[0].objects("nodes")[0].getString("id")
             var identityCalls = 0
             val catalog = jvmCatalog(obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.directHit")),
-                "perAppTargets" to obj("com.directHit" to "node:${w.directNodeId}")))
-            val moved = catalog.restoreBackup(w.doc.copy(), CatalogBackup(), { identityCalls++; Catalog.canonical(it.getJSONObject("config")) },
+                "perAppTargets" to obj("com.directHit" to "node:$directNodeId")))
+            val moved = catalog.restoreBackup(doc.copy(), CatalogBackup(), { identityCalls++; Catalog.canonical(it.getJSONObject("config")) },
                 ::fakeDecode, { _, _ -> JSONObject() })
-            assertEquals(w.name, 0, identityCalls); assertTrue(w.name, moved.isEmpty())
+            assertEquals(name, 0, identityCalls); assertTrue(name, moved.isEmpty())
             val sub = catalog.sources.single(); val node = sub.objects("nodes")[0]; val route = catalog.routes[0]
-            assertTrue(w.name, sub.optBoolean("manualRouting")); assertEquals(w.name, w.wantStatus, sub.string("status"))
-            assertEquals(w.name, w.wantNodes, sub.objects("nodes").size); assertEquals(w.name, 1, sub.objects("hiddenNodes").size)
-            assertTrue(w.name, node.optBoolean("favorite")); assertEquals(w.name, w.wantName, node.string("name"))
-            assertEquals(w.name, w.wantProvider, node.string("providerName"))
-            assertEquals(w.name, w.wantIp, node.string("ipPreference"))
-            assertEquals(w.name, "two", node.getJSONObject("config").objects("elarniGroups").single().string("selected"))
-            assertEquals(w.name, if (w.wantSelected) node.getString("id") else "", catalog.selected)
-            assertEquals(w.name, "node:${node.getString("id")}", catalog.data.mapObject("settings").mapObject("perAppTargets").getString("com.directHit"))
-            assertEquals(w.name, w.wantRoutes, catalog.routes.size)
-            assertEquals(w.name, "provider", route.string("source")); assertEquals(w.name, sub.getString("id"), route.string("providerSubscriptionId"))
-            assertTrue(w.name, route.has("original"))
-            assertEquals(w.name, route.getString("id"), catalog.assignments.string(sub.getString("id")))
+            assertTrue(name, sub.optBoolean("manualRouting")); assertEquals(name, if (name == "desktop") "ready" else "needsApproval", sub.string("status"))
+            assertEquals(name, w.getInt("wantNodes"), sub.objects("nodes").size); assertEquals(name, 1, sub.objects("hiddenNodes").size)
+            assertTrue(name, node.optBoolean("favorite")); assertEquals(name, w.getString("wantName"), node.string("name"))
+            assertEquals(name, w.getString("wantProvider"), node.string("providerName"))
+            assertEquals(name, w.string("wantIp"), node.string("ipPreference"))
+            assertEquals(name, "two", node.getJSONObject("config").objects("elarniGroups").single().string("selected"))
+            assertEquals(name, if (w.getBoolean("wantSelected")) node.getString("id") else "", catalog.selected)
+            assertEquals(name, "node:${node.getString("id")}", catalog.data.mapObject("settings").mapObject("perAppTargets").getString("com.directHit"))
+            assertEquals(name, w.getInt("wantRoutes"), catalog.routes.size)
+            assertEquals(name, "provider", route.string("source")); assertEquals(name, sub.getString("id"), route.string("providerSubscriptionId"))
+            assertTrue(name, route.has("original"))
+            assertEquals(name, route.getString("id"), catalog.assignments.string(sub.getString("id")))
         }
 
-        val desktopDoc = writers[0].doc
+        val desktopDoc = writers[0].getJSONObject("doc")
         val c2 = jvmCatalog()
         c2.restoreBackup(desktopDoc.copy().put("selectedNodeId", "desk-h1"), CatalogBackup(), { null }, ::fakeDecode, { _, _ -> JSONObject() })
         assertTrue(c2.selected.isEmpty())

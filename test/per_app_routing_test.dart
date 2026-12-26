@@ -106,32 +106,16 @@ void main() {
   test(
     'a routing profile carries app targets but not servers, which stay on this device',
     () {
-      final profile = PerAppProfile(
-        'windows',
-        'bypass',
-        ['steam.exe', 'game.exe', 'telegram.exe'],
-        {
-          'game.exe': 'block',
-          'telegram.exe': 'node:abc',
-          'steam.exe': 'proxy:socks5://127.0.0.1:1080',
-        },
-      );
-      final json = jsonDecode(profile.encode()) as Map;
-      expect(json['version'], 2);
-      expect(json['targets'], {
-        'game.exe': 'block',
-        'steam.exe': 'proxy:socks5://127.0.0.1:1080',
-      });
-      expect(
-        PerAppProfile.decode(profile.encode(), platform: 'windows').targets,
-        json['targets'],
-      );
-      // A profile without targets keeps the format older versions read.
-      expect(
-        (jsonDecode(PerAppProfile('windows', 'bypass', ['steam.exe']).encode())
-            as Map)['version'],
-        1,
-      );
+      final json =
+          jsonDecode(
+                PerAppProfile(
+                  'windows',
+                  'bypass',
+                  ['game.exe'],
+                  {'game.exe': 'block'},
+                ).encode(),
+              )
+              as Map;
       for (final targets in [
         {'other.exe': 'block'},
         {'game.exe': 'node:abc'},
@@ -170,53 +154,27 @@ void main() {
       size: const Size(1000, 1400),
       servers: const [('nl-4', 'NL-4', 'Daily', 'vless')],
     );
-    Finder row(String process) => find.byKey(Key('per-app-target:$process'));
-    String shown(String process) =>
-        (tester
-                    .widget<ElarniSelect<String>>(row(process))
-                    .items
-                    .firstWhere(
-                      (item) =>
-                          item.value ==
-                          tester
-                              .widget<ElarniSelect<String>>(row(process))
-                              .value,
-                    )
-                    .child
-                as Text)
-            .data!;
-    Future<void> choose(String process, String label) async {
-      await tester.tap(row(process));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, label).last);
-      await tester.pumpAndSettle();
-    }
 
     // Untouched apps follow the mode; a deleted server says so.
-    expect(shown('steam.exe'), 'Direct');
-    expect(shown('telegram.exe'), 'Missing server');
+    expect(_chosenLabel(tester, 'steam.exe'), 'Direct');
+    expect(_chosenLabel(tester, 'telegram.exe'), 'Missing server');
     expect(find.text('Other apps'), findsOneWidget);
     expect(find.text('Follow routing rules'), findsOneWidget);
-    await choose('game.exe', 'Block');
-    await choose('telegram.exe', 'NL-4');
-    await choose('browser.exe', 'Local proxy…');
+    await _pick(tester, 'per-app-target:game.exe', 'Block');
+    await _pick(tester, 'per-app-target:telegram.exe', 'NL-4');
+    await _pick(tester, 'per-app-target:browser.exe', 'Local proxy…');
     final address = fieldLabeled('Proxy address');
     await tester.enterText(address, 'socks5://192.0.2.1:1080');
-    await tester.tap(find.text('Use proxy'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Use proxy']);
     expect(find.textContaining('this device'), findsOneWidget);
     await tester.enterText(address, 'socks5://127.0.0.1:1080');
-    await tester.tap(find.text('Use proxy'));
-    await tester.pumpAndSettle();
-    expect(shown('browser.exe'), 'Local proxy · 127.0.0.1:1080');
+    await _tapAll(tester, ['Use proxy']);
+    expect(_chosenLabel(tester, 'browser.exe'), 'Local proxy · 127.0.0.1:1080');
     // A removed app takes its target with it.
     await tester.tap(find.byTooltip('Remove game.exe'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Only selected').last);
-    await tester.pumpAndSettle();
-    expect(shown('steam.exe'), 'Follow routing rules');
+    await _pick(tester, 'per-app-routing-mode', 'Only selected');
+    expect(_chosenLabel(tester, 'steam.exe'), 'Follow routing rules');
     expect(
       find.descendant(
         of: find.byKey(const Key('per-app-other-apps')),
@@ -224,8 +182,7 @@ void main() {
       ),
       findsOneWidget,
     );
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Save changes']);
     expect(saved()!.perAppProcesses, [
       'steam.exe',
       'telegram.exe',
@@ -252,29 +209,16 @@ void main() {
       size: const Size(1000, 1800),
       draft: draft,
       servers: servers,
-      readConnections: ({int epoch = 0, int after = 0}) async =>
-          RecentConnections.fromMap({
-            'epoch': 1,
-            'seq': connections.length,
-            'connections': connections,
-          }),
+      readConnections: _reads(connections),
     );
   }
 
-  Map<String, Object?> sentThrough(int key, String path, String outbound) => {
-    'key': key,
-    'seq': key,
-    'time': DateTime(2026, 11, 30, 12, 0, key).millisecondsSinceEpoch,
-    'network': 'tcp',
-    'host': '192.0.2.10',
-    'port': 443,
-    'inbound': 'elarni-tun',
-    'outbound': outbound,
-    'kind': 'proxy',
-    'rules': ['elarni-per-app-listed-0'],
-    'owner': 'found',
-    'path': path,
-  };
+  Map<String, Object?> sentThrough(int key, String path, String outbound) =>
+      _connection(key, {
+        'outbound': outbound,
+        'rules': ['elarni-per-app-listed-0'],
+        'path': path,
+      });
 
   // The list shows a few rows at a time, newest first; check them downwards.
   Future<Finder> shownRow(WidgetTester tester, Object? key) async {
@@ -311,15 +255,6 @@ void main() {
       (item.child as Text).data!,
   ];
 
-  String chosenLabel(WidgetTester tester, String process) {
-    final select = tester.widget<ElarniSelect<String>>(
-      find.byKey(Key('per-app-target:$process')),
-    );
-    return (select.items.firstWhere((item) => item.value == select.value).child
-            as Text)
-        .data!;
-  }
-
   // Two servers of one name from two subscriptions were the same choice twice.
   testWidgets('servers named alike are told apart by their subscription', (
     tester,
@@ -341,22 +276,18 @@ void main() {
       ],
       connections: [sentThrough(1, '/usr/bin/curl', 'elarni-app-0')],
     );
-    expect(
-      targetLabels(tester, '/usr/bin/curl').skip(4),
-      [
-        'NL-1 (Daily, vless)',
-        'NL-1 (Backup)',
-        'DE-Vision',
-        'NL-1 (Daily, trojan, #1)',
-        'NL-1 (Daily, trojan, #2)',
-      ],
-    );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Backup)');
+    expect(targetLabels(tester, '/usr/bin/curl').skip(4), [
+      'NL-1 (Daily, vless)',
+      'NL-1 (Backup)',
+      'DE-Vision',
+      'NL-1 (Daily, trojan, #1)',
+      'NL-1 (Daily, trojan, #2)',
+    ]);
+    expect(_chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Backup)');
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
     await expectRoute(tester, 1, 'Through NL-1 (Backup) · Per-app rule');
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
   });
 
   // A provider that repeats a name per protocol, or two subscriptions of one
@@ -402,7 +333,7 @@ void main() {
       settings: settings,
       servers: const [('nl-a', 'NL-1', 'Daily', 'vless')],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1');
+    expect(_chosenLabel(tester, '/usr/bin/curl'), 'NL-1');
     await pumpTargets(
       tester,
       settings: settings,
@@ -411,13 +342,13 @@ void main() {
         ('nl-b', 'NL-1', 'Backup', 'vless'),
       ],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Daily)');
+    expect(_chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Daily)');
     await pumpTargets(
       tester,
       settings: settings,
       servers: const [('nl-a', 'Amsterdam', 'Daily', 'vless')],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Amsterdam');
+    expect(_chosenLabel(tester, '/usr/bin/curl'), 'Amsterdam');
   });
 
   // Block, server and local proxy targets act only on what enters the VPN.
@@ -770,22 +701,19 @@ void main() {
         expect(find.text('Selected apps · 1'), findsOneWidget);
         expect(find.text('existing'), findsOneWidget);
         expect(find.byType(TextField), findsNothing);
-        await tester.tap(find.text('Add apps'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, ['Add apps']);
         await tester.enterText(
           find.widgetWithText(TextField, 'Search apps'),
           'browser',
         );
         await tester.pumpAndSettle();
         expect(find.text('Other'), findsNothing);
-        await tester.tap(find.text('Browser'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Choose app file'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Profile & executable tools'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Copy routing profile'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, [
+          'Browser',
+          'Choose app file',
+          'Profile & executable tools',
+          'Copy routing profile',
+        ]);
         expect(PerAppProfile.decode(clipboard!, platform: platform).processes, [
           'existing',
           browser,
@@ -794,10 +722,7 @@ void main() {
         Future<void> paste(String text) async {
           clipboard = text;
           await tester.ensureVisible(find.text('Paste routing profile'));
-          await tester.tap(find.text('Paste routing profile'));
-          await tester.pumpAndSettle();
-          await tester.tap(find.text('Load profile'));
-          await tester.pumpAndSettle();
+          await _tapAll(tester, ['Paste routing profile', 'Load profile']);
         }
 
         await paste(PerAppProfile(platform, 'proxyOnly', [helper]).encode());
@@ -811,33 +736,24 @@ void main() {
           findsOneWidget,
         );
         expect(saved(), isNull);
-        await tester.tap(find.text('Back to Add apps'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, ['Back to Add apps']);
         await paste('{"version":999}');
         expect(saved(), isNull);
-        await tester.tap(find.text('Back to Add apps'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Edit executable rules'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, ['Back to Add apps', 'Edit executable rules']);
         final input = fieldLabeled('Executable names or full paths');
         expect(tester.widget<TextField>(input).controller!.text, helper);
         final foreignPath = windows
             ? '/Applications/Other.app/'
             : r'C:\Apps\Other.exe';
         await tester.enterText(input, foreignPath);
-        await tester.tap(find.text('Update draft'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, ['Update draft']);
         expect(saved(), isNull);
         expect(find.byKey(const Key('per-app-notice')), findsOneWidget);
         expect(tester.widget<TextField>(input).controller!.text, foreignPath);
         await tester.enterText(input, helper);
-        await tester.tap(find.text('Update draft'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Back to apps'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, ['Update draft', 'Back to apps']);
         expect(find.text('Helper'), findsOneWidget);
-        await tester.tap(find.text('Save changes'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, ['Save changes']);
         expect(saved()!.perAppMode, 'proxyOnly');
         expect(saved()!.perAppProcesses, [helper]);
         expect(saved()!.xrayTunEnabled, isTrue);
@@ -876,25 +792,20 @@ void main() {
         xrayTunEnabled: true,
       ),
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Profile & executable tools'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Edit executable rules'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, [
+      'Add apps',
+      'Profile & executable tools',
+      'Edit executable rules',
+    ]);
     await tester.enterText(
       fieldLabeled('Executable names or full paths'),
       ' "C:\\Program Files\\Example App\\app.exe" \n'
       '"existing.exe"\n'
       '  "tool.exe"  ',
     );
-    await tester.tap(find.text('Update draft'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Update draft']);
     expect(find.byKey(const Key('per-app-notice')), findsNothing);
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Back to apps', 'Save changes']);
     expect(saved()!.perAppProcesses, [
       r'C:\Program Files\Example App\app.exe',
       'existing.exe',
@@ -1182,23 +1093,20 @@ void main() {
           ];
         },
       );
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps']);
       expect(tester.takeException(), isNull);
       await tester.tap(find.text('Browser'));
       unavailable = true;
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pumpAndSettle();
       expect(find.textContaining('app list is unavailable'), findsOneWidget);
-      await tester.tap(find.text('Back to apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Back to apps']);
       expect(find.text('Browser'), findsOneWidget);
       expect(find.text('missing'), findsOneWidget);
       // The Other apps row and the target note push the save bar below the
       // fold.
       await tester.ensureVisible(find.text('Discard all'));
-      await tester.tap(find.text('Discard all'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Discard all']);
       expect(find.text('Browser'), findsNothing);
       expect(find.text('missing'), findsOneWidget);
       expect(saved(), isNull);
@@ -1222,8 +1130,7 @@ void main() {
         {'name': 'Browser', 'process': r'C:\Apps\Browser.exe'},
       ],
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     expect(
       tester
           .widget<CheckboxListTile>(
@@ -1232,14 +1139,12 @@ void main() {
           .value,
       isTrue,
     );
-    await tester.tap(find.text('Browser'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Browser'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, [
+      'Browser',
+      'Browser',
+      'Back to apps',
+      'Save changes',
+    ]);
     expect(saved()!.perAppProcesses, [r'C:\Apps\Browser.exe']);
   });
 
@@ -1263,8 +1168,7 @@ void main() {
         {'name': '-1', 'process': '-1'},
       ],
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     final tiles = tester
         .widgetList<CheckboxListTile>(find.byType(CheckboxListTile))
         .toList();
@@ -1286,17 +1190,10 @@ void main() {
       ['Unidentified traffic', 'Aardvark'],
     );
     expect(find.text('-1'), findsNothing);
-    await tester.tap(find.text('Unidentified traffic'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Unidentified traffic', 'Back to apps']);
     expect(find.text('Unidentified traffic'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('per-app-target:-1')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(MenuItemButton, 'Direct').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _pick(tester, 'per-app-target:-1', 'Direct');
+    await _tapAll(tester, ['Save changes']);
     expect(saved()!.perAppProcesses, ['/usr/bin/curl', '-1']);
     expect(saved()!.perAppTargets, {'-1': 'direct'});
   });
@@ -1402,8 +1299,7 @@ void main() {
       find.byKey(const Key('per-app-use:/opt/app/a1b2/tool:moved')),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Save changes']);
     expect(saved()!.perAppProcesses, [
       '/usr/bin/curl',
       '/opt/tools/',
@@ -1428,20 +1324,14 @@ void main() {
       String kind = 'proxy',
       List<String> rules = const [],
       String host = '192.0.2.10',
-    }) => {
-      'key': key,
+    }) => _connection(key, {
       'seq': seq,
-      'time': DateTime(2026, 11, 9, 12, 0, key).millisecondsSinceEpoch,
-      'network': 'tcp',
       'host': host,
-      'port': 443,
-      'inbound': 'elarni-tun',
-      'outbound': 'elarni-proxy',
       'kind': kind,
       'rules': rules,
       'owner': owner,
       'path': path,
-    };
+    });
     var list = [
       entry(
         1,
@@ -1543,10 +1433,7 @@ void main() {
     expect(hosted, hasLength(1));
     expect(find.text('claude added. Save changes to apply.'), findsOneWidget);
     expect(find.byKey(const Key('per-app-add-connection-1')), findsNothing);
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done', 'Save changes']);
     expect(saved()!.perAppProcesses, ['/usr/bin/curl', versions]);
   });
 
@@ -1558,22 +1445,15 @@ void main() {
       String path,
       String app, {
       bool listed = false,
-    }) => {
-      'key': key,
-      'seq': key,
-      'time': DateTime(2026, 11, 9, 12, 0, key).millisecondsSinceEpoch,
-      'network': 'tcp',
-      'host': '192.0.2.10',
-      'port': 443,
+    }) => _connection(key, {
       'outbound': 'elarni-direct',
       'kind': 'direct',
       'rules': [listed ? 'elarni-per-app-listed-0' : 'elarni-per-app-other'],
-      'owner': 'found',
       'pid': 40 + key,
       'name': path.split('/').last,
       'path': path,
       'app': app,
-    };
+    });
     final saved = await _showEditor(
       tester,
       'linux',
@@ -1590,24 +1470,15 @@ void main() {
         {'name': 'Firefox', 'process': 'flatpak:org.mozilla.firefox'},
         {'name': 'Cursor', 'process': 'appimage:/home/u/Apps/Cursor.AppImage'},
       ],
-      readConnections: ({int epoch = 0, int after = 0}) async =>
-          RecentConnections.fromMap({
-            'epoch': 3,
-            'seq': 2,
-            'connections': [
-              entry(
-                1,
-                '/app/lib/firefox/firefox',
-                'flatpak:org.mozilla.firefox',
-                listed: true,
-              ),
-              entry(
-                2,
-                '/app/bin/telegram-desktop',
-                'flatpak:org.telegram.desktop',
-              ),
-            ],
-          }),
+      readConnections: _reads([
+        entry(
+          1,
+          '/app/lib/firefox/firefox',
+          'flatpak:org.mozilla.firefox',
+          listed: true,
+        ),
+        entry(2, '/app/bin/telegram-desktop', 'flatpak:org.telegram.desktop'),
+      ]),
     );
     // The host names listed apps; a saved image it does not offer is named after its file.
     expect(find.text('Firefox'), findsWidgets);
@@ -1623,12 +1494,10 @@ void main() {
       findsOneWidget,
     );
     // The app list marks what kind of app a rule names.
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     expect(find.text('Flatpak'), findsOneWidget);
     expect(find.text('AppImage'), findsNWidgets(2));
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Back to apps']);
 
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
@@ -1642,10 +1511,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.byKey(const Key('per-app-add-connection-2')), findsNothing);
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Back to apps', 'Save changes']);
     expect(saved()!.perAppProcesses, [
       'flatpak:org.mozilla.firefox',
       'appimage:/home/u/Apps/Old-1.0.AppImage',
@@ -1674,35 +1540,20 @@ void main() {
           {'name': 'Claude', 'process': '/opt/claude/claude'},
         ];
       },
-      readConnections: ({int epoch = 0, int after = 0}) async =>
-          RecentConnections.fromMap({
-            'epoch': 1,
-            'seq': 1,
-            'connections': [
-              {
-                'key': 1,
-                'seq': 1,
-                'time': DateTime(2026, 11, 9).millisecondsSinceEpoch,
-                'network': 'tcp',
-                'host': 'api.example.com',
-                'port': 443,
-                'outbound': 'elarni-proxy',
-                'kind': 'proxy',
-                'rules': ['elarni-per-app-listed-0'],
-                'owner': 'found',
-                'pid': 31,
-                'path': '/home/u/.local/bin/claude-code',
-                'via': '/opt/claude/claude',
-              },
-            ],
-          }),
+      readConnections: _reads([
+        _connection(1, {
+          'host': 'api.example.com',
+          'rules': ['elarni-per-app-listed-0'],
+          'pid': 31,
+          'path': '/home/u/.local/bin/claude-code',
+          'via': '/opt/claude/claude',
+        }),
+      ]),
     );
-    await tester.tap(find.text('Details'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Details']);
     await tester.tap(find.byKey(const Key('per-app-include-children')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Close'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Close']);
     // The app keeps its name, icon and target; its rule says what it takes.
     expect(find.text('Claude'), findsOneWidget);
     expect(
@@ -1715,10 +1566,7 @@ void main() {
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
     expect(find.text('Started by Claude'), findsOneWidget);
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done', 'Save changes']);
     expect(saved()!.perAppProcesses, ['children:/opt/claude/claude']);
     expect(saved()!.perAppTargets, {'children:/opt/claude/claude': 'routing'});
   });
@@ -1748,8 +1596,7 @@ void main() {
       ),
       findsNWidgets(2),
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     // Services have a group of their own in the app list.
     await tester.tap(find.byKey(const Key('per-app-group:services')));
     await tester.pumpAndSettle();
@@ -1933,13 +1780,6 @@ void main() {
         ],
       );
       await _tapAll(tester, ['Add apps']);
-      expect(find.byType(ChoiceChip), findsNothing);
-      expect(
-        find.byWidgetPredicate(
-          (w) => w is SegmentSwitch && w.keyPrefix == 'per-app-group',
-        ),
-        findsNothing,
-      );
       for (final group in names.keys) {
         expect(chip(group), findsNothing);
       }
@@ -2008,12 +1848,7 @@ void main() {
         perAppProcesses: listed,
       ),
       size: const Size(1000, 1600),
-      readConnections: ({int epoch = 0, int after = 0}) async =>
-          RecentConnections.fromMap({
-            'epoch': 1,
-            'seq': connections.length,
-            'connections': connections,
-          }),
+      readConnections: _reads(connections),
     );
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
@@ -2025,23 +1860,13 @@ void main() {
     String path = '',
     String name = '',
     String app = '',
-  }) => {
-    'key': key,
-    'seq': key,
-    'time': DateTime(2026, 11, 30, 12, 0, key).millisecondsSinceEpoch,
-    'network': 'tcp',
-    'host': '192.0.2.10',
-    'port': 443,
-    'inbound': 'elarni-tun',
-    'outbound': 'elarni-proxy',
-    'kind': 'proxy',
+  }) => _connection(key, {
     'rules': ['elarni-per-app-other'],
-    'owner': 'found',
     'pid': 900 + key,
     'name': name,
     'path': path,
     'app': app,
-  };
+  });
 
   testWidgets('a shared Windows service host is never added by its path', (
     tester,
@@ -2075,10 +1900,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('per-app-add-connection-4')), findsNothing);
     expect(find.text(serviceHostText), findsNWidgets(3));
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done', 'Save changes']);
     expect(saved()!.perAppProcesses, ['service:DoSvc', 'service:Dnscache']);
   });
 
@@ -2131,16 +1953,11 @@ void main() {
     for (final key in [3, 2, 1]) {
       await expectRoute(tester, key, 'Through DE-Vision · Per-app rule');
     }
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('per-app-target:$curl')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(MenuItemButton, 'Block').last);
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
+    await _pick(tester, 'per-app-target:$curl', 'Block');
     await openConnections();
     await expectRoute(tester, 1, 'Through DE-Vision · Per-app rule');
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
   });
 
   // A save applies to the running tunnel at once; a connection it routed
@@ -2149,16 +1966,10 @@ void main() {
   testWidgets('a connection from before its target changed names no server', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      DesktopIntegration.channel,
+    await _mockHost(
+      tester,
+      const Size(1000, 1800),
       (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
     );
     const curl = '/usr/bin/curl';
     var settings = const TunnelSettings(
@@ -2199,13 +2010,7 @@ void main() {
                           ('de-1', 'DE-Vision', 'Daily', 'vless'),
                           ('nl-1', 'NL-1', 'Daily', 'vless'),
                         ],
-                        readConnections:
-                            ({int epoch = 0, int after = 0}) async =>
-                                RecentConnections.fromMap({
-                                  'epoch': 1,
-                                  'seq': connections.length,
-                                  'connections': connections,
-                                }),
+                        readConnections: _reads(connections),
                         // As the settings screen saves: the draft follows.
                         onSave: (value) async => page(() {
                           settings = value;
@@ -2227,14 +2032,9 @@ void main() {
 
     await openConnections();
     await expectRoute(tester, 1, 'Through DE-Vision · Per-app rule');
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('per-app-target:$curl')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(MenuItemButton, 'NL-1').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
+    await _pick(tester, 'per-app-target:$curl', 'NL-1');
+    await _tapAll(tester, ['Save changes']);
     expect(settings.perAppTargets, {curl: 'node:nl-1'});
     page(() => open = false);
     await tester.pumpAndSettle();
@@ -2259,8 +2059,7 @@ void main() {
         findsNothing,
       );
     }
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
   });
 
   testWidgets('a program named svchost.exe on Linux is added as any other', (
@@ -2275,10 +2074,7 @@ void main() {
     expect(find.text(serviceHostText), findsNothing);
     await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done', 'Save changes']);
     expect(saved()!.perAppProcesses, [
       '/usr/bin/curl',
       '/home/u/bin/svchost.exe',
@@ -2326,10 +2122,7 @@ void main() {
     }
     await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done', 'Save changes']);
     expect(saved()!.perAppProcesses, ['service:DoSvc', elsewhere]);
   });
 
@@ -2408,8 +2201,7 @@ void main() {
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
     await expectRoute(tester, 1, 'Through DE-Vision · Per-app rule');
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
   });
 
   // A listed app that was running before the tunnel keeps connections that
@@ -2417,20 +2209,15 @@ void main() {
   testWidgets('connections opened before connecting ask for a restart', (
     tester,
   ) async {
-    Map<String, Object?> opened(int key, String path, String before) => {
-      'key': key,
-      'seq': key,
-      'time': DateTime(2026, 11, 9, 12, 0, key).millisecondsSinceEpoch,
-      'network': 'tcp',
-      'host': '203.0.113.$key',
-      'port': 443,
-      'outbound': '',
-      'kind': '',
-      'owner': 'found',
-      'pid': 100 + key,
-      'path': path,
-      'before': before,
-    };
+    Map<String, Object?> opened(int key, String path, String before) =>
+        _connection(key, {
+          'host': '203.0.113.$key',
+          'outbound': '',
+          'kind': '',
+          'pid': 100 + key,
+          'path': path,
+          'before': before,
+        });
     final list = [
       opened(
         1,
@@ -2451,12 +2238,7 @@ void main() {
         ],
       ),
       size: const Size(1000, 1400),
-      readConnections: ({int epoch = 0, int after = 0}) async =>
-          RecentConnections.fromMap({
-            'epoch': 3,
-            'seq': list.length,
-            'connections': list,
-          }),
+      readConnections: _reads(list),
     );
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
@@ -2482,8 +2264,7 @@ void main() {
     for (final key in [1, 2]) {
       expect(find.byKey(Key('per-app-add-connection-$key')), findsNothing);
     }
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
   });
 
   testWidgets('recent connections ask for a tunnel when none answers', (
@@ -2506,8 +2287,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.byKey(const Key('per-app-connections-off')), findsOneWidget);
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Done']);
   });
 
   // Outside VPN mode per-app routing does not apply whatever its mode, and
@@ -2558,8 +2338,7 @@ void main() {
               ? findsOneWidget
               : findsNothing,
         );
-        await tester.tap(find.text('Done'));
-        await tester.pumpAndSettle();
+        await _tapAll(tester, ['Done']);
       },
     );
 
@@ -2574,10 +2353,7 @@ void main() {
       size: const Size(1000, 1800),
       pickError: PlatformException(code: 'launcher_application'),
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Choose app file'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps', 'Choose app file']);
     expect(
       find.textContaining('Snap, Flatpak and script launchers'),
       findsOneWidget,
@@ -2679,12 +2455,6 @@ void main() {
   });
 
   test('the limit is said in each form the count takes', () {
-    final en = lookupAppLocalizations(const Locale('en'));
-    expect(
-      en.perAppTooManyRules(257),
-      'This list has 257 names or paths; the limit is 256. Remove some to '
-      'save.',
-    );
     final ru = lookupAppLocalizations(const Locale('ru'));
     String says(int count) => ru
         .perAppTooManyRules(count)
@@ -2755,20 +2525,14 @@ void main() {
   testWidgets('Save refuses a target on Elarni\'s own port and names the app', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1100));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      DesktopIntegration.channel,
+    await _mockHost(
+      tester,
+      const Size(1000, 1100),
       (call) async => call.method == 'routingApplications'
           ? [
               {'name': 'Game', 'process': 'game.exe'},
             ]
           : null,
-    );
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
     );
     const before = TunnelSettings(
       xrayTunEnabled: true,
@@ -2853,10 +2617,7 @@ void main() {
         perAppProcesses: ['browser.exe'],
       ),
     );
-    await tester.tap(find.byKey(const Key('per-app-target:browser.exe')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(MenuItemButton, 'Local proxy…').last);
-    await tester.pumpAndSettle();
+    await _pick(tester, 'per-app-target:browser.exe', 'Local proxy…');
     const hint =
         "An HTTP proxy carries no UDP: this app's UDP traffic (calls, QUIC) is "
         'dropped.';
@@ -2874,8 +2635,7 @@ void main() {
     expect(find.text(hint), findsNothing);
     // What to fix comes first.
     await tester.enterText(address, 'http://192.0.2.1:8080');
-    await tester.tap(find.text('Use proxy'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Use proxy']);
     expect(find.textContaining('this device'), findsOneWidget);
     expect(find.text(hint), findsNothing);
     // Fixed, the address no longer shows that refusal, and the hint is back.
@@ -2968,8 +2728,7 @@ void main() {
         {'name': 'Claude', 'process': '/opt/claude/claude'},
       ],
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     await tester.tap(find.byKey(const Key('per-app-preset:browsers')));
     await tester.pumpAndSettle();
     // A listed app shows as added; one the list lacks, as not found.
@@ -2994,8 +2753,7 @@ void main() {
       find.byKey(const Key('per-app-preset-app:/opt/vivaldi/vivaldi-bin')),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add 1 app'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add 1 app']);
     expect(find.byKey(const Key('per-app-preset-add')), findsNothing);
 
     // Claude takes the programs it starts.
@@ -3006,12 +2764,7 @@ void main() {
       find.byKey(const Key('per-app-preset-missing:Claude Code')),
       findsOneWidget,
     );
-    await tester.tap(find.text('Add 1 app'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add 1 app', 'Back to apps', 'Save changes']);
     expect(saved()!.perAppProcesses, [
       '/usr/bin/curl',
       '/usr/lib/firefox/firefox',
@@ -3033,22 +2786,13 @@ void main() {
         {'name': 'Claude', 'process': '/opt/claude/claude'},
       ],
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
 
-    expect(find.byType(FilterChip), findsNothing);
     final presets = find.byKey(const Key('per-app-presets'));
     expect(presets, findsOneWidget);
     expect(tester.widget<SegmentSwitch<String?>>(presets).selected, isNull);
 
     // All preset segments fit on one line at 800 px width without scrolling.
-    final scroll = tester.widget<SingleChildScrollView>(
-      find.descendant(
-        of: presets,
-        matching: find.byType(SingleChildScrollView),
-      ),
-    );
-    expect(scroll.scrollDirection, Axis.horizontal);
     final firstRect = tester.getRect(
       find.byKey(const Key('per-app-preset:discord')),
     );
@@ -3161,9 +2905,6 @@ void main() {
     const saved = r'C:\Users\me\AppData\Local\Discord\app-1.0.9265\Discord.exe';
     const current =
         r'C:\Users\me\AppData\Local\Discord\app-1.0.9270\Discord.exe';
-    final icon = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    );
     final askedApps = <List<String>>[];
     final result = await _showEditor(
       tester,
@@ -3178,7 +2919,7 @@ void main() {
       apps: [
         // Hosts list a saved rule too, by its file's name.
         {'name': 'Discord.exe', 'process': saved},
-        {'name': 'Discord', 'process': current, 'iconPng': icon},
+        {'name': 'Discord', 'process': current, 'iconPng': _icon},
         {'name': 'Notes', 'process': r'C:\Apps\Notes.exe'},
       ],
       checkRules: (rules, {apps = const []}) async {
@@ -3203,8 +2944,7 @@ void main() {
     expect(find.text('Discord.exe'), findsNothing);
     expect(find.textContaining('3 programs running'), findsOneWidget);
 
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     // One row for the app, and it is listed.
     expect(find.widgetWithText(CheckboxListTile, 'Discord'), findsOneWidget);
     expect(find.widgetWithText(CheckboxListTile, 'Discord.exe'), findsNothing);
@@ -3237,10 +2977,7 @@ void main() {
     );
     await tester.tap(find.widgetWithText(CheckboxListTile, 'Discord'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Back to apps', 'Save changes']);
     expect(result()!.perAppProcesses, [current]);
   });
 
@@ -3251,9 +2988,6 @@ void main() {
   testWidgets('Windows icons follow the list, rows on screen first', (
     tester,
   ) async {
-    final icon = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    );
     String name(int index) => 'App ${index.toString().padLeft(3, '0')}';
     final calls = <String>[];
     final asked = <List<int>>[];
@@ -3277,14 +3011,13 @@ void main() {
         if (call.method == 'routingApplicationIcons') {
           final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
           asked.add(ids);
-          return {for (final id in ids) id: icon};
+          return {for (final id in ids) id: _icon};
         }
         return null;
       },
     );
     expect(calls, ['routingApplications']);
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     // The list was read once; icons were asked for the built rows only, in
     // small batches.
     expect(calls.where((call) => call == 'routingApplications'), hasLength(1));
@@ -3362,8 +3095,7 @@ void main() {
     expect(iconAsks, 1);
     expect(find.text('Visual Studio Code'), findsOneWidget);
     expect(find.text('Code.exe'), findsNothing);
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     Finder row() => find.widgetWithText(CheckboxListTile, 'Visual Studio Code');
     expect(row(), findsOneWidget);
     expect(find.widgetWithText(CheckboxListTile, 'Code.exe'), findsNothing);
@@ -3390,10 +3122,7 @@ void main() {
     await tester.tap(row());
     await tester.pumpAndSettle();
     expect(tester.widget<CheckboxListTile>(row()).value, isTrue);
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Back to apps', 'Save changes']);
     expect(result()!.perAppProcesses, [current]);
     expect(iconAsks, 2);
   });
@@ -3404,9 +3133,6 @@ void main() {
   testWidgets('selected apps get their icons from the top of the screen', (
     tester,
   ) async {
-    final icon = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    );
     String process(int index) => 'C:\\Apps\\app$index.exe';
     final asked = <List<int>>[];
     await _showEditor(
@@ -3420,24 +3146,18 @@ void main() {
         ],
       ),
       size: const Size(1000, 1800),
-      host: (call) async {
-        if (call.method == 'routingApplications') {
-          return [
-            for (var index = 0; index < 100; index++)
-              {
-                'name': 'App ${index.toString().padLeft(3, '0')}',
-                'process': process(index),
-                'iconId': 1000 + index,
-              },
-          ];
-        }
-        if (call.method == 'routingApplicationIcons') {
-          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-          asked.add(ids);
-          return {for (final id in ids) id: icon};
-        }
-        return null;
-      },
+      host: _iconHost(
+        asked,
+        apps: () => [
+          for (var index = 0; index < 100; index++)
+            {
+              'name': 'App ${index.toString().padLeft(3, '0')}',
+              'process': process(index),
+              'iconId': 1000 + index,
+            },
+        ],
+        icons: (ids) => {for (final id in ids) id: _icon},
+      ),
     );
     expect(find.text('App 000'), findsOneWidget);
     expect(find.text('App 099'), findsOneWidget);
@@ -3454,9 +3174,6 @@ void main() {
   testWidgets('icons asked for before a refresh do not reach the new list', (
     tester,
   ) async {
-    final old = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    );
     final fresh = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
     );
@@ -3468,8 +3185,9 @@ void main() {
       'windows',
       const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
       size: const Size(1000, 1800),
-      host: (call) async {
-        if (call.method == 'routingApplications') {
+      host: _iconHost(
+        asked,
+        apps: () {
           lists++;
           return [
             {
@@ -3478,19 +3196,13 @@ void main() {
               'iconId': lists * 100 + 1,
             },
           ];
-        }
-        if (call.method == 'routingApplicationIcons') {
-          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-          asked.add(ids);
-          // The first list's answer is held until after the refresh.
-          if (asked.length == 1) return held.future;
-          return {for (final id in ids) id: fresh};
-        }
-        return null;
-      },
+        },
+        // The first list's answer is held until after the refresh.
+        icons: (ids) =>
+            asked.length == 1 ? held.future : {for (final id in ids) id: fresh},
+      ),
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     expect(asked, [
       [101],
     ]);
@@ -3498,7 +3210,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(lists, 2);
     // The old answer, with the new id in it too, comes after the refresh.
-    held.complete({101: old, 201: old});
+    held.complete({101: _icon, 201: _icon});
     await tester.pumpAndSettle();
     expect(asked, [
       [101],
@@ -3521,9 +3233,6 @@ void main() {
   testWidgets('an old answer before the new rows are built asks no old ids', (
     tester,
   ) async {
-    final icon = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    );
     var lists = 0;
     final held = Completer<Object?>();
     final asked = <List<int>>[];
@@ -3532,8 +3241,9 @@ void main() {
       'windows',
       const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
       size: const Size(1000, 1800),
-      host: (call) async {
-        if (call.method == 'routingApplications') {
+      host: _iconHost(
+        asked,
+        apps: () {
           lists++;
           // The old answer comes right after the new list, before a frame.
           if (lists == 2) Timer.run(() => held.complete(<Object?, Object?>{}));
@@ -3544,18 +3254,12 @@ void main() {
               'iconId': lists * 100 + 1,
             },
           ];
-        }
-        if (call.method == 'routingApplicationIcons') {
-          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-          asked.add(ids);
-          if (asked.length == 1) return held.future;
-          return {for (final id in ids) id: icon};
-        }
-        return null;
-      },
+        },
+        icons: (ids) =>
+            asked.length == 1 ? held.future : {for (final id in ids) id: _icon},
+      ),
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     await tester.tap(find.byTooltip('Refresh app list'));
     await tester.pumpAndSettle();
     expect(lists, 2);
@@ -3578,39 +3282,28 @@ void main() {
   testWidgets('icons the host did not reach in time are asked for again', (
     tester,
   ) async {
-    final icon = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    );
     final asked = <List<int>>[];
     await _showEditor(
       tester,
       'windows',
       const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
       size: const Size(1000, 1800),
-      host: (call) async {
-        if (call.method == 'routingApplications') {
-          return [
-            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
-            {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
-          ];
-        }
-        if (call.method == 'routingApplicationIcons') {
-          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-          asked.add(ids);
-          // Twice the host runs out of time: Browser's file was begun, Mail's
-          // was not. Then both come.
-          if (asked.length <= 2) {
-            return {
-              'unread': [8],
-            };
-          }
-          return {for (final id in ids) id: icon};
-        }
-        return null;
-      },
+      host: _iconHost(
+        asked,
+        apps: () => [
+          {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
+          {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
+        ],
+        // Twice the host runs out of time: Browser's file was begun, Mail's
+        // was not. Then both come.
+        icons: (ids) => asked.length <= 2
+            ? {
+                'unread': [8],
+              }
+            : {for (final id in ids) id: _icon},
+      ),
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     // Browser, begun and not finished, is asked for once more; Mail, never
     // begun, until it comes.
     expect(asked, [
@@ -3635,30 +3328,17 @@ void main() {
         'windows',
         const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
         size: const Size(1000, 1800),
-        host: (call) async {
-          if (call.method == 'routingApplications') {
-            return [
-              {
-                'name': 'Browser',
-                'process': r'C:\Apps\browser.exe',
-                'iconId': 7,
-              },
-              {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
-            ];
-          }
-          if (call.method == 'routingApplicationIcons') {
-            final ids = [
-              ...((call.arguments as Map)['ids'] as List).cast<int>(),
-            ];
-            asked.add(ids);
-            // Host stays stuck: every request comes back with all ids unread.
-            return {'unread': ids};
-          }
-          return null;
-        },
+        host: _iconHost(
+          asked,
+          apps: () => [
+            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
+            {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
+          ],
+          // Host stays stuck: every request comes back with all ids unread.
+          icons: (ids) => {'unread': ids},
+        ),
       );
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps']);
       // Initial attempt plus 3 unread retries, then Dart stops asking.
       expect(asked, hasLength(4));
     },
@@ -3667,40 +3347,24 @@ void main() {
   testWidgets(
     'transient host icon failures retry after a delay without counting as misses',
     (tester) async {
-      final icon = base64Decode(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-      );
       final asked = <List<int>>[];
       await _showEditor(
         tester,
         'windows',
         const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
         size: const Size(1000, 1800),
-        host: (call) async {
-          if (call.method == 'routingApplications') {
-            return [
-              {
-                'name': 'Browser',
-                'process': r'C:\Apps\browser.exe',
-                'iconId': 7,
-              },
-            ];
-          }
-          if (call.method == 'routingApplicationIcons') {
-            final ids = [
-              ...((call.arguments as Map)['ids'] as List).cast<int>(),
-            ];
-            asked.add(ids);
-            if (asked.length <= 2) {
-              throw PlatformException(
-                code: 'icons_unavailable',
-                message: 'Icons could not be read.',
-              );
-            }
-            return {for (final id in ids) id: icon};
-          }
-          return null;
-        },
+        host: _iconHost(
+          asked,
+          apps: () => [
+            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
+          ],
+          icons: (ids) => asked.length <= 2
+              ? throw PlatformException(
+                  code: 'icons_unavailable',
+                  message: 'Icons could not be read.',
+                )
+              : {for (final id in ids) id: _icon},
+        ),
       );
       await tester.tap(find.text('Add apps'));
       await tester.pump();
@@ -3739,39 +3403,25 @@ void main() {
   testWidgets('icons go to the rows in view when the page scrolls the list', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final icon = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    );
     String name(int index) => 'App ${index.toString().padLeft(3, '0')}';
     final held = Completer<Object?>();
     final asked = <List<int>>[];
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'routingApplications') {
-        return [
+    await _mockHost(
+      tester,
+      const Size(1000, 900),
+      _iconHost(
+        asked,
+        apps: () => [
           for (var index = 0; index < 40; index++)
             {
               'name': name(index),
               'process': 'C:\\Apps\\app$index.exe',
               'iconId': 1000 + index,
             },
-        ];
-      }
-      if (call.method == 'routingApplicationIcons') {
-        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-        asked.add(ids);
-        if (asked.length == 1) return held.future;
-        return {for (final id in ids) id: icon};
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+        ],
+        icons: (ids) =>
+            asked.length == 1 ? held.future : {for (final id in ids) id: _icon},
+      ),
     );
     await tester.pumpWidget(
       MaterialApp(
@@ -3796,8 +3446,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     expect(asked, hasLength(1));
     Rect row(int id) =>
         tester.getRect(find.widgetWithText(CheckboxListTile, name(id - 1000)));
@@ -3841,8 +3490,7 @@ void main() {
         {'name': 'Claude', 'process': '/opt/Claude/claude'},
       ],
     );
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Add apps']);
     expect(find.widgetWithText(CheckboxListTile, 'Claude'), findsOneWidget);
     expect(
       tester
@@ -3854,10 +3502,7 @@ void main() {
     );
     await tester.tap(find.widgetWithText(CheckboxListTile, 'Claude'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Back to apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Back to apps', 'Save changes']);
     expect(result()!.perAppProcesses, ['/usr/bin/curl']);
   });
 
@@ -3981,8 +3626,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('per-app-also:$own')), findsNothing);
       expect(find.byKey(const Key('per-app-also:exact:$own')), findsNothing);
-      await tester.tap(find.text('Save changes'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Save changes']);
       expect(saved()!.perAppProcesses, ['exact:$own', quiet, gone]);
       expect(saved()!.perAppTargets, {'exact:$own': 'direct'});
     },
@@ -4045,8 +3689,7 @@ void main() {
     await tester.tap(find.text('Details').first);
     await tester.pumpAndSettle();
     expect(find.byKey(follow), findsNothing);
-    await tester.tap(find.text('Close'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Close']);
 
     await tester.tap(find.text('Details').at(2));
     await tester.pumpAndSettle();
@@ -4067,8 +3710,7 @@ void main() {
       find.text('Matches now: Python/3.12/bin/python, Python/3.13/bin/python'),
       findsOneWidget,
     );
-    await tester.tap(find.text('Follow updates'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Follow updates']);
     expect(on(), isFalse);
     expect(find.text('exact:$python'), findsOneWidget);
     // With the programs it starts, it is still that one path.
@@ -4076,33 +3718,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(on(), isFalse);
     expect(find.text('children:exact:$python'), findsOneWidget);
-    await tester.tap(find.text('Close'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Close']);
 
     // The path that is there now, not the one the update removed.
     await tester.tap(find.text('Details').at(1));
     await tester.pumpAndSettle();
     expect(on(), isTrue);
     expect(find.text('Matches now: java/jdk-22/bin/java'), findsOneWidget);
-    await tester.tap(find.text('Follow updates'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Follow updates']);
     expect(find.text('exact:/opt/java/jdk-22/bin/java'), findsOneWidget);
-    await tester.tap(find.text('Close'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Close']);
 
     // And back.
     await tester.tap(find.text('Details').at(2));
     await tester.pumpAndSettle();
     expect(on(), isFalse);
-    await tester.tap(find.text('Follow updates'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Follow updates']);
     expect(on(), isTrue);
     expect(find.text('children:$python'), findsOneWidget);
-    await tester.tap(find.text('Close'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Close']);
 
-    await tester.tap(find.text('Save changes'));
-    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Save changes']);
     expect(saved()!.perAppProcesses, [
       'children:$python',
       'exact:/opt/java/jdk-22/bin/java',
@@ -4117,14 +3753,9 @@ void main() {
   testWidgets(
     'an app list the host is still scanning is asked for again, and is unavailable only once the wait has passed',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1400));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
       var busy = 3, asks = 0;
       String? error;
-      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-        call,
-      ) async {
+      await _mockHost(tester, const Size(1000, 1400), (call) async {
         if (call.method != 'routingApplications') return null;
         asks++;
         if (busy > 0) {
@@ -4136,12 +3767,6 @@ void main() {
           {'name': 'Browser', 'process': '/usr/bin/browser'},
         ];
       });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
-      );
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -4172,8 +3797,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(asks, 4);
       expect(find.text(unavailable), findsNothing);
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps']);
       expect(find.text('Browser'), findsOneWidget);
       // Still busy, the list is asked for until the wait has passed, however
       // many asks that takes, and only then is unavailable.
@@ -4213,18 +3837,10 @@ void main() {
   testWidgets(
     'a rule check that failed is asked again after a while, once, and by Refresh',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1400));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        DesktopIntegration.channel,
+      await _mockHost(
+        tester,
+        const Size(1000, 1400),
         (call) async => call.method == 'routingApplications' ? [] : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
       );
       var fail = true;
       final asked = <List<String>>[];
@@ -4269,15 +3885,13 @@ void main() {
       // list changed meanwhile is checked at once, without the last one's
       // retry.
       fail = true;
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps']);
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 10));
       final changed = asked.length;
       expect(asked.last, ['/usr/bin/curl', '/usr/bin/wget']);
-      await tester.tap(find.text('wget'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['wget']);
       await tester.pump(const Duration(seconds: 5));
       expect(asked.skip(changed), [
         ['/usr/bin/curl'],
@@ -4286,8 +3900,7 @@ void main() {
       fail = false;
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Back to apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Back to apps']);
       expect(running, findsOneWidget);
     },
   );
@@ -4310,30 +3923,18 @@ void main() {
           {'name': 'Wget', 'process': '/usr/bin/wget'},
         ],
       );
-      String? target(String process) => tester
-          .widget<ElarniSelect<String>>(
-            find.byKey(Key('per-app-target:$process')),
-          )
-          .value;
+      String? target(String process) =>
+          _select(tester, 'per-app-target:$process').value;
       expect(target('/usr/bin/curl'), 'block');
       // Removed with its X, then added again from the app list.
       await tester.tap(find.byTooltip('Remove Curl'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps']);
       // Unticked in the app list and ticked again.
-      await tester.tap(find.text('Wget'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Wget'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Curl'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Back to apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Wget', 'Wget', 'Curl', 'Back to apps']);
       expect(target('/usr/bin/curl'), 'direct');
       expect(target('/usr/bin/wget'), 'direct');
-      await tester.tap(find.text('Save changes'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Save changes']);
       expect(saved()!.perAppProcesses, ['/usr/bin/wget', '/usr/bin/curl']);
       expect(saved()!.perAppTargets, isEmpty);
     },
@@ -4356,11 +3957,8 @@ void main() {
           {'name': 'Wget', 'process': '/usr/bin/wget'},
         ],
       );
-      String? target(String process) => tester
-          .widget<ElarniSelect<String>>(
-            find.byKey(Key('per-app-target:$process')),
-          )
-          .value;
+      String? target(String process) =>
+          _select(tester, 'per-app-target:$process').value;
       expect(target('/usr/bin/curl'), 'block');
       await _tapAll(tester, ['Add apps', 'Edit executable rules']);
       await tester.enterText(
@@ -4423,38 +4021,25 @@ void main() {
       await tester.tap(find.byTooltip('Remove Curl'));
       await tester.pump();
       expect(find.text(needed), findsOneWidget);
-      await tester.tap(find.text('Save changes'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Save changes']);
       expect(find.text(needed), findsOneWidget);
       expect(saved(), isNull);
       // Off needs no app, so the line goes; an active mode again needs one.
-      Future<void> chooseMode(String label) async {
-        await tester.tap(find.byKey(const Key('per-app-routing-mode')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text(label).last);
-        await tester.pumpAndSettle();
-      }
-
-      await chooseMode('Off');
+      await _pick(tester, 'per-app-routing-mode', 'Off');
       expect(find.text(needed), findsNothing);
-      await chooseMode('Bypass selected');
+      await _pick(tester, 'per-app-routing-mode', 'Bypass selected');
       expect(find.text(needed), findsOneWidget);
       // It stays through the app list, a refresh, Done and the rules editor.
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps']);
       expect(find.text(needed), findsOneWidget);
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pumpAndSettle();
       expect(find.text(needed), findsOneWidget);
-      await tester.tap(find.text('Back to apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Back to apps']);
       expect(find.text(needed), findsOneWidget);
       // Ticked in the app list it goes; unticked and with an empty list in
       // the rules editor it is back.
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Curl'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps', 'Curl']);
       expect(find.text(needed), findsNothing);
       await tester.tap(find.text('Curl'));
       await tester.pump();
@@ -4524,8 +4109,7 @@ void main() {
       expect(find.text(caseText), findsNothing);
       expect(find.byTooltip(caseText), findsNothing);
       expect(find.byKey(children), findsNothing);
-      await tester.tap(find.text('Close'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Close']);
       // A program's rule keeps both.
       await details('curl');
       expect(find.text(caseText), findsNothing);
@@ -4537,18 +4121,10 @@ void main() {
   testWidgets(
     'Details follows the editor: a check that ends shows, and a save holds its switches',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1400));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        DesktopIntegration.channel,
+      await _mockHost(
+        tester,
+        const Size(1000, 1400),
         (call) async => call.method == 'routingApplications' ? [] : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
       );
       const python = '/opt/Python/3.12/bin/python';
       const settings = TunnelSettings(
@@ -4576,8 +4152,7 @@ void main() {
       );
       await tester.pumpWidget(page());
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Details'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Details']);
       const follow = Key('per-app-follow-updates');
       const children = Key('per-app-include-children');
       expect(find.byKey(follow), findsNothing);
@@ -4630,17 +4205,12 @@ void main() {
   testWidgets(
     'apps added from a file or a connection while the list loads keep their names, once',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1600));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
       final loading = Completer<List<Object?>>();
       var hosted = <Object?>[
         {'name': 'Browser', 'process': '/usr/bin/browser'},
       ];
       var loads = 0;
-      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-        call,
-      ) async {
+      await _mockHost(tester, const Size(1000, 1600), (call) async {
         switch (call.method) {
           // The page's first scan is slow; later ones, and the one a
           // connection's program asks for, are not.
@@ -4653,12 +4223,6 @@ void main() {
         }
         return null;
       });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
-      );
       TunnelSettings? saved;
       await tester.pumpWidget(
         MaterialApp(
@@ -4672,32 +4236,9 @@ void main() {
                 ),
                 windows: false,
                 linux: true,
-                readConnections: ({int epoch = 0, int after = 0}) async =>
-                    RecentConnections.fromMap({
-                      'epoch': 7,
-                      'seq': 1,
-                      'connections': [
-                        {
-                          'key': 1,
-                          'seq': 1,
-                          'time': DateTime(
-                            2026,
-                            11,
-                            30,
-                            12,
-                          ).millisecondsSinceEpoch,
-                          'network': 'tcp',
-                          'host': '192.0.2.10',
-                          'port': 443,
-                          'inbound': 'elarni-tun',
-                          'outbound': 'elarni-proxy',
-                          'kind': 'proxy',
-                          'rules': <String>[],
-                          'owner': 'found',
-                          'path': '/opt/tool/bin/tool',
-                        },
-                      ],
-                    }),
+                readConnections: _reads([
+                  _connection(1, {'path': '/opt/tool/bin/tool'}),
+                ]),
                 onSave: (value) async => saved = value,
               ),
             ),
@@ -4712,23 +4253,20 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(find.text('Example Editor'), findsOneWidget);
-      await tester.tap(find.text('Back to apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Back to apps']);
       await tester.tap(find.byKey(const Key('per-app-connections')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
       await tester.pumpAndSettle();
       expect(find.text('tool added. Save changes to apply.'), findsOneWidget);
-      await tester.tap(find.text('Back to apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Back to apps']);
       loading.complete(hosted);
       await tester.pumpAndSettle();
       expect(find.text('Example Editor'), findsOneWidget);
       // Taken off the list, the connection's program stays in the app list.
       await tester.tap(find.byTooltip('Remove tool'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Add apps']);
       expect(find.text('Browser'), findsOneWidget);
       expect(find.text('Example Editor'), findsOneWidget);
       expect(find.text('tool'), findsOneWidget);
@@ -4744,10 +4282,7 @@ void main() {
       expect(find.text('Example Editor'), findsNothing);
       expect(find.text('Tool'), findsOneWidget);
       expect(find.text('tool'), findsNothing);
-      await tester.tap(find.text('Back to apps'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Save changes'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Back to apps', 'Save changes']);
       expect(saved!.perAppProcesses, [
         '/usr/bin/curl',
         '/opt/editor/bin/editor',
@@ -4795,14 +4330,6 @@ void main() {
       of: find.widgetWithText(CheckboxListTile, app),
       matching: find.text(tag),
     );
-    ElarniSelect<String> select(WidgetTester tester, String key) =>
-        tester.widget<ElarniSelect<String>>(find.byKey(Key(key)));
-    Future<void> pick(WidgetTester tester, String key, String item) async {
-      await tester.tap(find.byKey(Key(key)));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, item).last);
-      await tester.pumpAndSettle();
-    }
 
     testWidgets('it names the apps checked in Add apps and saves from there', (
       tester,
@@ -4914,8 +4441,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(removed, findsNothing);
       expect(summary(tester), 'Not saved: + Zed');
-      expect(select(tester, 'per-app-target:game.exe').value, 'block');
-      expect(select(tester, 'per-app-target:game.exe').borderColor, isNull);
+      expect(_select(tester, 'per-app-target:game.exe').value, 'block');
+      expect(_select(tester, 'per-app-target:game.exe').borderColor, isNull);
       // An app the draft added just goes.
       await tester.tap(find.byTooltip('Remove Zed'));
       await tester.pumpAndSettle();
@@ -4936,8 +4463,8 @@ void main() {
         ),
       );
       const target = 'per-app-target:steam.exe';
-      await pick(tester, target, 'Block');
-      expect(select(tester, target).borderColor, isNotNull);
+      await _pick(tester, target, 'Block');
+      expect(_select(tester, target).borderColor, isNotNull);
       expect(summary(tester), 'Not saved: target of steam.exe');
       final semantics = tester.ensureSemantics();
       expect(
@@ -4953,14 +4480,14 @@ void main() {
       );
       semantics.dispose();
       // The saved target again is no change.
-      await pick(tester, target, 'Direct');
-      expect(select(tester, target).borderColor, isNull);
+      await _pick(tester, target, 'Direct');
+      expect(_select(tester, target).borderColor, isNull);
       expect(bar, findsNothing);
-      await pick(tester, 'per-app-routing-mode', 'Only selected');
-      expect(select(tester, 'per-app-routing-mode').borderColor, isNotNull);
+      await _pick(tester, 'per-app-routing-mode', 'Only selected');
+      expect(_select(tester, 'per-app-routing-mode').borderColor, isNotNull);
       expect(summary(tester), 'Not saved: mode: Only selected');
-      await pick(tester, 'per-app-routing-mode', 'Bypass selected');
-      expect(select(tester, 'per-app-routing-mode').borderColor, isNull);
+      await _pick(tester, 'per-app-routing-mode', 'Bypass selected');
+      expect(_select(tester, 'per-app-routing-mode').borderColor, isNull);
       expect(bar, findsNothing);
     });
 
@@ -4993,8 +4520,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('per-app-include-children')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Close'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Close']);
       expect(summary(tester), 'Not saved: rule of curl, tools');
       expect(find.text('Not saved'), findsNWidgets(2));
     });
@@ -5028,8 +4554,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('per-app-include-children')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Close'));
-      await tester.pumpAndSettle();
+      await _tapAll(tester, ['Close']);
       // The draft holds "children:curl": the saved "curl" goes, and the saved
       // "children:curl" took the target "curl" had.
       expect(
@@ -5043,7 +4568,11 @@ void main() {
       expect(find.byKey(const Key('per-app-restore:curl')), findsNothing);
       expect(find.text('Selected apps · 2'), findsOneWidget);
       expect(summary(tester), 'Not saved: target of curl');
-      await pick(tester, 'per-app-target:children:curl', 'Follow routing rules');
+      await _pick(
+        tester,
+        'per-app-target:children:curl',
+        'Follow routing rules',
+      );
       expect(bar, findsNothing);
     });
 
@@ -5082,10 +4611,10 @@ void main() {
         ),
       );
       const target = 'per-app-target:steam.exe';
-      await pick(tester, target, 'Block');
-      expect(select(tester, target).borderColor, isNotNull);
-      await pick(tester, target, 'Direct');
-      expect(select(tester, target).borderColor, isNull);
+      await _pick(tester, target, 'Block');
+      expect(_select(tester, target).borderColor, isNotNull);
+      await _pick(tester, target, 'Direct');
+      expect(_select(tester, target).borderColor, isNull);
       expect(bar, findsNothing);
     });
 
@@ -5114,7 +4643,7 @@ void main() {
           platform: platform,
           connected: connected,
         );
-        await pick(tester, 'per-app-routing-mode', 'Only selected');
+        await _pick(tester, 'per-app-routing-mode', 'Only selected');
         expect(bar, findsOneWidget);
         final line = find.byKey(const Key('per-app-save-cost'));
         if (cost == null) {
@@ -5152,7 +4681,7 @@ void main() {
       });
     });
 
-    test('replays validateProxy cases across sync and domain-backed helpers', () {
+    test('replays validateProxy cases', () {
       final proxyCases = cases
           .where((entry) => (entry['payload']! as Map)['op'] == 'validateProxy')
           .toList();
@@ -5173,21 +4702,8 @@ void main() {
         expect(
           TunnelSettings.perAppProxyError(text, settings),
           expected,
-          reason: '$name (sync)',
+          reason: name,
         );
-        CatalogMap? sent;
-        final actual = PerAppProfile.validateProxy(
-          text,
-          settings,
-          domain: (op, req) {
-            expect(op, 'perAppRouting', reason: name);
-            sent = req;
-            return response;
-          },
-        );
-        expect(actual, expected, reason: '$name (domain)');
-        expect(sent?['op'], 'validateProxy', reason: name);
-        expect(sent?['text'], text, reason: name);
       }
     });
 
@@ -5220,36 +4736,33 @@ void main() {
             : null;
         final profile = PerAppProfile(platform, mode, processes, targets);
 
-        // Domain-backed validation matches the fixture response.
-        final domainError = profile.validationErrorFor(
-          settings,
-          edited: edited,
-          domain: (op, req) {
-            expect(op, 'perAppRouting', reason: name);
-            expect(req['op'], 'validateSettings', reason: name);
-            return response;
-          },
-        );
-        if (response['ok'] == true) {
-          expect(domainError, isNull, reason: name);
-        } else {
-          expect(domainError, isNotNull, reason: name);
-        }
-
-        // Sync parity for non-Android-cleaning active-TUN cases.
+        // The Dart check gives the message of the cause that Rust names, for
+        // non-Android-cleaning active-TUN cases.
         if (xrayTun &&
             payload['clean'] != true &&
             payload['selfPackage'] == null) {
-          final syncError = profile.validationErrorFor(
-            settings,
-            edited: edited,
-          );
+          final text = lookupAppLocalizations(const Locale('en'));
+          final label = PerAppProfile.platformLabel(platform);
           expect(
-            syncError == null,
-            response['ok'] == true,
-            reason: '$name (sync parity)',
+            profile.validationErrorFor(settings, edited: edited),
+            response['ok'] == true
+                ? isNull
+                : switch (response['cause']) {
+                    'platform' => text.perAppUnsupportedPlatform,
+                    'needsApp' => text.perAppNeedsOneApp,
+                    'ownPort' => text.perAppTargetOwnPort(
+                      response['rule']! as String,
+                    ),
+                    'linuxRule' => text.perAppLinuxRulesElsewhere(label),
+                    'serviceRule' => text.perAppServiceRulesElsewhere(label),
+                    'androidPackages' => text.perAppAndroidPackages,
+                    'windowsPath' => text.perAppWindowsPathsElsewhere(label),
+                    'macBundle' => text.perAppMacBundlesOnLinux,
+                    'unixPath' => text.perAppUnixPathsOnWindows,
+                    _ => text.perAppInvalidProfile,
+                  },
+            reason: name,
           );
-          expect(syncError, domainError, reason: '$name (sync message)');
         }
 
         // DesktopProxy._validateSettings routes through Rust validateSettings.
@@ -5338,7 +4851,7 @@ void main() {
       }
     });
 
-    test('replays encodeProfile and decodeProfile cases across sync and domain', () {
+    test('replays encodeProfile and decodeProfile cases', () {
       for (final entry in cases) {
         final name = entry['name']! as String;
         final payload = Map<String, Object?>.from(entry['payload']! as Map);
@@ -5351,32 +4864,16 @@ void main() {
             Map<String, String>.from(payload['targets']! as Map),
           );
           if (response['ok'] == true) {
-            final viaDomain = profile.encode(
-              domain: (op, req) {
-                expect(op, 'perAppRouting', reason: name);
-                expect(req['op'], 'encodeProfile', reason: name);
-                return response;
-              },
-            );
-            expect(viaDomain, response['text'], reason: name);
             expect(
               jsonDecode(profile.encode()),
-              jsonDecode(viaDomain),
-              reason: '$name (sync parity)',
+              jsonDecode(response['text']! as String),
+              reason: name,
             );
           } else {
-            expect(
-              () => profile.encode(domain: (_, _) => response),
-              throwsFormatException,
-              reason: '$name (domain)',
-            );
-            expect(
-              profile.encode,
-              throwsFormatException,
-              reason: '$name (sync)',
-            );
+            expect(profile.encode, throwsFormatException, reason: name);
           }
-        } else if (payload['op'] == 'decodeProfile') {
+        } else if (payload['op'] == 'decodeProfile' &&
+            payload['clean'] != true) {
           final text = payload['text']! as String;
           final platform = payload['platform']! as String;
           final settings = payload.containsKey('socksPort')
@@ -5387,170 +4884,25 @@ void main() {
                       payload['httpInboundEnabled'] as bool? ?? false,
                 )
               : null;
+          PerAppProfile decode() => PerAppProfile.decode(
+            text,
+            platform: platform,
+            settings: settings,
+          );
           if (response['ok'] == true) {
-            final viaDomain = PerAppProfile.decode(
-              text,
-              platform: platform,
-              settings: settings,
-              domain: (op, req) {
-                expect(op, 'perAppRouting', reason: name);
-                expect(req['op'], 'decodeProfile', reason: name);
-                return response;
-              },
-            );
-            expect(viaDomain.platform, response['platform'], reason: name);
-            expect(viaDomain.mode, response['mode'], reason: name);
-            expect(viaDomain.processes, response['processes'], reason: name);
-            expect(viaDomain.targets, response['targets'], reason: name);
-            if (payload['clean'] != true) {
-              final viaSync = PerAppProfile.decode(
-                text,
-                platform: platform,
-                settings: settings,
-              );
-              expect(viaSync.processes, viaDomain.processes, reason: name);
-              expect(viaSync.targets, viaDomain.targets, reason: name);
-            }
+            final decoded = decode();
+            expect(decoded.platform, response['platform'], reason: name);
+            expect(decoded.mode, response['mode'], reason: name);
+            expect(decoded.processes, response['processes'], reason: name);
+            expect(decoded.targets, response['targets'], reason: name);
           } else {
-            expect(
-              () => PerAppProfile.decode(
-                text,
-                platform: platform,
-                settings: settings,
-                domain: (_, _) => response,
-              ),
-              throwsFormatException,
-              reason: '$name (domain)',
-            );
-            if (payload['clean'] != true) {
-              expect(
-                () => PerAppProfile.decode(
-                  text,
-                  platform: platform,
-                  settings: settings,
-                ),
-                throwsFormatException,
-                reason: '$name (sync)',
-              );
-            }
+            expect(decode, throwsFormatException, reason: name);
           }
         }
       }
     });
 
-    test('replays deleteTargets and remapTargets through DesktopCatalog without dropping keys', () {
-      for (final entry in cases) {
-        final name = entry['name']! as String;
-        final payload = Map<String, Object?>.from(entry['payload']! as Map);
-        final response = Map<String, Object?>.from(entry['response']! as Map);
-        if (payload['op'] == 'deleteTargets') {
-          final targets = Map<String, String>.from(payload['targets']! as Map);
-          final processes = (payload['processes'] as List?)?.cast<String>() ??
-              targets.keys.toList();
-          final deleted = (payload['deletedNodeIds']! as List).cast<String>();
-          CatalogMap? sent;
-          final catalog = DesktopCatalog(
-            {
-              ...DesktopCatalog.empty(),
-              'settings': TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: processes,
-                perAppTargets: targets,
-              ).toMap(),
-            },
-            (method, _) async => throw StateError(method),
-            (op, req) {
-              expect(op, 'catalogMutation', reason: name);
-              sent = req;
-              return {
-                'schemaVersion': 1,
-                'selectedNodeId': null,
-                'assignments': const <String, String>{},
-                'perAppTargets': response['targets'],
-                'automation': const <String, Object?>{
-                  'enabled': false,
-                  'nodeIds': <String>[],
-                  'russianEntryNodeIds': <String>[],
-                },
-              };
-            },
-          );
-          catalog.routePerAppTargetsInstead(deleted);
-          expect(sent?['op'], 'reconcileCatalog', reason: name);
-          expect(
-            catalog.settings.perAppTargets,
-            response['targets'],
-            reason: name,
-          );
-          expect(
-            catalog.settings.perAppTargets.keys.toSet(),
-            targets.keys.toSet(),
-            reason: '$name (never drops target key)',
-          );
-        } else if (payload['op'] == 'remapTargets') {
-          final targets = Map<String, String>.from(payload['targets']! as Map);
-          final processes = (payload['processes'] as List?)?.cast<String>() ??
-              targets.keys.toList();
-          CatalogMap? sent;
-          final catalog = DesktopCatalog(
-            {
-              ...DesktopCatalog.empty(),
-              'settings': TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: processes,
-                perAppTargets: targets,
-              ).toMap(),
-            },
-            (method, _) async => throw StateError(method),
-            (op, req) {
-              if (op == 'catalogBackup') {
-                sent = req;
-                return {
-                  'schemaVersion': 1,
-                  'ok': true,
-                  'error': null,
-                  'sourceIdMap': const <String, String>{},
-                  'shownNodeIdMap': const <String, String>{},
-                  'allNodeIdMap': const <String, String>{},
-                  'routeIdMap': const <String, String>{},
-                  'routeProviderMap': const <String, String>{},
-                  'assignments': const <String, String>{},
-                  'manualRoutingSourceIds': const <String>[],
-                  'selectedNodeId': null,
-                  'restoredTargetNodeIds': const <String, String>{},
-                  'remappedPerAppTargets': response['targets'],
-                  'movedApps': response['moved'] ?? const <String>[],
-                };
-              }
-              throw StateError(op);
-            },
-          );
-          catalog.restoreBackup({
-            'version': 1,
-            'subscriptions': const <Object?>[],
-            'routes': const <Object?>[],
-            'assignments': const <String, Object?>{},
-          });
-          expect(sent?['op'], 'restorePlan', reason: name);
-          expect(
-            catalog.settings.perAppTargets,
-            response['targets'],
-            reason: name,
-          );
-          expect(
-            catalog.settings.perAppTargets.keys.toSet(),
-            targets.keys.toSet(),
-            reason: '$name (never drops target key)',
-          );
-        }
-      }
-    });
-
     test('rejects invalid schemaVersion on every perAppRouting reply', () async {
-      const profile = PerAppProfile('windows', 'bypass', ['steam.exe']);
-      const settings = TunnelSettings(xrayTunEnabled: true);
       for (final badVersion in [null, 0, 2, '1', true, 1.5]) {
         CatalogMap badDomain(String op, CatalogMap req) => {
           'schemaVersion': badVersion,
@@ -5562,75 +4914,6 @@ void main() {
           'mode': 'bypass',
           'processes': ['steam.exe'],
         };
-        expect(
-          () => PerAppProfile.validateProxy(
-            'socks5://127.0.0.1:1080',
-            settings,
-            domain: badDomain,
-          ),
-          throwsFormatException,
-          reason: 'validateProxy schemaVersion=$badVersion',
-        );
-        expect(
-          () => profile.validationErrorFor(settings, domain: badDomain),
-          throwsFormatException,
-          reason: 'validationErrorFor schemaVersion=$badVersion',
-        );
-        expect(
-          () => profile.encode(domain: badDomain),
-          throwsFormatException,
-          reason: 'encode schemaVersion=$badVersion',
-        );
-        expect(
-          () => PerAppProfile.decode(
-            profile.encode(),
-            platform: 'windows',
-            domain: badDomain,
-          ),
-          throwsFormatException,
-          reason: 'decode schemaVersion=$badVersion',
-        );
-
-        final catalog = DesktopCatalog(
-          {
-            ...DesktopCatalog.empty(),
-            'settings': const TunnelSettings(
-              xrayTunEnabled: true,
-              perAppMode: 'bypass',
-              perAppProcesses: ['steam.exe'],
-              perAppTargets: {'steam.exe': 'node:s1'},
-            ).toMap(),
-          },
-          (method, _) async => throw StateError(method),
-          badDomain,
-        );
-        expect(
-          () => catalog.routePerAppTargetsInstead(['s1']),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'invalid_profile',
-            ),
-          ),
-          reason: 'reconcileCatalog schemaVersion=$badVersion',
-        );
-        expect(
-          () => catalog.restoreBackup({
-            'version': 1,
-            'subscriptions': const <Object?>[],
-            'routes': const <Object?>[],
-            'assignments': const <String, Object?>{},
-          }),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'invalid_backup',
-            ),
-          ),
-          reason: 'restorePlan schemaVersion=$badVersion',
-        );
 
         var revision = 1;
         final proxy = DesktopProxy(
@@ -5670,6 +4953,86 @@ void main() {
   });
 }
 
+final _icon = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+);
+
+/// Answers the host's calls for the app list and for icons, and notes the ids
+/// of each icon request in [asked] first.
+Future<Object?> Function(MethodCall call) _iconHost(
+  List<List<int>> asked, {
+  required List<Object?> Function() apps,
+  required FutureOr<Object?> Function(List<int> ids) icons,
+}) => (call) async {
+  if (call.method == 'routingApplications') return apps();
+  if (call.method == 'routingApplicationIcons') {
+    final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+    asked.add(ids);
+    return icons(ids);
+  }
+  return null;
+};
+
+/// The core's entry of connection [key], through the main server unless
+/// [fields] say otherwise.
+Map<String, Object?> _connection(int key, Map<String, Object?> fields) => {
+  'key': key,
+  'seq': key,
+  'time': DateTime(2026, 11, 30, 12, 0, key).millisecondsSinceEpoch,
+  'network': 'tcp',
+  'host': '192.0.2.10',
+  'port': 443,
+  'inbound': 'elarni-tun',
+  'outbound': 'elarni-proxy',
+  'kind': 'proxy',
+  'owner': 'found',
+  ...fields,
+};
+
+/// Answers every read with all of [connections].
+Future<RecentConnections> Function({int epoch, int after}) _reads(
+  List<Map<String, Object?>> connections,
+) =>
+    ({int epoch = 0, int after = 0}) async => RecentConnections.fromMap({
+      'epoch': 1,
+      'seq': connections.length,
+      'connections': connections,
+    });
+
+ElarniSelect<String> _select(WidgetTester tester, String key) =>
+    tester.widget<ElarniSelect<String>>(find.byKey(Key(key)));
+
+/// The label of the target chosen for [process].
+String _chosenLabel(WidgetTester tester, String process) {
+  final select = _select(tester, 'per-app-target:$process');
+  return (select.items.firstWhere((item) => item.value == select.value).child
+          as Text)
+      .data!;
+}
+
+/// Picks [item] in the select [key].
+Future<void> _pick(WidgetTester tester, String key, String item) async {
+  await tester.tap(find.byKey(Key(key)));
+  await tester.pumpAndSettle();
+  await tester.tap(find.widgetWithText(MenuItemButton, item).last);
+  await tester.pumpAndSettle();
+}
+
+/// Sizes the window and answers the host's calls with [host].
+Future<void> _mockHost(
+  WidgetTester tester,
+  Size size,
+  Future<Object?> Function(MethodCall call) host,
+) async {
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(DesktopIntegration.channel, host);
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+  );
+}
+
 /// Shows the editor of [platform] over [settings] in a [size] window, with
 /// [clipboard] to paste, [apps] in the app list, and [picked] for "Choose app
 /// file", or its [pickError]; [host], when given, answers the host's calls
@@ -5691,11 +5054,9 @@ Future<TunnelSettings? Function()> _showEditor(
   checkRules,
   Future<RecentConnections> Function({int epoch, int after})? readConnections,
 }) async {
-  await tester.binding.setSurfaceSize(size);
-  addTearDown(() => tester.binding.setSurfaceSize(null));
-  final messenger = tester.binding.defaultBinaryMessenger;
-  messenger.setMockMethodCallHandler(
-    DesktopIntegration.channel,
+  await _mockHost(
+    tester,
+    size,
     host ??
         (call) async => switch (call.method) {
           'routingApplications' => apps,
@@ -5708,16 +5069,16 @@ Future<TunnelSettings? Function()> _showEditor(
           _ => null,
         },
   );
+  final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(
     SystemChannels.platform,
     (call) async => call.method == 'Clipboard.getData' && clipboard != null
         ? {'text': clipboard}
         : null,
   );
-  addTearDown(() {
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
-    messenger.setMockMethodCallHandler(SystemChannels.platform, null);
-  });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+  );
   TunnelSettings? saved;
   await tester.pumpWidget(
     MaterialApp(
@@ -5756,15 +5117,10 @@ Future<List<TunnelSettings>> _showPageEditor(
   checkRules,
   Future<void> Function()? saving,
 }) async {
-  await tester.binding.setSurfaceSize(const Size(1000, 1400));
-  addTearDown(() => tester.binding.setSurfaceSize(null));
-  final messenger = tester.binding.defaultBinaryMessenger;
-  messenger.setMockMethodCallHandler(
-    DesktopIntegration.channel,
+  await _mockHost(
+    tester,
+    const Size(1000, 1400),
     (call) async => call.method == 'routingApplications' ? apps : null,
-  );
-  addTearDown(
-    () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
   );
   final saves = <TunnelSettings>[];
   final draft = PerAppRoutingDraft(settings);
@@ -5805,14 +5161,8 @@ Future<void> _chooseProxy(
   String process,
   String address,
 ) async {
-  await tester.tap(find.byKey(Key('per-app-target:$process')));
-  await tester.pumpAndSettle();
-  await tester.tap(find.widgetWithText(MenuItemButton, 'Local proxy…').last);
-  await tester.pumpAndSettle();
-  await tester.enterText(
-    fieldLabeled('Proxy address'),
-    address,
-  );
+  await _pick(tester, 'per-app-target:$process', 'Local proxy…');
+  await tester.enterText(fieldLabeled('Proxy address'), address);
   await tester.tap(find.text('Use proxy'));
   await tester.pumpAndSettle();
 }

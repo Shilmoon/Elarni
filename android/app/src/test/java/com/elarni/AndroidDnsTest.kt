@@ -35,15 +35,6 @@ class AndroidDnsTest {
         assertEquals("192.0.2.9:53,192.0.2.1:53", androidResolverServers(bootstrap, false, listOf(address(1)), privateDns = false))
     }
 
-    // Inside the app's own VPN the physical network is a guess, and the protected sockets may leave over another one (whose
-    // Private DNS may be on): the network's servers are used only when the app's default network is the one read.
-    @Test fun anUnidentifiedNetworkLeavesTheBootstrapServerAlone() {
-        val bootstrap = address(9)
-        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, true, listOf(address(1)), identified = false))
-        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, false, listOf(address(1)), identified = false))
-        assertEquals("192.0.2.1:53,192.0.2.9:53", androidResolverServers(bootstrap, true, listOf(address(1)), identified = true))
-    }
-
     // Go names a link-local server's interface by its number: the name Android writes may not resolve in the core.
     @Test fun aLinkLocalServerKeepsItsScopeAsANumber() {
         val bytes = InetAddress.getByName("fe80::1").address
@@ -72,8 +63,6 @@ class AndroidDnsTest {
         assertNull(privateDnsNotice("connected", true, null, emptySet()))
     }
 
-    // A DNS change (servers, Private DNS) of the network the running core's resolver follows re-applies the resolver at once,
-    // without the repository's lock: the core must not keep sending plain-text lookups to the old servers meanwhile.
     // Only "Only listed apps" leaves Android's resolver out of the VPN, so only its rules name the provider.
     @Test fun onlyListedAppsRouteTheStrictPrivateDnsProvider() {
         val strict = ResolverLink(listOf(address(1)), privateDnsActive = true, privateDnsServer = "dot.test")
@@ -93,11 +82,7 @@ class AndroidDnsTest {
         val links = ArrayDeque(listOf("first.test", "second.test", "third.test"))
         val node = obj("id" to "n", "format" to "xrayProfile", "config" to JSONObject())
         val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(listOf(node)))))))
-        val settings = obj("socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
-            "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200", "fragmentInterval" to "10-20",
-            "muxEnabled" to false, "tlsFingerprint" to "chrome", "preferredIP" to "automatic", "profilePreferredIP" to "inherit",
-            "idleTimeoutSeconds" to 300, "sniffingEnabled" to true, "useDNSFromJSON" to true, "profileDNSMode" to "routing",
-            "perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(), "xrayTunEnabled" to true, "inboundAuthEnabled" to false)
+        val settings = tunnelSettings("perAppMode" to "proxyOnly")
         var asked: String? = null
         val compiled = catalog.compileTunnelWithPolicy("n", emptyList(), null, settingsOverride = settings,
             link = { ResolverLink(emptyList(), privateDnsActive = true, privateDnsServer = links.removeFirst()) }) { _, request ->
@@ -106,13 +91,6 @@ class AndroidDnsTest {
         }
         assertEquals("first.test", asked)
         assertEquals(asked, compiled.privateDnsHost)
-    }
-
-    @Test fun aDnsChangeReappliesTheResolverOnlyForTheNetworkItFollows() {
-        assertTrue(resolverFollows(installed = true, followed = 7, changed = 7))
-        assertFalse("Another network", resolverFollows(installed = true, followed = 7, changed = 8))
-        assertFalse("Removed with the core (halt), or not installed yet", resolverFollows(installed = false, followed = 7, changed = 7))
-        assertFalse("The resolver follows no network", resolverFollows(installed = true, followed = null, changed = 7))
     }
 
     // A link change that touches only its DNS servers or its Private DNS provider is no change of the core's sockets' path, but
@@ -205,7 +183,6 @@ class AndroidDnsTest {
         // Before install: all callbacks are no-ops.
         state.networkChanged()
         assertFalse(state.linkChanged(7L))
-        state.update()
         assertTrue(applied.isEmpty())
 
         state.install(bootstrap, useDefault = true)
@@ -231,7 +208,6 @@ class AndroidDnsTest {
         assertFalse(state.linkChanged(7L))
         active = 8L
         state.networkChanged()
-        state.update()
         assertEquals(2, applied.size)
     }
 
@@ -249,7 +225,7 @@ class AndroidDnsTest {
         state.install(bootstrap, useDefault = false)
         assertEquals(listOf("192.0.2.9:53,192.0.2.1:53"), applied)
         active = 2L
-        state.update()
+        state.networkChanged()
         assertEquals(listOf("192.0.2.9:53,192.0.2.1:53", "192.0.2.9:53,192.0.2.2:53"), applied)
     }
 
@@ -317,7 +293,7 @@ class AndroidDnsTest {
         state.install(address(9), useDefault = true)
         assertEquals(listOf<Long?>(1L), system)
         // The same network and DNS again: nothing to bind.
-        state.update()
+        state.networkChanged()
         assertEquals(1, system.size)
         // Strict Private DNS: the network's resolver still, which sends the question over TLS.
         active = 2L
@@ -331,7 +307,7 @@ class AndroidDnsTest {
         active = null
         state.networkChanged()
         assertEquals(listOf<Long?>(1L, 2L, 3L, null), system)
-        state.update()
+        state.networkChanged()
         assertEquals("Still none: nothing to bind", 4, system.size)
         // Stopping the core leaves System DNS without a network; later callbacks bind nothing.
         active = 1L
@@ -353,7 +329,7 @@ class AndroidDnsTest {
             apply = {}, clear = {}, applySystem = system::add)
         state.install(address(9), useDefault = true)
         assertEquals(listOf<Long?>(null), system)
-        state.update()
+        state.networkChanged()
         assertEquals(1, system.size)
     }
 

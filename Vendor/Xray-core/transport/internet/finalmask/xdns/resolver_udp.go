@@ -76,12 +76,12 @@ func (r *UDPResolver) socket(deadline time.Time) (net.PacketConn, *net.UDPAddr, 
 	}
 	dialing := r.dialing
 	r.mu.Unlock()
-	expired, stop := expiry(deadline)
-	defer stop()
+	expired := time.NewTimer(time.Until(deadline))
+	defer expired.Stop()
 	select {
 	case <-r.closeCh:
 		return nil, nil, io.ErrClosedPipe
-	case <-expired:
+	case <-expired.C:
 		return nil, nil, errSendDeadline
 	case <-dialing:
 	}
@@ -188,10 +188,6 @@ func (r *UDPResolver) Send(p []byte, deadline time.Time, depart func() error) er
 		return err
 	}
 	_ = conn.SetWriteDeadline(deadline)
-	if deadline.IsZero() {
-		_, err = conn.WriteTo(p, udpAddr)
-		return err
-	}
 	// 0 while the write is under way, 1 once it has ended, 2 once deadline has cut it off
 	var state atomic.Int32
 	cutOff := time.AfterFunc(time.Until(deadline), func() {

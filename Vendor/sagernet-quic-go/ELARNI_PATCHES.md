@@ -15,10 +15,7 @@ taken on top (below), without the commits between them.
   `SetCongestionControl` (sing-quic's BBR for TUIC links that ask for it; sing-box#4538 reports
   upload at about 60% of a fresh connection's after downloads on the same connection), and the
   cubic pacer no longer spends its budget on ACK-only packets. None changes the public
-  `congestion` package, so sing-quic v0.7.1 stays. Xray-core's
-  `proxy/tuic/bbr_upload_test.go` (`BenchmarkBBRUploadAfterDownload`) follows the issue's
-  reproduction over a loopback relay shaped to 100 Mbit/s and 5 ms each way; it does not show
-  the drop there, before or after these commits, so it does not demonstrate the fix.
+  `congestion` package, so sing-quic v0.7.1 stays.
 
 - `flow_controller_connection.go`: the `Vendor/quic-go` change (received stream
   bytes count as read for the connection window, up to twice its maximum size),
@@ -39,7 +36,7 @@ taken on top (below), without the commits between them.
   learns the connection dialed over it, which sing-quic's TUIC client keeps private; Xray-core
   checks it after a network change. Tests: `client_unconnected_test.go`; end to end in
   Xray-core's `proxy/tuic/path_test.go`.
-- `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_netchange_{unix,windows,other}.go`:
+- `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_netchange_{unix,windows}.go`:
   a send that fails with ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL or ENETDOWN (the interface,
   route or local address gone while the device moves between Wi-Fi and cellular; WSAE* on
   Windows, and the Win32 codes ERROR_NETWORK_UNREACHABLE and ERROR_HOST_UNREACHABLE an

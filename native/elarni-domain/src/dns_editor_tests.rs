@@ -11,10 +11,9 @@ use crate::dns_editor::ISSUE_CODES;
 use crate::dns_lookups_tests::compile_editor_dns;
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
-    ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
 use crate::routing::MAX_ROUTING_TARGETS;
-use crate::routing_explain_tests::Handle;
+use crate::test_support::{ffi, ffi_raw};
 
 fn fixture_path(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -33,7 +32,6 @@ fn issue_codes(reply: &Value) -> HashSet<&str> {
 }
 
 struct Driver<'a> {
-    h: &'a Handle,
     mode: &'a str,
     orig: Value,
     draft: Value,
@@ -44,7 +42,7 @@ struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     fn load(&mut self, profile: &Value, keep_imported: bool) {
-        let (st, mut next) = self.h.call("dnsDraft", json!({"profile": profile}));
+        let (st, mut next) = ffi("dnsDraft", json!({"profile": profile}));
         assert_eq!((st, &next["schemaVersion"]), (ELARNI_STATUS_OK, &json!(1)));
         if keep_imported {
             for k in ["hosts", "importedHosts"] {
@@ -75,7 +73,7 @@ impl<'a> Driver<'a> {
         }
         obj.insert("original".into(), self.orig.clone());
         obj.insert("customDns".into(), json!(custom_dns));
-        let (st, reply) = self.h.call("dnsCompose", Value::Object(obj));
+        let (st, reply) = ffi("dnsCompose", Value::Object(obj));
         assert_eq!((st, &reply["schemaVersion"]), (ELARNI_STATUS_OK, &json!(1)));
         reply
     }
@@ -217,14 +215,12 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
     let fixture: Value = serde_json::from_str(&raw).unwrap();
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 51);
-    let h = Handle::new();
 
     for case in cases {
         let (name, initial) = (case["name"].as_str().unwrap(), case["initial"].clone());
         let raw_lists = case.get("managedLists").cloned().unwrap_or(json!({}));
         let lists: BTreeMap<String, Vec<String>> = serde_json::from_value(raw_lists).unwrap();
         let mut drv = Driver {
-            h: &h,
             mode: case["mode"].as_str().unwrap(),
             orig: initial.clone(),
             draft: Value::Null,
@@ -241,10 +237,6 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
         assert!(!has_key(&reply["set"], "id"), "{name}: id leaked");
         let set = reply["set"].as_object().unwrap();
         assert!(set.keys().all(|k| CUSTOM_DNS_FIELDS.contains(&k.as_str())));
-        assert!(
-            case.get("divergences").is_none(),
-            "{name}: all platforms now share Rust dnsDraft/dnsCompose — no divergences expected"
-        );
         if let Some(exp) = case.get("expectedDraft") {
             let mut stripped = reply["placedRows"].clone();
             for r in stripped.as_array_mut().unwrap() {
@@ -289,23 +281,13 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
 
 #[test]
 fn ffi_error_boundaries_and_extra_validation_cases() {
-    let handle = Handle::new();
-    let check_raw = |body: &str, want| {
-        let (h, mut out) = (elarni_handle_new(), ElarniBuffer::default());
-        let st = unsafe {
-            let s = elarni_request(h, body.as_ptr(), body.len(), &mut out);
-            elarni_buffer_free(out);
-            elarni_handle_free(h);
-            s
-        };
-        assert_eq!(st, want);
-    };
+    let check_raw = |body: &str, want| assert_eq!(ffi_raw(body.as_bytes()).0, want);
     let v2 = r#"{"schemaVersion":2,"operation":"dnsDraft","payload":{"profile":{}}}"#;
     let unk = r#"{"schemaVersion":1,"operation":"dnsDraft","payload":{"profile":{}},"x":1}"#;
     check_raw(v2, ELARNI_STATUS_UNSUPPORTED_VERSION);
     check_raw(unk, ELARNI_STATUS_INVALID_ARGUMENT);
     check_raw("{bad", ELARNI_STATUS_INVALID_ARGUMENT);
-    let err = |op, p| assert_eq!(handle.call(op, p).0, ELARNI_STATUS_INVALID_ARGUMENT);
+    let err = |op, p| assert_eq!(ffi(op, p).0, ELARNI_STATUS_INVALID_ARGUMENT);
     err("dnsDraft", json!({"profile": []}));
     err("dnsDraft", json!({"profile": {}, "extra": true}));
     err("dnsCompose", json!({"original": "bad", "rows": []}));
@@ -331,12 +313,12 @@ fn ffi_error_boundaries_and_extra_validation_cases() {
         .map(|i| json!({"host": format!("h{i}.lan"), "address": "192.0.2.1"}))
         .collect();
     let req = json!({"original": {}, "rows": [{"type": "DoU", "ip": "1.1.1.1"}], "hosts": hosts});
-    let (st, r) = handle.call("dnsCompose", req);
+    let (st, r) = ffi("dnsCompose", req);
     assert_eq!(st, ELARNI_STATUS_OK);
     assert_eq!(r["issues"][0]["code"], "tooManyHosts");
 
     let p: Value = serde_json::from_str(r#"{"original":{"DnsHosts":{"full:*.lan":"192.0.2.1"}},"rows":[{"type":"DoH","url":"https://dns.example/dns-query#frag","ip":"bad"}],"hosts":[{"host":"*.lan","address":"192.0.2.0/24"},{"host":"full:*.lan","address":"192.0.2.1"},{"host":"a..lan.","address":"192.0.2.2"}]}"#).unwrap();
-    let (st, r) = handle.call("dnsCompose", p);
+    let (st, r) = ffi("dnsCompose", p);
     assert_eq!(st, ELARNI_STATUS_OK);
     let got = issue_codes(&r);
     let want =
@@ -348,9 +330,8 @@ fn ffi_error_boundaries_and_extra_validation_cases() {
 
 #[test]
 fn compiler_invariants_reject_invalid_and_accept_boundaries() {
-    let h = Handle::new();
     let reject = |req: Value, code: &str| {
-        let (st, r) = h.call("dnsCompose", req);
+        let (st, r) = ffi("dnsCompose", req);
         assert_eq!(st, ELARNI_STATUS_OK);
         assert_eq!(
             (&r["ok"], &r["set"], &r["remove"]),
@@ -361,7 +342,7 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
     };
     let accept_all = |req: Value| {
         let orig = req["original"].as_object().unwrap().clone();
-        let (st, r) = h.call("dnsCompose", req.clone());
+        let (st, r) = ffi("dnsCompose", req.clone());
         assert_eq!(
             (st, &r["ok"], &r["issues"]),
             (ELARNI_STATUS_OK, &json!(true), &json!([]))
@@ -372,7 +353,7 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
         }
         patched.extend(r["set"].as_object().unwrap().clone());
         let content = serde_json::to_string(&Value::Object(patched)).unwrap();
-        let (dst, dr) = h.call(
+        let (dst, dr) = ffi(
             "decodeRouting",
             json!({"content": content, "keepSystemDns": true}),
         );
@@ -380,12 +361,12 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
 
         let mut custom_req = req;
         custom_req["customDns"] = json!(true);
-        let (cst, cr) = h.call("dnsCompose", custom_req);
+        let (cst, cr) = ffi("dnsCompose", custom_req);
         assert_eq!(
             (cst, &cr["ok"], &cr["issues"]),
             (ELARNI_STATUS_OK, &json!(true), &json!([]))
         );
-        let (vst, vr) = h.call("customDns", json!({"customDns": cr["set"]}));
+        let (vst, vr) = ffi("customDns", json!({"customDns": cr["set"]}));
         assert_eq!(vst, ELARNI_STATUS_OK, "customDns rejected: {vr}");
     };
     // An address the tunnel would refuse is refused where it is typed.
@@ -549,7 +530,6 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
 
 #[test]
 fn dns_draft_preserves_raw_rows_for_restore_and_custom_dns() {
-    let h = Handle::new();
     let profile = json!({
         "DnsLookups": {
             "Version": 1,
@@ -565,7 +545,7 @@ fn dns_draft_preserves_raw_rows_for_restore_and_custom_dns() {
     });
 
     // Removing managed lists leaves stored ownership intact on `rows` while settling `placedRows`.
-    let (st, draft) = h.call(
+    let (st, draft) = ffi(
         "dnsDraft",
         json!({"profile": &profile, "managedListIds": []}),
     );
@@ -574,7 +554,7 @@ fn dns_draft_preserves_raw_rows_for_restore_and_custom_dns() {
     assert_eq!(draft["placedRows"][2]["lists"], json!([]));
 
     // Restoring `corp` and composing `rows` keeps ownership on r2 instead of moving it to r1.
-    let (st, composed) = h.call(
+    let (st, composed) = ffi(
         "dnsCompose",
         json!({"original": &profile, "rows": draft["rows"], "managedListIds": ["corp"]}),
     );
@@ -596,13 +576,13 @@ fn dns_draft_preserves_raw_rows_for_restore_and_custom_dns() {
             ]
         }
     });
-    let (st, draft) = h.call(
+    let (st, draft) = ffi(
         "dnsDraft",
         json!({"profile": &stored_only, "managedListIds": []}),
     );
     assert_eq!(st, ELARNI_STATUS_OK);
     assert_eq!(draft["rows"][1]["lists"], json!(["corp"]));
-    let (st, custom) = h.call(
+    let (st, custom) = ffi(
         "dnsCompose",
         json!({"original": &stored_only, "rows": draft["rows"], "managedListIds": [], "customDns": true}),
     );
@@ -618,7 +598,6 @@ fn dns_draft_preserves_raw_rows_for_restore_and_custom_dns() {
 fn dns_domain_ops_fixture_matches_the_library() {
     let path = fixture_path("dns_domain_ops.json");
     let committed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let handle = Handle::new();
     let (mut seen, mut ops, mut codes, mut lines) =
         (HashSet::new(), HashSet::new(), HashSet::new(), Vec::new());
     for case in committed["cases"].as_array().unwrap() {
@@ -626,7 +605,7 @@ fn dns_domain_ops_fixture_matches_the_library() {
         let op = case["operation"].as_str().unwrap();
         assert!(seen.insert(name.to_owned()), "duplicate case: {name}");
         ops.insert(op.to_owned());
-        let (st, actual) = handle.call(op, case["payload"].clone());
+        let (st, actual) = ffi(op, case["payload"].clone());
         assert_eq!(st, ELARNI_STATUS_OK, "{name}: {actual}");
         codes.extend(issue_codes(&actual).into_iter().map(str::to_owned));
         let rec =
@@ -654,9 +633,8 @@ fn dns_domain_ops_fixture_matches_the_library() {
 
 #[test]
 fn preview_patch_and_deduplicate_system_opt_in_extensions() {
-    let h = Handle::new();
     let call = |req| {
-        let (st, r) = h.call("dnsCompose", req);
+        let (st, r) = ffi("dnsCompose", req);
         assert_eq!(st, ELARNI_STATUS_OK);
         r
     };

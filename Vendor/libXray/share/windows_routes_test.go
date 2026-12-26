@@ -11,6 +11,11 @@ import (
 	"go4.org/netipx"
 )
 
+// routed reports whether a route contains ip.
+func routed(routes []netip.Prefix, ip string) bool {
+	return slices.ContainsFunc(routes, func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr(ip)) })
+}
+
 func TestWindowsRoutesRespectBothFamiliesAndExclusions(t *testing.T) {
 	policy := &WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8", "2001:db8::/32"},
 		ExcludedRoutes: []string{"10.1.0.0/16", "2001:db8:1::/48"}, EnforceRoutes: true}
@@ -18,24 +23,16 @@ func TestWindowsRoutesRespectBothFamiliesAndExclusions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	contains := func(ip string) bool {
-		for _, p := range routes {
-			if p.Contains(netip.MustParseAddr(ip)) {
-				return true
-			}
-		}
-		return false
-	}
 	for ip, want := range map[string]bool{"10.2.3.4": true, "10.1.2.3": false, "11.0.0.1": false,
 		"2001:db8:2::1": true, "2001:db8:1::1": false, "2001:db9::1": false} {
-		if contains(ip) != want {
+		if routed(routes, ip) != want {
 			t.Fatalf("route membership wrong for %s", ip)
 		}
 	}
 	policy.EnforceRoutes = false
 	policy.IncludeAllNetworks = true
 	routes, err = WindowsRoutes(policy)
-	if err != nil || !contains("11.0.0.1") || contains("10.1.2.3") {
+	if err != nil || !routed(routes, "11.0.0.1") || routed(routes, "10.1.2.3") {
 		t.Fatal("full capture lost exclusions")
 	}
 	guard, err := WindowsProtectedRoutes(policy)
@@ -90,14 +87,6 @@ func TestWindowsRoutesKeepEachIncludedPrefix(t *testing.T) {
 // With FakeDNS every name resolves into 198.18.0.0/15 (and fc00::/18), and the desktop TUN
 // answers DNS on 198.51.100.252/30 (and fd76:6f75:7465::/126). User exclusions cannot carve them out.
 func TestWindowsRoutesAlwaysCarryTheFakeDNSRanges(t *testing.T) {
-	has := func(routes []netip.Prefix, ip string) bool {
-		for _, p := range routes {
-			if p.Contains(netip.MustParseAddr(ip)) {
-				return true
-			}
-		}
-		return false
-	}
 	for _, test := range []struct {
 		policy     *WindowsRoutePolicy
 		ipv4, ipv6 bool
@@ -118,8 +107,8 @@ func TestWindowsRoutesAlwaysCarryTheFakeDNSRanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if has(routes, "198.18.3.4") != test.ipv4 || has(routes, TunDNS4) != test.ipv4 ||
-			has(routes, "fc00::5") != test.ipv6 || has(routes, TunDNS6) != test.ipv6 ||
+		if routed(routes, "198.18.3.4") != test.ipv4 || routed(routes, TunDNS4) != test.ipv4 ||
+			routed(routes, "fc00::5") != test.ipv6 || routed(routes, TunDNS6) != test.ipv6 ||
 			test.count != 0 && len(routes) != test.count ||
 			slices.Contains(routes, fakeDNSPools[0]) != (test.count == 3 || test.count == 6) {
 			t.Errorf("policy %+v: routes %v, want IPv4 %v, IPv6 %v, %d routes", test.policy, routes, test.ipv4, test.ipv6, test.count)
@@ -128,14 +117,6 @@ func TestWindowsRoutesAlwaysCarryTheFakeDNSRanges(t *testing.T) {
 }
 
 func TestWindowsRoutesProtectFakeDNSAndTunnelDNSAgainstExclusions(t *testing.T) {
-	has := func(routes []netip.Prefix, ip string) bool {
-		for _, p := range routes {
-			if p.Contains(netip.MustParseAddr(ip)) {
-				return true
-			}
-		}
-		return false
-	}
 	routes, err := WindowsRoutes(&WindowsRoutePolicy{
 		IncludedRoutes: []string{"0.0.0.0/0", "::/0"},
 		ExcludedRoutes: []string{"198.18.0.0/15", "fc00::/7", "198.51.100.0/24", "fd76:6f75:7465::/64"},
@@ -144,12 +125,12 @@ func TestWindowsRoutesProtectFakeDNSAndTunnelDNSAgainstExclusions(t *testing.T) 
 		t.Fatal(err)
 	}
 	for _, wantIn := range []string{"198.18.3.4", TunDNS4, "fc00::5", TunDNS6} {
-		if !has(routes, wantIn) {
+		if !routed(routes, wantIn) {
 			t.Fatalf("protected address %s carved out by exclusions: %v", wantIn, routes)
 		}
 	}
 	for _, wantOut := range []string{"198.51.100.1", "fd00::1", "fd76:6f75:7465::100"} {
-		if has(routes, wantOut) {
+		if routed(routes, wantOut) {
 			t.Fatalf("non-protected excluded address %s still routed: %v", wantOut, routes)
 		}
 	}
@@ -162,7 +143,7 @@ func TestWindowsRoutesProtectFakeDNSAndTunnelDNSAgainstExclusions(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !has(v4Only, "198.18.3.4") || !has(v4Only, TunDNS4) {
+		if !routed(v4Only, "198.18.3.4") || !routed(v4Only, TunDNS4) {
 			t.Fatalf("policy %+v lost IPv4 FakeDNS/DNS: %v", policy, v4Only)
 		}
 		for _, p := range v4Only {
@@ -194,15 +175,7 @@ func TestWindowsBlockWithoutVPNGuardsEveryRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	covered := func(ip string) bool {
-		for _, p := range guard {
-			if p.Contains(netip.MustParseAddr(ip)) {
-				return true
-			}
-		}
-		return false
-	}
-	if !covered("11.0.0.1") || !covered("2001:db9::1") || covered("127.0.0.1") || covered("fe80::1") {
+	if !routed(guard, "11.0.0.1") || !routed(guard, "2001:db9::1") || routed(guard, "127.0.0.1") || routed(guard, "fe80::1") {
 		t.Fatalf("the block guards %v", guard)
 	}
 	policy.EnforceRoutes = true
@@ -215,14 +188,6 @@ func TestWindowsBlockWithoutVPNGuardsEveryRoute(t *testing.T) {
 // physical network, where its replies come from; routed into the tunnel it reached no device
 // and filled the UDP session table. Block traffic without VPN keeps everything in the tunnel.
 func TestWindowsRoutesLeaveDiscoveryOnTheLocalNetwork(t *testing.T) {
-	covered := func(routes []netip.Prefix, ip string) bool {
-		for _, p := range routes {
-			if p.Contains(netip.MustParseAddr(ip)) {
-				return true
-			}
-		}
-		return false
-	}
 	discovery := []string{"224.0.0.251", "239.255.255.250", "224.0.0.252", "255.255.255.255", "ff02::fb", "ff02::c", "ff05::1:3"}
 	unicast := []string{"8.8.8.8", "223.255.255.255", "240.0.0.1", "255.255.255.254", "2001:db8::1", "fe80::1", "feff::1"}
 	for _, policy := range []*WindowsRoutePolicy{nil, {IncludedRoutes: []string{"0.0.0.0/0", "::/0"}},
@@ -232,7 +197,7 @@ func TestWindowsRoutesLeaveDiscoveryOnTheLocalNetwork(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, ip := range discovery {
-			if covered(routes, ip) {
+			if routed(routes, ip) {
 				t.Fatalf("policy %+v routes discovery address %s into the tunnel: %v", policy, ip, routes)
 			}
 		}
@@ -240,7 +205,7 @@ func TestWindowsRoutesLeaveDiscoveryOnTheLocalNetwork(t *testing.T) {
 			continue // only 8.8.8.8 is left of that list
 		}
 		for _, ip := range unicast {
-			if !covered(routes, ip) {
+			if !routed(routes, ip) {
 				t.Fatalf("policy %+v lost %s: %v", policy, ip, routes)
 			}
 		}
@@ -250,7 +215,7 @@ func TestWindowsRoutesLeaveDiscoveryOnTheLocalNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ip := range append(discovery, unicast...) {
-		if !covered(routes, ip) {
+		if !routed(routes, ip) {
 			t.Fatalf("block traffic without VPN leaves %s outside the tunnel: %v", ip, routes)
 		}
 	}

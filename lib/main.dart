@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'elarni_app.dart';
 import 'elarni_widgets.dart' show ElarniDangerButton;
+import 'desktop_catalog.dart' show DesktopRequest;
 import 'desktop_integration.dart' show DesktopIntegration;
 import 'desktop_proxy.dart';
 import 'desktop_camera.dart';
@@ -56,6 +57,13 @@ Future<void> main(List<String> arguments) async {
         )
       : null;
   systemProxy?.direct = desktop?.otherVPNNames;
+  final DesktopRequest request =
+      desktop?.request ??
+      (method, args) async =>
+          await const MethodChannel(
+            'com.elarni/tunnel',
+          ).invokeMapMethod<String, Object?>(method, args) ??
+          {};
   final done = Completer<void>();
   // Binding runs a Windows ACL check that can take seconds; the GUI starts first.
   // Future.sync also routes a missing HOME or LOCALAPPDATA to the handler below.
@@ -64,13 +72,7 @@ Future<void> main(List<String> arguments) async {
         () => HeadlessServer.bind(
           headlessSocketPath,
           HeadlessControl(
-            desktop != null
-                ? desktop.request
-                : (method, args) async =>
-                      await const MethodChannel(
-                        'com.elarni/tunnel',
-                      ).invokeMapMethod<String, Object?>(method, args) ??
-                      {},
+            request,
             unattended: headless && desktop != null,
           ).request,
           onShutdown: headless
@@ -101,24 +103,12 @@ Future<void> main(List<String> arguments) async {
     final server = await control;
     try {
       if (server == null) throw StateError('control_unavailable');
-      if (desktop != null) {
-        // No window shows the notices; the daemon's output gets them.
-        await attachHeadlessDaemonNotices(
-          desktop.control,
-          desktop.request,
-          stderr.writeln,
-        );
-      } else {
-        await attachHeadlessDaemonNotices(
-          NativeTunnelControl(),
-          (method, args) async =>
-              await const MethodChannel(
-                'com.elarni/tunnel',
-              ).invokeMapMethod<String, Object?>(method, args) ??
-              {},
-          stderr.writeln,
-        );
-      }
+      // No window shows the notices; the daemon's output gets them.
+      await attachHeadlessDaemonNotices(
+        desktop?.control ?? NativeTunnelControl(),
+        request,
+        stderr.writeln,
+      );
     } on Object {
       if (server != null) stderr.writeln('Elarni local control unavailable.');
       try {
@@ -229,20 +219,18 @@ const defaultQuitDesktopTimeout = Duration(seconds: 15);
 /// whose false cancels the quit with nothing released, then puts the user's
 /// proxy setting back, then disconnects, which stops the VPN helper normally and
 /// lifts the kill switch. A first step that fails or takes longer than
-/// [beforeQuitTimeout] (defaulting to [defaultBeforeQuitTimeout], capped by
-/// [timeout]) or a disconnect that fails or takes longer than [timeout] does
-/// not keep the app from quitting.
+/// [defaultBeforeQuitTimeout] (capped by [timeout]) or a disconnect that fails
+/// or takes longer than [timeout] does not keep the app from quitting.
 Future<AppExitResponse> quitDesktop(
   Future<void> Function() releaseSystemProxy,
   Future<void> Function() close, {
   Future<bool> Function()? beforeQuit,
   bool Function()? isConfirming,
   Duration timeout = defaultQuitDesktopTimeout,
-  Duration? beforeQuitTimeout,
 }) async {
-  final preQuitLimit =
-      beforeQuitTimeout ??
-      (timeout < defaultBeforeQuitTimeout ? timeout : defaultBeforeQuitTimeout);
+  final preQuitLimit = timeout < defaultBeforeQuitTimeout
+      ? timeout
+      : defaultBeforeQuitTimeout;
   try {
     if (beforeQuit != null) {
       final ask = beforeQuit();
@@ -308,33 +296,28 @@ void quitOnSignal(
     });
 }
 
-/// Presents the desktop window over [channel] before awaiting a quit-time
-/// confirmation dialog so a hidden tray window does not block Quit unseen.
-Future<void> showWindowForQuit({
-  MethodChannel channel = DesktopIntegration.channel,
-}) async {
+/// Presents the desktop window before awaiting a quit-time confirmation dialog
+/// so a hidden tray window does not block Quit unseen.
+Future<void> showWindowForQuit() async {
   try {
-    await channel.invokeMethod<void>('showWindow');
+    await DesktopIntegration.channel.invokeMethod<void>('showWindow');
   } on Object {
     // A runner without the method still keeps confirmation free of timeout.
   }
 }
 
 /// Asks [step] whether a quit of the window may go on. A quit it refuses
-/// shows the window over [channel], since it may be hidden in the tray or
-/// closed on macOS, so the reason the page gives is in view; a window that
-/// cannot be shown keeps the quit cancelled. A step that fails lets it go on.
-Future<bool> askBeforeQuit(
-  Future<bool> Function() step, {
-  MethodChannel channel = DesktopIntegration.channel,
-}) async {
+/// shows the window, since it may be hidden in the tray or closed on macOS, so
+/// the reason the page gives is in view; a window that cannot be shown keeps
+/// the quit cancelled. A step that fails lets it go on.
+Future<bool> askBeforeQuit(Future<bool> Function() step) async {
   try {
     if (await step()) return true;
   } on Object {
     return true;
   }
   try {
-    await channel.invokeMethod<void>('quitCancelled');
+    await DesktopIntegration.channel.invokeMethod<void>('quitCancelled');
   } on Object {
     // The tray or the Dock still brings the window back.
   }

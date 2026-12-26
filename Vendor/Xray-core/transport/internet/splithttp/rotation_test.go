@@ -11,12 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/splithttp"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // A packet-up session whose connection reaches its XMUX request limit moves its
@@ -25,43 +19,11 @@ import (
 // new connection's handshake goes on only once more packets have come through.
 func TestPacketUpRotationDoesNotStallUploads(t *testing.T) {
 	var received atomic.Int64
-	server := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: xhttpSettings(t, `{"path":"/x"}`),
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{Certificate: []*tls.Certificate{certificate()}},
-	}
-	ln, err := splithttp.ListenXH(context.Background(), net.LocalHostIP, freePort(t), server, func(conn stat.Connection) {
-		go func() {
-			defer conn.Close()
-			b := make([]byte, 8)
-			for {
-				if _, err := io.ReadFull(conn, b); err != nil {
-					return
-				}
-				received.Add(1)
-			}
-		}()
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	relay, passed := handshakeGate(t, ln.Addr().String(), &received)
+	relay, passed := handshakeGate(t, xhttpServer(t, false, nil, countPackets(&received)), &received)
 
 	// About 33 POSTs a second (scMinPostsIntervalMs 30), so a new connection every 0.6 s.
-	client := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: xhttpSettings(t, `{"path":"/x","mode":"packet-up","xmux":{"maxConnections":3,"hMaxRequestTimes":20}}`),
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{ServerName: "localhost", AllowInsecure: true},
-	}
-	t.Cleanup(func() { internet.ReleaseTransport(client) })
-	conn, err := splithttp.Dial(context.Background(), destination(t, relay), client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	client := xhttpClient(t, false, `{"path":"/x","mode":"packet-up","xmux":{"maxConnections":3,"hMaxRequestTimes":20}}`)
+	conn := dialXHTTP(t, context.Background(), destination(t, relay), client)
 
 	var sent int64
 	for deadline := time.Now().Add(15 * time.Second); passed.Load() < 3; time.Sleep(10 * time.Millisecond) {
@@ -203,42 +165,9 @@ func delayCopy(dst, src gonet.Conn, delay time.Duration, notBefore time.Time) {
 // session ended.
 func TestPacketUpH3RotationKeepsPostsInFlight(t *testing.T) {
 	var received atomic.Int64
-	port := freeUDPPort(t)
-	server := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: xhttpSettings(t, `{"path":"/x"}`),
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{Certificate: []*tls.Certificate{certificate()}, NextProtocol: []string{"h3"}},
-	}
-	ln, err := splithttp.ListenXH(context.Background(), net.LocalHostIP, port, server, func(conn stat.Connection) {
-		go func() {
-			defer conn.Close()
-			b := make([]byte, 8)
-			for {
-				if _, err := io.ReadFull(conn, b); err != nil {
-					return
-				}
-				received.Add(1)
-			}
-		}()
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	relay := udpDelayRelay(t, "127.0.0.1:"+port.String(), 40*time.Millisecond)
-	client := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: xhttpSettings(t, `{"path":"/x","mode":"packet-up","xmux":{"maxConnections":3,"hMaxRequestTimes":10}}`),
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{ServerName: "localhost", AllowInsecure: true, NextProtocol: []string{"h3"}},
-	}
-	t.Cleanup(func() { internet.ReleaseTransport(client) })
-	conn, err := splithttp.Dial(context.Background(), destination(t, relay), client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	relay := udpDelayRelay(t, xhttpServer(t, true, nil, countPackets(&received)), 40*time.Millisecond)
+	client := xhttpClient(t, true, `{"path":"/x","mode":"packet-up","xmux":{"maxConnections":3,"hMaxRequestTimes":10}}`)
+	conn := dialXHTTP(t, context.Background(), destination(t, relay), client)
 	sent := 0
 	b := make([]byte, 8)
 	for start := time.Now(); time.Since(start) < 3*time.Second; time.Sleep(10 * time.Millisecond) {
@@ -252,15 +181,6 @@ func TestPacketUpH3RotationKeepsPostsInFlight(t *testing.T) {
 			t.Fatalf("received %d of %d packets", received.Load(), sent)
 		}
 	}
-}
-
-func freeUDPPort(t *testing.T) net.Port {
-	pc, err := gonet.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-	return net.Port(pc.LocalAddr().(*gonet.UDPAddr).Port)
 }
 
 // udpDelayRelay forwards datagrams to target and delays both directions by oneWay.
@@ -298,9 +218,6 @@ func udpRelay(t *testing.T, target string, oneWay time.Duration, drop *atomic.Bo
 			if err != nil {
 				return
 			}
-			if dropping() {
-				continue
-			}
 			mu.Lock()
 			up, ok := upstreams[from.String()]
 			if !ok {
@@ -325,6 +242,9 @@ func udpRelay(t *testing.T, target string, oneWay time.Duration, drop *atomic.Bo
 				}()
 			}
 			mu.Unlock()
+			if dropping() {
+				continue
+			}
 			data := append([]byte(nil), b[:n]...)
 			time.AfterFunc(oneWay, func() { up.Write(data) })
 		}
@@ -341,27 +261,8 @@ func udpRelay(t *testing.T, target string, oneWay time.Duration, drop *atomic.Bo
 // unprocessed only when their bodies can be read again; otherwise the session ended.
 func TestPacketUpSurvivesFrontServerGoAway(t *testing.T) {
 	const oneWay = 40 * time.Millisecond
-	var received atomic.Int64
-	ln, err := splithttp.ListenXH(context.Background(), net.LocalHostIP, freePort(t), &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: xhttpSettings(t, `{"path":"/x"}`),
-	}, func(conn stat.Connection) {
-		go func() {
-			defer conn.Close()
-			b := make([]byte, 8)
-			for {
-				if _, err := io.ReadFull(conn, b); err != nil {
-					return
-				}
-				received.Add(1)
-			}
-		}()
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	backend := &url.URL{Scheme: "http", Host: ln.Addr().String()}
+	address, received, _ := countingXHTTP(t)
+	backend := &url.URL{Scheme: "http", Host: address}
 	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(backend) }, FlushInterval: -1}
 	var fronts [2]*httptest.Server
 	for i := range fronts {
@@ -395,19 +296,9 @@ func TestPacketUpSurvivesFrontServerGoAway(t *testing.T) {
 		}
 	}()
 
-	client := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: xhttpSettings(t, `{"path":"/x","mode":"packet-up"}`),
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{ServerName: "localhost", AllowInsecure: true},
-	}
-	t.Cleanup(func() { internet.ReleaseTransport(client) })
-	conn, err := splithttp.Dial(context.Background(), destination(t, relay.Addr().String()), client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	sent := 0
+	client := xhttpClient(t, false, `{"path":"/x","mode":"packet-up"}`)
+	conn := dialXHTTP(t, context.Background(), destination(t, relay.Addr().String()), client)
+	var sent int64
 	b := make([]byte, 8)
 	for start := time.Now(); time.Since(start) < 3*time.Second; time.Sleep(10 * time.Millisecond) {
 		if front.Load() == fronts[0] && time.Since(start) > time.Second {
@@ -415,15 +306,11 @@ func TestPacketUpSurvivesFrontServerGoAway(t *testing.T) {
 			go fronts[0].Config.Shutdown(context.Background())
 		}
 		if _, err := conn.Write(b); err != nil {
-			t.Fatalf("write %d failed: %v", sent, err)
+			t.Fatalf("write failed after %d bytes: %v", sent, err)
 		}
-		sent++
+		sent += int64(len(b))
 	}
-	for deadline := time.Now().Add(5 * time.Second); received.Load() < int64(sent); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("received %d of %d packets", received.Load(), sent)
-		}
-	}
+	waitReceived(t, received, sent)
 }
 
 // While XMUX has fewer connections than it may (after it retired one, or at the start),

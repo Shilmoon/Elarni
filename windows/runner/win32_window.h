@@ -3,8 +3,6 @@
 
 #include <windows.h>
 
-#include <functional>
-#include <memory>
 #include <string>
 
 // Link forwarding finds the running app by this class; its message boxes share the title.
@@ -28,7 +26,7 @@ class Win32Window {
         : width(width), height(height) {}
   };
 
-  Win32Window();
+  Win32Window() = default;
   virtual ~Win32Window();
 
   // Creates a win32 window with |title| that is positioned and sized using
@@ -52,9 +50,6 @@ class Win32Window {
   // window properties. Returns nullptr if the window has been destroyed.
   HWND GetHandle();
 
-  // If true, closing this window will quit the application.
-  void SetQuitOnClose(bool quit_on_close);
-
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
@@ -75,13 +70,9 @@ class Win32Window {
   virtual void OnDestroy();
 
  private:
-  friend class WindowClassRegistrar;
-
   // OS callback called by message pump. Handles the WM_NCCREATE message which
-  // is passed when the non-client area is being created and enables automatic
-  // non-client DPI scaling so that the non-client area automatically
-  // responds to changes in DPI. All other messages are handled by
-  // MessageHandler.
+  // is passed when the non-client area is being created. All other messages
+  // are handled by MessageHandler.
   static LRESULT CALLBACK WndProc(HWND const window,
                                   UINT const message,
                                   WPARAM const wparam,
@@ -92,8 +83,6 @@ class Win32Window {
 
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
-
-  bool quit_on_close_ = false;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

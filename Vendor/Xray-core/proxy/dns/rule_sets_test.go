@@ -13,7 +13,6 @@ import (
 	"time"
 
 	appdns "github.com/xtls/xray-core/app/dns"
-	"github.com/xtls/xray-core/app/dns/fakedns"
 	"github.com/xtls/xray-core/app/proxyman"
 	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
@@ -23,7 +22,6 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
@@ -98,13 +96,31 @@ type resolverLink struct {
 	replies capturedWrites
 }
 
+// flowContext is the context of a flow for target that the TUN's inbound let in.
+func flowContext(target net.Destination) context.Context {
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
+	return session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
+}
+
+// startFlow has h handle a flow of ctx until the test ends, and returns its queries and replies.
+func startFlow(t *testing.T, h *Handler, ctx context.Context, dialer internet.Dialer) (*pipe.Writer, capturedWrites) {
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 64)
+	done := make(chan error, 1)
+	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	t.Cleanup(func() {
+		writer.Close()
+		<-done
+	})
+	return writer, replies
+}
+
 // open starts a connection that entered while the tunnel was as it is now.
 func open(t *testing.T, h *Handler, tunnel *tunnel, dialer *setDialer) *resolverLink {
 	t.Helper()
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	link := &resolverLink{t: t, queries: writer, replies: make(capturedWrites, 4)}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
+	ctx := flowContext(net.UDPDestination(net.ParseAddress("192.0.2.53"), 53))
 	go h.Process(tunnel.Pin(ctx), &transport.Link{Reader: reader, Writer: link.replies}, dialer)
 	t.Cleanup(func() { writer.Close() })
 	return link
@@ -172,22 +188,27 @@ func TestALookupMadeAgainAfterAMoveAsksTheDNSMovedTo(t *testing.T) {
 // resolver is a name server on loopback that tells what it was sent and replies when told to.
 type resolver struct {
 	conn     *net.UDPConn
-	received chan *net.UDPAddr
+	received chan receivedQuery
+}
+
+type receivedQuery struct {
+	from   *net.UDPAddr
+	packet []byte
 }
 
 func newResolver(t *testing.T) *resolver {
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	common.Must(err)
 	t.Cleanup(func() { conn.Close() })
-	r := &resolver{conn: conn, received: make(chan *net.UDPAddr, 4)}
+	r := &resolver{conn: conn, received: make(chan receivedQuery, 8)}
 	go func() {
-		packet := make([]byte, 512)
+		packet := make([]byte, 2048)
 		for {
-			_, from, err := conn.ReadFromUDP(packet)
+			n, from, err := conn.ReadFromUDP(packet)
 			if err != nil {
 				return
 			}
-			r.received <- from
+			r.received <- receivedQuery{from, append([]byte(nil), packet[:n]...)}
 		}
 	}()
 	return r
@@ -201,23 +222,23 @@ func endpoint(dest net.Destination) *net.Endpoint {
 	return &net.Endpoint{Network: dest.Network, Address: net.NewIPOrDomain(dest.Address), Port: uint32(dest.Port)}
 }
 
-func (r *resolver) query(t *testing.T) *net.UDPAddr {
+func (r *resolver) query(t *testing.T) (*net.UDPAddr, []byte) {
 	t.Helper()
 	select {
-	case from := <-r.received:
-		return from
+	case query := <-r.received:
+		return query.from, query.packet
 	case <-time.After(5 * time.Second):
 		t.Fatal("the resolver was sent no query")
-		return nil
+		return nil, nil
 	}
 }
 
 func (r *resolver) silent(t *testing.T) {
 	t.Helper()
 	select {
-	case <-r.received:
-		t.Fatal("a resolver of the rule set that is not in use was sent a query")
-	case <-time.After(100 * time.Millisecond):
+	case query := <-r.received:
+		t.Fatalf("a resolver that no query was for was sent % x", query.packet)
+	case <-time.After(150 * time.Millisecond):
 	}
 }
 
@@ -263,10 +284,10 @@ func TestQueriesSentOnAfterAMoveGoToTheResolverOfTheRuleSetInUse(t *testing.T) {
 	dialer := new(setDialer)
 	link := open(t, h, tunnel, dialer)
 	link.ask(dnsmessage.TypeTXT)
-	before := own.query(t)
+	before, _ := own.query(t)
 	tunnel.moveTo("other")
 	link.ask(dnsmessage.TypeTXT)
-	after := other.query(t)
+	after, _ := other.query(t)
 	own.silent(t)
 	if dials := dialer.made(); len(dials) != 2 || dials[0] != "" || dials[1] != "other" {
 		t.Fatalf("the dials were made under %q, one under the tunnel's own rules and one under \"other\"", dials)
@@ -450,16 +471,8 @@ func TestScopedUpstreamReDialsAfterMoveWithNewPin(t *testing.T) {
 		},
 	}
 
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	replies := make(capturedWrites, 4)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultServer.destination()}})
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
-	done := make(chan error, 1)
-	go func() { done <- h.Process(tunnel.Pin(ctx), &transport.Link{Reader: reader, Writer: replies}, dialer) }()
-	t.Cleanup(func() {
-		writer.Close()
-		<-done
-	})
+	ctx := flowContext(defaultServer.destination())
+	writer, _ := startFlow(t, h, tunnel.Pin(ctx), dialer)
 
 	pin1 := tunnel.inUse
 	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(1, "corp.test.", dnsmessage.TypeTXT))))
@@ -511,87 +524,14 @@ func TestScopedUpstreamPoolFullEvictsInsteadOfFallingBackToDefault(t *testing.T)
 	}
 	dialer := &recordingPinnedDialer{target: targets}
 
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	replies := make(capturedWrites, 8)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultServer.destination()}})
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
-	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
-	t.Cleanup(func() {
-		writer.Close()
-		<-done
-	})
+	ctx := flowContext(defaultServer.destination())
+	writer, _ := startFlow(t, h, ctx, dialer)
 
 	for i, domain := range domains {
 		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(uint16(i+1), domain, dnsmessage.TypeTXT))))
 		scopedServers[i].query(t)
 	}
 	defaultServer.silent(t)
-}
-
-// Elarni: scopedUpstreams eviction prefers stale-pin entries and idle entries over active
-// current-pin entries, and retires active evicted entries gracefully so in-flight answers drain.
-func TestScopedUpstreamEvictionPrefersStalePinThenIdle(t *testing.T) {
-	pool := &scopedUpstreams{}
-	defer pool.closeAll()
-
-	makeEntry := func(active bool) *scopedUpstream {
-		u := &scopedUpstream{
-			conn: &outboundConn{connReady: make(chan struct{}, 1)},
-			send: make(chan scopedQuery, scopedSendQueueSize),
-		}
-		if active {
-			u.pending = map[uint16]pendingQuery{1: {id: 1, expires: scopedNow().Add(scopedQueryTimeout)}}
-		}
-		return u
-	}
-
-	oldPin := &moved{set: "", move: 1}
-	curPin := &moved{set: "other", move: 2}
-	s1 := net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)
-	s2 := net.UDPDestination(net.ParseAddress("192.0.2.2"), 53)
-	s3 := net.UDPDestination(net.ParseAddress("192.0.2.3"), 53)
-	s4 := net.UDPDestination(net.ParseAddress("192.0.2.4"), 53)
-	s5 := net.UDPDestination(net.ParseAddress("192.0.2.5"), 53)
-	s6 := net.UDPDestination(net.ParseAddress("192.0.2.6"), 53)
-
-	// Fill 4 slots: oldest is current-pin active, second is current-pin idle, third is stale-pin active, fourth is current-pin active.
-	u1, _ := pool.get(scopedKey{pinned: curPin, server: s1}, func() *scopedUpstream { return makeEntry(true) })
-	u2, _ := pool.get(scopedKey{pinned: curPin, server: s2}, func() *scopedUpstream { return makeEntry(false) })
-	u3, _ := pool.get(scopedKey{pinned: oldPin, server: s3}, func() *scopedUpstream { return makeEntry(true) })
-	u4, _ := pool.get(scopedKey{pinned: curPin, server: s4}, func() *scopedUpstream { return makeEntry(true) })
-
-	// Adding a 5th entry for curPin must evict and retire u3 (stale pin), NOT u1 or u2.
-	_, _ = pool.get(scopedKey{pinned: curPin, server: s5}, func() *scopedUpstream { return makeEntry(true) })
-	u3.mu.Lock()
-	u3Retired, u3Closed := u3.retired, u3.closed
-	u3.mu.Unlock()
-	if !u3Retired {
-		t.Fatal("expected stale-pin entry u3 to be evicted/retired first")
-	}
-	if u3Closed {
-		t.Fatal("active stale-pin entry u3 closed before its in-flight query drained")
-	}
-	if u1.retired || u2.retired || u4.retired {
-		t.Fatal("evicted a current-pin entry while a stale-pin entry existed")
-	}
-	// Once u3's last in-flight answer completes, it closes immediately.
-	u3.doneQuery(1)
-	u3.mu.Lock()
-	u3ClosedAfter := u3.closed
-	u3.mu.Unlock()
-	if !u3ClosedAfter {
-		t.Fatal("retired entry u3 did not close once its last in-flight query completed")
-	}
-
-	// Now all 4 entries belong to curPin, with only u2 idle. Adding a 6th entry must evict and immediately close u2 (idle).
-	_, _ = pool.get(scopedKey{pinned: curPin, server: s6}, func() *scopedUpstream { return makeEntry(true) })
-	if !u2.closed {
-		t.Fatal("expected idle current-pin entry u2 to close immediately on eviction")
-	}
-	if u1.retired || u4.retired {
-		t.Fatal("evicted an active current-pin entry while an idle entry existed")
-	}
 }
 
 // Elarni: evicting an active scoped upstream while 5 domains have answers in flight retires it
@@ -615,10 +555,13 @@ func TestScopedUpstreamEvictionDrainsInFlightAnswersAndExpiresDroppedQueries(t *
 	scopedQueryTimeout = 500 * time.Millisecond
 	scopedRetireTimeout = 40 * time.Millisecond
 
-	u := &scopedUpstream{
-		conn: &outboundConn{connReady: make(chan struct{}, 1)},
-		send: make(chan scopedQuery, scopedSendQueueSize),
+	newUpstream := func() *scopedUpstream {
+		return &scopedUpstream{upstream: upstream{
+			conn: &outboundConn{connReady: make(chan struct{}, 1)},
+			send: make(chan scopedQuery, scopedSendQueueSize),
+		}}
 	}
+	u := newUpstream()
 	b := buf.New()
 	b.WriteString("q")
 	if !u.enqueue(scopedQuery{msg: b, id: 77}) {
@@ -665,6 +608,17 @@ func TestScopedUpstreamEvictionDrainsInFlightAnswersAndExpiresDroppedQueries(t *
 	u.mu.Unlock()
 	if !closedByTimer {
 		t.Fatal("retired upstream with dropped answer did not close after retire timeout")
+	}
+	// One whose last in-flight answer comes closes then, not at its timer and not before.
+	busy := newUpstream()
+	busy.noteQuery(1)
+	busy.retire(time.Minute)
+	if busy.closed {
+		t.Fatal("retired upstream closed before its in-flight query drained")
+	}
+	busy.doneQuery(1)
+	if !busy.closed {
+		t.Fatal("retired upstream did not close once its last in-flight query completed")
 	}
 
 	// Restore real clock and generous retire timeout for the end-to-end 5-concurrent-query drain check.
@@ -735,16 +689,8 @@ func TestScopedUpstreamEvictionDrainsInFlightAnswersAndExpiresDroppedQueries(t *
 		rules:   []*DNSRule{{action: RuleAction_Direct}},
 	}
 	dialer := &recordingPinnedDialer{target: targets}
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	replies := make(capturedWrites, total*2)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultServer.destination()}})
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
-	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
-	t.Cleanup(func() {
-		writer.Close()
-		<-done
-	})
+	ctx := flowContext(defaultServer.destination())
+	writer, replies := startFlow(t, h, ctx, dialer)
 
 	// Send 5 queries in order; wait for each server to receive its query before releasing any reply,
 	// forcing the 5th query to evict the active 1st upstream while its query is still in flight.
@@ -781,49 +727,34 @@ func TestScopedUpstreamEvictionDrainsInFlightAnswersAndExpiresDroppedQueries(t *
 }
 
 // f5ProxyStubHandler is a minimal outbound.Handler for router + proxy/dns F5 tests.
-type f5ProxyStubHandler struct{ tag string }
+type f5ProxyStubHandler struct {
+	outbound.Handler
+	tag string
+}
 
-func (h f5ProxyStubHandler) Tag() string                             { return h.tag }
-func (f5ProxyStubHandler) Dispatch(context.Context, *transport.Link) {}
-func (f5ProxyStubHandler) SenderSettings() *serial.TypedMessage      { return nil }
-func (f5ProxyStubHandler) ProxySettings() *serial.TypedMessage       { return nil }
-func (f5ProxyStubHandler) Start() error                              { return nil }
-func (f5ProxyStubHandler) Close() error                              { return nil }
+func (h f5ProxyStubHandler) Tag() string { return h.tag }
 
 type f5ProxyStubManager struct {
+	outbound.Manager
 	handlers map[string]outbound.Handler
 	def      outbound.Handler
 }
 
-func (*f5ProxyStubManager) Type() interface{}                                    { return outbound.ManagerType() }
-func (*f5ProxyStubManager) Start() error                                         { return nil }
-func (*f5ProxyStubManager) Close() error                                         { return nil }
-func (m *f5ProxyStubManager) GetHandler(tag string) outbound.Handler             { return m.handlers[tag] }
-func (m *f5ProxyStubManager) GetDefaultHandler() outbound.Handler                { return m.def }
-func (m *f5ProxyStubManager) AddHandler(context.Context, outbound.Handler) error { return nil }
-func (m *f5ProxyStubManager) RemoveHandler(context.Context, string) error        { return nil }
-func (m *f5ProxyStubManager) ListHandlers(context.Context) []outbound.Handler {
-	out := make([]outbound.Handler, 0, len(m.handlers))
-	for _, h := range m.handlers {
-		out = append(out, h)
-	}
-	return out
-}
+func (m *f5ProxyStubManager) GetHandler(tag string) outbound.Handler { return m.handlers[tag] }
+func (m *f5ProxyStubManager) GetDefaultHandler() outbound.Handler    { return m.def }
 
 // f5ProxyDoHDispatcher serves h2c DoH and plain UDP DNS queries per exit tag, returning distinct
 // A, AAAA, NXDOMAIN, and CNAME+A answers per exit and tracking dials and open links.
 type f5ProxyDoHDispatcher struct {
 	mu        sync.Mutex
 	dials     map[string]int
-	queries   map[string]int
 	open      atomic.Int64
 	routeExit func(context.Context) string
 }
 
 func newF5ProxyDoHDispatcher() *f5ProxyDoHDispatcher {
 	return &f5ProxyDoHDispatcher{
-		dials:   make(map[string]int),
-		queries: make(map[string]int),
+		dials: make(map[string]int),
 	}
 }
 
@@ -853,12 +784,6 @@ func (d *f5ProxyDoHDispatcher) dialCount(exit string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.dials[exit]
-}
-
-func (d *f5ProxyDoHDispatcher) queryCount(exit string) int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.queries[exit]
 }
 
 func f5AnswerPacket(exit string, query []byte) []byte {
@@ -957,9 +882,6 @@ func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destinatio
 					return
 				}
 				for _, b := range mb {
-					d.mu.Lock()
-					d.queries[exit]++
-					d.mu.Unlock()
 					if ans := f5AnswerPacket(exit, b.Bytes()); ans != nil {
 						reply := buf.New()
 						reply.Write(ans)
@@ -982,9 +904,6 @@ func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destinatio
 			(&http2.Server{}).ServeConn(far, &http2.ServeConnOpts{
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					query, _ := io.ReadAll(r.Body)
-					d.mu.Lock()
-					d.queries[exit]++
-					d.mu.Unlock()
 					w.Header().Set("Content-Type", "application/dns-message")
 					_, _ = w.Write(f5AnswerPacket(exit, query))
 				}),
@@ -1168,9 +1087,6 @@ func makeAppDNSForProxyTest(t *testing.T, disp routing.Dispatcher, withRecovery 
 	instance, err := core.New(&core.Config{})
 	common.Must(err)
 	common.Must(instance.AddFeature(disp))
-	fakeHolder, err := fakedns.NewFakeDNSHolder()
-	common.Must(err)
-	common.Must(instance.AddFeature(fakeHolder))
 
 	makeCfg := func(tag string) *appdns.Config {
 		scopedDomains := []*geodata.DomainRule{
@@ -1247,13 +1163,14 @@ func askDomain(t *testing.T, writer *pipe.Writer, replies capturedWrites, id uin
 	return readReplyByID(t, replies, id)
 }
 
+// settledContextIPv6 is settled for the check of key.
 func settledContextIPv6(t *testing.T, c *ipv6Check, tag string, key routing.DNSContextKey) ipv6State {
 	t.Helper()
 	ck := ipv6ContextKey{inbound: tag, ctx: key}
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
 		c.mu.Lock()
 		r := c.contextRoutes[ck]
-		if r != nil && !r.running && !r.checked.IsZero() {
+		if r != nil && !r.checked.IsZero() && idle(c) {
 			state := r.state
 			c.mu.Unlock()
 			c.probes.Wait()
@@ -1308,25 +1225,18 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 					v6Mu.Lock()
 					v6Dials[exit]++
 					v6Mu.Unlock()
-					clientConn, serverConn := gonet.Pipe()
 					noV6 := exit == "exit-a" || exit == "exit-g2"
 					if noV6 && isIPv6(dest.Address.IP().String()) {
+						clientConn, serverConn := gonet.Pipe()
 						serverConn.Close()
 						return clientConn, nil
 					}
-					go func() {
-						defer serverConn.Close()
-						if _, err := serverConn.Read(make([]byte, 16384)); err == nil {
-							_, _ = serverConn.Write([]byte{22, 3, 3, 0, 1, 0})
-						}
-					}()
-					return clientConn, nil
+					return tlsServerConn(t), nil
 				},
 				routeThrough(r, mgr),
 				nil,
 				[]ipv6Service{{tcp443(testV6a), tcp443(testV4a)}},
 			)
-			v6Check.routePinned = routePinnedThrough(r, mgr)
 			v6Check.timeout = 100 * time.Millisecond
 			t.Cleanup(v6Check.close)
 
@@ -1450,7 +1360,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 			// 2. Switch G1 FIVE TIMES with active G2 and default upstreams!
 			switches := []string{"exit-b", "exit-a", "exit-b", "exit-a", "exit-b"}
 			for i, member := range switches {
-				common.Must2(r.SelectPolicyGroup("g1", member))
+				common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: member}}))
 				wantIP, wantCNAME := "10.1.0.1", "10.1.0.99"
 				wantV6 := ipv6Dead
 				if member == "exit-b" {
@@ -1547,7 +1457,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 			}
 
 			// Switch G1 to exit-a while exit-b has an in-flight query; send a new query on exit-a.
-			common.Must2(r.SelectPolicyGroup("g1", "exit-a"))
+			common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-a"}}))
 			newID := id()
 			common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(newID, "drain.g1.test.", dnsmessage.TypeTXT))))
 			if msg := readReplyByID(t, replies, newID); msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0] != "exit-a" {
@@ -1561,7 +1471,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 			}
 
 			// 4. Blocked policy group (member="") fails closed (SERVFAIL) without disturbing G2/default.
-			common.Must2(r.SelectPolicyGroup("g1", ""))
+			common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: ""}}))
 			if msg := askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeServerFailure {
 				t.Fatalf("blocked G1 A rcode = %v, want SERVFAIL", msg.RCode)
 			}
@@ -1580,7 +1490,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 				if i%2 == 1 {
 					m = "exit-b"
 				}
-				common.Must2(r.SelectPolicyGroup("g1", m))
+				common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: m}}))
 				assertA("g1.test.", map[string]string{"exit-a": "10.1.0.1", "exit-b": "10.2.0.2"}[m])
 				assertTXT("g1.test.", m)
 			}
@@ -1628,22 +1538,12 @@ func TestF5ProxyDNSContextCapExhaustionFailsClosed(t *testing.T) {
 		rules: []*DNSRule{
 			{action: RuleAction_Direct, qTypes: []uint16{uint16(dnsmessage.TypeTXT)}},
 		},
+		maxUpstreams: 2,
 	}
-	h.SetMaxUpstreams(2)
 
 	fwdDialer := newF5ForwardDialer()
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	replies := make(capturedWrites, 32)
-	baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
-	baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
-	done := make(chan error, 1)
-	go func() {
-		done <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
-	}()
-	t.Cleanup(func() {
-		_ = writer.Close()
-		<-done
-	})
+	baseCtx := flowContext(defaultDest)
+	writer, replies := startFlow(t, h, r.Pin(baseCtx), fwdDialer)
 
 	// Activate G1 and G2 (fills cap=2 for app/dns contexts, forwarded upstreams, and scoped upstreams).
 	if msg := askDomain(t, writer, replies, 1, "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess {
@@ -1683,7 +1583,7 @@ func TestF5ProxyDNSContextCapExhaustionFailsClosed(t *testing.T) {
 	}
 
 	// Switching existing owner G1 STILL succeeds at cap=2 while G2 stays active and untouched!
-	common.Must2(r.SelectPolicyGroup("g1", "exit-b"))
+	common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-b"}}))
 	if msg := askDomain(t, writer, replies, 10, "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess ||
 		net.IP(msg.Answers[0].Body.(*dnsmessage.AResource).A[:]).String() != "10.2.0.2" {
 		t.Fatalf("g1 switch at cap A failed: rcode=%v answers=%v", msg.RCode, msg.Answers)
@@ -1714,9 +1614,6 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 	instance, err := core.New(&core.Config{})
 	common.Must(err)
 	common.Must(instance.AddFeature(dohDisp))
-	fakeHolder, err := fakedns.NewFakeDNSHolder()
-	common.Must(err)
-	common.Must(instance.AddFeature(fakeHolder))
 	scopedRule := common.Must2(geodata.ParseDomainRule("full:scoped.fixed.test", geodata.Domain_Full))
 	dnsCfg := &appdns.Config{
 		QueryStrategy: appdns.QueryStrategy_USE_IP,
@@ -1786,21 +1683,14 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 		probeMu.Lock()
 		probeCounts[exit]++
 		probeMu.Unlock()
-		clientConn, serverConn := gonet.Pipe()
 		if dest.Address.Family().IsIPv6() && exit == "exit-b" {
+			clientConn, serverConn := gonet.Pipe()
 			_ = serverConn.Close()
 			return clientConn, nil
 		}
-		go func() {
-			defer serverConn.Close()
-			if _, err := serverConn.Read(make([]byte, 16384)); err == nil {
-				_, _ = serverConn.Write([]byte{22, 3, 3, 0, 1, 0})
-			}
-		}()
-		return clientConn, nil
+		return tlsServerConn(t), nil
 	}
 	v6Check := newIPv6Check(probeDial, routeThrough(r, mgr), nil, []ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
-	v6Check.routePinned = routePinnedThrough(r, mgr)
 	v6Check.timeout = time.Second
 	t.Cleanup(v6Check.close)
 
@@ -1816,18 +1706,8 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 
 	fwdDialer := newF5ForwardDialer()
 	fwdDialer.strictForced = true
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	replies := make(capturedWrites, 64)
-	baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
-	baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
-	done := make(chan error, 1)
-	go func() {
-		done <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
-	}()
-	t.Cleanup(func() {
-		_ = writer.Close()
-		<-done
-	})
+	baseCtx := flowContext(defaultDest)
+	writer, replies := startFlow(t, h, r.Pin(baseCtx), fwdDialer)
 
 	// 1. Fixed exit-b queries MUST egress through exit-b with ZERO default dials (even with custom-tagged DoH).
 	if msg := askDomain(t, writer, replies, 1, "fixed.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess ||
@@ -1873,8 +1753,8 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 	probeMu.Lock()
 	fixedProbesBefore := probeCounts["exit-b"]
 	probeMu.Unlock()
-	common.Must2(r.SelectPolicyGroup("g1", "exit-b"))
-	common.Must2(r.SelectPolicyGroup("g1", "exit-a"))
+	common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-b"}}))
+	common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-a"}}))
 	if msg := askDomain(t, writer, replies, 8, "fixed.test.", dnsmessage.TypeAAAA); len(msg.Answers) != 0 {
 		t.Fatalf("fixed.test AAAA after G1 switches = %d records, want 0", len(msg.Answers))
 	}
@@ -2006,18 +1886,8 @@ func TestF5ProxyDNSDepartedRecoveryViewFreesUpstreamCapacityAtCapOne(t *testing.
 	}))
 
 	fwdDialer := newF5ForwardDialer()
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	replies := make(capturedWrites, 64)
-	baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
-	baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
-	done := make(chan error, 1)
-	go func() {
-		done <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
-	}()
-	t.Cleanup(func() {
-		_ = writer.Close()
-		<-done
-	})
+	baseCtx := flowContext(defaultDest)
+	writer, replies := startFlow(t, h, r.Pin(baseCtx), fwdDialer)
 
 	// 1. On "backup", G1 opens 1 forwarded TXT upstream and 1 scoped TXT upstream (filling cap=1 in both pools).
 	if msg := askDomain(t, writer, replies, 1, "g1.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeSuccess ||
@@ -2131,7 +2001,7 @@ func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *test
 		if i%2 == 1 {
 			member = "exit-a"
 		}
-		common.Must2(r.SelectPolicyGroup("g1", member))
+		common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: member}}))
 	}
 	if r.RouteGeneration() <= incB {
 		t.Fatalf("RouteGeneration = %d, expected > TagIncarnation(exit-b) = %d", r.RouteGeneration(), incB)
@@ -2161,18 +2031,8 @@ func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *test
 	// Must share the exact TagIncarnation generation, return 10.2.0.2 (never ErrStaleContext/SERVFAIL),
 	// and never dial exit-default.
 	fwdDialer := newF5ForwardDialer()
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	replies := make(capturedWrites, 16)
-	baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
-	baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
-	done := make(chan error, 1)
-	go func() {
-		done <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
-	}()
-	t.Cleanup(func() {
-		_ = writer.Close()
-		<-done
-	})
+	baseCtx := flowContext(defaultDest)
+	writer, replies := startFlow(t, h, r.Pin(baseCtx), fwdDialer)
 
 	key, useCtx := h.dnsContextFor(r.Repin(baseCtx), "tun", "fixed.test.")
 	if !useCtx || key.Owner.Role != routing.FlowOwnerFixed || key.Member != "exit-b" || key.OwnerGeneration != incB {

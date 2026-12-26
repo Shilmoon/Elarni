@@ -1,15 +1,11 @@
 import CryptoKit
-import AppKit
 import Darwin
-import FlutterMacOS
 import Foundation
 import Network
 import NetworkExtension
-import ServiceManagement
 
 // Server latency probes: TCP, ICMP and the libXray HTTP probe.
 extension TunnelMethodChannel {
-  @MainActor
   func pingNode(arguments: [String: Any]) async throws -> [String: Any] {
     guard let nodeID = arguments["nodeId"] as? String,
           let pingProtocol = arguments["protocol"] as? String,
@@ -35,11 +31,6 @@ extension TunnelMethodChannel {
     // Check exit reads Cloudflare's trace at the URL; the core names the exit.
     let trace = arguments["trace"] as? Bool == true
     var exit: Any?
-    #if DEBUG
-    let diagnosticVariant = arguments["diagnosticVariant"] as? String ?? ""
-    #else
-    let diagnosticVariant = ""
-    #endif
     switch pingProtocol {
     case "proxy", "activeProxy":
       let expectedStatus = arguments["expectedStatus"] as? Int ?? 204
@@ -126,7 +117,7 @@ extension TunnelMethodChannel {
               "expectedStatus": expectedStatus, "expectedBody": expectedBody,
             ]
             if trace { payload["trace"] = true }
-            native = .success(try await Self.invokeManualProbe(payload: payload))
+            native = .success(try await Self.invokeCore(method: "ping", payload: payload))
           } catch { native = .failure(error) }
           try requireContext()
           diagnostic.outcomes[.providerBridge] = .unknown
@@ -204,13 +195,12 @@ extension TunnelMethodChannel {
         "proxy": "socks5://127.0.0.1:\(port)",
         "method": method,
         "mode": mode,
-        "diagnosticVariant": diagnosticVariant,
         "expectedStatus": expectedStatus,
         "expectedBody": expectedBody,
       ]
       if trace { payload["trace"] = true }
       try await spaceProbe(nodeID, outbound: outbound)
-      let nativeResult = try await Self.invokeManualProbe(payload: payload,
+      let nativeResult = try await Self.invokeCore(method: "ping", payload: payload,
         probeConfiguration: Self.probeConfigurationSummary(outbound: outbound, config: config))
       guard let value = nativeResult["delay"] as? NSNumber else {
         throw RunnerTunnelError.pingFailure
@@ -272,7 +262,6 @@ extension TunnelMethodChannel {
     case .invalid: throw RunnerTunnelError.pingFailure
     }
   }
-  @MainActor
   private func measureICMP(host: String, timeout: Int, preferredIP: String) async throws -> Int {
     let selected = try await loadManager()
     let reconnect = selected.connection.status == .connected
@@ -315,24 +304,6 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.icmpFailedRestored
     }
   }
-#if ELARNI_CONTROL_CHECKS
-  nonisolated static func checkICMPProbe(host: String, timeout: Int, preferredIP: String) async throws -> Int {
-    do { return try await DarwinNetworkProbe.icmp(host: host, timeout: timeout, preference: preferredIP, minimumMilliseconds: 1) }
-    catch is CancellationError { throw CancellationError() }
-    catch { throw RunnerTunnelError.pingFailure }
-  }
-  nonisolated static func checkICMPFallback() async throws -> Int {
-    var hints = addrinfo(); hints.ai_family = AF_INET6; hints.ai_socktype = SOCK_DGRAM
-    var resolved: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo("::1", nil, &hints, &resolved) == 0, let resolved else { throw RunnerTunnelError.pingFailure }
-    defer { freeaddrinfo(resolved) }
-    var invalid = resolved.pointee
-    invalid.ai_addrlen = 0 // Deterministic socket failure; no external endpoint.
-    do { return try await DarwinNetworkProbe.icmp(addresses: [invalid, resolved.pointee], timeout: 1, minimumMilliseconds: 1) }
-    catch is CancellationError { throw CancellationError() }
-    catch { throw RunnerTunnelError.pingFailure }
-  }
-#endif
   nonisolated static func freePort() throws -> Int {
     do { return try DarwinNetworkProbe.freePort() }
     catch { throw RunnerTunnelError.pingFailure }
@@ -495,20 +466,6 @@ extension TunnelMethodChannel {
     }
     return try decodeCoreResponse(response, method: method, probeConfiguration: probeConfiguration)
   }
-  nonisolated private static func invokeManualProbe(payload: [String: Any], probeConfiguration: [String: Any]? = nil) async throws -> [String: Any] {
-    guard let executable = ProbeProcess.executableURL() else {
-      throw RunnerTunnelError.pingFailure
-    }
-    let response: Data
-    do {
-      response = try await ProbeProcess.run(payload, executable: executable)
-    } catch is CancellationError {
-      throw CancellationError()
-    } catch {
-      throw RunnerTunnelError.pingFailure
-    }
-    return try decodeCoreResponse(response, method: "ping", probeConfiguration: probeConfiguration)
-  }
   nonisolated private static func decodeCoreResponse(_ data: Data, method: String, probeConfiguration: [String: Any]?) throws -> [String: Any] {
     guard let response = try JSONSerialization.jsonObject(
       with: data
@@ -575,7 +532,7 @@ extension TunnelMethodChannel {
       "admission", "instance_start", "target_request", "target_dns", "native_enter", "native_return",
       "instance_admitted", "instance_start_begin", "instance_start_end", "instance_close_begin", "instance_close_end",
       "request_begin", "request_end", "target_response", "target_dns_start", "target_dns_done", "target_dns_hosts",
-      "target_dns_resolver", "control_system_resolution", "proxy_socket_start", "proxy_socket_done",
+      "target_dns_resolver", "proxy_socket_start", "proxy_socket_done",
       "reality_start", "reality_done", "reality_handshake_done", "xhttp_connection_obtained", "xhttp_download_response", "xhttp_upload_response",
     ]
     var result: [String: Any] = [:]

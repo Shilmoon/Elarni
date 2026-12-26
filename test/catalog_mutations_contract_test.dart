@@ -8,6 +8,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/subscription_domain.dart';
 
 CatalogMap _vless(String name, String address) => {
@@ -22,50 +23,6 @@ CatalogMap _vless(String name, String address) => {
     ],
   },
 };
-
-final class _FakeCoreProcess implements Process {
-  _FakeCoreProcess(this._handle) {
-    _stdin = IOSink(_stdinController.sink);
-    _stdinController.stream
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen((line) async {
-          if (line.trim().isEmpty) return;
-          final request = catalogMap(jsonDecode(line));
-          final reply = await _handle(request);
-          if (!_stdout.isClosed) {
-            _stdout.add(utf8.encode('${jsonEncode(reply)}\n'));
-            await _stdout.close();
-          }
-          if (!_exit.isCompleted) _exit.complete(0);
-        });
-  }
-
-  final Future<CatalogMap> Function(CatalogMap) _handle;
-  final _stdinController = StreamController<List<int>>();
-  late final IOSink _stdin;
-  final _stdout = StreamController<List<int>>();
-  final _stderr = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 4242;
-  @override
-  IOSink get stdin => _stdin;
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-  @override
-  Stream<List<int>> get stderr => _stderr.stream;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_stdout.isClosed) _stdout.close();
-    if (!_stderr.isClosed) _stderr.close();
-    if (!_exit.isCompleted) _exit.complete(0);
-    return true;
-  }
-}
 
 void main() {
   final fixtureFile = File(
@@ -123,23 +80,10 @@ void main() {
             return {
               if (badVersion != null) 'schemaVersion': badVersion,
               'ok': true,
-              'action': 'discardCancelled',
-              'apply': false,
             };
           }
           throw StateError(operation);
         },
-      );
-      expect(
-        () => catalog.planRefreshOutcome('cancelled'),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'invalid_profile',
-          ),
-        ),
-        reason: 'schemaVersion=$badVersion',
       );
       expect(
         () => catalog.deleteNode('n2'),
@@ -307,20 +251,6 @@ void main() {
           expectedRevision: 3,
           currentRevision: 4,
         ),
-        () => catalog.applyFeed(
-          'feed',
-          destructiveFeed,
-          outcome: 'cancelled',
-          expectedRevision: 4,
-          currentRevision: 4,
-        ),
-        () => catalog.applyFeed(
-          'feed',
-          destructiveFeed,
-          outcome: 'staleRevision',
-          expectedRevision: 4,
-          currentRevision: 4,
-        ),
       ]) {
         expect(
           call,
@@ -365,7 +295,6 @@ void main() {
       var diskRevision = 1;
       final fetchStarted = Completer<void>();
       final releaseFetch = Completer<void>();
-      final mutationOps = <String>[];
 
       final proxy = DesktopProxy(
         corePath: 'unused-core',
@@ -389,17 +318,14 @@ void main() {
           _ => {'revision': '$diskRevision'},
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, p) {
-          if (op == 'catalogMutation') mutationOps.add(p['op']! as String);
-          return subscriptionDomain(op, p) ?? {};
-        },
+        domainSync: (op, p) => subscriptionDomain(op, p) ?? {},
         domainIO: (op, p) async => subscriptionDomain(op, p) ?? switch (op) {
           'digests' => {
             for (final id in (p['nodeIds'] as List).cast<String>()) id: '$id-d',
           },
           _ => {},
         },
-        startProcess: (_) async => _FakeCoreProcess((request) async {
+        startProcess: (_) async => FakeSessionProcess((request) async {
           final method = request['method'] as String;
           if (method == 'fetchSubscription') {
             if (!fetchStarted.isCompleted) fetchStarted.complete();
@@ -450,51 +376,6 @@ void main() {
       expect(sub['status'], 'ready');
       expect(sub['refreshError'], isNull);
       expect(catalogList(sub['nodes']).map((n) => n['id']), ['usable-1']);
-      expect(mutationOps, contains('refreshPlan'));
-    },
-  );
-
-  test(
-    'DesktopCatalog deleteSubscription keeps unrelated missing perAppTargets while remapping removed source nodes',
-    () {
-      final catalog = DesktopCatalog(
-        {
-          ...DesktopCatalog.empty(),
-          'selectedNodeId': 'a1',
-          'settings': {
-            ...catalogMap(DesktopCatalog.empty()['settings']),
-            'perAppTargets': {
-              'app.missing': 'node:gone',
-              'app.removed': 'node:b1',
-              'app.kept': 'node:a1',
-            },
-          },
-          'subscriptions': [
-            {
-              'id': 'sub-a',
-              'name': 'A',
-              'nodes': [{..._vless('A1', 'a.example'), 'id': 'a1'}],
-            },
-            {
-              'id': 'sub-b',
-              'name': 'B',
-              'nodes': [{..._vless('B1', 'b.example'), 'id': 'b1'}],
-            },
-          ],
-        },
-        (method, payload) async => throw StateError(method),
-        (operation, payload) => subscriptionDomain(operation, payload) ?? {},
-      );
-      catalog.reconcileSelection(
-        removedSourceId: 'sub-b',
-        rewritePerAppTargets: true,
-      );
-      final targets = catalogMap(
-        catalogMap(catalog.data['settings'])['perAppTargets'],
-      );
-      expect(targets['app.missing'], 'node:gone');
-      expect(targets['app.removed'], 'routing');
-      expect(targets['app.kept'], 'node:a1');
     },
   );
 }

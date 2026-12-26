@@ -1,7 +1,7 @@
 #include "desktop_host.h"
 #include "elarni_camera.h"
+#include "../../native/shared/open_url_guard.h"
 #include "../../native/shared/version_folder.h"
-#include "open_url_guard.h"
 
 #include <libayatana-appindicator/app-indicator.h>
 #include <gmodule.h>
@@ -92,27 +92,6 @@ const char* tray_label(int index) {
   static const char* const labels[][2] = {{"Show Elarni", "Показать Elarni"}, {"Connect", "Подключить"},
       {"Disconnect", "Отключить"}, {"Quit Elarni", "Выйти из Elarni"}};
   return localized(labels[index][0], labels[index][1]);
-}
-// The Russian form for a count: 0 for one (1, 21), 1 for few (2-4, 22-24), 2 for many.
-constexpr int russian_plural_form(int count) {
-  return count % 10 == 1 && count % 100 != 11 ? 0
-      : count % 10 >= 2 && count % 10 <= 4 && (count % 100 < 12 || count % 100 > 14) ? 1 : 2;
-}
-static_assert(russian_plural_form(1) == 0 && russian_plural_form(21) == 0 && russian_plural_form(11) == 2 &&
-    russian_plural_form(3) == 1 && russian_plural_form(13) == 2 && russian_plural_form(1024) == 1 && russian_plural_form(5) == 2,
-    "Russian plural forms");
-// The tray line names the tunnel state Dart sends as a code.
-const char* tray_state(const char* state) {
-  static const std::map<std::string, const char*> russian = {
-      {"disconnected", "отключено"}, {"preparing", "подготовка"}, {"prepared", "подготовлено"},
-      {"connecting", "подключение"}, {"connected", "подключено"}, {"disconnecting", "отключение"},
-      {"reasserting", "восстановление связи"}, {"reconnecting", "переподключение"},
-      {"invalid", "требуется настройка"}, {"failed", "ошибка подключения"},
-      {"connected, no traffic", "подключено, нет трафика"},
-      {"connected, transfers cut off", "подключено, передача обрывается"},
-      {"server not used", "сервер не используется"}};
-  const auto found = russian.find(state);
-  return russian_interface() && found != russian.end() ? found->second : state;
 }
 // The tray icon file, beside elarni.png, for a look Dart sends; nullptr for an unknown one. Busy starts on off.
 const char* tray_icon_file(const char* look) {
@@ -546,12 +525,7 @@ bool launcher(const char* path) {
   if (!real) return false;
   g_autofree char* name = g_path_get_basename(real);
   for (const char* known : {"env", "flatpak", "snap"}) if (strcmp(name, known) == 0) return true;
-  char head[2] = {};
-  FILE* file = fopen(real, "rb");
-  if (!file) return false;
-  bool script = fread(head, 1, 2, file) == 2 && head[0] == '#' && head[1] == '!';
-  fclose(file);
-  return script;
+  return read_small(real, 2) == "#!";
 }
 // A file chosen in the picker must be the image the app runs as.
 const char* chosen_application_error(const char* path) {
@@ -638,49 +612,25 @@ struct ApplicationsJob {
   size_t next = 0;
   FlValue* list = nullptr;
 };
+// Answers the pending call. Runs on the main thread, as the steps that add the icons do.
 void cancel_applications(DesktopHost* host, const char* code) {
-  if (!host) return;
-  if (host->apps_cancellable) {
-    g_cancellable_cancel(host->apps_cancellable);
-    g_clear_object(&host->apps_cancellable);
-  }
-  if (host->apps_idle) {
-    g_source_remove(host->apps_idle);
-    host->apps_idle = 0;
-    if (auto* job = static_cast<ApplicationsJob*>(host->apps_job)) {
-      host->apps_job = nullptr;
-      job->host = nullptr;
-      if (job->call) {
-        fail(job->call, code);
-        g_clear_object(&job->call);
-      }
-      if (job->list) fl_value_unref(job->list);
-      g_clear_object(&job->cancellable);
-      delete job;
-    }
-    return;
-  }
-  if (auto* job = static_cast<ApplicationsJob*>(host->apps_job)) {
-    host->apps_job = nullptr;
-    job->host = nullptr;
-    if (job->call) {
-      fail(job->call, code);
-      g_clear_object(&job->call);
-    }
-  }
+  auto* job = static_cast<ApplicationsJob*>(host->apps_job);
+  if (!job) return;
+  host->apps_job = nullptr;
+  g_cancellable_cancel(host->apps_cancellable);
+  g_clear_object(&host->apps_cancellable);
+  fail(job->call, code);
+  g_clear_object(&job->call);
+  job->host = nullptr;
+  if (!host->apps_idle) return;  // The worker still has the job; its callback deletes it.
+  g_source_remove(host->apps_idle);
+  host->apps_idle = 0;
+  fl_value_unref(job->list);
+  g_clear_object(&job->cancellable);
+  delete job;
 }
 gboolean add_application_icons(gpointer data) {
   auto* job = static_cast<ApplicationsJob*>(data);
-  if (g_cancellable_is_cancelled(job->cancellable) || !job->host) {
-    if (job->call) {
-      fail(job->call, "closed");
-      g_clear_object(&job->call);
-    }
-    if (job->list) fl_value_unref(job->list);
-    g_clear_object(&job->cancellable);
-    delete job;
-    return G_SOURCE_REMOVE;
-  }
   for (int step = 0; step < 8 && job->next < job->apps.size(); ++step) {
     fl_value_append_take(job->list, app_value(job->apps[job->next++]));
   }
@@ -714,11 +664,7 @@ void list_applications(DesktopHost* host, FlMethodCall* call, FlValue* args) {
   }
   GTask* task = g_task_new(nullptr, cancellable, [](GObject*, GAsyncResult*, gpointer data) {
     auto* job = static_cast<ApplicationsJob*>(data);
-    if (g_cancellable_is_cancelled(job->cancellable) || !job->host) {
-      if (job->call) {
-        fail(job->call, "closed");
-        g_clear_object(&job->call);
-      }
+    if (!job->host) {
       g_clear_object(&job->cancellable);
       delete job;
       return;
@@ -945,15 +891,11 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   } else if (method == "showExpiryReminder") {
     auto* count = field(args, "count", FL_VALUE_TYPE_INT);
     if (!count || fl_value_get_int(count) < 1 || fl_value_get_int(count) > 1024) { fail(call, "invalid_request"); return; }
-    const char* custom_title = localized_text_field(args, "title", 128);
-    const char* custom_body = localized_text_field(args, "body", 512);
-    g_autoptr(GNotification) notification = g_notification_new(
-        custom_title ? custom_title : localized("Elarni subscription expiry", "Срок подписок Elarni"));
-    const char* russian[] = {" подписка скоро закончится. Откройте Elarni, чтобы проверить.",
-        " подписки скоро закончатся. Откройте Elarni, чтобы проверить.", " подписок скоро закончатся. Откройте Elarni, чтобы проверить."};
-    std::string fallback_body = std::to_string(fl_value_get_int(count)) +
-        localized(" subscriptions expire soon. Open Elarni to review them.", russian[russian_plural_form(fl_value_get_int(count))]);
-    g_notification_set_body(notification, custom_body ? custom_body : fallback_body.c_str());
+    const char* title = localized_text_field(args, "title", 128);
+    const char* body = localized_text_field(args, "body", 512);
+    if (!title || !body) { fail(call, "invalid_request"); return; }
+    g_autoptr(GNotification) notification = g_notification_new(title);
+    g_notification_set_body(notification, body);
     g_application_send_notification(G_APPLICATION(host->app), "subscription-expiry", notification);
     success(call);
   } else if (method == "setStatus") {
@@ -984,7 +926,7 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
       }
     }
     const char* custom_state = localized_text_field(args, "stateLabel", 128);
-    std::string title = std::string("Elarni - ") + (custom_state ? custom_state : tray_state(state));
+    std::string title = std::string("Elarni - ") + (custom_state ? custom_state : state);
     app_indicator_set_title(host->indicator, title.c_str());
     show_tray_icon(host, host->tray_blink_on ? "on" : look, title.c_str());
     // Most status-icon hosts show neither title; the menu's first line does, as on Windows.
@@ -1027,7 +969,7 @@ void platform_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     g_autoptr(FlValue) info = system_info(); success(call, info);
   } else if (method == "openURL") {
     const char* url = text_field(args, "url", 16384);
-    if (!url || !desktop_host_valid_open_url(url)) { fail(call, "invalid_url"); return; }
+    if (!url || !elarni::IsValidOpenURL(url)) { fail(call, "invalid_url"); return; }
     if (!gtk_show_uri_on_window(host->window, url, GDK_CURRENT_TIME, nullptr)) fail(call, "open_failed");
     else { g_autoptr(FlValue) result = fl_value_new_map(); success(call, result); }
   } else fl_method_call_respond_not_implemented(call, nullptr);

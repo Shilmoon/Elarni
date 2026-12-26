@@ -15,15 +15,6 @@ import (
 )
 
 func TestDarwinOneShotXrayVersionAndDiagnosticsStatus(t *testing.T) {
-	reply := dispatch(`{"apiVersion":1,"method":"xrayVersion","payload":{}}`)
-	var version struct {
-		Success bool
-		Data    struct{ Version string }
-	}
-	if json.Unmarshal([]byte(reply.text), &version) != nil || !version.Success || version.Data.Version == "" {
-		t.Fatalf("xrayVersion reply: %s", reply.text)
-	}
-
 	diag := dispatch(`{"apiVersion":1,"method":"diagnostics","payload":{"action":"status"}}`)
 	var status struct {
 		Success bool

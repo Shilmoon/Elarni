@@ -4,7 +4,6 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +17,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"golang.org/x/crypto/cryptobyte"
 )
 
 type clientPolicyOptions struct {
@@ -43,14 +44,7 @@ func IsClientProxyProtocol(protocol string) bool {
 func DecodeStrictJSONNumbers(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	val, err := decodeStrictJSONValue(dec, 0)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("unexpected trailing JSON token")
-	}
-	return val, nil
+	return decodeStrictJSONFrom(dec)
 }
 
 // FoldJSONKey folds key using encoding/json's Unicode SimpleFold rules and reports whether
@@ -108,70 +102,47 @@ func isInternalPolicyKey(folded string) bool {
 // to report whether any non-headers, non-top-level-inbounds object key folds to elarniGroups or
 // an internal policy field.
 func rawJSONMentionsElarniGroupsOrCapabilities(raw []byte) bool {
-	type frame struct {
-		isObject  bool
-		expectKey bool
-		ignored   bool
-		nextIgn   bool
-	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	stack := make([]frame, 0, 16)
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return false
-		}
-		inIgnored := len(stack) > 0 && stack[len(stack)-1].ignored
-		if delim, ok := tok.(json.Delim); ok {
-			switch delim {
-			case '{', '[':
-				if len(stack) >= maxJSONRawScanDepth {
-					return false
-				}
-				childIgnored := inIgnored
-				if len(stack) > 0 {
-					top := &stack[len(stack)-1]
-					if top.isObject && !top.expectKey {
-						childIgnored = childIgnored || top.nextIgn
-						top.nextIgn = false
-						top.expectKey = true
-					}
-				}
-				stack = append(stack, frame{
-					isObject:  delim == '{',
-					expectKey: delim == '{',
-					ignored:   childIgnored,
-				})
-			case '}', ']':
-				if len(stack) == 0 {
-					return false
-				}
-				stack = stack[:len(stack)-1]
-			}
-			continue
-		}
-		if len(stack) > 0 {
-			top := &stack[len(stack)-1]
-			if top.isObject {
-				if top.expectKey {
-					key, ok := tok.(string)
-					if !ok {
-						return false
-					}
-					folded := jsonKey(key)
-					if !top.ignored && (folded == "elarnigroups" || isInternalPolicyKey(folded)) {
-						return true
-					}
-					top.nextIgn = folded == "headers" || (len(stack) == 1 && folded == "inbounds")
-					top.expectKey = false
-				} else {
-					top.nextIgn = false
-					top.expectKey = true
-				}
-			}
+	for { // also what follows the first value
+		if found, err := jsonValueMentionsPolicy(dec, false, 0); found || err != nil {
+			return found
 		}
 	}
+}
+
+// jsonValueMentionsPolicy scans the next value, which depth arrays and objects hold; in an ignored one no key counts.
+func jsonValueMentionsPolicy(dec *json.Decoder, ignored bool, depth int) (bool, error) {
+	open, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if _, ok := open.(json.Delim); !ok {
+		return false, nil
+	}
+	if depth >= maxJSONRawScanDepth {
+		return false, fmt.Errorf("JSON nesting depth exceeds limit")
+	}
+	for dec.More() {
+		childIgnored := ignored
+		if open == json.Delim('{') {
+			token, err := dec.Token()
+			if err != nil {
+				return false, err
+			}
+			key, _ := token.(string)
+			folded := jsonKey(key)
+			if !ignored && (folded == "elarnigroups" || isInternalPolicyKey(folded)) {
+				return true, nil
+			}
+			childIgnored = ignored || folded == "headers" || depth == 0 && folded == "inbounds"
+		}
+		if found, err := jsonValueMentionsPolicy(dec, childIgnored, depth+1); found || err != nil {
+			return found, err
+		}
+	}
+	_, err = dec.Token()
+	return false, err
 }
 
 func selectorItemHasReservedPolicyTag(selector string) bool {
@@ -181,38 +152,16 @@ func selectorItemHasReservedPolicyTag(selector string) bool {
 	return isReservedPolicyTag(selector)
 }
 
-func stringListHasReservedPolicyTag(val any) bool {
+// anyListed reports whether match takes an item of a comma-separated string or of a list.
+func anyListed(val any, match func(string) bool) bool {
 	switch list := val.(type) {
 	case string:
-		for _, part := range strings.Split(list, ",") {
-			if isReservedPolicyTag(part) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(strings.Split(list, ","), match)
 	case []any:
-		for _, item := range list {
-			if s, ok := item.(string); ok && isReservedPolicyTag(s) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func selectorHasReservedPolicyTag(val any) bool {
-	switch sel := val.(type) {
-	case string:
-		for _, part := range strings.Split(sel, ",") {
-			if selectorItemHasReservedPolicyTag(part) {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range sel {
-			if s, ok := item.(string); ok && selectorItemHasReservedPolicyTag(s) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(list, func(item any) bool {
+			text, ok := item.(string)
+			return ok && match(text)
+		})
 	}
 	return false
 }
@@ -304,22 +253,6 @@ func decodeStrictJSONToken(dec *json.Decoder, tok json.Token, depth int) (any, e
 //go:embed provider_policy_lists.json
 var providerPolicyListsJSON []byte
 
-type providerPolicyLists struct {
-	SafeTCPFinalMasks       []string `json:"safeTcpFinalMasks"`
-	SafeUDPFinalMasks       []string `json:"safeUdpFinalMasks"`
-	AllowedClientTransports []string `json:"allowedClientTransports"`
-	ClientProxyProtocols    []string `json:"clientProxyProtocols"`
-	EnvFields               []string `json:"envFields"`
-}
-
-type parsedProviderPolicyLists struct {
-	safeTCPFinalMasks       map[string]bool
-	safeUDPFinalMasks       map[string]bool
-	allowedClientTransports map[string]bool
-	clientProxyProtocols    map[string]bool
-	envFields               map[string]bool
-}
-
 var (
 	safeTCPFinalMasks       map[string]bool
 	safeUDPFinalMasks       map[string]bool
@@ -332,61 +265,22 @@ var (
 )
 
 func init() {
-	lists, err := parseProviderPolicyLists(providerPolicyListsJSON)
-	if err != nil {
+	var lists map[string][]string
+	if err := json.Unmarshal(providerPolicyListsJSON, &lists); err != nil {
 		panic(fmt.Sprintf("invalid embedded provider_policy_lists.json: %v", err))
 	}
-	safeTCPFinalMasks = lists.safeTCPFinalMasks
-	safeUDPFinalMasks = lists.safeUDPFinalMasks
-	allowedClientTransports = lists.allowedClientTransports
-	clientProxyProtocols = lists.clientProxyProtocols
-	envFields = lists.envFields
-}
-
-func parseProviderPolicyLists(raw []byte) (parsedProviderPolicyLists, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var lists providerPolicyLists
-	if err := dec.Decode(&lists); err != nil {
-		return parsedProviderPolicyLists{}, err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return parsedProviderPolicyLists{}, fmt.Errorf("unexpected trailing JSON token")
-	}
-	buildSet := func(name string, items []string) (map[string]bool, error) {
-		if len(items) == 0 {
-			return nil, fmt.Errorf("%s must not be empty", name)
+	for name, set := range map[string]*map[string]bool{
+		"safeTcpFinalMasks":       &safeTCPFinalMasks,
+		"safeUdpFinalMasks":       &safeUDPFinalMasks,
+		"allowedClientTransports": &allowedClientTransports,
+		"clientProxyProtocols":    &clientProxyProtocols,
+		"envFields":               &envFields,
+	} {
+		*set = map[string]bool{}
+		for _, item := range lists[name] {
+			(*set)[item] = true
 		}
-		set := make(map[string]bool, len(items))
-		for _, item := range items {
-			if set[item] {
-				return nil, fmt.Errorf("%s contains duplicate entry %q", name, item)
-			}
-			if item != strings.ToLower(item) {
-				return nil, fmt.Errorf("%s contains non-lowercase entry %q", name, item)
-			}
-			set[item] = true
-		}
-		return set, nil
 	}
-	var out parsedProviderPolicyLists
-	var err error
-	if out.safeTCPFinalMasks, err = buildSet("safeTcpFinalMasks", lists.SafeTCPFinalMasks); err != nil {
-		return parsedProviderPolicyLists{}, err
-	}
-	if out.safeUDPFinalMasks, err = buildSet("safeUdpFinalMasks", lists.SafeUDPFinalMasks); err != nil {
-		return parsedProviderPolicyLists{}, err
-	}
-	if out.allowedClientTransports, err = buildSet("allowedClientTransports", lists.AllowedClientTransports); err != nil {
-		return parsedProviderPolicyLists{}, err
-	}
-	if out.clientProxyProtocols, err = buildSet("clientProxyProtocols", lists.ClientProxyProtocols); err != nil {
-		return parsedProviderPolicyLists{}, err
-	}
-	if out.envFields, err = buildSet("envFields", lists.EnvFields); err != nil {
-		return parsedProviderPolicyLists{}, err
-	}
-	return out, nil
 }
 
 // externalGeodata reports a geodata reference outside the bundled geosite.dat/geoip.dat files.
@@ -414,78 +308,53 @@ func validateStaticECHConfigList(text string) error {
 	if len(text) > 88*1024 {
 		return fmt.Errorf("echConfigList exceeds maximum size")
 	}
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		isB64 := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
-		if !isB64 {
-			return fmt.Errorf("echConfigList must be a static base64 ECHConfigList")
-		}
-	}
+	// Strict decoding refuses all outside the alphabet but line breaks.
 	decoded, err := base64.StdEncoding.Strict().DecodeString(text)
-	if err != nil || len(decoded) < 6 || len(decoded) > 65537 {
+	if err != nil || strings.ContainsAny(text, "\r\n") || len(decoded) < 6 || len(decoded) > 65537 {
 		return fmt.Errorf("echConfigList must be a static base64 ECHConfigList")
 	}
-	listLen := int(binary.BigEndian.Uint16(decoded[:2]))
-	if listLen < 4 || listLen != len(decoded)-2 {
+	data := cryptobyte.String(decoded)
+	var list cryptobyte.String
+	if !data.ReadUint16LengthPrefixed(&list) || !data.Empty() || len(list) < 4 {
 		return fmt.Errorf("echConfigList has invalid list length")
 	}
-	offset := 2
-	entries := 0
-	for offset < len(decoded) {
-		if offset+4 > len(decoded) {
+	for !list.Empty() {
+		var version, length uint16
+		if !list.ReadUint16(&version) || !list.ReadUint16(&length) {
 			return fmt.Errorf("echConfigList has truncated entry header")
 		}
-		version := binary.BigEndian.Uint16(decoded[offset : offset+2])
-		entryLen := int(binary.BigEndian.Uint16(decoded[offset+2 : offset+4]))
-		offset += 4
-		if version == 0 || entryLen == 0 || offset+entryLen > len(decoded) {
+		var contents []byte
+		if version == 0 || length == 0 || !list.ReadBytes(&contents, int(length)) {
 			return fmt.Errorf("echConfigList has invalid entry")
 		}
 		if version == 0xfe0d {
-			if err := validateECHConfigContentsV13(decoded[offset : offset+entryLen]); err != nil {
+			if err := validateECHConfigContentsV13(contents); err != nil {
 				return err
 			}
 		}
-		offset += entryLen
-		entries++
-	}
-	if entries == 0 {
-		return fmt.Errorf("echConfigList contains no entries")
 	}
 	return nil
 }
 
 // validateECHConfigContentsV13 checks the length-prefixed wire fields of an RFC 9460 / draft-13+
 // (version 0xfe0d) ECHConfigContents payload.
-func validateECHConfigContentsV13(contents []byte) error {
-	// config_id(1) + kem_id(2) + pk_len(2)
+func validateECHConfigContentsV13(contents cryptobyte.String) error {
 	if len(contents) < 5 {
 		return fmt.Errorf("echConfigList entry is truncated")
 	}
-	off := 3
-	pkLen := int(binary.BigEndian.Uint16(contents[off : off+2]))
-	off += 2
-	if pkLen == 0 || off+pkLen+2 > len(contents) {
+	contents.Skip(3) // config_id(1) + kem_id(2)
+	var field cryptobyte.String
+	if !contents.ReadUint16LengthPrefixed(&field) || field.Empty() || len(contents) < 2 {
 		return fmt.Errorf("echConfigList has invalid public key length")
 	}
-	off += pkLen
-	csLen := int(binary.BigEndian.Uint16(contents[off : off+2]))
-	off += 2
-	if csLen < 4 || csLen%4 != 0 || off+csLen+2 > len(contents) {
+	if !contents.ReadUint16LengthPrefixed(&field) || len(field) < 4 || len(field)%4 != 0 || len(contents) < 2 {
 		return fmt.Errorf("echConfigList has invalid cipher suites")
 	}
-	off += csLen
-	// maximum_name_length(1) + public_name_len(1)
-	off++
-	nameLen := int(contents[off])
-	off++
-	if nameLen == 0 || off+nameLen+2 > len(contents) {
+	contents.Skip(1) // maximum_name_length
+	if !contents.ReadUint8LengthPrefixed(&field) || field.Empty() || len(contents) < 2 {
 		return fmt.Errorf("echConfigList has invalid public name")
 	}
-	off += nameLen
-	extLen := int(binary.BigEndian.Uint16(contents[off : off+2]))
-	off += 2
-	if off+extLen != len(contents) {
+	if !contents.ReadUint16LengthPrefixed(&field) || !contents.Empty() {
 		return fmt.Errorf("echConfigList has invalid extensions length")
 	}
 	return nil
@@ -493,49 +362,29 @@ func validateECHConfigContentsV13(contents []byte) error {
 
 func validateFinalMaskObject(mask map[string]any) error {
 	for key, val := range mask {
-		folded := jsonKey(key)
-		switch folded {
-		case "tcp":
-			if val == nil {
-				continue
-			}
-			items, ok := val.([]any)
+		kind := jsonKey(key)
+		safe := map[string]map[string]bool{"tcp": safeTCPFinalMasks, "udp": safeUDPFinalMasks}[kind]
+		if safe == nil || val == nil {
+			continue
+		}
+		items, ok := val.([]any)
+		if !ok {
+			return fmt.Errorf("invalid finalmask %s list", kind)
+		}
+		for _, item := range items {
+			obj, ok := item.(map[string]any)
 			if !ok {
-				return fmt.Errorf("invalid finalmask tcp list")
+				return fmt.Errorf("invalid finalmask %s entry", kind)
 			}
-			for _, item := range items {
-				obj, ok := item.(map[string]any)
-				if !ok {
-					return fmt.Errorf("invalid finalmask tcp entry")
-				}
-				maskType, ok := foldedString(obj, "type")
-				if !ok || !safeTCPFinalMasks[strings.ToLower(maskType)] {
-					return fmt.Errorf("unsupported finalmask tcp type")
-				}
+			maskType, ok := foldedString(obj, "type")
+			lower := strings.ToLower(maskType)
+			if !ok || !safe[lower] {
+				return fmt.Errorf("unsupported finalmask %s type", kind)
 			}
-		case "udp":
-			if val == nil {
-				continue
-			}
-			items, ok := val.([]any)
-			if !ok {
-				return fmt.Errorf("invalid finalmask udp list")
-			}
-			for _, item := range items {
-				obj, ok := item.(map[string]any)
-				if !ok {
-					return fmt.Errorf("invalid finalmask udp entry")
-				}
-				maskType, ok := foldedString(obj, "type")
-				lower := strings.ToLower(maskType)
-				if !ok || !safeUDPFinalMasks[lower] {
-					return fmt.Errorf("unsupported finalmask udp type")
-				}
-				if lower == "noise" {
-					if settings, ok := foldedValue(obj, "settings").(map[string]any); ok {
-						if script := foldedValue(settings, "script"); script != nil && script != "" {
-							return fmt.Errorf("finalmask noise script is unsupported")
-						}
+			if kind == "udp" && lower == "noise" {
+				if settings, ok := foldedValue(obj, "settings").(map[string]any); ok {
+					if script := foldedValue(settings, "script"); script != nil && script != "" {
+						return fmt.Errorf("finalmask noise script is unsupported")
 					}
 				}
 			}
@@ -598,29 +447,8 @@ func parseWHATWGIPv4Number(part string) (uint64, bool) {
 		base = 8
 		digits = part[1:]
 	}
-	var val uint64
-	for i := 0; i < len(digits); i++ {
-		c := digits[i]
-		var d uint64
-		switch {
-		case c >= '0' && c <= '9':
-			d = uint64(c - '0')
-		case base == 16 && c >= 'a' && c <= 'f':
-			d = uint64(c-'a') + 10
-		case base == 16 && c >= 'A' && c <= 'F':
-			d = uint64(c-'A') + 10
-		default:
-			return 0, false
-		}
-		if d >= uint64(base) {
-			return 0, false
-		}
-		if val > (math.MaxUint32-d)/uint64(base) {
-			return 0, false
-		}
-		val = val*uint64(base) + d
-	}
-	return val, true
+	val, err := strconv.ParseUint(digits, base, 32)
+	return val, err == nil
 }
 
 // looksLikeNumericIPv4LastLabel reports whether the final label of a hostname triggers the
@@ -630,29 +458,15 @@ func looksLikeNumericIPv4LastLabel(label string) bool {
 		return false
 	}
 	if strings.HasPrefix(label, "0x") || strings.HasPrefix(label, "0X") {
-		for i := 2; i < len(label); i++ {
-			c := label[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return false
-			}
-		}
-		return true
+		return strings.Trim(label[2:], "0123456789abcdefABCDEF") == ""
 	}
-	for i := 0; i < len(label); i++ {
-		if label[i] < '0' || label[i] > '9' {
-			return false
-		}
-	}
-	return true
+	return strings.Trim(label, "0123456789") == ""
 }
 
 // parseWHATWGIPv4Host parses decimal/hex/octal/shorthand IPv4 hosts (e.g. 2130706433, 0x7f.1,
 // 0177.0.0.1) to match Rust url::Url normalization. Returns (addr, isIPv4Candidate, valid).
 func parseWHATWGIPv4Host(host string) (netip.Addr, bool, bool) {
 	parts := strings.Split(host, ".")
-	if len(parts) == 0 {
-		return netip.Addr{}, false, false
-	}
 	last := parts[len(parts)-1]
 	if !looksLikeNumericIPv4LastLabel(last) {
 		return netip.Addr{}, false, true
@@ -673,9 +487,6 @@ func parseWHATWGIPv4Host(host string) (netip.Addr, bool, bool) {
 	}
 	shift := uint(8 * (5 - len(nums)))
 	if shift < 32 && nums[len(nums)-1] >= (uint64(1)<<shift) {
-		return netip.Addr{}, true, false
-	}
-	if shift == 32 && nums[len(nums)-1] > math.MaxUint32 {
 		return netip.Addr{}, true, false
 	}
 	var ipv4 uint32
@@ -745,10 +556,7 @@ func parseObservatoryDuration(val any, minDur, maxDur time.Duration, allowZero b
 		return 0, fmt.Errorf("invalid observatory duration")
 	}
 	if d == 0 {
-		if allowZero {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("observatory duration must be positive")
+		return 0, nil
 	}
 	if d < minDur || d > maxDur {
 		return 0, fmt.Errorf("observatory duration out of range")
@@ -943,10 +751,6 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			}
 			text, _ := child.(string)
 			switch folded {
-			case "elarnigroups":
-				if opts.allowInternalPolicyMarker || opts.nested || key != "elarniGroups" {
-					return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
-				}
 			case "elarnirulesets":
 				if opts.ignoreTopLevelInbounds || opts.nested {
 					return fmt.Errorf("internal field %q is not allowed", key)
@@ -956,11 +760,11 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 					return fmt.Errorf("reserved policy tag is not allowed")
 				}
 			case "inboundtag":
-				if !opts.allowInternalPolicyMarker && stringListHasReservedPolicyTag(child) {
+				if !opts.allowInternalPolicyMarker && anyListed(child, isReservedPolicyTag) {
 					return fmt.Errorf("reserved policy tag in %q is not allowed", key)
 				}
 			case "selector", "subjectselector":
-				if !opts.allowInternalPolicyMarker && selectorHasReservedPolicyTag(child) {
+				if !opts.allowInternalPolicyMarker && anyListed(child, selectorItemHasReservedPolicyTag) {
 					return fmt.Errorf("reserved policy tag in %q is not allowed", key)
 				}
 			case "masterkeylog":
@@ -1051,7 +855,11 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 				}
 			}
 
-			childField := envField(key)
+			// folded as Xray's JSON decoder matches names, so "addreſs" fills Address too.
+			childField := ""
+			if envFields[folded] {
+				childField = folded
+			}
 			switch folded {
 			case "streamsettings", "downloadsettings", "headers":
 				childField = folded
@@ -1138,35 +946,18 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 	return nil
 }
 
+// strictInt parses a 32-bit decimal in its one spelling: no plus, leading zero, -0 or exponent.
+func strictInt(s string) (int, bool) {
+	v, err := strconv.ParseInt(s, 10, 32)
+	return int(v), err == nil && strconv.FormatInt(v, 10) == s
+}
+
 func parseStrictJSONInt(raw any) (int, bool) {
 	num, ok := raw.(json.Number)
 	if !ok {
 		return 0, false
 	}
-	s := num.String()
-	if s == "" {
-		return 0, false
-	}
-	start := 0
-	if s[0] == '-' {
-		start = 1
-		if len(s) == 1 || s[1] == '0' {
-			return 0, false
-		}
-	}
-	if len(s)-start > 1 && s[start] == '0' {
-		return 0, false
-	}
-	for i := start; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, false
-		}
-	}
-	val, err := strconv.ParseInt(s, 10, 32)
-	if err != nil {
-		return 0, false
-	}
-	return int(val), true
+	return strictInt(num.String())
 }
 
 func outboundDialerTargets(ob map[string]any) ([]string, bool) {
@@ -1231,25 +1022,10 @@ func outboundDialerTargets(ob map[string]any) ([]string, bool) {
 // selectorMatchesAnyTag reports whether a selector picks one of the sorted tags. Each part looks up the
 // first tag it may pick, so a long provider list is not compared with every tag.
 func selectorMatchesAnyTag(rawSelector any, tags []string) bool {
-	check := func(sel string) bool {
+	return anyListed(rawSelector, func(sel string) bool {
 		first, _ := slices.BinarySearch(tags, strings.TrimPrefix(sel, "elarni-exact:"))
 		return first < len(tags) && observatorySelectorMatches(tags[first], sel)
-	}
-	switch sel := rawSelector.(type) {
-	case string:
-		for _, part := range strings.Split(sel, ",") {
-			if check(part) {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range sel {
-			if s, ok := item.(string); ok && check(s) {
-				return true
-			}
-		}
-	}
-	return false
+	})
 }
 
 // Mirrors Rust compiler::CHECKED_KEYS so raw JSON elarniGroups profiles enforce identical
@@ -1384,13 +1160,8 @@ func validateNoForgedCapabilitiesOrNestedGroups(value any, field string, opts cl
 func validateCanonicalElarniGroupProfileKeys(value any, inArbitrary bool) error {
 	switch item := value.(type) {
 	case map[string]any:
-		seen := make(map[string]bool, len(item))
 		for key, child := range item {
 			folded := jsonKey(key)
-			if seen[folded] || (!isASCII(key) && isASCII(folded)) {
-				return fmt.Errorf("%w: ambiguous profile key", ErrInvalidElarniGroups)
-			}
-			seen[folded] = true
 			if !inArbitrary {
 				if canonical, checked := elarniGroupsCanonicalKeys[folded]; checked && key != canonical {
 					return fmt.Errorf("%w: miscased profile key", ErrInvalidElarniGroups)
@@ -1414,9 +1185,6 @@ func validateCanonicalElarniGroupProfileKeys(value any, inArbitrary bool) error 
 // validateElarniGroups gates and validates provider-local elarniGroups DTOs consistently across
 // raw JSON imports, Clash YAML imports, and startup/restore checks (Plan §3.7 F7).
 func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportVersion int) error {
-	if policyGroupImportVersion != PolicyGroupImportDisabled && policyGroupImportVersion != PolicyGroupImportV1 {
-		return fmt.Errorf("%w: %d", ErrUnsupportedPolicyGroupImport, policyGroupImportVersion)
-	}
 	if err := validateCanonicalElarniGroupProfileKeys(root, false); err != nil {
 		return err
 	}

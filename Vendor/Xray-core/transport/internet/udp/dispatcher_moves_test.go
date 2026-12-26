@@ -303,11 +303,13 @@ type policyRouteDecision struct {
 type policyPeer struct {
 	mu       sync.Mutex
 	routeGen uint64
-	moves    uint64
 	decide   func(gen uint64, dst net.Destination) policyRouteDecision
 	links    []*policyLink
 	counts   map[string]*atomic.Int32
 	ended    chan int
+	// Called, if set, before each SharesOutbound and with the destination of each datagram that a link takes.
+	onShares func(gen uint64, target net.Destination)
+	onWrite  func(dst net.Destination)
 }
 
 type policyLink struct {
@@ -343,9 +345,7 @@ func (*policyPeer) DispatchLink(context.Context, net.Destination, *transport.Lin
 }
 
 func (p *policyPeer) Moves() uint64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.moves
+	return 0
 }
 
 func (p *policyPeer) RouteGeneration() uint64 {
@@ -355,9 +355,7 @@ func (p *policyPeer) RouteGeneration() uint64 {
 }
 
 func (p *policyPeer) InUse(ctx context.Context) (context.Context, uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return context.WithValue(ctx, routeGenKey{}, p.moves), p.moves
+	return ctx, 0
 }
 
 func (p *policyPeer) InUseRoute(ctx context.Context) (context.Context, uint64) {
@@ -367,11 +365,11 @@ func (p *policyPeer) InUseRoute(ctx context.Context) (context.Context, uint64) {
 }
 
 func (p *policyPeer) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, _, target net.Destination) bool {
-	p.mu.Lock()
 	gen, _ := ctx.Value(routeGenKey{}).(uint64)
-	if gen == 0 {
-		gen = p.routeGen
+	if p.onShares != nil {
+		p.onShares(gen, target)
 	}
+	p.mu.Lock()
 	var settled policyRouteDecision
 	found := false
 	for _, l := range p.links {
@@ -398,10 +396,6 @@ func (p *policyPeer) Dispatch(ctx context.Context, dest net.Destination) (*trans
 	dec := p.decide(gen, dest)
 	idx := len(p.links)
 	cnt := p.counts[dec.exit]
-	if cnt == nil {
-		cnt = new(atomic.Int32)
-		p.counts[dec.exit] = cnt
-	}
 	pl := &policyLink{
 		index:    idx,
 		first:    dest,
@@ -422,6 +416,9 @@ func (p *policyPeer) Dispatch(ctx context.Context, dest net.Destination) (*trans
 			}
 			for _, b := range mb {
 				cnt.Add(1)
+				if b.UDP != nil && p.onWrite != nil {
+					p.onWrite(*b.UDP)
+				}
 				if dec.exit != "block" {
 					reply := buf.New()
 					reply.WriteString(fmt.Sprintf("%s:%d", dec.exit, idx))
@@ -433,6 +430,57 @@ func (p *policyPeer) Dispatch(ctx context.Context, dest net.Destination) (*trans
 		}
 	}()
 	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+}
+
+// policyAssociation is one app socket whose datagrams a policyPeer's outbounds answer with "exit:link".
+type policyAssociation struct {
+	t       *testing.T
+	server  *Dispatcher
+	replies chan policyReply
+}
+
+type policyReply struct {
+	src  net.Destination
+	body string
+}
+
+func associate(t *testing.T, peer *policyPeer) *policyAssociation {
+	a := &policyAssociation{t: t, replies: make(chan policyReply, 64)}
+	a.server = NewDispatcher(peer, func(_ context.Context, packet *udp.Packet) {
+		a.replies <- policyReply{packet.Source, packet.Payload.String()}
+		packet.Payload.Release()
+	})
+	t.Cleanup(a.server.RemoveRay)
+	return a
+}
+
+// send sends a datagram to the destination, from a socket whose first one was first.
+func (a *policyAssociation) send(first, to net.Destination) {
+	payload := buf.New()
+	payload.WriteString("x")
+	payload.UDP = &to
+	a.server.Dispatch(context.Background(), first, payload)
+}
+
+// reply returns the next reply, which has to come from the destination.
+func (a *policyAssociation) reply(from net.Destination) string {
+	a.t.Helper()
+	select {
+	case r := <-a.replies:
+		if r.src != from {
+			a.t.Fatalf("reply source = %v, want %v", r.src, from)
+		}
+		return r.body
+	case <-time.After(5 * time.Second):
+		a.t.Fatalf("no reply from %v", from)
+		return ""
+	}
+}
+
+func (a *policyAssociation) ask(first, to net.Destination) string {
+	a.t.Helper()
+	a.send(first, to)
+	return a.reply(to)
 }
 
 // One UDP association reaches Peer A via A, Peer B via B, and Peer C via Block even without any
@@ -453,32 +501,12 @@ func TestAssociationRoutesThreePeersWithoutMoveAndSharesCompatibleLinks(t *testi
 		}
 	})
 
-	type reply struct {
-		src  net.Destination
-		body string
-	}
-	replies := make(chan reply, 16)
-	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-		replies <- reply{src: packet.Source, body: packet.Payload.String()}
-		packet.Payload.Release()
-	})
-	t.Cleanup(d.RemoveRay)
-
-	send := func(dst net.Destination) {
-		p := buf.New()
-		p.WriteString("hello")
-		p.UDP = &dst
-		d.Dispatch(context.Background(), peerC1, p)
-	}
-	expectReply := func(dst net.Destination, wantBody string) {
+	a := associate(t, pp)
+	send := func(dst net.Destination) { a.send(peerC1, dst) }
+	expectReply := func(dst net.Destination, want string) {
 		t.Helper()
-		select {
-		case r := <-replies:
-			if r.src != dst || r.body != wantBody {
-				t.Fatalf("reply for %v = (%v, %q), want (%v, %q)", dst, r.src, r.body, dst, wantBody)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for reply from %v", dst)
+		if got := a.reply(dst); got != want {
+			t.Fatalf("reply for %v = %q, want %q", dst, got, want)
 		}
 	}
 
@@ -497,7 +525,7 @@ func TestAssociationRoutesThreePeersWithoutMoveAndSharesCompatibleLinks(t *testi
 
 	// No reply from blocked peers.
 	select {
-	case unexpected := <-replies:
+	case unexpected := <-a.replies:
 		t.Fatalf("blocked peer produced unexpected reply %+v", unexpected)
 	case <-time.After(50 * time.Millisecond):
 	}
@@ -538,34 +566,8 @@ func TestAssociationPolicyGroupSwitchReevaluatesNewPeersWithoutMigratingEstablis
 		}
 	})
 
-	type reply struct {
-		src  net.Destination
-		body string
-	}
-	replies := make(chan reply, 16)
-	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-		replies <- reply{src: packet.Source, body: packet.Payload.String()}
-		packet.Payload.Release()
-	})
-	t.Cleanup(d.RemoveRay)
-
-	ask := func(dst net.Destination) string {
-		t.Helper()
-		p := buf.New()
-		p.WriteString("ping")
-		p.UDP = &dst
-		d.Dispatch(context.Background(), peerA, p)
-		select {
-		case r := <-replies:
-			if r.src != dst {
-				t.Fatalf("reply source = %v, want %v", r.src, dst)
-			}
-			return r.body
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no reply for %v", dst)
-			return ""
-		}
-	}
+	a := associate(t, pp)
+	ask := func(dst net.Destination) string { t.Helper(); return a.ask(peerA, dst) }
 
 	if got := ask(peerA); got != "exit-a:0" {
 		t.Fatalf("peerA before switch = %q, want exit-a:0", got)
@@ -578,9 +580,6 @@ func TestAssociationPolicyGroupSwitchReevaluatesNewPeersWithoutMigratingEstablis
 	pp.mu.Lock()
 	pp.routeGen = 2
 	pp.mu.Unlock()
-	if pp.Moves() != 0 {
-		t.Fatalf("Moves() = %d, want 0", pp.Moves())
-	}
 
 	// Established Peer A MUST stay on link 0 (exit-a); established Peer B stays on link 1 (exit-b).
 	if got := ask(peerA); got != "exit-a:0" {
@@ -604,6 +603,42 @@ func TestAssociationPolicyGroupSwitchReevaluatesNewPeersWithoutMigratingEstablis
 	}
 }
 
+type appReply struct {
+	source net.Destination
+	udp    *net.Destination
+	body   string
+}
+
+// startReplies makes entry the only link of an association and handles its input. It returns where the outbound
+// writes and what the app gets.
+func startReplies(t *testing.T, entry *connEntry) (*pipe.Writer, <-chan appReply) {
+	upR, upW := pipe.New(pipe.WithoutSizeLimit())
+	downR, downW := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(chan appReply, 8)
+	v := &Dispatcher{callback: func(_ context.Context, p *udp.Packet) {
+		var u *net.Destination
+		if p.Payload.UDP != nil {
+			cp := *p.Payload.UDP
+			u = &cp
+		}
+		replies <- appReply{source: p.Source, udp: u, body: p.Payload.String()}
+		p.Payload.Release()
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	entry.link, entry.cancel = &transport.Link{Reader: downR, Writer: upW}, cancel
+	entry.id = xudp.NewFlow()
+	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
+	v.conn = entry
+	t.Cleanup(func() {
+		downW.Close()
+		upW.Close()
+		v.RemoveRay()
+		upR.Interrupt()
+	})
+	go handleInput(ctx, v, entry, entry.first, v.callback)
+	return downW, replies
+}
+
 // handleInput must map replies from a FlowRoute-resolved real IP back to the original FakeDNS IP on
 // the opening port without mutating dest across packets in a single MultiBuffer batch or mislabeling
 // other ports or literal peers.
@@ -614,46 +649,14 @@ func TestAssociationReverseSourceAddressesAndBatchSafety(t *testing.T) {
 	realOtherPort := net.UDPDestination(realIP, 8443)
 	otherPeer := net.UDPDestination(net.ParseAddress("203.0.113.51"), 443)
 
-	upR, upW := pipe.New(pipe.WithoutSizeLimit())
-	downR, downW := pipe.New(pipe.WithoutSizeLimit())
-	defer upW.Close()
-	defer downW.Close()
-
 	route := routing_session.NewFlowRoute()
 	route.Resolve(realIP)
 
-	type got struct {
-		source net.Destination
-		udp    *net.Destination
-		body   string
-	}
-	replies := make(chan got, 8)
-	v := &Dispatcher{callback: func(_ context.Context, p *udp.Packet) {
-		var u *net.Destination
-		if p.Payload.UDP != nil {
-			cp := *p.Payload.UDP
-			u = &cp
-		}
-		replies <- got{source: p.Source, udp: u, body: p.Payload.String()}
-		p.Payload.Release()
-	}}
-	ctx, cancel := context.WithCancel(context.Background())
-	entry := &connEntry{
-		link:   &transport.Link{Reader: downR, Writer: upW},
-		cancel: cancel,
-		route:  route,
-		id:     xudp.NewFlow(),
-		first:  fakeDst,
-		peers:  map[net.Destination]struct{}{fakeDst: {}},
-	}
-	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
-	v.conn = entry
-	t.Cleanup(func() {
-		v.RemoveRay()
-		upR.Interrupt()
+	downW, replies := startReplies(t, &connEntry{
+		route: route,
+		first: fakeDst,
+		peers: map[net.Destination]struct{}{fakeDst: {}},
 	})
-
-	go handleInput(ctx, v, entry, fakeDst, v.callback)
 
 	// Send a batch containing: (1) reply from another peer, (2) reply with nil b.UDP (must use original fakeDst,
 	// NOT mutated otherPeer!), (3) reply from resolved real IP on opening port (must map to fakeDst),
@@ -699,22 +702,10 @@ func TestAssociationPort53DNSIsolation(t *testing.T) {
 	pp := newPolicyPeer(func(_ uint64, _ net.Destination) policyRouteDecision {
 		return policyRouteDecision{owner: "direct", exit: "direct"}
 	})
-	replies := make(chan string, 8)
-	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-		replies <- packet.Payload.String()
-		packet.Payload.Release()
-	})
-	t.Cleanup(d.RemoveRay)
-
+	a := associate(t, pp)
 	dnsPeer := peerAt(53, 53)
 	webPeer := peerAt(53, 443)
-	ask := func(dst net.Destination) string {
-		p := buf.New()
-		p.WriteString("q")
-		p.UDP = &dst
-		d.Dispatch(context.Background(), webPeer, p)
-		return <-replies
-	}
+	ask := func(dst net.Destination) string { t.Helper(); return a.ask(webPeer, dst) }
 	webLink := ask(webPeer)
 	dnsLink := ask(dnsPeer)
 	if webLink == dnsLink {
@@ -738,27 +729,9 @@ func TestAssociationBoundedSplitLinksLRUEvictionAndExpiryCleanup(t *testing.T) {
 	pp := newPolicyPeer(func(_ uint64, dst net.Destination) policyRouteDecision {
 		return policyRouteDecision{owner: fmt.Sprintf("owner-%d", dst.Port), exit: "exit-a"}
 	})
-	replies := make(chan string, 64)
-	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-		replies <- packet.Payload.String()
-		packet.Payload.Release()
-	})
-	t.Cleanup(d.RemoveRay)
-
-	ask := func(dst net.Destination) string {
-		t.Helper()
-		p := buf.New()
-		p.WriteString("x")
-		p.UDP = &dst
-		d.Dispatch(context.Background(), dst, p)
-		select {
-		case r := <-replies:
-			return r
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no reply for %v", dst)
-			return ""
-		}
-	}
+	a := associate(t, pp)
+	d := a.server
+	ask := func(dst net.Destination) string { t.Helper(); return a.ask(dst, dst) }
 
 	hotPeer := peerAt(1, 1000)
 	hotLink := ask(hotPeer)
@@ -804,32 +777,18 @@ func TestTheLinksOfAnAssociationHaveTheirOwnNumbers(t *testing.T) {
 	pp := newPolicyPeer(func(_ uint64, dst net.Destination) policyRouteDecision {
 		return policyRouteDecision{owner: fmt.Sprintf("owner-%d", dst.Port), exit: "exit-a"}
 	})
-	replies := make(chan string, 64)
-	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-		replies <- packet.Payload.String()
-		packet.Payload.Release()
-	})
-	t.Cleanup(d.RemoveRay)
+	a := associate(t, pp)
+	d := a.server
 	// ask returns the link that carries the peer's datagram
 	ask := func(peer net.Destination) *policyLink {
 		t.Helper()
-		p := buf.New()
-		p.WriteString("x")
-		p.UDP = &peer
-		d.Dispatch(context.Background(), peer, p)
-		select {
-		case reply := <-replies:
-			var index int
-			if _, err := fmt.Sscanf(reply, "exit-a:%d", &index); err != nil {
-				t.Fatal(err)
-			}
-			pp.mu.Lock()
-			defer pp.mu.Unlock()
-			return pp.links[index]
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no reply from %v", peer)
-			return nil
+		var index int
+		if _, err := fmt.Sscanf(a.ask(peer, peer), "exit-a:%d", &index); err != nil {
+			t.Fatal(err)
 		}
+		pp.mu.Lock()
+		defer pp.mu.Unlock()
+		return pp.links[index]
 	}
 	lose := func(link *policyLink) {
 		t.Helper()
@@ -1001,20 +960,17 @@ func TestAssociationConcurrentFirstPacketsAcrossSwitchNeverSplitOwner(t *testing
 	enteredGen1 := make(chan struct{})
 	releaseGen1 := make(chan struct{})
 	var blockedOnce sync.Once
-	wrapped := &gatedPolicyPeer{
-		policyPeer: pp,
-		onShares: func(gen uint64, target net.Destination) {
-			if target == peerTarget && gen == 1 {
-				blockedOnce.Do(func() {
-					close(enteredGen1)
-					<-releaseGen1
-				})
-			}
-		},
+	pp.onShares = func(gen uint64, target net.Destination) {
+		if target == peerTarget && gen == 1 {
+			blockedOnce.Do(func() {
+				close(enteredGen1)
+				<-releaseGen1
+			})
+		}
 	}
 
 	replies := make(chan string, 16)
-	d := NewDispatcher(wrapped, func(_ context.Context, packet *udp.Packet) {
+	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
 		replies <- packet.Payload.String()
 		packet.Payload.Release()
 	})
@@ -1083,19 +1039,6 @@ func TestAssociationConcurrentFirstPacketsAcrossSwitchNeverSplitOwner(t *testing
 	}
 }
 
-type gatedPolicyPeer struct {
-	*policyPeer
-	onShares func(gen uint64, target net.Destination)
-}
-
-func (g *gatedPolicyPeer) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
-	gen, _ := ctx.Value(routeGenKey{}).(uint64)
-	if g.onShares != nil {
-		g.onShares(gen, target)
-	}
-	return g.policyPeer.SharesOutbound(ctx, flow, original, target)
-}
-
 // Exceeding peerLimit on one link must open a fresh bounded link rather than admitting unrecorded
 // overflow peers, so a subsequent policy switch never silently migrates any admitted exchange.
 func TestAssociationPeerLimitOverflowDoesNotMigrateAfterSwitch(t *testing.T) {
@@ -1105,26 +1048,8 @@ func TestAssociationPeerLimitOverflowDoesNotMigrateAfterSwitch(t *testing.T) {
 		}
 		return policyRouteDecision{owner: "g1", exit: "exit-b"}
 	})
-	replies := make(chan string, peerLimit+128)
-	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-		replies <- packet.Payload.String()
-		packet.Payload.Release()
-	})
-	t.Cleanup(d.RemoveRay)
-
-	ask := func(dst net.Destination) string {
-		t.Helper()
-		b := buf.FromBytes([]byte("p"))
-		b.UDP = &dst
-		d.Dispatch(context.Background(), dst, b)
-		select {
-		case r := <-replies:
-			return r
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for %v", dst)
-			return ""
-		}
-	}
+	a := associate(t, pp)
+	ask := func(dst net.Destination) string { t.Helper(); return a.ask(dst, dst) }
 
 	const overflow = 24
 	total := peerLimit + overflow
@@ -1205,6 +1130,7 @@ func TestAssociationLRUEvictionCancelsBlockedOutboundsPromptly(t *testing.T) {
 		active.Load(), canceled.Load(), total, maxAssociationLinks, total-maxAssociationLinks)
 }
 
+// blockingCancelPeer's links end only with their context, and share no destination.
 type blockingCancelPeer struct {
 	*policyPeer
 	active   *atomic.Int32
@@ -1214,17 +1140,6 @@ type blockingCancelPeer struct {
 func (b *blockingCancelPeer) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
 	upR, upW := pipe.New(pipe.WithoutSizeLimit())
 	downR, downW := pipe.New(pipe.WithoutSizeLimit())
-	b.mu.Lock()
-	idx := len(b.links)
-	pl := &policyLink{
-		index:    idx,
-		first:    dest,
-		decision: b.decide(b.routeGen, dest),
-		route:    routing_session.FlowRouteFromContext(ctx),
-		end:      func() { downW.Close() },
-	}
-	b.links = append(b.links, pl)
-	b.mu.Unlock()
 	b.active.Add(1)
 	go func() {
 		defer func() {
@@ -1255,45 +1170,13 @@ func TestAssociationRemotelyResolvedFakeDNSRepliesIPv4AndIPv6(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			upR, upW := pipe.New(pipe.WithoutSizeLimit())
-			downR, downW := pipe.New(pipe.WithoutSizeLimit())
-			defer upW.Close()
-			defer downW.Close()
-
-			type got struct {
-				source net.Destination
-				udp    *net.Destination
-				body   string
-			}
-			replies := make(chan got, 8)
-			v := &Dispatcher{callback: func(_ context.Context, p *udp.Packet) {
-				var u *net.Destination
-				if p.Payload.UDP != nil {
-					cp := *p.Payload.UDP
-					u = &cp
-				}
-				replies <- got{source: p.Source, udp: u, body: p.Payload.String()}
-				p.Payload.Release()
-			}}
-			ctx, cancel := context.WithCancel(context.Background())
-			entry := &connEntry{
-				link:      &transport.Link{Reader: downR, Writer: upW},
-				cancel:    cancel,
+			downW, replies := startReplies(t, &connEntry{
 				route:     routing_session.NewFlowRoute(), // Resolved() remains nil (remote proxy)
-				id:        xudp.NewFlow(),
 				first:     tc.fakeDst,
 				firstFake: true,
 				peers:     map[net.Destination]struct{}{tc.fakeDst: {}, literalPeer: {}},
 				literal:   map[udpPeer]struct{}{{literalPeer.Address, literalPeer.Port}: {}},
-			}
-			entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
-			v.conn = entry
-			t.Cleanup(func() {
-				v.RemoveRay()
-				upR.Interrupt()
 			})
-
-			go handleInput(ctx, v, entry, tc.fakeDst, v.callback)
 
 			realReply := net.UDPDestination(realServerIP, 443)
 			samePortUnsolicited := net.UDPDestination(unsolicited.Address, 443)
@@ -1354,63 +1237,35 @@ func TestAssociationFakeDNSAliasesAndDomainsSplitOnRealEndpointCollision(t *test
 	pp := newPolicyPeer(func(_ uint64, _ net.Destination) policyRouteDecision {
 		return policyRouteDecision{owner: "g1", exit: "exit-a"}
 	})
-	type reply struct {
-		src  net.Destination
-		body string
-	}
-	replies := make(chan reply, 16)
-	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-		replies <- reply{src: packet.Source, body: packet.Payload.String()}
-		packet.Payload.Release()
-	})
-	d.fakeDomainFn = func(_ context.Context, addr net.Address) (string, bool) {
+	a := associate(t, pp)
+	a.server.fakeDomainFn = func(_ context.Context, addr net.Address) (string, bool) {
 		name, ok := fakeMap[addr]
 		return name, ok
 	}
-	d.resolveIPFn = func(_ context.Context, domain string, _ internet.DomainStrategy) (net.Address, error) {
+	a.server.resolveIPFn = func(_ context.Context, domain string, _ internet.DomainStrategy) (net.Address, error) {
 		if domain != "" {
 			return realHost, nil
 		}
 		return nil, fmt.Errorf("unknown domain")
 	}
-	t.Cleanup(d.RemoveRay)
+	ask := func(dst net.Destination) string { t.Helper(); return a.ask(alias1, dst) } // checks the reply's source too
 
-	sendAndRecv := func(dst net.Destination) reply {
-		t.Helper()
-		b := buf.FromBytes([]byte("q"))
-		b.UDP = &dst
-		d.Dispatch(context.Background(), alias1, b)
-		select {
-		case r := <-replies:
-			return r
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for %v", dst)
-			return reply{}
-		}
-	}
-
-	r1 := sendAndRecv(alias1)
+	r1 := ask(alias1)
 	// Resolve link 0's FlowRoute to realHost as freedom/proxyman does.
 	pp.mu.Lock()
 	pp.links[0].route.Resolve(realHost)
 	pp.mu.Unlock()
 
 	// Non-colliding FakeDNS peer on port 8443 shares link 0 and gets exact reverse source address.
-	rOther := sendAndRecv(otherPort)
-	if rOther.body != r1.body {
-		t.Fatalf("non-colliding FakeDNS peer used %q, want shared %q", rOther.body, r1.body)
-	}
-	if rOther.src != otherPort {
-		t.Fatalf("non-colliding FakeDNS peer reply source = %v, want %v", rOther.src, otherPort)
+	rOther := ask(otherPort)
+	if rOther != r1 {
+		t.Fatalf("non-colliding FakeDNS peer used %q, want shared %q", rOther, r1)
 	}
 
 	// Colliding FakeDNS alias2 on the same realHost:443 must split onto link 1.
-	r2 := sendAndRecv(alias2)
-	if r2.body == r1.body {
-		t.Fatalf("colliding FakeDNS alias2 shared link %q with alias1", r1.body)
-	}
-	if r2.src != alias2 {
-		t.Fatalf("alias2 reply source = %v, want %v", r2.src, alias2)
+	r2 := ask(alias2)
+	if r2 == r1 {
+		t.Fatalf("colliding FakeDNS alias2 shared link %q with alias1", r1)
 	}
 
 	// Distinct domain destinations resolving to the same realHost:443 must also split cleanly,
@@ -1419,26 +1274,17 @@ func TestAssociationFakeDNSAliasesAndDomainsSplitOnRealEndpointCollision(t *test
 	dom2 := net.UDPDestination(net.DomainAddress("dom2.test"), 443)
 	domOther := net.UDPDestination(net.DomainAddress("dom3.test"), 9443)
 
-	rd1 := sendAndRecv(dom1)
-	if rd1.body == r1.body || rd1.body == r2.body {
-		t.Fatalf("colliding dom1 shared link %q with alias1/alias2", rd1.body)
+	rd1 := ask(dom1)
+	if rd1 == r1 || rd1 == r2 {
+		t.Fatalf("colliding dom1 shared link %q with alias1/alias2", rd1)
 	}
-	if rd1.src != dom1 {
-		t.Fatalf("dom1 reply source = %v, want %v", rd1.src, dom1)
+	rd2 := ask(dom2)
+	if rd2 == rd1 || rd2 == r1 || rd2 == r2 {
+		t.Fatalf("colliding dom2 shared link %q with prior colliding links", rd2)
 	}
-	rd2 := sendAndRecv(dom2)
-	if rd2.body == rd1.body || rd2.body == r1.body || rd2.body == r2.body {
-		t.Fatalf("colliding dom2 shared link %q with prior colliding links", rd2.body)
-	}
-	if rd2.src != dom2 {
-		t.Fatalf("dom2 reply source = %v, want %v", rd2.src, dom2)
-	}
-	rdOther := sendAndRecv(domOther)
-	if rdOther.src != domOther {
-		t.Fatalf("non-colliding dom3 reply source = %v, want %v", rdOther.src, domOther)
-	}
-	if rdOther.body != r1.body && rdOther.body != r2.body && rdOther.body != rd1.body && rdOther.body != rd2.body {
-		t.Fatalf("non-colliding dom3 opened unexpected new link %q", rdOther.body)
+	rdOther := ask(domOther)
+	if rdOther != r1 && rdOther != r2 && rdOther != rd1 && rdOther != rd2 {
+		t.Fatalf("non-colliding dom3 opened unexpected new link %q", rdOther)
 	}
 }
 
@@ -1475,27 +1321,9 @@ func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) 
 			pp := newPolicyPeer(func(_ uint64, _ net.Destination) policyRouteDecision {
 				return policyRouteDecision{owner: "g1", exit: "exit-a"}
 			})
-			replies := make(chan string, 8)
-			d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-				replies <- packet.Payload.String()
-				packet.Payload.Release()
-			})
-			t.Cleanup(d.RemoveRay)
-
+			a := associate(t, pp)
 			firstDst := net.UDPDestination(net.DomainAddress(tc.domain), 443)
-			ask := func(dst net.Destination) string {
-				t.Helper()
-				b := buf.FromBytes([]byte("p"))
-				b.UDP = &dst
-				d.Dispatch(context.Background(), firstDst, b)
-				select {
-				case r := <-replies:
-					return r
-				case <-time.After(5 * time.Second):
-					t.Fatalf("timed out waiting for %v", dst)
-					return ""
-				}
-			}
+			ask := func(dst net.Destination) string { t.Helper(); return a.ask(firstDst, dst) }
 
 			firstLink := ask(firstDst)
 			pp.mu.Lock()
@@ -1517,37 +1345,20 @@ func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) 
 		pp := newPolicyPeer(func(_ uint64, _ net.Destination) policyRouteDecision {
 			return policyRouteDecision{owner: "g1", exit: "exit-a"}
 		})
-		replies := make(chan string, 16)
-		d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
-			replies <- packet.Payload.String()
-			packet.Payload.Release()
-		})
-		d.resolveIPFn = func(_ context.Context, domain string, _ internet.DomainStrategy) (net.Address, error) {
+		a := associate(t, pp)
+		a.server.resolveIPFn = func(_ context.Context, domain string, _ internet.DomainStrategy) (net.Address, error) {
 			if domain == "dual.example.test" {
 				return net.ParseAddress("2001:db8::1"), nil
 			}
 			return nil, fmt.Errorf("unknown domain %q", domain)
 		}
-		t.Cleanup(d.RemoveRay)
 
 		firstDst := net.UDPDestination(net.DomainAddress("dual.example.test"), 443)
 		earlyV6 := net.UDPDestination(net.ParseAddress("2001:db8::2"), 443)
 		laterV4 := net.UDPDestination(net.ParseAddress("198.51.100.2"), 443)
 		laterV6 := net.UDPDestination(net.ParseAddress("2001:db8::3"), 443)
 
-		ask := func(dst net.Destination) string {
-			t.Helper()
-			b := buf.FromBytes([]byte("p"))
-			b.UDP = &dst
-			d.Dispatch(context.Background(), firstDst, b)
-			select {
-			case r := <-replies:
-				return r
-			case <-time.After(5 * time.Second):
-				t.Fatalf("timed out waiting for %v", dst)
-				return ""
-			}
-		}
+		ask := func(dst net.Destination) string { t.Helper(); return a.ask(firstDst, dst) }
 
 		firstLink := ask(firstDst)
 		// Before FlowRoute.Resolve runs, earlyV6 must split despite local DNS predicting IPv6.
@@ -1587,16 +1398,13 @@ func TestAssociationConcurrentCrossPortTranslationsIsolated(t *testing.T) {
 	}
 	replies := make(chan reply, 16)
 
-	// Wrap policyPeer to record the exact translated outbound b.UDP seen on link 0.
-	obs := &recordingPolicyPeer{
-		policyPeer: pp,
-		onWrite: func(dst net.Destination) {
-			mu.Lock()
-			seenOut[dst.Port] = append(seenOut[dst.Port], dst.Address)
-			mu.Unlock()
-		},
+	// Record the exact translated outbound b.UDP seen on link 0.
+	pp.onWrite = func(dst net.Destination) {
+		mu.Lock()
+		seenOut[dst.Port] = append(seenOut[dst.Port], dst.Address)
+		mu.Unlock()
 	}
-	d := NewDispatcher(obs, func(_ context.Context, packet *udp.Packet) {
+	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
 		replies <- reply{src: packet.Source, body: packet.Payload.String()}
 		packet.Payload.Release()
 	})
@@ -1685,48 +1493,4 @@ func TestAssociationConcurrentCrossPortTranslationsIsolated(t *testing.T) {
 	if p443[0] == p8443[0] {
 		t.Fatalf("expected distinct IPs across ports 443 and 8443, both got %v", p443[0])
 	}
-}
-
-type recordingPolicyPeer struct {
-	*policyPeer
-	onWrite func(dst net.Destination)
-}
-
-func (r *recordingPolicyPeer) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
-	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
-	r.mu.Lock()
-	gen := r.routeGen
-	dec := r.decide(gen, dest)
-	idx := len(r.links)
-	pl := &policyLink{
-		index:    idx,
-		first:    dest,
-		decision: dec,
-		route:    routing_session.FlowRouteFromContext(ctx),
-		end:      func() { downWriter.Close() },
-	}
-	r.links = append(r.links, pl)
-	r.mu.Unlock()
-
-	go func() {
-		defer func() { r.ended <- idx }()
-		for {
-			mb, err := upReader.ReadMultiBuffer()
-			if err != nil {
-				return
-			}
-			for _, b := range mb {
-				if b.UDP != nil && r.onWrite != nil {
-					r.onWrite(*b.UDP)
-				}
-				reply := buf.New()
-				reply.WriteString(fmt.Sprintf("%s:%d", dec.exit, idx))
-				reply.UDP = b.UDP
-				_ = downWriter.WriteMultiBuffer(buf.MultiBuffer{reply})
-			}
-			buf.ReleaseMulti(mb)
-		}
-	}()
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
 }

@@ -3,18 +3,14 @@
 #include <iphlpapi.h>
 #include "flutter_window.h"
 
-#include <array>
-#include <map>
 #include <optional>
 #include <flutter/standard_method_codec.h>
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <wrl/client.h>
 #include <chrono>
-#include <set>
 #include <sstream>
-#include <stdexcept>
-#include "open_url_guard.h"
+#include "../../native/shared/open_url_guard.h"
 #include "utils.h"
 #include "resource.h"
 
@@ -60,42 +56,29 @@ int TrayIcon(const std::string& look) {
       : look == "warning" ? IDI_TRAY_WARNING : look == "failed" ? IDI_TRAY_FAILED : 0;
 }
 HICON LoadTrayIcon(int id) { return LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(id)); }
-// Optional Flutter-localized tray action labels (open, connect, disconnect, quit)
-// per window instance; empty entries fall back to pre-startup native labels.
-std::map<const FlutterWindow*, std::array<std::wstring, 4>> g_tray_labels;
+
+// An argument of a channel call; null when it is missing or of another type.
+template <class T>
+const T* Arg(const flutter::EncodableMap* args, const char* key) {
+  if (!args) return nullptr;
+  const auto entry = args->find(flutter::EncodableValue(key));
+  return entry == args->end() ? nullptr : std::get_if<T>(&entry->second);
+}
+
+bool Flag(const flutter::EncodableMap* args, const char* key) {
+  const auto* value = Arg<bool>(args, key);
+  return value && *value;
+}
 
 std::optional<std::wstring> ValidLocalizedText(const flutter::EncodableMap* args,
                                                const char* key,
                                                size_t max_bytes) {
-  if (!args) return std::nullopt;
-  const auto entry = args->find(flutter::EncodableValue(key));
-  const auto* text = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+  const auto* text = Arg<std::string>(args, key);
   if (!text || text->empty() || text->size() > max_bytes) return std::nullopt;
   for (unsigned char ch : *text) {
     if (ch < 0x20 || ch == 0x7f) return std::nullopt;
   }
-  const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text->data(),
-                                        static_cast<int>(text->size()), nullptr, 0);
-  if (count <= 0) return std::nullopt;
-  std::wstring wide(static_cast<size_t>(count), L'\0');
-  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text->data(),
-                          static_cast<int>(text->size()), wide.data(), count) <= 0) {
-    return std::nullopt;
-  }
-  return wide;
-}
-// The tray line names the tunnel state Dart sends as a code.
-std::wstring TrayState(const std::string& state) {
-  static const std::map<std::string, const wchar_t*> russian = {
-      {"disconnected", L"отключено"}, {"preparing", L"подготовка"}, {"prepared", L"подготовлено"},
-      {"connecting", L"подключение"}, {"connected", L"подключено"}, {"disconnecting", L"отключение"},
-      {"reasserting", L"восстановление связи"}, {"reconnecting", L"переподключение"},
-      {"invalid", L"требуется настройка"}, {"failed", L"ошибка подключения"},
-      {"connected, no traffic", L"подключено, нет трафика"},
-      {"connected, transfers cut off", L"подключено, передача обрывается"},
-      {"server not used", L"сервер не используется"}};
-  const auto found = russian.find(state);
-  return RussianInterface() && found != russian.end() ? std::wstring(found->second) : std::wstring(winrt::to_hstring(state));
+  return std::wstring(winrt::to_hstring(*text));
 }
 std::wstring AppPath() {
   std::wstring path(32768, L'\0');
@@ -282,25 +265,20 @@ bool FlutterWindow::OnCreate() {
     using flutter::EncodableMap;
     using flutter::EncodableValue;
     try {
+      const auto* args = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
       if (call.method_name() == "routingApplications") {
-        const auto* arguments = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
-        const auto* selected = arguments && arguments->contains(EncodableValue("processes"))
-            ? std::get_if<flutter::EncodableList>(&arguments->at(EncodableValue("processes"))) : nullptr;
+        const auto* selected = Arg<flutter::EncodableList>(args, "processes");
         routing_applications_->Load(selected && selected->size() <= 256 ? *selected : flutter::EncodableList{},
             std::move(result));
         return;
       }
       if (call.method_name() == "routingApplicationIcons") {
-        const auto* arguments = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
-        const auto* ids = arguments && arguments->contains(EncodableValue("ids"))
-            ? std::get_if<flutter::EncodableList>(&arguments->at(EncodableValue("ids"))) : nullptr;
+        const auto* ids = Arg<flutter::EncodableList>(args, "ids");
         routing_applications_->Icons(ids && ids->size() <= 64 ? *ids : flutter::EncodableList{}, std::move(result));
         return;
       }
       if (call.method_name() == "routingApplicationRule") {
-        const auto* arguments = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
-        const auto* path = arguments && arguments->contains(EncodableValue("path"))
-            ? std::get_if<std::string>(&arguments->at(EncodableValue("path"))) : nullptr;
+        const auto* path = Arg<std::string>(args, "path");
         if (!path || path->empty() || path->size() > 1024 || path->find('\0') != std::string::npos) {
           result->Success();
           return;
@@ -366,51 +344,37 @@ bool FlutterWindow::OnCreate() {
         if (!Shell_NotifyIconW(NIM_MODIFY, &notification)) { result->Error("notifications_failed", "Notification unavailable."); return; }
         result->Success(); return;
       }
-      const auto* args = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
       if (!args) { result->Error("invalid_request", "Invalid desktop operation."); return; }
       if (call.method_name() == "setPreferences") {
-        const auto entry = args->find(EncodableValue("json"));
-        const auto* json = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+        const auto* json = Arg<std::string>(args, "json");
         if (!json || json->size() > 32768 || !RegistryText(L"Software\\Elarni", L"DesktopPreferencesV1", std::wstring(winrt::to_hstring(*json)))) {
           result->Error("preferences_failed", "Desktop preferences could not be saved."); return;
         }
         result->Success(); return;
       }
       if (call.method_name() == "copySecret") {
-        const auto entry = args->find(EncodableValue("text"));
-        const auto* text = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+        const auto* text = Arg<std::string>(args, "text");
         if (!text || !CopySecret(GetHandle(), std::wstring(winrt::to_hstring(*text)))) {
           result->Error("copy_failed", "The text could not be copied."); return;
         }
         result->Success(EncodableValue(true)); return;
       }
       if (call.method_name() == "showExpiryReminder") {
-        const auto entry = args->find(EncodableValue("count"));
-        const auto* count = entry == args->end() ? nullptr : std::get_if<int32_t>(&entry->second);
-        if (!count || *count < 1 || *count > 1024) { result->Error("invalid_request", "Invalid reminder."); return; }
+        const auto* count = Arg<int32_t>(args, "count");
+        const auto title = ValidLocalizedText(args, "title", 128), body = ValidLocalizedText(args, "body", 512);
+        if (!count || *count < 1 || *count > 1024 || !title || !body) { result->Error("invalid_request", "Invalid reminder."); return; }
         if (!tray_added_) AddTray();
         auto notification = tray_;
         notification.uFlags = NIF_INFO;
         notification.dwInfoFlags = NIIF_INFO;
-        const auto custom_title = ValidLocalizedText(args, "title", 128);
-        const auto custom_body = ValidLocalizedText(args, "body", 512);
-        const wchar_t* russian[] = {L" подписка заканчивается в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.",
-            L" подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.",
-            L" подписок заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."};
-        const auto fallback_body = std::to_wstring(*count) +
-            Localized(L" subscription(s) expire within three days. Open Elarni for details.", russian[RussianPluralForm(*count)]);
-        wcsncpy_s(notification.szInfoTitle,
-            custom_title ? custom_title->c_str() : Localized(L"Subscription expires soon", L"Подписка скоро закончится"),
-            _TRUNCATE);
-        wcsncpy_s(notification.szInfo, custom_body ? custom_body->c_str() : fallback_body.c_str(), _TRUNCATE);
+        wcsncpy_s(notification.szInfoTitle, title->c_str(), _TRUNCATE);
+        wcsncpy_s(notification.szInfo, body->c_str(), _TRUNCATE);
         if (!Shell_NotifyIconW(NIM_MODIFY, &notification)) { result->Error("notifications_failed", "Notification unavailable."); return; }
         result->Success(); return;
       }
       if (call.method_name() == "setStatus") {
-        const auto entry = args->find(EncodableValue("state"));
-        const auto* state = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
-        const auto icon = args->find(EncodableValue("icon"));
-        const auto* look = icon == args->end() ? nullptr : std::get_if<std::string>(&icon->second);
+        const auto* state = Arg<std::string>(args, "state");
+        const auto* look = Arg<std::string>(args, "icon");
         if (!state || state->empty() || state->size() > 32 || state->find_first_not_of("abcdefghijklmnopqrstuvwxyz, ") != std::string::npos ||
             !look || !TrayIcon(*look)) {
           result->Error("invalid_request", "Invalid desktop status."); return;
@@ -421,27 +385,17 @@ bool FlutterWindow::OnCreate() {
           if (*look == "busy" && !headless_) SetTimer(tray_.hWnd, kTrayBusyTimer, 600, nullptr);
           tray_.hIcon = LoadTrayIcon(TrayIcon(*look));
         }
-        auto flag = [&](const char* key) {
-          const auto item = args->find(EncodableValue(key));
-          const auto* value = item == args->end() ? nullptr : std::get_if<bool>(&item->second);
-          return value && *value;
-        };
-        can_connect_ = flag("canConnect"); can_disconnect_ = flag("canDisconnect");
-        const auto language = args->find(EncodableValue("language"));
-        if (const auto* code = language == args->end() ? nullptr : std::get_if<std::string>(&language->second)) {
-          SetRussianInterface(*code == "ru");
-        }
-        auto& labels = g_tray_labels[this];
-        labels = {};
-        const auto labels_entry = args->find(EncodableValue("labels"));
-        if (const auto* label_map = labels_entry == args->end() ? nullptr : std::get_if<EncodableMap>(&labels_entry->second)) {
+        can_connect_ = Flag(args, "canConnect"); can_disconnect_ = Flag(args, "canDisconnect");
+        if (const auto* code = Arg<std::string>(args, "language")) SetRussianInterface(*code == "ru");
+        tray_labels_ = {};
+        if (const auto* label_map = Arg<EncodableMap>(args, "labels")) {
           constexpr const char* keys[] = {"open", "connect", "disconnect", "quit"};
           for (size_t i = 0; i < 4; ++i) {
-            if (auto text = ValidLocalizedText(label_map, keys[i], 64)) labels[i] = std::move(*text);
+            if (auto text = ValidLocalizedText(label_map, keys[i], 64)) tray_labels_[i] = std::move(*text);
           }
         }
         const auto custom_state = ValidLocalizedText(args, "stateLabel", 128);
-        const auto label = L"Elarni - " + (custom_state ? *custom_state : TrayState(*state));
+        const auto label = custom_state ? L"Elarni - " + *custom_state : std::wstring(L"Elarni");
         wcsncpy_s(tray_.szTip, label.c_str(), _TRUNCATE);
         if (!tray_added_) AddTray();
         else Shell_NotifyIconW(NIM_MODIFY, &tray_);
@@ -490,8 +444,7 @@ bool FlutterWindow::OnCreate() {
       const wchar_t* name = nullptr;
       const wchar_t* extension = nullptr;
       if (call.method_name() == "pickSavePath") {
-        const auto entry = args->find(EncodableValue("kind"));
-        const auto* kind = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+        const auto* kind = Arg<std::string>(args, "kind");
         if (kind && *kind == "text") { name = L"Elarni-share.txt"; extension = L"txt"; }
         else if (kind && *kind == "png") { name = L"Elarni-qr.png"; extension = L"png"; }
         else if (kind && *kind == "json") { name = L"Elarni-routing.json"; extension = L"json"; }
@@ -499,8 +452,7 @@ bool FlutterWindow::OnCreate() {
       }
       const bool picked = recording || name != nullptr;
       const auto error = backup ? "backup_failed" : recording ? "recording_failed" : name ? "save_failed" : "diagnostics_failed";
-      const auto entry = args->find(EncodableValue("content"));
-      const auto* content = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+      const auto* content = Arg<std::string>(args, "content");
       if (!picked && (!content || content->empty() || content->size() > (backup ? 12 * 1024 * 1024 : logs ? 4 * 1024 * 1024 : 512 * 1024))) { result->Error(error, "Invalid export."); return; }
       Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
       auto status = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
@@ -522,27 +474,17 @@ bool FlutterWindow::OnCreate() {
     }
     if (call.method_name() == "systemInfo" || call.method_name() == "setLaunchAtLogin") {
       if (call.method_name() == "setLaunchAtLogin") {
-        const auto entry = args->find(EncodableValue("enabled"));
-        const auto* enabled = entry == args->end() ? nullptr : std::get_if<bool>(&entry->second);
+        const auto* enabled = Arg<bool>(args, "enabled");
         if (!enabled || AppPath().empty()) { result->Error("invalid_settings", "Invalid login setting."); return; }
-        const auto hidden_entry = args->find(EncodableValue("hidden"));
-        const auto* hidden = hidden_entry == args->end() ? nullptr : std::get_if<bool>(&hidden_entry->second);
+        const auto* hidden = Arg<bool>(args, "hidden");
         // Without "hidden", as from elarni-cli, the current choice of the hidden start stays.
         bool current = false;
         const bool start_hidden = hidden ? *hidden : (LaunchesAtLogin(&current) && current);
-        HKEY key = nullptr;
-        auto status = RegCreateKeyExW(HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
-            KEY_SET_VALUE, nullptr, &key, nullptr);
-        if (status == ERROR_SUCCESS) {
-          const std::wstring command = LaunchCommand(AppPath(), start_hidden);
-          status = *enabled ? RegSetValueExW(key, L"Elarni", 0, REG_SZ,
-              reinterpret_cast<const BYTE*>(command.c_str()), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)))
-              : RegDeleteValueW(key, L"Elarni");
-          RegCloseKey(key);
-          if (!*enabled && status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
-        }
-        if (status != ERROR_SUCCESS) { result->Error("login_registration_failed", "Windows could not update launch at login."); return; }
+        constexpr const wchar_t* run = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        const auto removed = *enabled ? ERROR_SUCCESS : RegDeleteKeyValueW(HKEY_CURRENT_USER, run, L"Elarni");
+        const bool updated = *enabled ? RegistryText(run, L"Elarni", LaunchCommand(AppPath(), start_hidden))
+            : removed == ERROR_SUCCESS || removed == ERROR_FILE_NOT_FOUND;
+        if (!updated) { result->Error("login_registration_failed", "Windows could not update launch at login."); return; }
       }
       result->Success(EncodableValue(SystemInfo())); return;
     }
@@ -573,10 +515,7 @@ bool FlutterWindow::OnCreate() {
           {EncodableValue("timestamp"), EncodableValue(timestamp)}})); return;
     }
     if (call.method_name() == "pickFile") {
-      const auto entry = args->find(EncodableValue("image"));
-      const bool image = entry != args->end() && std::get_if<bool>(&entry->second) && std::get<bool>(entry->second);
-      const auto backup_entry = args->find(EncodableValue("backup"));
-      const bool backup = backup_entry != args->end() && std::get_if<bool>(&backup_entry->second) && std::get<bool>(backup_entry->second);
+      const bool image = Flag(args, "image"), backup = Flag(args, "backup");
       Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
       HRESULT status = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
       if (SUCCEEDED(status)) status = dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
@@ -598,15 +537,11 @@ bool FlutterWindow::OnCreate() {
       return;
     }
     if (call.method_name() == "openURL") {
-      const auto entry = args->find(EncodableValue("url"));
-      const auto* url = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
-      if (!url || !elarni::IsValidWindowsOpenURL(*url)) {
+      const auto* url = Arg<std::string>(args, "url");
+      if (!url || !elarni::IsValidOpenURL(*url)) {
         result->Error("invalid_url", "Invalid provider link."); return;
       }
-      const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url->c_str(), -1, nullptr, 0);
-      if (count == 0) { result->Error("invalid_url", "Invalid provider link."); return; }
-      std::wstring wide(static_cast<size_t>(count), L'\0');
-      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url->c_str(), -1, wide.data(), count);
+      const std::wstring wide(winrt::to_hstring(*url));
       if (reinterpret_cast<INT_PTR>(ShellExecuteW(GetHandle(), L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
         result->Error("open_failed", "The provider link could not be opened."); return;
       }
@@ -634,7 +569,6 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
-  g_tray_labels.erase(this);
   if (routing_applications_) routing_applications_->Stop();
   if (camera_) camera_->Stop(true);
   // GetHandle() is already null at WM_DESTROY; the tray keeps the window's handle.
@@ -759,9 +693,8 @@ void FlutterWindow::AddTray() {
 void FlutterWindow::TrayMenu() {
   const auto menu = CreatePopupMenu();
   if (!menu) return;
-  const auto found = g_tray_labels.find(this);
   const auto label_for = [&](size_t index, const wchar_t* english, const wchar_t* russian) -> const wchar_t* {
-    if (found != g_tray_labels.end() && !found->second[index].empty()) return found->second[index].c_str();
+    if (!tray_labels_[index].empty()) return tray_labels_[index].c_str();
     return Localized(english, russian);
   };
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, tray_.szTip);

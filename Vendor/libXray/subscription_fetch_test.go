@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,14 +26,7 @@ func TestRoutingResourceFFIPinsPolicyAndPreservesLargeBinaryBody(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer server.Close()
-	invoke := func(method string, payload map[string]any) map[string]any {
-		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
-		var result map[string]any
-		if err := json.Unmarshal([]byte(Invoke(string(request))), &result); err != nil {
-			t.Fatal(err)
-		}
-		return result
-	}
+	invoke := func(method string, payload map[string]any) map[string]any { return invokeReply(t, method, payload) }
 	// A geofile streams to the file the app names (Elarni), never through this JSON.
 	for _, destination := range []any{nil, "", "geosite.dat"} {
 		request := map[string]any{"operationId": "00000000-0000-4000-8000-000000000003", "url": server.URL, "resourceKind": "geofile"}
@@ -136,14 +130,7 @@ func TestSubscriptionFetchCancellationBeforeAndDuringDispatch(t *testing.T) {
 
 // Every platform shows the device ID through this method.
 func TestSubscriptionDeviceIDMethod(t *testing.T) {
-	invoke := func(payload map[string]any) map[string]any {
-		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "subscriptionDeviceID", "payload": payload})
-		var result map[string]any
-		if err := json.Unmarshal([]byte(Invoke(string(request))), &result); err != nil {
-			t.Fatal(err)
-		}
-		return result
-	}
+	invoke := func(payload map[string]any) map[string]any { return invokeReply(t, "subscriptionDeviceID", payload) }
 	request := map[string]any{"url": "https://provider.example/feed", "installationId": "installation"}
 	plain := invoke(request)
 	request["deviceSalt"] = "reset"
@@ -158,14 +145,7 @@ func TestSubscriptionDeviceIDMethod(t *testing.T) {
 }
 
 func TestCheckUpdateRequiresPreparedFetchOperation(t *testing.T) {
-	invoke := func(method string, payload map[string]any) map[string]any {
-		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
-		var result map[string]any
-		if err := json.Unmarshal([]byte(Invoke(string(request))), &result); err != nil {
-			t.Fatal(err)
-		}
-		return result
-	}
+	invoke := func(method string, payload map[string]any) map[string]any { return invokeReply(t, method, payload) }
 	// Missing or malformed operationId fails before reaching checkUpdate.
 	if result := invoke("checkUpdate", map[string]any{"url": "https://127.0.0.1:9/feed.json"}); result["success"] != false || result["error"] != "invalid_fetch_operation" {
 		t.Fatalf("missing operationId: %v", result)
@@ -201,22 +181,12 @@ func TestCheckUpdateRequiresPreparedFetchOperation(t *testing.T) {
 }
 
 func TestDownloadUpdateReportsPermanentRefusalsAndKeepsTransientErrors(t *testing.T) {
-	invoke := func(method string, payload map[string]any) map[string]any {
-		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
-		var result map[string]any
-		if err := json.Unmarshal([]byte(Invoke(string(request))), &result); err != nil {
-			t.Fatal(err)
-		}
-		return result
-	}
+	invoke := func(method string, payload map[string]any) map[string]any { return invokeReply(t, method, payload) }
 	nextID := 0x20
 	callDownload := func(payload map[string]any) map[string]any {
 		nextID++
 		id := fmt.Sprintf("00000000-0000-4000-8000-%012x", nextID)
-		copyPayload := make(map[string]any, len(payload)+1)
-		for k, v := range payload {
-			copyPayload[k] = v
-		}
+		copyPayload := maps.Clone(payload)
 		copyPayload["operationId"] = id
 		invoke("prepareFetch", copyPayload)
 		result := invoke("downloadUpdate", copyPayload)

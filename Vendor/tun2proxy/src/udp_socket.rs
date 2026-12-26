@@ -188,7 +188,6 @@ async fn associate(
             len = relay.recv_buf(&mut buffer) => {
                 let len = len?;
                 activity.touch();
-                crate::traffic_status::traffic_status_update(0, len)?;
                 let header = match UdpHeader::retrieve_from_stream(&mut &buffer[..len]) {
                     Ok(header) => header,
                     Err(err) => {
@@ -235,10 +234,9 @@ pub(crate) async fn relay_stream(mut udp: IpStackUdpStream, association: Associa
         }
         tokio::select! {
             res = udp.recv_datagram(&mut datagram) => {
-                let Some(len) = res? else {
+                if res?.is_none() {
                     break;
-                };
-                crate::traffic_status::traffic_status_update(len, 0)?;
+                }
                 relay.send(&datagram).await?;
                 activity.touch();
             }

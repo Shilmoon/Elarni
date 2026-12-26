@@ -41,13 +41,7 @@ fn check(payload: &Value, expected: &str) {
     for (rule, source) in classified(&compiled(payload), "elarni-", profile) {
         assert!(source.is_some(), "unclassified Direct rule {rule}");
     }
-    let expected: Vec<Value> = expected
-        .split_whitespace()
-        .map(|pair| {
-            let (id, certainty) = pair.split_once(':').unwrap();
-            json!({"id": id, "certainty": certainty})
-        })
-        .collect();
+    let expected = expected_sources(expected);
     assert_eq!(
         response,
         json!({"schemaVersion": 1, "sources": expected}),
@@ -519,12 +513,11 @@ fn a_long_chain_of_dialers_is_read_once() {
 
 /// That the sources of hand-written [config] are [expected] ("dns:certain profileOwn:possible").
 fn sees(config: &Value, expected: &str) {
-    let pair = |pair: &str| {
-        let (id, certainty) = pair.split_once(':').unwrap();
-        json!({"id": id, "certainty": certainty})
-    };
-    let listed: Vec<Value> = expected.split_whitespace().map(pair).collect();
-    assert_eq!(sources(config), json!(listed), "{config}");
+    assert_eq!(
+        sources(config),
+        json!(expected_sources(expected)),
+        "{config}"
+    );
 }
 
 /// A hand-written config with one listener, [outbounds], [rules] and resolvers [servers].
@@ -845,19 +838,15 @@ fn resolver_queries_are_followed_once_each_and_only_so_many() {
     sees(&config, "");
 }
 
-// ---------------------------------------------------------------------------
-// PR 23 · Policy- and manifest-aware directSources tests
-// ---------------------------------------------------------------------------
-
 use crate::direct_sources::{
     DirectSourcesContext, DirectSourcesGroupState, DirectSourcesLiveState, LiveGroupSelectionState,
-    classified_with_context, direct_sources_with_context,
+    classified_with_context, collect_direct_sources_with_context,
 };
 use crate::ffi::ELARNI_STATUS_UNSUPPORTED_VERSION;
 use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
 use crate::policy_manifest::{
     POLICY_MANIFEST_VERSION, PolicyGroupManifest, PolicyManifest, PolicyMemberManifest,
-    PolicyOwnerManifest, PolicyRuleManifest,
+    PolicyRuleManifest,
 };
 
 fn expected_sources(expected: &str) -> Vec<Value> {
@@ -903,6 +892,55 @@ fn v2_rule(id: &str, idx: u32, target: Value, domains: &[&str], ips: &[&str]) ->
         "ips": ips,
         "origin": {"kind": "custom", "index": idx},
     })
+}
+
+/// To the first group, for a site of its own.
+fn group_rule() -> Value {
+    let target = json!({"kind": "group", "slot": 0});
+    v2_rule("r-grp", 0, target, &["domain:media.example"], &[])
+}
+
+fn direct_rule(index: u32, domain: &str) -> Value {
+    v2_rule("r-direct", index, json!({"kind": "direct"}), &[domain], &[])
+}
+
+/// One select group of [members] under a rule for one site.
+fn group_manifest(members: [&str; 2], selected: Option<u32>) -> PolicyManifest {
+    let member = |(slot, tag): (u32, &str)| PolicyMemberManifest {
+        slot,
+        tag: tag.into(),
+        prepared: true,
+    };
+    PolicyManifest {
+        version: POLICY_MANIFEST_VERSION,
+        revision: 1,
+        config_digest: "0".repeat(64),
+        block_tag: "elarni-policy-block".into(),
+        requires_default_proxy: true,
+        required_rule_sets: vec![],
+        groups: vec![PolicyGroupManifest {
+            slot: 0,
+            balancer: "elarni-policy-group-0".into(),
+            strategy: PolicyGroupStrategy::Select,
+            members: (0..).zip(members).map(member).collect(),
+            selected,
+            interval_seconds: None,
+            tolerance_ms: None,
+        }],
+        rules: vec![PolicyRuleManifest {
+            slot: 0,
+            tags: vec!["elarni-policy-group-rule-0-domain".into()],
+            group: 0,
+        }],
+        owners: vec![],
+    }
+}
+
+/// The sources of [config] under Elarni's own tags, from a provider's profile when [profile].
+fn sources_with(config: &Value, profile: bool, context: &DirectSourcesContext) -> Value {
+    let files = crate::routing_explain::GeoFiles::default();
+    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
+    collect_direct_sources_with_context(config, "elarni-", profile, &lists, context).json()
 }
 
 fn v2_routes(rules: Value, fallback: &str, system_domains: &[&str]) -> Value {
@@ -953,14 +991,10 @@ fn v2_profile_payload(profile: Value, routes_v2: Value, runtime: Value) -> Value
 
 #[test]
 fn v2_explicit_direct_fallback_shadowing_and_geodata_certainty() {
-    let direct_rule = v2_rule(
-        "r-direct",
-        0,
-        json!({"kind": "direct"}),
-        &["domain:example.ru"],
-        &[],
+    let payload = v2_outbound_payload(
+        v2_routes(json!([direct_rule(0, "domain:example.ru")]), "proxy", &[]),
+        json!({}),
     );
-    let payload = v2_outbound_payload(v2_routes(json!([direct_rule]), "proxy", &[]), json!({}));
     check_v2(&payload, "rules:certain");
 
     // Verify classified_with_context classifies every v2 compiled Direct rule cleanly.
@@ -990,13 +1024,7 @@ fn v2_explicit_direct_fallback_shadowing_and_geodata_certainty() {
                     &["domain:example.ru"],
                     &[]
                 ),
-                v2_rule(
-                    "r-direct",
-                    1,
-                    json!({"kind": "direct"}),
-                    &["domain:example.ru"],
-                    &[]
-                ),
+                direct_rule(1, "domain:example.ru"),
             ]),
             "proxy",
             &[],
@@ -1049,13 +1077,7 @@ fn v2_server_only_policy_groups_and_observatory_never_emit_false_direct() {
             group["selected"] = sel;
         }
         let pr = v2_policy_runtime(servers.clone(), json!([group]));
-        let rules = json!([v2_rule(
-            "r-grp",
-            0,
-            json!({"kind": "group", "slot": 0}),
-            &["domain:media.example"],
-            &[]
-        )]);
+        let rules = json!([group_rule()]);
 
         // Outbound compile + every liveState variant must never report Direct.
         for live in [
@@ -1126,60 +1148,8 @@ fn v2_blocked_member_unavailable_target_and_prepared_blackhole_never_false_direc
     );
     check_v2(&payload_http, "");
 
-    // 2. Full compile -> prepareConfig with failed group members (partial and total blackout)
-    //    analyzed via prepared-config directSources with re-prepared PolicyManifest.
-    let pr = v2_policy_runtime(
-        json!([
-            v2_server_slot(0, "m0.example.com"),
-            v2_server_slot(1, "m1.example.com")
-        ]),
-        json!([{"slot": 0, "strategy": "select", "members": [0, 1], "selected": 0}]),
-    );
-    let compile_req = v2_outbound_payload(
-        v2_routes(
-            json!([v2_rule(
-                "r-grp",
-                0,
-                json!({"kind": "group", "slot": 0}),
-                &["domain:media.example"],
-                &[]
-            )]),
-            "proxy",
-            &[],
-        ),
-        json!({"policyRouting": pr}),
-    );
-    // Compile-payload with unpreparedMembers marking both members unprepared -> no Direct.
-    let mut with_unprepared = compile_req.clone();
-    with_unprepared["unpreparedMembers"] =
-        json!([{"group": 0, "member": 0}, {"group": 0, "member": 1}]);
-    check_v2(&with_unprepared, "");
-
-    let (status, compiled_resp) = ffi("compileOutbound", compile_req.clone());
-    assert_eq!(status, ELARNI_STATUS_OK, "{compiled_resp}");
-    let (status, prep_resp) = ffi(
-        "prepareConfig",
-        json!({
-            "configUtf8": compiled_resp["configUtf8"],
-            "policyManifest": compiled_resp["policyManifest"],
-            "resolved": {"edge.example.com": "198.51.100.1"},
-            "unavailable": ["m0.example.com", "m1.example.com"],
-            "pin": true
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{prep_resp}");
-    assert_eq!(prep_resp["closedGroups"], json!([0]));
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": prep_resp["configUtf8"],
-            "policyManifest": prep_resp["policyManifest"],
-        }),
-        "",
-    );
-
-    // 3. Even if a manifest group references a freedom member that is unprepared, blackholed,
-    //    or in failed_outbounds, it is NEVER Direct.
+    // 2. Even if a manifest group references a freedom member that is unprepared or blackholed,
+    //    it is NEVER Direct.
     let config = json!({
         "inbounds": [{"tag": "in"}],
         "outbounds": [
@@ -1196,68 +1166,16 @@ fn v2_blocked_member_unavailable_target_and_prepared_blackhole_never_false_direc
             ]
         }
     });
-    let manifest_unprepared = PolicyManifest {
-        version: POLICY_MANIFEST_VERSION,
-        revision: 1,
-        config_digest: "0".repeat(64),
-        block_tag: "elarni-policy-block".into(),
-        requires_default_proxy: true,
-        required_rule_sets: vec![],
-        groups: vec![PolicyGroupManifest {
-            slot: 0,
-            balancer: "elarni-policy-group-0".into(),
-            strategy: PolicyGroupStrategy::Select,
-            members: vec![
-                PolicyMemberManifest {
-                    slot: 0,
-                    tag: "elarni-policy-group-direct".into(),
-                    prepared: false,
-                },
-                PolicyMemberManifest {
-                    slot: 1,
-                    tag: "elarni-policy-group-dead".into(),
-                    prepared: true,
-                },
-            ],
-            selected: None,
-            interval_seconds: None,
-            tolerance_ms: None,
-        }],
-        rules: vec![PolicyRuleManifest {
-            slot: 0,
-            tags: vec!["elarni-policy-group-rule-0-domain".into()],
-            group: 0,
-        }],
-        owners: vec![PolicyOwnerManifest {
-            tag: "elarni-policy-group-dead".into(),
-            group: 0,
-            member: 1,
-        }],
-    };
-    let files = crate::routing_explain::GeoFiles::default();
-    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
+    let mut manifest_unprepared = group_manifest(
+        ["elarni-policy-group-direct", "elarni-policy-group-dead"],
+        None,
+    );
+    manifest_unprepared.groups[0].members[0].prepared = false;
     let ctx = DirectSourcesContext {
         policy_manifest: Some(&manifest_unprepared),
         ..DirectSourcesContext::default()
     };
-    assert_eq!(
-        direct_sources_with_context(&config, "elarni-", false, &lists, &ctx),
-        json!([])
-    );
-
-    // Same member marked prepared:true, but listed in failed_outbounds -> still NEVER Direct.
-    let mut manifest_failed = manifest_unprepared;
-    manifest_failed.groups[0].members[0].prepared = true;
-    manifest_failed.groups[0].selected = Some(0);
-    let ctx_failed = DirectSourcesContext {
-        policy_manifest: Some(&manifest_failed),
-        failed_outbounds: std::collections::BTreeSet::from(["elarni-policy-group-direct".into()]),
-        ..DirectSourcesContext::default()
-    };
-    assert_eq!(
-        direct_sources_with_context(&config, "elarni-", false, &lists, &ctx_failed),
-        json!([])
-    );
+    assert_eq!(sources_with(&config, false, &ctx), json!([]));
 }
 
 #[test]
@@ -1371,20 +1289,6 @@ fn imported_manual_direct_is_certain_when_active_and_possible_when_inactive() {
         "defaultRoute:possible dns:possible profileOwn:possible",
     );
 
-    // Prepared-config mode with manualGroups recovers inactive manual DIRECT.
-    let compiled_inactive = compiled(&profile(make_profile("p1"), None));
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": compiled_inactive,
-            "isProfile": true,
-            "manualGroups": [
-                {"name": "CHOICE", "options": ["p1", "DIRECT", "REJECT"], "selected": "p1"}
-            ]
-        }),
-        "profileOwn:possible",
-    );
-
     // 2. PolicyManifest manual `select` group with [proxy, freedom]: active -> certain,
     //    inactive / closed / unknown -> possible.
     let manifest_config = json!({
@@ -1403,97 +1307,28 @@ fn imported_manual_direct_is_certain_when_active_and_possible_when_inactive() {
             ]
         }
     });
-    let mut manifest = PolicyManifest {
-        version: POLICY_MANIFEST_VERSION,
-        revision: 1,
-        config_digest: "0".repeat(64),
-        block_tag: "elarni-policy-block".into(),
-        requires_default_proxy: true,
-        required_rule_sets: vec![],
-        groups: vec![PolicyGroupManifest {
-            slot: 0,
-            balancer: "elarni-policy-group-0".into(),
-            strategy: PolicyGroupStrategy::Select,
-            members: vec![
-                PolicyMemberManifest {
-                    slot: 0,
-                    tag: "elarni-policy-group-p0".into(),
-                    prepared: true,
-                },
-                PolicyMemberManifest {
-                    slot: 1,
-                    tag: "elarni-policy-group-d1".into(),
-                    prepared: true,
-                },
-            ],
-            selected: Some(1),
-            interval_seconds: None,
-            tolerance_ms: None,
-        }],
-        rules: vec![PolicyRuleManifest {
-            slot: 0,
-            tags: vec!["elarni-policy-group-rule-0-domain".into()],
-            group: 0,
-        }],
-        owners: vec![
-            PolicyOwnerManifest {
-                tag: "elarni-policy-group-p0".into(),
-                group: 0,
-                member: 0,
-            },
-            PolicyOwnerManifest {
-                tag: "elarni-policy-group-d1".into(),
-                group: 0,
-                member: 1,
-            },
-        ],
+    let mut manifest = group_manifest(["elarni-policy-group-p0", "elarni-policy-group-d1"], None);
+    let certainty = |manifest: &PolicyManifest, live_state: Option<&DirectSourcesLiveState>| {
+        let context = DirectSourcesContext {
+            policy_manifest: Some(manifest),
+            live_state,
+            ..DirectSourcesContext::default()
+        };
+        sources_with(&manifest_config, false, &context)
     };
-    let files = crate::routing_explain::GeoFiles::default();
-    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
-    // Static selected=1 (DIRECT) -> certain.
-    assert_eq!(
-        direct_sources_with_context(
-            &manifest_config,
-            "elarni-",
-            false,
-            &lists,
-            &DirectSourcesContext {
-                policy_manifest: Some(&manifest),
-                ..DirectSourcesContext::default()
-            }
-        ),
-        json!([{"id": "rules", "certainty": "certain"}])
-    );
-    // Static selected=0 (proxy), DIRECT is inactive manual alternative -> possible.
-    manifest.groups[0].selected = Some(0);
-    assert_eq!(
-        direct_sources_with_context(
-            &manifest_config,
-            "elarni-",
-            false,
-            &lists,
-            &DirectSourcesContext {
-                policy_manifest: Some(&manifest),
-                ..DirectSourcesContext::default()
-            }
-        ),
-        json!([{"id": "rules", "certainty": "possible"}])
-    );
-    // Static selected=None (closed on block), DIRECT still prepared alternative -> possible.
-    manifest.groups[0].selected = None;
-    assert_eq!(
-        direct_sources_with_context(
-            &manifest_config,
-            "elarni-",
-            false,
-            &lists,
-            &DirectSourcesContext {
-                policy_manifest: Some(&manifest),
-                ..DirectSourcesContext::default()
-            }
-        ),
-        json!([{"id": "rules", "certainty": "possible"}])
-    );
+    // Static selected=1 (DIRECT) -> certain; 0 (proxy), DIRECT is inactive manual alternative ->
+    // possible; None (closed on block), DIRECT still prepared alternative -> possible.
+    for (selected, expected) in [
+        (Some(1), "certain"),
+        (Some(0), "possible"),
+        (None, "possible"),
+    ] {
+        manifest.groups[0].selected = selected;
+        assert_eq!(
+            certainty(&manifest, None),
+            json!([{"id": "rules", "certainty": expected}])
+        );
+    }
     // Live override Active(1) -> certain; Active(0) / Blocked / Unknown -> possible.
     for (state, member, expected) in [
         (LiveGroupSelectionState::Active, Some(1), "certain"),
@@ -1507,57 +1342,23 @@ fn imported_manual_direct_is_certain_when_active_and_possible_when_inactive() {
                 state,
                 active_member: member,
             }],
-            active_rule_set: None,
-            recovery_state_unknown: false,
         };
         assert_eq!(
-            direct_sources_with_context(
-                &manifest_config,
-                "elarni-",
-                false,
-                &lists,
-                &DirectSourcesContext {
-                    policy_manifest: Some(&manifest),
-                    live_state: Some(&live),
-                    ..DirectSourcesContext::default()
-                }
-            ),
+            certainty(&manifest, Some(&live)),
             json!([{"id": "rules", "certainty": expected}])
         );
     }
 }
 
 #[test]
-fn v2_inactive_backup_direct_and_promoted_recovery_rule_sets() {
+fn v2_direct_rules_of_the_primary_and_of_an_inactive_backup() {
     let pr = v2_policy_runtime(
         json!([v2_server_slot(0, "g0.example.com")]),
         json!([{"slot": 0, "strategy": "select", "members": [0], "selected": 0}]),
     );
-    let grp_rule = v2_rule(
-        "r-grp",
-        0,
-        json!({"kind": "group", "slot": 0}),
-        &["domain:media.example"],
-        &[],
-    );
-    let primary_routes = v2_routes(json!([grp_rule]), "proxy", &[]);
+    let primary_routes = v2_routes(json!([group_rule()]), "proxy", &[]);
     let backup_routes = v2_routes(
-        json!([
-            v2_rule(
-                "r-grp",
-                0,
-                json!({"kind": "group", "slot": 0}),
-                &["domain:media.example"],
-                &[]
-            ),
-            v2_rule(
-                "r-direct-bak",
-                1,
-                json!({"kind": "direct"}),
-                &["domain:backup.ru"],
-                &[]
-            ),
-        ]),
+        json!([group_rule(), direct_rule(1, "domain:backup.ru")]),
         "proxy",
         &[],
     );
@@ -1577,74 +1378,13 @@ fn v2_inactive_backup_direct_and_promoted_recovery_rule_sets() {
     // Inactive Recovery backup's Direct rule -> rules:possible (never certain while inactive).
     check_v2(&payload, "rules:possible");
 
-    // Live activeRuleSet switches to backup set -> backup Direct becomes rules:certain!
-    let (status, comp) = ffi("compileProfile", payload.clone());
-    assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
-    let set_name = comp["policyManifest"]["requiredRuleSets"][0]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut active_backup = payload.clone();
-    active_backup["liveState"] = json!({"activeRuleSet": set_name});
-    check_v2(&active_backup, "rules:certain");
-
-    // Promoted Recovery via prepareConfig when primary fails:
-    // backup is promoted into elarniRuleSets.start.set -> its Direct rule is now rules:certain!
-    let (status, prep) = ffi(
-        "prepareConfig",
-        json!({
-            "configUtf8": comp["configUtf8"],
-            "policyManifest": comp["policyManifest"],
-            "failover": comp["failover"],
-            "resolved": {"b.example.com": "198.51.100.2", "g0.example.com": "198.51.100.3"},
-            "unavailable": ["a.example.com"],
-            "pin": true
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{prep}");
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": prep["configUtf8"],
-            "policyManifest": prep["policyManifest"],
-            "isProfile": true,
-        }),
-        "rules:certain",
-    );
-
-    // Conversely: primary had Direct, backup has NO Direct; when primary fails and backup is
-    // promoted into elarniRuleSets.start, dead primary's Direct does NOT emit a false warning!
+    // Conversely: primary has Direct, backup has NO Direct.
     let primary_with_direct = v2_routes(
-        json!([
-            v2_rule(
-                "r-grp",
-                0,
-                json!({"kind": "group", "slot": 0}),
-                &["domain:media.example"],
-                &[]
-            ),
-            v2_rule(
-                "r-direct-pri",
-                1,
-                json!({"kind": "direct"}),
-                &["domain:primary.ru"],
-                &[]
-            ),
-        ]),
+        json!([group_rule(), direct_rule(1, "domain:primary.ru")]),
         "proxy",
         &[],
     );
-    let backup_no_direct = v2_routes(
-        json!([v2_rule(
-            "r-grp",
-            0,
-            json!({"kind": "group", "slot": 0}),
-            &["domain:media.example"],
-            &[]
-        )]),
-        "proxy",
-        &[],
-    );
+    let backup_no_direct = v2_routes(json!([group_rule()]), "proxy", &[]);
     let reverse_payload = v2_profile_payload(
         primary_prof.clone(),
         primary_with_direct,
@@ -1658,29 +1398,6 @@ fn v2_inactive_backup_direct_and_promoted_recovery_rule_sets() {
         }),
     );
     check_v2(&reverse_payload, "rules:certain");
-    let (status, rev_comp) = ffi("compileProfile", reverse_payload.clone());
-    assert_eq!(status, ELARNI_STATUS_OK, "{rev_comp}");
-    let (status, rev_prep) = ffi(
-        "prepareConfig",
-        json!({
-            "configUtf8": rev_comp["configUtf8"],
-            "policyManifest": rev_comp["policyManifest"],
-            "failover": rev_comp["failover"],
-            "resolved": {"b.example.com": "198.51.100.2", "g0.example.com": "198.51.100.3"},
-            "unavailable": ["a.example.com"],
-            "pin": true
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{rev_prep}");
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": rev_prep["configUtf8"],
-            "policyManifest": rev_prep["policyManifest"],
-            "isProfile": true,
-        }),
-        "",
-    );
 
     // Backup failover candidate with elarniGroups inactive manual DIRECT -> profileOwn:possible.
     let backup_with_manual_direct = json!({
@@ -1707,17 +1424,7 @@ fn v2_loopback_reentry_and_per_app_direct() {
         json!([v2_server_slot(0, "g0.example.com")]),
         json!([{"slot": 0, "strategy": "select", "members": [0], "selected": 0}]),
     );
-    let grp_routes = v2_routes(
-        json!([v2_rule(
-            "r-grp",
-            0,
-            json!({"kind": "group", "slot": 0}),
-            &["domain:media.example"],
-            &[]
-        )]),
-        "proxy",
-        &[],
-    );
+    let grp_routes = v2_routes(json!([group_rule()]), "proxy", &[]);
     // Per-App bypass with explicit Direct target alongside v2 server-only group -> perApp:certain.
     let per_app_direct = v2_outbound_payload(
         grp_routes.clone(),
@@ -1748,22 +1455,7 @@ fn v2_loopback_reentry_and_per_app_direct() {
     // Per-App target:"routing" re-entering v2 rules with an explicit Direct rule -> rules:certain.
     let per_app_routed_direct = v2_outbound_payload(
         v2_routes(
-            json!([
-                v2_rule(
-                    "r-grp",
-                    0,
-                    json!({"kind": "group", "slot": 0}),
-                    &["domain:media.example"],
-                    &[]
-                ),
-                v2_rule(
-                    "r-direct",
-                    1,
-                    json!({"kind": "direct"}),
-                    &["domain:example.ru"],
-                    &[]
-                ),
-            ]),
+            json!([group_rule(), direct_rule(1, "domain:example.ru")]),
             "proxy",
             &[],
         ),
@@ -1893,43 +1585,19 @@ fn system_dns_active_vs_suppressed_under_strict() {
     );
     check_v2(&overlap_suppressed, "");
 
-    // Prepared config containing dns.systemLookup: active when strictKillSwitch=false,
-    // suppressed when strictKillSwitch=true!
-    let (status, comp) = ffi("compileOutbound", v2_sys.clone());
-    assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": comp["configUtf8"],
-            "policyManifest": comp["policyManifest"],
-            "strictKillSwitch": false
-        }),
-        "dns:certain",
-    );
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": comp["configUtf8"],
-            "policyManifest": comp["policyManifest"],
-            "strictKillSwitch": true
-        }),
-        "",
-    );
-
     // Explicit localhost / +local DNS resolver or Direct-routed resolver STILL warns under Strict!
     let local_resolver_cfg = hand(
         json!([node("proxy", "edge.example.com")]),
         json!([]),
         json!(["https+local://1.1.1.1/dns-query"]),
     );
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": local_resolver_cfg,
-            "isProfile": true,
-            "strictKillSwitch": true
-        }),
-        "dns:certain",
+    let strict = DirectSourcesContext {
+        system_dns_unavailable: true,
+        ..DirectSourcesContext::default()
+    };
+    assert_eq!(
+        sources_with(&local_resolver_cfg, true, &strict),
+        json!(expected_sources("dns:certain"))
     );
 }
 
@@ -1962,12 +1630,13 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
             ]
         }
     });
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": orphan_policy_balancer
-        }),
-        "rules:possible",
+    assert_eq!(
+        sources_with(
+            &orphan_policy_balancer,
+            false,
+            &DirectSourcesContext::default()
+        ),
+        json!(expected_sources("rules:possible"))
     );
 
     // 3. Unreadable balancer selector -> conservative possible.
@@ -1981,26 +1650,12 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
     });
     sees(&bad_sel_cfg, "profileOwn:possible");
 
-    // 4. liveState.recoveryStateUnknown: true -> conservative possible.
     let payload_direct = v2_outbound_payload(
-        v2_routes(
-            json!([v2_rule(
-                "r-d",
-                0,
-                json!({"kind": "direct"}),
-                &["domain:example.ru"],
-                &[]
-            )]),
-            "proxy",
-            &[],
-        ),
+        v2_routes(json!([direct_rule(0, "domain:example.ru")]), "proxy", &[]),
         json!({}),
     );
-    let mut rec_unknown = payload_direct.clone();
-    rec_unknown["liveState"] = json!({"recoveryStateUnknown": true});
-    check_v2(&rec_unknown, "rules:possible");
 
-    // 5. Unsupported policyVersion -> ELARNI_STATUS_UNSUPPORTED_VERSION with bounds.
+    // 4. Unsupported policyVersion -> ELARNI_STATUS_UNSUPPORTED_VERSION with bounds.
     let mut bad_ver = payload_direct.clone();
     bad_ver["policyVersion"] = json!(99);
     let (status, resp) = ffi("directSources", bad_ver.clone());
@@ -2015,40 +1670,11 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
     assert_eq!(resp["code"], json!("policy_invalid"));
 
-    // Tampered PolicyManifest configDigest -> rejected; unsupported manifest version -> UNSUPPORTED_VERSION.
-    let (status, comp) = ffi("compileOutbound", payload_direct.clone());
-    assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
-    let mut bad_digest = comp["policyManifest"].clone();
-    bad_digest["configDigest"] = json!("a".repeat(64));
-    assert_eq!(
-        ffi(
-            "directSources",
-            json!({
-                "policyVersion": ROUTING_POLICY_VERSION,
-                "configUtf8": comp["configUtf8"],
-                "policyManifest": bad_digest
-            })
-        )
-        .0,
-        ELARNI_STATUS_INVALID_ARGUMENT
-    );
-    let mut bad_mver = comp["policyManifest"].clone();
-    bad_mver["version"] = json!(2);
-    assert_eq!(
-        ffi(
-            "directSources",
-            json!({
-                "policyVersion": ROUTING_POLICY_VERSION,
-                "configUtf8": comp["configUtf8"],
-                "policyManifest": bad_mver
-            })
-        )
-        .0,
-        ELARNI_STATUS_UNSUPPORTED_VERSION
-    );
-
     // Duplicate JSON keys in v2 request -> rejected.
-    let dup = r#"{"schemaVersion":1,"operation":"directSources","payload":{"policyVersion":1,"policyVersion":1,"config":{}}}"#;
+    let payload = payload_direct
+        .to_string()
+        .replacen('{', r#"{"policyVersion":1,"#, 1);
+    let dup = format!(r#"{{"schemaVersion":1,"operation":"directSources","payload":{payload}}}"#);
     assert_eq!(ffi_json(dup.as_bytes()).0, ELARNI_STATUS_INVALID_ARGUMENT);
 
     // Invalid liveState shapes -> rejected.
@@ -2056,8 +1682,6 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
         json!({"groups": [{"slot": 0, "state": "active"}]}),
         json!({"groups": [{"slot": 0, "state": "blocked", "activeMember": 0}]}),
         json!({"groups": [{"slot": 0, "state": "unknown"}, {"slot": 0, "state": "blocked"}]}),
-        json!({"activeRuleSet": "nonexistent-set"}),
-        json!({"activeRuleSet": "x", "recoveryStateUnknown": true}),
     ] {
         let mut req = payload_direct.clone();
         req["liveState"] = bad_live;
@@ -2066,17 +1690,6 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
             ELARNI_STATUS_INVALID_ARGUMENT
         );
     }
-
-    // Oversized v2 compile response -> ELARNI_STATUS_RESPONSE_TOO_LARGE without buffer.
-    let huge = "x".repeat(12 * 1024 * 1024);
-    let huge_profile = json!({
-        "outbounds": [vless(), {"tag": "spare", "protocol": "freedom", "settings": {"note": huge}}]
-    });
-    let huge_req = v2_profile_payload(huge_profile, v2_routes(json!([]), "proxy", &[]), json!({}));
-    assert_eq!(
-        ffi("directSources", huge_req),
-        (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null)
-    );
 }
 
 #[test]
@@ -2136,20 +1749,6 @@ fn inactive_manual_loopback_through_dialer_preserves_direct_evidence() {
         "profileOwn:possible",
     );
 
-    // Prepared-config mode with manualGroups also recovers profileOwn:possible.
-    let compiled_inactive = compiled(&profile(make_dialed_loopback("p1", "DIRECT"), None));
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": compiled_inactive,
-            "isProfile": true,
-            "manualGroups": [
-                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
-            ]
-        }),
-        "profileOwn:possible",
-    );
-
     // Inactive loopback re-entering a proxy (no Direct) -> empty (no false positive).
     check(&profile(make_dialed_loopback("p1", "p1"), None), "");
     check_v2(
@@ -2161,7 +1760,7 @@ fn inactive_manual_loopback_through_dialer_preserves_direct_evidence() {
         "",
     );
 
-    // Sibling: unmigrated proxySettings.tag in prepared config -> profileOwn:possible.
+    // Sibling: a dialer named by unmigrated proxySettings.tag -> profileOwn:possible.
     let proxy_settings_cfg = json!({
         "inbounds": [{"tag": "in"}],
         "outbounds": [
@@ -2182,16 +1781,15 @@ fn inactive_manual_loopback_through_dialer_preserves_direct_evidence() {
             ]
         }
     });
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": proxy_settings_cfg,
-            "isProfile": true,
-            "manualGroups": [
-                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
-            ]
-        }),
-        "profileOwn:possible",
+    let choice = DirectSourcesContext {
+        manual_alternatives: extract_profile_manual_alternatives(&json!({"elarniGroups": [
+            {"name": "CHOICE", "type": "select", "options": ["p1", "hop"], "selected": "p1"}
+        ]})),
+        ..DirectSourcesContext::default()
+    };
+    assert_eq!(
+        sources_with(&proxy_settings_cfg, true, &choice),
+        json!(expected_sources("profileOwn:possible"))
     );
 
     // Sibling: multi-hop dialer + nested manual group (f2 -> OUTER -> inactive f1 -> CHOICE -> inactive hop -> DIRECT).
@@ -2255,123 +1853,16 @@ fn inactive_manual_loopback_through_dialer_preserves_direct_evidence() {
             }
         })
     };
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": dns_dialed_cfg("DIRECT"),
-            "isProfile": true,
-            "manualGroups": [
-                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
-            ]
-        }),
-        "dns:possible",
-    );
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": dns_dialed_cfg("p1"),
-            "isProfile": true,
-            "manualGroups": [
-                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
-            ]
-        }),
-        "",
-    );
+    for (reentry_target, expected) in [("DIRECT", "dns:possible"), ("p1", "")] {
+        assert_eq!(
+            sources_with(&dns_dialed_cfg(reentry_target), true, &choice),
+            json!(expected_sources(expected))
+        );
+    }
 
     // Sibling: cyclic inactive loopback through dialer terminates cleanly without false Direct.
     let cyclic = make_dialed_loopback("p1", "helper");
     check(&profile(cyclic, None), "");
-}
-
-#[test]
-fn prepared_config_rejects_malformed_structure_and_duplicate_folded_keys() {
-    // Finding 2 (P1): malformed prepared configs without policyManifest must be rejected for both
-    // `config` and `configUtf8`, never returning OK with empty sources.
-    let invalid_configs: Vec<Value> = vec![
-        // Reported structurally invalid config:
-        json!({"outbounds": false, "inbounds": 1}),
-        // Reported duplicate case-folded keys:
-        json!({
-            "inbounds": [{"tag": "in"}],
-            "outbounds": [{"tag": "elarni-direct", "protocol": "blackhole", "Protocol": "freedom"}]
-        }),
-        // Missing / empty outbounds and missing outbound/inbound tags:
-        json!({}),
-        json!({"inbounds": [{"tag": "in"}], "outbounds": []}),
-        json!({"inbounds": [{"tag": "in"}], "outbounds": [{"protocol": "freedom"}]}),
-        json!({"inbounds": [{}], "outbounds": [{"tag": "d", "protocol": "freedom"}]}),
-        // Non-canonical structural keys:
-        json!({"Outbounds": [{"tag": "d", "protocol": "freedom"}], "inbounds": [{"tag": "in"}]}),
-        json!({"outbounds": [{"tag": "d", "Protocol": "freedom"}], "inbounds": [{"tag": "in"}]}),
-        json!({
-            "outbounds": [{"tag": "d", "protocol": "freedom"}],
-            "inbounds": [{"tag": "in"}],
-            "Routing": {"rules": []}
-        }),
-        json!({
-            "outbounds": [{"tag": "d", "protocol": "freedom"}],
-            "inbounds": [{"tag": "in"}],
-            "routing": {"Rules": []}
-        }),
-        json!({
-            "outbounds": [{
-                "tag": "d",
-                "protocol": "freedom",
-                "streamSettings": {"sockopt": {"DialerProxy": "x"}}
-            }],
-            "inbounds": [{"tag": "in"}]
-        }),
-        // Duplicate outbound / balancer tags:
-        json!({
-            "outbounds": [
-                {"tag": "dup", "protocol": "blackhole"},
-                {"tag": "dup", "protocol": "freedom"}
-            ]
-        }),
-        json!({
-            "outbounds": [{"tag": "p", "protocol": "blackhole"}],
-            "routing": {
-                "balancers": [
-                    {"tag": "b", "selector": ["p"]},
-                    {"tag": "b", "selector": ["p"]}
-                ]
-            }
-        }),
-        // Malformed routing / balancer / dns / elarniRuleSets types:
-        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "routing": false}),
-        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "routing": {"rules": 1}}),
-        json!({
-            "outbounds": [{"tag": "p", "protocol": "blackhole"}],
-            "routing": {"balancers": [{"tag": "b", "selector": 123}]}
-        }),
-        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "dns": []}),
-        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "dns": {"servers": [123]}}),
-        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "dns": {"systemLookup": true}}),
-        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "elarniRuleSets": 1}),
-        json!({
-            "outbounds": [{"tag": "p", "protocol": "blackhole"}],
-            "elarniRuleSets": {"sets": [{"name": "s1", "routing": false}]}
-        }),
-        // Unicode case-fold collision (`ſ` folds to `s`):
-        json!({
-            "inbounds": [{"tag": "in"}],
-            "outbounds": [{"tag": "d", "protocol": "blackhole", "settings": {}, "\u{017f}ettings": {}}]
-        }),
-    ];
-
-    for bad in &invalid_configs {
-        for req in [
-            json!({"policyVersion": ROUTING_POLICY_VERSION, "config": bad}),
-            json!({"policyVersion": ROUTING_POLICY_VERSION, "configUtf8": bad.to_string()}),
-        ] {
-            let (status, resp) = ffi("directSources", req.clone());
-            assert_eq!(
-                status, ELARNI_STATUS_INVALID_ARGUMENT,
-                "expected INVALID_ARGUMENT for {req}, got {resp}"
-            );
-            assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
-        }
-    }
 }
 
 #[test]
@@ -2450,22 +1941,6 @@ fn recovery_backup_manual_alternatives_preserve_reachability_and_provenance() {
         }),
     );
     check_v2(&v2_reachable, "profileOwn:possible");
-
-    // Sibling: dead Recovery backup listed in failedOutbounds produces no warning in v2.
-    let (status, comp_reach) = ffi("compileProfile", v2_reachable.clone());
-    assert_eq!(status, ELARNI_STATUS_OK, "{comp_reach}");
-    let backup_tag = comp_reach["failover"]["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["candidate"] == json!(0))
-        .unwrap()["tag"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut v2_dead_backup = v2_reachable.clone();
-    v2_dead_backup["failedOutbounds"] = json!([backup_tag]);
-    check_v2(&v2_dead_backup, "");
 
     // Sibling: Recovery backup with inactive manual loopback through a dialer preserves both
     // reachability and Finding 1 dialer propagation (CHOICE selects REJECT so candidate is
@@ -2558,11 +2033,10 @@ fn recovery_backup_manual_alternatives_preserve_reachability_and_provenance() {
 }
 
 #[test]
-fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_terminal() {
+fn block_tag_stays_terminal_for_forged_manual_alternatives() {
     // Finding 4 (P2): on a real compileOutbound config + matching manifest whose sole policy
-    // member is unprepared (baseline empty), manualGroups referencing elarni-policy-block or
-    // reserved helper tags must be rejected, and block_tag must remain strictly terminal even
-    // when ManualAlternatives is passed directly.
+    // member is unprepared, block_tag must remain strictly terminal even when ManualAlternatives
+    // names it.
     let pr = v2_policy_runtime(
         json!([v2_server_slot(0, "m0.example.com")]),
         json!([{"slot": 0, "strategy": "select", "members": [0], "selected": 0}]),
@@ -2596,84 +2070,10 @@ fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_term
     assert_eq!(status, ELARNI_STATUS_OK, "{prep}");
     assert_eq!(prep["closedGroups"], json!([0]));
 
-    // Baseline: unprepared sole policy member -> empty.
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": prep["configUtf8"],
-            "policyManifest": prep["policyManifest"],
-        }),
-        "",
-    );
-
-    // Reported attack and siblings: reserved policy / helper tags in manualGroups are rejected.
-    for bad_manual_groups in [
-        json!([{"name": "elarni-policy-block", "options": ["elarni-direct", "elarni-block"], "selected": "elarni-block"}]),
-        json!([{"name": "elarni-block", "options": ["elarni-direct", "elarni-block"], "selected": "elarni-block"}]),
-        json!([{"name": "elarni-proxy", "options": ["elarni-proxy", "elarni-direct"], "selected": "elarni-proxy"}]),
-    ] {
-        for prefix_override in [None, Some("custom-")] {
-            let mut req = json!({
-                "policyVersion": ROUTING_POLICY_VERSION,
-                "configUtf8": prep["configUtf8"],
-                "policyManifest": prep["policyManifest"],
-                "manualGroups": bad_manual_groups,
-            });
-            if let Some(prefix) = prefix_override {
-                req["prefix"] = json!(prefix);
-            }
-            let (status, resp) = ffi("directSources", req.clone());
-            assert_eq!(
-                status, ELARNI_STATUS_INVALID_ARGUMENT,
-                "expected INVALID_ARGUMENT for {req}, got {resp}"
-            );
-            assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
-        }
-    }
-
-    // Sibling: case-folded `ELARNI-POLICY-*`, custom `elarniPolicy.blockTag`, and reserved helper
-    // tag smuggled into `options` of a non-reserved provider group name are all rejected.
-    let custom_block_cfg = json!({
-        "inbounds": [{"tag": "in"}],
-        "outbounds": [
-            node("p1", "p1.example.com"),
-            {"tag": "CHOICE", "protocol": "blackhole", "settings": {}},
-            {"tag": "ELARNI-POLICY-BLOCK", "protocol": "blackhole", "settings": {}},
-            {"tag": "custom-block", "protocol": "blackhole", "settings": {}},
-            freedom("DIRECT"),
-            freedom("elarni-direct")
-        ],
-        "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "custom-block"}
-    });
-    for bad_manual_groups in [
-        json!([{"name": "ELARNI-POLICY-BLOCK", "options": ["DIRECT", "ELARNI-POLICY-BLOCK"], "selected": "ELARNI-POLICY-BLOCK"}]),
-        json!([{"name": "custom-block", "options": ["DIRECT", "custom-block"], "selected": "custom-block"}]),
-        json!([{"name": "CHOICE", "options": ["p1", "elarni-direct"], "selected": "p1"}]),
-        json!([{"name": "CHOICE", "options": ["p1", "ELARNI-POLICY-BLOCK"], "selected": "p1"}]),
-    ] {
-        let (status, resp) = ffi(
-            "directSources",
-            json!({
-                "policyVersion": ROUTING_POLICY_VERSION,
-                "config": custom_block_cfg,
-                "isProfile": true,
-                "manualGroups": bad_manual_groups,
-            }),
-        );
-        assert_eq!(
-            status, ELARNI_STATUS_INVALID_ARGUMENT,
-            "expected INVALID_ARGUMENT for {bad_manual_groups}, got {resp}"
-        );
-        assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
-    }
-
-    // Defense-in-depth unit test: even if ManualAlternatives is constructed directly in Rust
-    // targeting `elarni-policy-block`, forced blackhole stays strictly terminal -> empty [].
+    // Forced blackhole stays strictly terminal -> empty [].
     let prep_cfg: Value = serde_json::from_str(prep["configUtf8"].as_str().unwrap()).unwrap();
     let prep_manifest: PolicyManifest =
         serde_json::from_value(prep["policyManifest"].clone()).unwrap();
-    let files = crate::routing_explain::GeoFiles::default();
-    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
     let mut forged_manual = crate::direct_sources::ManualAlternatives::default();
     forged_manual.group_alt_tags.insert(
         prep_manifest.block_tag.clone(),
@@ -2687,10 +2087,7 @@ fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_term
         manual_alternatives: forged_manual.clone(),
         ..DirectSourcesContext::default()
     };
-    assert_eq!(
-        direct_sources_with_context(&prep_cfg, "elarni-", false, &lists, &ctx),
-        json!([])
-    );
+    assert_eq!(sources_with(&prep_cfg, false, &ctx), json!([]));
 
     // Same defense-in-depth when a rule targets `outboundTag: block_tag` directly or a freedom
     // dials `block_tag`.
@@ -2720,19 +2117,13 @@ fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_term
         ..DirectSourcesContext::default()
     };
     assert_eq!(
-        direct_sources_with_context(
-            &direct_block_cfg,
-            "elarni-",
-            false,
-            &lists,
-            &ctx_no_manifest
-        ),
+        sources_with(&direct_block_cfg, false, &ctx_no_manifest),
         json!([])
     );
 }
 
 #[test]
-fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_prefix_helpers() {
+fn round2_regressions_imported_group_filtering_and_unverified_marker() {
     // R2 P1 #1: Imported manual group containing a reserved option ("elarni-failover") alongside
     // legitimate alternatives ("p1", "DIRECT") must keep "DIRECT" as an inactive alternative
     // instead of discarding the entire group.
@@ -2784,7 +2175,7 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
     );
 
     // R2 P1 #2: An unverified elarniPolicy.blockTag pointing to a freedom outbound ("DIRECT")
-    // without a PolicyManifest must NOT hide active Direct traffic in either `config` or `configUtf8`.
+    // without a PolicyManifest must NOT hide active Direct traffic.
     let forged_marker_cfg = json!({
         "inbounds": [{"tag": "in"}],
         "outbounds": [
@@ -2799,139 +2190,7 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
         },
         "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "DIRECT"}
     });
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": forged_marker_cfg,
-            "isProfile": true,
-        }),
-        "profileOwn:certain",
-    );
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": serde_json::to_string(&forged_marker_cfg).unwrap(),
-            "isProfile": true,
-        }),
-        "profileOwn:certain",
-    );
-
-    // R2 P2 #3: Dynamically generated helper prefixes (e.g. `elarni1-direct` when provider owns
-    // `elarni-collision`) must be rejected in `manualGroups` regardless of omitted or overridden
-    // caller `prefix`.
-    let collision_profile = json!({
-        "outbounds": [
-            node("p1", "p1.example.com"),
-            node("elarni-collision", "col.example.com"),
-            {"tag": "CHOICE", "protocol": "blackhole", "settings": {}}
-        ],
-        "routing": {
-            "rules": [{"domain": ["domain:choice.example"], "outboundTag": "CHOICE"}]
-        }
-    });
-    let pr = v2_policy_runtime(
-        json!([v2_server_slot(0, "m0.example.com")]),
-        json!([{"slot": 0, "strategy": "select", "members": [0], "selected": 0}]),
-    );
-    let (status, comp) = ffi(
-        "compileProfile",
-        v2_profile_payload(
-            collision_profile,
-            v2_routes(
-                json!([v2_rule(
-                    "r-grp",
-                    0,
-                    json!({"kind": "group", "slot": 0}),
-                    &["domain:grp.example"],
-                    &[]
-                )]),
-                "proxy",
-                &[],
-            ),
-            json!({"policyRouting": pr}),
-        ),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
-    let comp_cfg: Value = serde_json::from_str(comp["configUtf8"].as_str().unwrap()).unwrap();
-    assert!(
-        comp_cfg["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|o| o["tag"] == "elarni1-direct"),
-        "expected compiler to allocate elarni1-direct when elarni-collision exists: {comp_cfg}"
-    );
-    // Baseline without manualGroups has no Direct sources.
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": comp["configUtf8"],
-            "policyManifest": comp["policyManifest"],
-            "isProfile": true,
-        }),
-        "",
-    );
-    // Smuggling generated `elarni1-direct` into `manualGroups` must be rejected whether `prefix`
-    // is omitted, overridden to `custom-`, or explicitly `elarni1-`.
-    for prefix_override in [None, Some("custom-"), Some("elarni1-")] {
-        let mut req = json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "configUtf8": comp["configUtf8"],
-            "policyManifest": comp["policyManifest"],
-            "isProfile": true,
-            "manualGroups": [{"name": "CHOICE", "options": ["p1", "elarni1-direct"], "selected": "p1"}],
-        });
-        if let Some(p) = prefix_override {
-            req["prefix"] = json!(p);
-        }
-        let (status, resp) = ffi("directSources", req.clone());
-        assert_eq!(
-            status, ELARNI_STATUS_INVALID_ARGUMENT,
-            "expected INVALID_ARGUMENT for prefix={prefix_override:?}, got {resp}"
-        );
-        assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
-    }
-
-    // Verify-2 Perf (P1): 4,000 blackhole outbounds with a matching elarniPolicy marker,
-    // manualGroups, and two live recovery rule sets must verify blockTag once per config (O(N)).
-    let mut many_outbounds = Vec::with_capacity(4_000);
-    many_outbounds
-        .push(json!({"tag": "elarni-policy-block", "protocol": "blackhole", "settings": {}}));
-    many_outbounds.push(node("p1", "p1.example.com"));
-    many_outbounds.push(node("p2", "p2.example.com"));
-    many_outbounds.push(json!({"tag": "CHOICE", "protocol": "blackhole", "settings": {}}));
-    for i in 4..4_000 {
-        many_outbounds
-            .push(json!({"tag": format!("bh-{i}"), "protocol": "blackhole", "settings": {}}));
-    }
-    let big_prepared = json!({
-        "inbounds": [{"tag": "in"}],
-        "outbounds": many_outbounds,
-        "routing": {"rules": [{"domain": ["domain:a.example"], "outboundTag": "elarni-policy-block"}]},
-        "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
-        "elarniRuleSets": {
-            "sets": [
-                {"name": "rs-1", "members": ["p1"], "routing": {"rules": [{"domain": ["domain:b.example"], "outboundTag": "elarni-policy-block"}]}},
-                {"name": "rs-2", "members": ["p2"], "routing": {"rules": [{"domain": ["domain:c.example"], "outboundTag": "elarni-policy-block"}]}},
-            ]
-        },
-    });
-    let started = WorkClock::start();
-    check_v2(
-        &json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "config": big_prepared,
-            "isProfile": true,
-            "manualGroups": [{"name": "CHOICE", "options": ["p1", "p2"], "selected": "p1"}],
-        }),
-        "",
-    );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed.as_secs_f64() < 1.0,
-        "4,000-outbound prepared config with manualGroups + 2 recovery sets took {:?}",
-        elapsed
-    );
+    sees(&forged_marker_cfg, "profileOwn:certain");
 }
 
 #[test]

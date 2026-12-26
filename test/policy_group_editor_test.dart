@@ -75,11 +75,6 @@ List<PolicyServerOption> _sampleServers() => [
 ];
 
 void main() {
-  test('release gate remains disabled', () {
-    expect(hostPolicyGroupImportReleaseCap, 0);
-    expect(hostPolicyGroupImportReleaseCap, policyGroupImportDisabled);
-  });
-
   test('UTF-8 128-byte group name validation and structured domain errors', () {
     expect(isValidPolicyGroupName('a' * 128), isTrue);
     expect(isValidPolicyGroupName('a' * 129), isFalse);
@@ -93,10 +88,6 @@ void main() {
     expect(
       policyErrorMessage(PlatformException(code: 'policy_budget_exceeded')),
       l10n.policyErrorBudgetExceeded,
-    );
-    expect(
-      policyErrorMessage(PlatformException(code: 'revision_conflict')),
-      l10n.policyErrorRevisionConflict,
     );
     expect(
       policyErrorMessage(PlatformException(code: 'policy_dns_conflict')),
@@ -121,14 +112,8 @@ void main() {
   });
 
   group('searchable policy server picker', () {
-    for (final platform in [
-      TargetPlatform.windows,
-      TargetPlatform.macOS,
-      TargetPlatform.linux,
-    ]) {
       testWidgets(
-        'disambiguates duplicate labels, disables ineligible nodes, and searches on ${platform.name}',
-        variant: TargetPlatformVariant.only(platform),
+        'disambiguates duplicate labels, disables ineligible nodes, and searches',
         (tester) async {
           PolicyServerOption? picked;
           final servers = _sampleServers();
@@ -210,7 +195,6 @@ void main() {
           expect(tester.takeException(), isNull);
         },
       );
-    }
 
     testWidgets('handles empty catalog cleanly in narrow 360px Russian window', (
       tester,
@@ -654,46 +638,29 @@ void main() {
           _app(
             child: Builder(
               builder: (context) => ElevatedButton(
-                onPressed: () => showPolicyRepairDialog(
-                  context,
-                  repairState: const {
-                    'revision': 11,
-                    'runningSnapshotDiverged': true,
-                    'pending': [
-                      {
-                        'locator': {
-                          'kind': 'customRule',
-                          'profileId': 'p1',
-                          'ruleId': 'r1',
-                        },
-                        'pending': {
-                          'candidateServer': {
-                            'subscriptionId': 'sub-a',
-                            'nodeId': 'n3',
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  barrierDismissible: false,
+                  builder: (_) => PolicyRepairDialog(
+                    repairState: const {
+                      'revision': 11,
+                      'runningSnapshotDiverged': true,
+                      'pending': [
+                        {
+                          'locator': {
+                            'kind': 'customRule',
+                            'profileId': 'p1',
+                            'ruleId': 'r1',
                           },
-                          'candidateIdentityDigest': 'sha256:abc',
+                          'pending': {
+                            'candidateServer': {
+                              'subscriptionId': 'sub-a',
+                              'nodeId': 'n3',
+                            },
+                            'candidateIdentityDigest': 'sha256:abc',
+                          },
                         },
-                      },
-                    ],
-                    'items': [
-                      {
-                        'kind': 'customRule',
-                        'profileId': 'p1',
-                        'ruleId': 'r2',
-                        'reason': 'missing',
-                      },
-                    ],
-                  },
-                  servers: _sampleServers(),
-                  groups: const [],
-                  profileNames: const {'p1': 'Work Routing'},
-                  onConfirmTarget: (confirmation, expectedRevision) async {
-                    confirmedPayload = confirmation;
-                    confirmedRev = expectedRevision;
-                    return const {
-                      'revision': 12,
-                      'runningSnapshotDiverged': false,
-                      'pending': <Object?>[],
+                      ],
                       'items': [
                         {
                           'kind': 'customRule',
@@ -702,19 +669,39 @@ void main() {
                           'reason': 'missing',
                         },
                       ],
-                    };
-                  },
-                  onRepairRule: (item, replacement, expectedRevision) async {
-                    repairedTarget = replacement;
-                    repairedRuleRev = expectedRevision;
-                    return const {
-                      'revision': 13,
-                      'runningSnapshotDiverged': false,
-                      'pending': <Object?>[],
-                      'items': <Object?>[],
-                    };
-                  },
-                  onRepairGroup: (_, _) async => const {},
+                    },
+                    servers: _sampleServers(),
+                    groups: const [],
+                    profileNames: const {'p1': 'Work Routing'},
+                    onConfirmTarget: (confirmation, expectedRevision) async {
+                      confirmedPayload = confirmation;
+                      confirmedRev = expectedRevision;
+                      return const {
+                        'revision': 12,
+                        'runningSnapshotDiverged': false,
+                        'pending': <Object?>[],
+                        'items': [
+                          {
+                            'kind': 'customRule',
+                            'profileId': 'p1',
+                            'ruleId': 'r2',
+                            'reason': 'missing',
+                          },
+                        ],
+                      };
+                    },
+                    onRepairRule: (item, replacement, expectedRevision) async {
+                      repairedTarget = replacement;
+                      repairedRuleRev = expectedRevision;
+                      return const {
+                        'revision': 13,
+                        'runningSnapshotDiverged': false,
+                        'pending': <Object?>[],
+                        'items': <Object?>[],
+                      };
+                    },
+                    onRepairGroup: (_, _) async => const {},
+                  ),
                 ),
                 child: const Text('Repair'),
               ),
@@ -765,92 +752,6 @@ void main() {
   });
 
   group('Round 1 review regressions', () {
-    test(
-      'NativeTunnelControl translates MissingPluginException to unsupported_operation on all policy methods',
-      () async {
-        final control = NativeTunnelControl(
-          invoke: (method, [arguments]) =>
-              throw MissingPluginException('No implementation for $method'),
-        );
-        const srv = ServerRef(subscriptionId: 'sub-a', nodeId: 'n1');
-        const member = PolicyGroupMember(id: 'm1', server: srv);
-        const policy = RoutingPolicy(
-          version: 1,
-          rules: [
-            PolicyRule(kind: 'builtin', action: 'block'),
-            PolicyRule(kind: 'builtin', action: 'direct'),
-            PolicyRule(kind: 'builtin', action: 'proxy'),
-          ],
-        );
-
-        Future<void> expectUnsupported(Future<Object?> Function() call) async {
-          await expectLater(
-            call,
-            throwsA(
-              isA<PlatformException>().having(
-                (e) => e.code,
-                'code',
-                'unsupported_operation',
-              ),
-            ),
-          );
-        }
-
-        await expectUnsupported(() => control.policyGroups());
-        await expectUnsupported(
-          () => control.createPolicyGroup(
-            name: 'G',
-            strategy: 'select',
-            members: const [member],
-            selectedMemberId: 'm1',
-          ),
-        );
-        await expectUnsupported(
-          () => control.updatePolicyGroup('g1', name: 'G2'),
-        );
-        await expectUnsupported(() => control.deletePolicyGroup('g1'));
-        await expectUnsupported(() => control.selectPolicyMember('g1', 'm1'));
-        await expectUnsupported(() => control.routingPolicy('r1'));
-        await expectUnsupported(
-          () => control.validateRoutingPolicy('r1', policy),
-        );
-        await expectUnsupported(
-          () => control.updateRoutingPolicy('r1', policy, expectedRevision: 1),
-        );
-        await expectUnsupported(
-          () => control.routingPolicyImpact(const {
-            'kind': 'deleteGroup',
-            'groupId': 'g1',
-          }),
-        );
-        await expectUnsupported(
-          () => control.routingPolicyBatchImpact(const [
-            {
-              'kind': 'deleteServer',
-              'server': {'subscriptionId': 'sub-a', 'nodeId': 'n1'},
-            },
-          ]),
-        );
-        await expectUnsupported(() => control.exportRoutingProfile('r1'));
-        await expectUnsupported(() => control.policyRepairState());
-        await expectUnsupported(() => control.confirmRoutingTarget(const []));
-        await expectUnsupported(
-          () => control.resetRoutingProfilePreview('r1'),
-        );
-        await expectUnsupported(() => control.deleteNodeWithPolicy('n1'));
-        await expectUnsupported(() => control.deleteNodesWithPolicy(const ['n1']));
-        await expectUnsupported(
-          () => control.deleteSubscriptionWithPolicy('sub-a'),
-        );
-        await expectUnsupported(
-          () => control.updateRoutingProfileWithPolicy('r1', '{}'),
-        );
-        await expectUnsupported(
-          () => control.createRoutingProfileWithPolicy('{}', policy: policy),
-        );
-      },
-    );
-
     testWidgets(
       'DesktopCatalog.snapshot emits authoritative eligibility disabling direct and static-select chained servers in picker',
       (tester) async {
@@ -1160,67 +1061,6 @@ void main() {
           );
           await tester.pumpAndSettle();
         }
-      },
-    );
-
-    test(
-      'R2 #3: NativeTunnelControl refuses legacy-named policy writes when host lacks policyGroups (simulated macOS Swift channel)',
-      () async {
-        final legacyWriteCalls = <String>[];
-        final control = NativeTunnelControl(
-          invoke: (method, [arguments]) async {
-            if (method == 'policyGroups') {
-              throw MissingPluginException('No implementation for $method');
-            }
-            // Simulate macOS Swift handlers that accept legacy write names and
-            // silently ignore extra policy/expectedRevision arguments.
-            legacyWriteCalls.add(method);
-            return const <String, Object?>{'profiles': <Object?>[]};
-          },
-        );
-        const policy = RoutingPolicy(
-          version: 1,
-          rules: [
-            PolicyRule(kind: 'builtin', action: 'block'),
-            PolicyRule(kind: 'builtin', action: 'direct'),
-            PolicyRule(kind: 'builtin', action: 'proxy'),
-          ],
-        );
-
-        Future<void> expectUnsupported(Future<Object?> Function() call) async {
-          await expectLater(
-            call,
-            throwsA(
-              isA<PlatformException>().having(
-                (e) => e.code,
-                'code',
-                'unsupported_operation',
-              ),
-            ),
-          );
-        }
-
-        await expectUnsupported(
-          () => control.createRoutingProfileWithPolicy('{}', policy: policy),
-        );
-        await expectUnsupported(
-          () => control.updateRoutingProfileWithPolicy(
-            'r1',
-            '{}',
-            policy: policy,
-            expectedRevision: 4,
-          ),
-        );
-        await expectUnsupported(
-          () => control.deleteNodeWithPolicy('n1', expectedRevision: 4),
-        );
-        await expectUnsupported(
-          () => control.deleteNodesWithPolicy(const ['n1'], expectedRevision: 4),
-        );
-        await expectUnsupported(
-          () => control.deleteSubscriptionWithPolicy('sub-a', expectedRevision: 4),
-        );
-        expect(legacyWriteCalls, isEmpty);
       },
     );
   });

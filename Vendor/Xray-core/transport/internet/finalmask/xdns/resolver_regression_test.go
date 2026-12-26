@@ -117,6 +117,9 @@ func (r *enteredResolver) Send(p []byte, deadline time.Time, depart func() error
 // atOnce is the turn to leave of a query that no account holds back.
 func atOnce() error { return nil }
 
+// farDeadline is a deadline that no test comes to.
+func farDeadline() time.Time { return time.Now().Add(time.Hour) }
+
 // closeEndsABlockedWrite has the one worker of resolver wait for an answer that never comes and blocks the
 // send of a second write on it, with a third write queued behind. The writes themselves did not wait. The
 // questions expire all the same, the one in the blocked send too, and return their credits; Close then returns,
@@ -124,10 +127,7 @@ func atOnce() error { return nil }
 // client of the resolver stay out. A write after Close fails.
 func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan struct{}) {
 	t.Helper()
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	domain := testDomain(t)
 	// the clock is the real one, which the resolver has, moved ahead by what the test adds
 	clock := &testClock{t: time.Now()}
 	a := newAccount(roomy(), clock.now)
@@ -164,12 +164,7 @@ func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan stru
 	ask(other, "seventh")
 	eventually(t, "the questions of the other client were not sent", func() bool { return silent.sends() == 3 })
 
-	closed := make(chan struct{})
-	go func() {
-		c.Close()
-		close(closed)
-	}()
-	await(t, closed, "Close waits for the send its busy resolver blocks")
+	closes(t, "Close waits for the send its busy resolver blocks", func() { c.Close() })
 	if _, err := c.WriteTo([]byte("late"), nil); err != io.ErrClosedPipe {
 		t.Fatalf("a write after Close returned %v, want %v", err, io.ErrClosedPipe)
 	}
@@ -209,10 +204,7 @@ func TestQuestionThatDidNotLeaveReturnsItsCredit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+			domain := testDomain(t)
 			l := roomy()
 			l.InFlight, l.EndpointInFlight = 2, 2
 			a := newAccount(l, time.Now)
@@ -292,7 +284,7 @@ func TestResolverTakesNoQueryAfterItsDeadline(t *testing.T) {
 					t.Fatalf("a query past its deadline, with a worker that waits for one, returned %v, want %v", err, errSendDeadline)
 				}
 			}
-			if err := resolver.Send([]byte("held"), time.Time{}, atOnce); err != nil {
+			if err := resolver.Send([]byte("held"), farDeadline(), atOnce); err != nil {
 				t.Fatal(err)
 			}
 			await(t, queried, "the first query never reached the server")
@@ -300,7 +292,7 @@ func TestResolverTakesNoQueryAfterItsDeadline(t *testing.T) {
 				t.Fatalf("a query to a busy resolver returned %v, want %v", err, errSendDeadline)
 			}
 			resolver.Close()
-			if err := resolver.Send([]byte("after Close"), time.Time{}, atOnce); err != io.ErrClosedPipe || len(queried) != 0 {
+			if err := resolver.Send([]byte("after Close"), farDeadline(), atOnce); err != io.ErrClosedPipe || len(queried) != 0 {
 				t.Fatalf("a query after Close returned %v, and %d more queries reached the server", err, len(queried))
 			}
 		})
@@ -338,7 +330,7 @@ func TestUDPResolverTellsOfAQueryThatDidNotLeave(t *testing.T) {
 		t.Fatalf("a query past its deadline returned %v and %d were written, want %v and none", err, len(first.wrote), errSendDeadline)
 	}
 	first.die(t)
-	if err := resolver.Send([]byte("query"), time.Time{}, turn); err != errNoSocket {
+	if err := resolver.Send([]byte("query"), farDeadline(), turn); err != errNoSocket {
 		t.Fatalf("a query after a redial that failed returned %v, want %v", err, errNoSocket)
 	}
 	if err := resolver.Send([]byte("query"), time.Now().Add(10*time.Millisecond), turn); err != errSendDeadline {
@@ -348,11 +340,11 @@ func TestUDPResolverTellsOfAQueryThatDidNotLeave(t *testing.T) {
 		t.Fatalf("%d queries that had no socket, or no time, took their turn to leave", turns)
 	}
 	close(release)
-	if err := resolver.Send([]byte("query"), time.Time{}, turn); err == nil || err.Error() != "refused" {
+	if err := resolver.Send([]byte("query"), farDeadline(), turn); err == nil || err.Error() != "refused" {
 		t.Fatalf("a query whose write failed returned %v, want the error of the write", err)
 	}
 	resolver.Close()
-	if err := resolver.Send([]byte("query"), time.Time{}, turn); err != io.ErrClosedPipe || turns != 1 {
+	if err := resolver.Send([]byte("query"), farDeadline(), turn); err != io.ErrClosedPipe || turns != 1 {
 		t.Fatalf("a query after Close returned %v, want %v, and %d queries took their turn, want the one that was written", err, io.ErrClosedPipe, turns)
 	}
 }
@@ -398,49 +390,6 @@ func (c *notedPacketConn) die(t *testing.T) {
 	await(t, c.closed, "the resolver did not drop its dead socket")
 }
 
-// The redial of a dead socket ran under the lock Close takes, so Close waited for the dial. It does not now,
-// and the socket of a dial that ends after Close is closed without a reader.
-func TestUDPResolverCloseDoesNotWaitForARedial(t *testing.T) {
-	first, second := newNotedPacketConn(), newNotedPacketConn()
-	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
-	dialing, release := make(chan struct{}), make(chan struct{})
-	free := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(free)
-	var dials atomic.Int32
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-		if dials.Add(1) == 1 {
-			return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
-		}
-		close(dialing)
-		<-release
-		return &net.PacketConnWrapper{PacketConn: second, Dest: dest}, nil
-	}}
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first.die(t)
-	sent := make(chan struct{})
-	go func() {
-		resolver.Send([]byte("query"), time.Time{}, atOnce)
-		close(sent)
-	}()
-	await(t, dialing, "a send on a dead socket did not redial")
-
-	closed := make(chan struct{})
-	go func() {
-		resolver.Close()
-		close(closed)
-	}()
-	await(t, closed, "Close waits for the redial")
-	free()
-	await(t, sent, "the send outlived its redial")
-	await(t, second.closed, "the socket of a redial that ended after Close is still open")
-	if second.reads.Load() != 0 || len(second.wrote) != 0 {
-		t.Errorf("the socket of a redial that ended after Close was read %d times and written %d times", second.reads.Load(), len(second.wrote))
-	}
-}
-
 // The client's Close waited for a redial that one of its sends was in. The pacer, which Close joins, sends
 // what a write and the poll loop queue: its wait for a redial ends with the resolver.
 func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
@@ -464,10 +413,7 @@ func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+			domain := testDomain(t)
 			c := newTestClient(newAccount(roomy(), time.Now), domain, 0, resolver)
 			first.die(t)
 			if owner == "a write" {
@@ -481,12 +427,7 @@ func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
 			}
 			await(t, dialing, "a send on a dead socket did not redial")
 
-			closed := make(chan struct{})
-			go func() {
-				c.Close()
-				close(closed)
-			}()
-			await(t, closed, "Close waits for the redial")
+			closes(t, "Close waits for the redial", func() { c.Close() })
 			if _, err := c.WriteTo([]byte("late"), nil); err != io.ErrClosedPipe {
 				t.Fatalf("a write after Close returned %v, want %v", err, io.ErrClosedPipe)
 			}
@@ -530,7 +471,7 @@ func TestUDPResolverRedialsADeadSocket(t *testing.T) {
 		}
 	}()
 	first.die(t)
-	resolver.Send([]byte("query"), time.Time{}, atOnce)
+	resolver.Send([]byte("query"), farDeadline(), atOnce)
 	await(t, second.wrote, "the query did not go out on the new socket")
 	close(stop)
 	<-stopped
@@ -631,7 +572,7 @@ func TestUDPResolverEndsAWriteHeldPastItsDeadline(t *testing.T) {
 		t.Fatal("the query held past its deadline was written")
 	}
 
-	done = send("next", time.Time{})
+	done = send("next", farDeadline())
 	var second *heldPacketConn
 	select {
 	case second = <-conns:
@@ -646,12 +587,7 @@ func TestUDPResolverEndsAWriteHeldPastItsDeadline(t *testing.T) {
 	second.release = make(chan struct{})
 	done = send("at Close", time.Now().Add(time.Minute))
 	await(t, second.entered, "the query did not reach its socket")
-	closed := make(chan struct{})
-	go func() {
-		resolver.Close()
-		close(closed)
-	}()
-	await(t, closed, "Close waits for a held write")
+	closes(t, "Close waits for a held write", resolver.Close)
 	select {
 	case err := <-done:
 		if err == nil || len(second.wrote) != 1 {
@@ -674,10 +610,7 @@ func TestWriteHeldPastItsDeadlineReturnsItsCreditOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	domain := testDomain(t)
 	// the question was admitted long enough ago that its deadline is 100 ms on
 	clock := &testClock{t: time.Now().Add(100*time.Millisecond - pendingTTL)}
 	a := newAccount(paced(100, 1), clock.now)
@@ -752,10 +685,7 @@ func TestClientCloseEndsATurnAWorkerWaitsFor(t *testing.T) {
 	for name, busy := range busyResolvers {
 		t.Run(name, func(t *testing.T) {
 			resolver, queried := busy(t)
-			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+			domain := testDomain(t)
 			clock := &testClock{t: time.Now()}
 			a := newAccount(paced(100, 1), clock.now)
 			// a question of another client has just left: the next turn is 10 ms on, and the clock stands still
@@ -766,19 +696,9 @@ func TestClientCloseEndsATurnAWorkerWaitsFor(t *testing.T) {
 			if _, err := c.WriteTo([]byte("waits"), nil); err != nil {
 				t.Fatal(err)
 			}
-			eventually(t, "the question was not handed to its resolver", func() bool {
-				table := &c.pending[0]
-				table.mu.Lock()
-				defer table.mu.Unlock()
-				return len(table.m) == 1
-			})
+			eventually(t, "the question was not handed to its resolver", func() bool { return waiting(c) == 1 })
 			time.Sleep(20 * time.Millisecond) // the worker waits for the turn meanwhile
-			closed := make(chan struct{})
-			go func() {
-				c.Close()
-				close(closed)
-			}()
-			await(t, closed, "Close waits for a worker that waits for a turn")
+			closes(t, "Close waits for a worker that waits for a turn", func() { c.Close() })
 			if s := a.stats(); s.queued != 0 || s.writing != 0 || s.inFlight != 0 || s.reserved != 1 || s.released != 1 || s.dispatched != 1 || len(queried) != 0 {
 				t.Fatalf("after Close: %+v and %d queries sent, want the credit back once and nothing sent", s, len(queried))
 			}

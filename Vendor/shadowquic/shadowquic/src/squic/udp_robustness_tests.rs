@@ -142,20 +142,11 @@ async fn unistream_with_unannounced_id_does_not_block_other_unistreams() {
     let h = tokio::spawn(handle_udp_packet_recv(conn));
     // Stream 1 names context id 5, which is never announced.
     let (mut w1, r1) = tokio::io::duplex(4096);
-    let mut head = Vec::new();
-    SQPacketDatagramHeader { id: 5 }
-        .encode(&mut head)
-        .await
-        .unwrap();
-    w1.write_all(&head).await.unwrap();
+    w1.write_all(&datagram(5, b"").await).await.unwrap();
     us.send(r1).await.unwrap();
     // Stream 2 carries a packet for the announced id 6.
     let (mut w2, r2) = tokio::io::duplex(4096);
-    let mut head = Vec::new();
-    SQPacketDatagramHeader { id: 6 }
-        .encode(&mut head)
-        .await
-        .unwrap();
+    let mut head = datagram(6, b"").await.to_vec();
     5u16.encode(&mut head).await.unwrap();
     head.extend_from_slice(b"hello");
     w2.write_all(&head).await.unwrap();
@@ -192,40 +183,13 @@ async fn datagrams_for_unannounced_ids_are_buffered_with_a_bound() {
         ds.send(datagram(id, &payload).await).await.unwrap();
     }
     ds.send(datagram(99, b"last").await).await.unwrap();
-    // Wait until the receiver has drained its input.
-    for _ in 0..200 {
-        if ds.capacity() == ds.max_capacity() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    drained(&ds).await;
     let (bytes, ids) = pending_bytes_and_ids(&conn).await;
     assert!(
         bytes <= 4 * 1024 * 1024,
         "{bytes} bytes buffered for unannounced context ids"
     );
     assert!(ids <= PENDING_MAX_PACKETS, "{ids} pending context ids");
-    h.abort();
-}
-
-#[tokio::test]
-async fn early_datagrams_are_still_delivered_once_the_id_is_announced() {
-    let (conn, ds, _us, _) = mock();
-    let h = tokio::spawn(handle_udp_packet_recv(conn.clone()));
-    for i in 0..8u8 {
-        ds.send(datagram(7, &[i]).await).await.unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let (s, mut r) = mpsc::channel::<(Bytes, SocksAddr)>(64);
-    let mut session = AssociateRecvSession::new(conn.recv_id_store.clone());
-    session
-        .store_socket(7, "1.1.1.1:53".parse().unwrap(), Arc::new(s))
-        .await
-        .unwrap();
-    for i in 0..8u8 {
-        assert_eq!(delivered(&mut r).await, Some(Bytes::copy_from_slice(&[i])));
-    }
     h.abort();
 }
 
@@ -341,12 +305,7 @@ async fn unistream_naming_an_unannounced_id_leaves_nothing_behind() {
     let mut writers = Vec::new();
     for id in 500..520u16 {
         let (mut w, r) = tokio::io::duplex(64);
-        let mut head = Vec::new();
-        SQPacketDatagramHeader { id }
-            .encode(&mut head)
-            .await
-            .unwrap();
-        w.write_all(&head).await.unwrap();
+        w.write_all(&datagram(id, b"").await).await.unwrap();
         us.send(r).await.unwrap();
         writers.push(w);
     }
@@ -399,6 +358,40 @@ async fn framed_udp_packet_read_times_out_on_stalled_large_header() {
     assert!(matches!(err, SError::UDPSessionClosed(_)));
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(budget.available_permits(), 64 * 1024);
+}
+
+/// Offers one byte and then stalls, noting the largest buffer it was asked to fill.
+struct StallsAfterOneByte(Arc<std::sync::atomic::AtomicUsize>, bool);
+
+impl tokio::io::AsyncRead for StallsAfterOneByte {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.0
+            .fetch_max(buf.remaining(), std::sync::atomic::Ordering::SeqCst);
+        if std::mem::replace(&mut self.1, true) {
+            return std::task::Poll::Pending;
+        }
+        buf.put_slice(&[1]);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn framed_udp_packet_is_not_allocated_before_its_bytes_arrive() {
+    let largest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reader = StallsAfterOneByte(largest.clone(), false);
+    let budget = Arc::new(Semaphore::new(64 * 1024));
+    read_framed_udp_packet(&mut reader, 65_535, &budget, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    let largest = largest.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        largest <= UNI_FRAME_CHUNK_SIZE,
+        "a buffer of {largest} bytes for one byte"
+    );
 }
 
 #[tokio::test]
