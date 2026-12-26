@@ -93,8 +93,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   seconds, no longer hangs when its last data was lost inside the tunnel, and continues when the message that the app is ready again
   was lost.
 - iPhone, iPad, Mac: changing the server right after the network changed, for example from Wi-Fi to mobile data, no longer fails.
-- iPhone, iPad, Mac: a backup or per-app server whose address could not be found is looked up again after the network was lost or
-  changed, and after a short DNS failure. Elarni could stop trying until the next reconnect.
+- iPhone, iPad, Mac: a backup server whose address could not be found is looked up again after the network was lost or changed, and
+  after a short DNS failure. Elarni could stop trying until the next reconnect.
 - iPhone, iPad, Mac: after a server of a subscription's reserve group came back, the next network change no longer restarts the
   connection for nothing.
 - iPhone, iPad: on mobile data, the names listed under System DNS are looked up at the carrier's own DNS. They used to go to the
