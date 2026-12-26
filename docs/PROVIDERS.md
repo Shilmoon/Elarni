@@ -106,7 +106,7 @@ Share the Elarni version and platform, panel name and version, the template
 conventional node works. Never share subscription URLs, UUIDs, server or
 resolver addresses, tunnel or TLS server names, the `fm` value or profile JSON.
 
-### Measured server cores (15 December 2026)
+### Measured server cores (26 December 2026)
 
 `TestXDNSClientReachesUpstreamServerCores` (`scripts/check-server-cores`, see
 `docs/TESTING.md`) passed once per core on loopback, each core acting as its own
@@ -114,14 +114,14 @@ authority with no recursive resolver:
 
 | Host | Core | Result |
 |---|---|---|
-| Linux amd64 | Xray v26.11.9 (676eaf6, go1.27.3) | Pass |
-| Linux amd64 | 3x-ui v3.12.0, core Xray 26.11.9 (676eaf6) | Pass |
+| Linux amd64 | Xray v26.12.22 (cb0b20e, go1.27.5) | Pass |
+| Linux amd64 | 3x-ui v3.13.0, core Xray 26.12.22 (cb0b20e) | Pass |
 | Linux amd64 | Remnawave `sha256:3d5fde656a36`, core Xray 26.11.9 (676eaf6) | Pass |
-| macOS arm64 | Xray v26.11.9 (676eaf6, go1.27.3) | Pass |
-| macOS arm64 | 3x-ui, Remnawave | No cached binaries available for this run |
+| macOS arm64 | Xray v26.12.22 (cb0b20e, go1.27.5) | Pass |
 
-`TestXDNSThroughRecursiveResolvers` passed through two loopback recursive
-resolvers on ports 25354 and 25355. The run did not record their versions.
+`check-server-cores` has no 3x-ui or Remnawave core for macOS.
+`TestXDNSThroughRecursiveResolvers` passed on macOS through Unbound 1.26.3
+(iterator with a stub zone) and dnsmasq 2.93 (forwarder), both on loopback.
 The server checks exercised the binaries listed above. External delegation,
 panel subscription rendering, devices and protection modes remain unverified.
 
