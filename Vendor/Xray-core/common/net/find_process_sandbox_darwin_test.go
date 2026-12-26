@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,6 +41,10 @@ func TestFindProcessSandboxHelper(t *testing.T) {
 	if err := json.Unmarshal([]byte(input), &fixture); err != nil {
 		t.Fatal(err)
 	}
+	connections, err := xnet.EstablishedTCPConnections()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, flow := range fixture.Flows {
 		source, err := net.ResolveTCPAddr("tcp", flow.Source)
 		if err != nil {
@@ -55,6 +61,10 @@ func TestFindProcessSandboxHelper(t *testing.T) {
 		path, err = filepath.EvalSymlinks(path)
 		if err != nil || pid != fixture.PID || path != fixture.Path {
 			t.Fatalf("foreign socket attributed to wrong process: pid=%d path=%q err=%v", pid, path, err)
+		}
+		opened := xnet.TCPConnection{Local: netip.MustParseAddrPort(flow.Source), Remote: netip.MustParseAddrPort(flow.Target), PID: fixture.PID}
+		if flow.Network == "tcp" && !slices.Contains(connections, opened) {
+			t.Fatalf("%+v is not among %d connections", opened, len(connections))
 		}
 		network := xnet.Network_TCP
 		if flow.Network == "udp" {
@@ -152,21 +162,23 @@ func TestFindProcessFromAppSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, err := runSandboxHelper(ctx, root, app, binary, string(input)); err != nil {
+	// Launched directly on macOS 27, the ad-hoc signed helper sees only its own sockets in
+	// pcblist_n, as the packet tunnel does with its real signature. Launched by LaunchServices it
+	// sees all of them.
+	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestFindProcessSandboxHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "ELARNI_SANDBOX_PROCESS_FIXTURE="+string(input))
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("sandbox foreign-process routing: %v\n%s", err, out)
+	}
+	if darwinMajorVersion() >= 27 {
+		if out, err := openSandboxHelper(ctx, root, app, string(input)); err != nil {
+			t.Fatalf("sandbox foreign-process routing through LaunchServices: %v\n%s", err, out)
+		}
 	}
 	fmt.Println("PASS sandbox foreign-process TCP/UDP IPv4/IPv6 and app folder selection")
 }
 
-// On macOS 27+, a sandboxed app bundle launched directly via exec from an ad-hoc parent gets
-// an empty foreign socket table from pcblist_n, whereas LaunchServices (open, matching how
-// macOS launches real apps and extensions) preserves socket-table visibility inside the sandbox.
-func runSandboxHelper(ctx context.Context, root, app, binary, fixtureJSON string) ([]byte, error) {
-	if darwinMajorVersion() < 27 {
-		cmd := exec.CommandContext(ctx, binary, "-test.run=^TestFindProcessSandboxHelper$", "-test.v")
-		cmd.Env = append(os.Environ(), "ELARNI_SANDBOX_PROCESS_FIXTURE="+fixtureJSON)
-		return cmd.CombinedOutput()
-	}
+func openSandboxHelper(ctx context.Context, root, app, fixtureJSON string) ([]byte, error) {
 	stdoutPath := filepath.Join(root, "sandbox-stdout.log")
 	stderrPath := filepath.Join(root, "sandbox-stderr.log")
 	openCmd := exec.CommandContext(

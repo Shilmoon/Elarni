@@ -53,11 +53,14 @@ func FindProcess(network, srcIP string, srcPort uint16, destIP string, destPort 
 	if err != nil {
 		return 0, "", "", err
 	}
-	// On macOS 27+, unsandboxed processes without a signed GUI app's attribution (such as
-	// LaunchAgents and CLI helpers) get only their own sockets from pcblist_n. Fall back to
-	// libproc outside the App Sandbox; sandboxed extensions stay on pcblist_n alone.
-	if pid <= 0 && !darwinIsSandboxed() {
-		pid, err = darwinLibprocSocketPID(network, srcAddr.Unmap(), srcPort, dstAddr, destPort)
+	// macOS 27 shows a signed program only its own sockets in pcblist_n. Outside the App Sandbox
+	// libproc still finds the owner; inside it, as in the packet tunnel, Apple's nettop does.
+	if pid <= 0 {
+		if !darwinIsSandboxed() {
+			pid, err = darwinLibprocSocketPID(network, srcAddr.Unmap(), srcPort, dstAddr, destPort)
+		} else if darwinTableHidesOthers(table) {
+			pid, err = darwinNettopSocketPID(network, srcAddr.Unmap(), srcPort, dstAddr, destPort)
+		}
 		if err != nil {
 			return 0, "", "", err
 		}
