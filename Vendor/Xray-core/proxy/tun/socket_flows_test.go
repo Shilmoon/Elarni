@@ -7,7 +7,6 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
 )
 
 // An app socket's flows end with the socket: when its owner closes it (a SOCKS association ends) and when
@@ -26,7 +25,7 @@ func TestSocketFlowsEndWithTheirSocket(t *testing.T) {
 			defer cancel()
 			started, done := make(chan net.Destination, 4), make(chan struct{}, 4)
 			flows := &SocketFlows{ctx: context.Background()} // no FakeDNS, no dispatcher
-			flow := flows.Open(ctx, net.UDPDestination(net.LocalHostIP, 40000), func(_ context.Context, destination net.Destination, link *transport.Link) {
+			flow := flows.Open(ctx, net.UDPDestination(net.LocalHostIP, 40000), func(_ context.Context, destination net.Destination, link *buf.Link) {
 				started <- destination
 				for {
 					mb, err := link.Reader.ReadMultiBuffer()

@@ -39,7 +39,6 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
-	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy/socks"
 )
 
@@ -282,7 +281,8 @@ func TestCoreRestartsLeaveNoTransportState(t *testing.T) {
 			}
 			// The XHTTP server in this process keeps a reaper goroutine for 30 s
 			// after each packet-up session starts.
-			if n := settle(runtime.NumGoroutine, baseline, 35*time.Second); n > baseline {
+			// The relay may read a client's last datagram after it counted that client's socket as closed: count again.
+			if n := settle(func() int { liveSockets(); return runtime.NumGoroutine() }, baseline, 35*time.Second); n > baseline {
 				t.Errorf("%d goroutines outlived the next 3 stopped cores (%d after the first)", n-baseline, baseline)
 			}
 			reachable := func() (n int) {

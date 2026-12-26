@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/features/routing"
 	"golang.org/x/net/proxy"
 )
 
@@ -213,7 +212,7 @@ func TestPolicyManifestInstalledBeforeListenersRoutesFirstPacket(t *testing.T) {
 
 	// Verify router published immutable policy snapshot before listeners accepted any traffic.
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	coreServerMu.Unlock()
 	snap := routes.Snapshot()
 	if snap == nil || !snap.HasPolicies() || snap.ManifestRevision() != 42 || snap.RecoverySequence() != 0 || snap.PolicySequence() != 1 {

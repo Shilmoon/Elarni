@@ -1,54 +1,57 @@
-package outbound
+package outbound_test
 
 import (
 	"context"
 	"crypto/x509"
 	goerrors "errors"
 	"io"
+	stdnet "net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman"
-	statistics "github.com/xtls/xray-core/app/stats"
+	. "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
-	"github.com/xtls/xray-core/transport/pipe"
 )
+
+// handlerOf is an outbound with this proxy.
+func handlerOf(t *testing.T, carrier proxy.Outbound) *Handler {
+	t.Helper()
+	return outboundtest.New(t, outboundtest.Outbound{}, func(context.Context) (proxy.Outbound, error) { return carrier, nil })
+}
 
 type fixedDNS struct{ ip net.IP }
 
-func (fixedDNS) Type() any    { return dns.ClientType() }
-func (fixedDNS) Start() error { return nil }
-func (fixedDNS) Close() error { return nil }
-func (d fixedDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d fixedDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return []net.IP{d.ip}, 60, nil
 }
 
 type targetRecorder struct{ target net.Destination }
 
-func (r *targetRecorder) Process(ctx context.Context, _ *transport.Link, _ internet.Dialer) error {
+func (r *targetRecorder) Process(ctx context.Context, _ *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	r.target = outbounds[len(outbounds)-1].Target
 	return nil
@@ -60,13 +63,14 @@ func TestTargetStrategyResolvesWithTheCoresOwnDNS(t *testing.T) {
 	internet.InitSystemDialerOf(nil, fixedDNS{net.IPAddress([]byte{127, 0, 0, 2}).IP()}, nil)
 	t.Cleanup(func() { internet.InitSystemDialerOf(nil, nil, nil) })
 	recorder := &targetRecorder{}
-	h := &Handler{senderSettings: &proxyman.SenderConfig{TargetStrategy: internet.DomainStrategy_FORCE_IP4}, proxy: recorder}
+	h := outboundtest.New(t, outboundtest.Outbound{Settings: &proxyman.SenderConfig{TargetStrategy: internet.DomainStrategy_FORCE_IP4}},
+		func(context.Context) (proxy.Outbound, error) { return recorder, nil })
 	ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
 		return fixedDNS{net.IPAddress([]byte{127, 0, 0, 1}).IP()}, nil
 	})
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("direct.test"), 443)}})
 	reader, writer := pipe.New()
-	h.Dispatch(ctx, &transport.Link{Reader: reader, Writer: writer})
+	h.Dispatch(ctx, &buf.Link{Reader: reader, Writer: writer})
 	if got := recorder.target.Address.String(); got != "127.0.0.1" {
 		t.Fatalf("resolved with another core's DNS: %s", got)
 	}
@@ -88,7 +92,7 @@ func TestHandlerAnswersItsProxysLoopbackServer(t *testing.T) {
 		t.Fatalf("core.New: %v", err)
 	}
 	t.Cleanup(func() { _ = instance.Close() })
-	handlers := instance.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	handlers := instance.Outbound
 	answer := func(tag string) (net.Destination, bool) {
 		handler, ok := handlers.GetHandler(tag).(interface {
 			LoopbackServer() (net.Destination, bool)
@@ -133,7 +137,7 @@ func TestHandlerTellsThatItsProxyBlocks(t *testing.T) {
 			t.Fatalf("%s: core.New: %v", tc.name, err)
 		}
 		t.Cleanup(func() { _ = instance.Close() })
-		handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out")
+		handler := instance.Outbound.GetHandler("out")
 		if got := handler.(interface{ Blocks() bool }).Blocks(); got != tc.want {
 			t.Errorf("%s: Blocks() = %v; want %v", tc.name, got, tc.want)
 		}
@@ -181,12 +185,14 @@ func TestHandlerRejectsInvalidSendThroughCIDRInsteadOfDialingUnbound(t *testing.
 	}
 
 	// 2. Handler.Dial also propagates setOutboundGateway error instead of silently dialing unbound.
-	h := &Handler{
-		senderSettings: &proxyman.SenderConfig{
-			Via:     net.NewIPOrDomain(net.ParseAddress("127.0.0.1")),
-			ViaCidr: "not-a-cidr",
-		},
-	}
+	h := outboundtest.New(t, outboundtest.Outbound{Dial: func(context.Context, net.Destination) (net.Conn, error) {
+		conn, _ := stdnet.Pipe()
+		return conn, nil
+	}}, func(context.Context) (proxy.Outbound, error) { return cancelProxy{}, nil })
+	h.SetSenderSettings(&proxyman.SenderConfig{
+		Via:     net.NewIPOrDomain(net.ParseAddress("127.0.0.1")),
+		ViaCidr: "not-a-cidr",
+	})
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: net.TCPDestination(net.LocalHostIP, 80),
 	}})
@@ -200,7 +206,7 @@ func TestHandlerRejectsInvalidSendThroughCIDRInsteadOfDialingUnbound(t *testing.
 
 type cancelProxy struct{}
 
-func (cancelProxy) Process(context.Context, *transport.Link, internet.Dialer) error {
+func (cancelProxy) Process(context.Context, *buf.Link) error {
 	return context.Canceled
 }
 
@@ -217,22 +223,22 @@ func (w *cancelTrackingWriter) Close() error { w.closed++; return nil }
 func (w *cancelTrackingWriter) Cancel()      { w.canceled++ }
 
 func TestHandlerCancelCallsWriterCancelOnContextCanceled(t *testing.T) {
-	h := &Handler{proxy: cancelProxy{}}
+	h := handlerOf(t, cancelProxy{})
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: net.TCPDestination(net.LocalHostIP, 80),
 	}})
 
 	direct := &cancelTrackingWriter{}
 	reader1, _ := pipe.New()
-	h.Dispatch(ctx, &transport.Link{Reader: reader1, Writer: direct})
+	h.Dispatch(ctx, &buf.Link{Reader: reader1, Writer: direct})
 	if direct.canceled != 1 || direct.closed != 0 {
 		t.Fatalf("direct writer: canceled=%d closed=%d, want 1, 0", direct.canceled, direct.closed)
 	}
 
 	wrappedInner := &cancelTrackingWriter{}
-	wrapped := &dispatcher.SizeStatWriter{Writer: wrappedInner}
+	wrapped := &buf.SizeStatWriter{Writer: wrappedInner}
 	reader2, _ := pipe.New()
-	h.Dispatch(ctx, &transport.Link{Reader: reader2, Writer: wrapped})
+	h.Dispatch(ctx, &buf.Link{Reader: reader2, Writer: wrapped})
 	if wrappedInner.canceled != 1 || wrappedInner.closed != 0 {
 		t.Fatalf("SizeStatWriter inner: canceled=%d closed=%d, want 1, 0", wrappedInner.canceled, wrappedInner.closed)
 	}
@@ -250,7 +256,7 @@ func TestAnEndedOutboundEndsAUDPFlowWithAReplacedTarget(t *testing.T) {
 			}})
 			uplinkReader, uplinkWriter := pipe.New(pipe.WithSizeLimit(1))
 			downlinkReader, downlinkWriter := pipe.New()
-			(&Handler{proxy: fixedErrProxy{outcome}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+			handlerOf(t, fixedErrProxy{outcome}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter})
 			if _, err := downlinkReader.ReadMultiBufferTimeout(0); err == nil || goerrors.Is(err, buf.ErrReadTimeout) {
 				t.Errorf("the reply is still open: %v", err)
 			}
@@ -264,7 +270,7 @@ func TestAnEndedOutboundEndsAUDPFlowWithAReplacedTarget(t *testing.T) {
 // muxProxy carries its flows in Mux connections, as the VLESS and VMess outbounds do.
 type muxProxy struct{ *multiplex.Client }
 
-func (m muxProxy) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+func (m muxProxy) Process(ctx context.Context, link *buf.Link) error {
 	_, err := m.Dispatch(ctx, link)
 	return err
 }
@@ -290,15 +296,15 @@ func TestTheFirstMuxFrameOfAUDPFlowWithAReplacedTargetHasItsDataAndID(t *testing
 				t.Fatal(err)
 			}
 			carrierReader, carrierWriter := pipe.New() // the server's side of the Mux connection
-			client := multiplex.NewClient(t.Context(), &vless.Multiplex{XudpConcurrency: 8, XudpProxyUDP443: "allow"},
-				func(ctx context.Context) (context.Context, *transport.Link, error) {
+			client := multiplex.NewClient(t.Context(), &vless.Multiplex{XudpMaxInnerConns: 8, XudpProxyUDP443: "allow"},
+				func(ctx context.Context) (context.Context, *buf.Link, error) {
 					fromServer, _ := pipe.New()
-					return ctx, &transport.Link{Reader: fromServer, Writer: carrierWriter}, nil
+					return ctx, &buf.Link{Reader: fromServer, Writer: carrierWriter}, nil
 				})
 			ended := make(chan struct{})
 			go func() {
 				defer close(ended)
-				(&Handler{proxy: muxProxy{client}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+				handlerOf(t, muxProxy{client}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter})
 			}()
 			defer func() { end(); <-ended }() // what it logs at its end is not for the next test
 			frame, err := carrierReader.ReadMultiBufferTimeout(5 * time.Second)
@@ -319,7 +325,7 @@ func TestTheFirstMuxFrameOfAUDPFlowWithAReplacedTargetHasItsDataAndID(t *testing
 
 type fixedErrProxy struct{ err error }
 
-func (p fixedErrProxy) Process(context.Context, *transport.Link, internet.Dialer) error { return p.err }
+func (p fixedErrProxy) Process(context.Context, *buf.Link) error { return p.err }
 
 type capturedErrTracker struct{ err error }
 
@@ -335,12 +341,17 @@ func TestHandlerLogicalDestinationHidesErrorAndKeepsCancel(t *testing.T) {
 	takeLogs := func() string { mu.Lock(); defer mu.Unlock(); out := strings.Join(lines, "\n"); lines = nil; return out }
 
 	hostErr := x509.HostnameError{Host: "handler-sni.invalid", Certificate: &x509.Certificate{DNSNames: []string{"handler-cert.invalid"}}}
-	logicalStream := &internet.MemoryStreamConfig{FinalMask: finalmask.NewFinalMask(nil, []finalmask.UDPMask{(&xdns.Config{}).Owned()}, nil, nil, nil, nil)}
+	logicalMask := internet.NewFinalMask(nil, []internet.UDPMask{(&xdns.Config{}).Owned()}, nil)
+	logical := func(err error) *Handler {
+		h := handlerOf(t, fixedErrProxy{err})
+		h.StreamSettings.FinalMask = logicalMask
+		return h
+	}
 	tracker := &capturedErrTracker{}
 	ctx := session.TrackedConnectionError(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}}), tracker)
 
 	r1, w1 := pipe.New()
-	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(hostErr)}, streamSettings: logicalStream}).Dispatch(ctx, &transport.Link{Reader: r1, Writer: w1})
+	logical(errors.New("connection ends").Base(hostErr)).Dispatch(ctx, &buf.Link{Reader: r1, Writer: w1})
 	var got x509.HostnameError
 	if logs := takeLogs(); !strings.Contains(logs, "failed to process outbound traffic") || strings.Contains(logs, "handler-sni.invalid") || strings.Contains(logs, "handler-cert.invalid") {
 		t.Fatalf("logical handler log leaked names or missed failure:\n%s", logs)
@@ -350,24 +361,28 @@ func TestHandlerLogicalDestinationHidesErrorAndKeepsCancel(t *testing.T) {
 	}
 	cw := &cancelTrackingWriter{}
 	r2, _ := pipe.New()
-	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(context.Canceled)}, streamSettings: logicalStream}).Dispatch(ctx, &transport.Link{Reader: r2, Writer: cw})
+	logical(errors.New("connection ends").Base(context.Canceled)).Dispatch(ctx, &buf.Link{Reader: r2, Writer: cw})
 	if cw.canceled != 1 || cw.closed != 0 || strings.Contains(takeLogs(), "failed to process outbound traffic") {
 		t.Fatalf("logical handler broke cancel handling: canceled=%d closed=%d", cw.canceled, cw.closed)
 	}
 	r3, w3 := pipe.New()
-	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(hostErr)}}).Dispatch(ctx, &transport.Link{Reader: r3, Writer: w3})
+	handlerOf(t, fixedErrProxy{errors.New("connection ends").Base(hostErr)}).Dispatch(ctx, &buf.Link{Reader: r3, Writer: w3})
 	if logs := takeLogs(); !strings.Contains(logs, "handler-sni.invalid") || !strings.Contains(logs, "handler-cert.invalid") {
 		t.Fatalf("ordinary handler log lost TLS names:\n%s", logs)
 	}
 }
 
-// repliedProxy delivers the reply it was given and then fails.
-type repliedProxy struct{ err error }
+// repliedProxy delivers the reply it was given and then fails; cut ends its connection in between.
+type repliedProxy struct {
+	err error
+	cut func()
+}
 
-func (p repliedProxy) Process(_ context.Context, link *transport.Link, _ internet.Dialer) error {
+func (p repliedProxy) Process(_ context.Context, link *buf.Link) error {
 	if err := link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply"))); err != nil {
 		return err
 	}
+	p.cut()
 	return p.err
 }
 
@@ -391,16 +406,17 @@ func TestAFailedOutboundLeavesItsReplyToBeRead(t *testing.T) {
 				ob = &session.Outbound{OriginalTarget: net.UDPDestination(net.ParseAddress("198.18.0.1"), 443), Target: net.UDPDestination(net.LocalHostIP, 443)}
 			}
 			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob}))
+			cut := func() {}
 			if tc.cut {
-				cancel()
+				cut = cancel
 			}
 			uplink, _ := pipe.New()
 			reply, w := pipe.New()
 			var writer buf.Writer = w
 			if through == "a counter" {
-				writer = &dispatcher.SizeStatWriter{Counter: new(statistics.Counter), Writer: w}
+				writer = &buf.SizeStatWriter{Counter: new(atomic.Int64), Writer: w}
 			}
-			(&Handler{proxy: repliedProxy{errors.New("connection ends").Base(tc.err)}}).Dispatch(ctx, &transport.Link{Reader: uplink, Writer: writer})
+			handlerOf(t, repliedProxy{errors.New("connection ends").Base(tc.err), cut}).Dispatch(ctx, &buf.Link{Reader: uplink, Writer: writer})
 			cancel()
 			got, err := reply.ReadMultiBufferTimeout(5 * time.Second)
 			if got.String() != tc.want || (err == nil) != (tc.want != "") {
@@ -411,6 +427,17 @@ func TestAFailedOutboundLeavesItsReplyToBeRead(t *testing.T) {
 			}
 		}
 	}
+}
+
+// cutProxy fails once its connection was cut.
+type cutProxy struct {
+	fixedErrProxy
+	cut func()
+}
+
+func (p cutProxy) Process(ctx context.Context, link *buf.Link) error {
+	p.cut()
+	return p.fixedErrProxy.Process(ctx, link)
 }
 
 // deferredEnd is what a Mux client returns while a reply write is still under way.
@@ -442,12 +469,13 @@ func TestAReplyStillBeingWrittenEndsAsItsOutboundSays(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}}))
+			cut := func() {}
 			if tc.cut {
-				cancel()
+				cut = cancel
 			}
 			uplinkReader, uplinkWriter := pipe.New()
 			writer := make(endedWriter)
-			(&Handler{proxy: fixedErrProxy{errors.New("ended").Base(deferredEnd{tc.failed})}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: writer})
+			handlerOf(t, cutProxy{fixedErrProxy{errors.New("ended").Base(deferredEnd{tc.failed})}, cut}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: writer})
 			cancel()
 			select {
 			case got := <-writer:

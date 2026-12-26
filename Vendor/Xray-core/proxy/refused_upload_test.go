@@ -17,16 +17,13 @@ import (
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/internal/coretest"
-	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // answers is a server that answers a part of an upload, ends its side once given is closed, and reads no more.
@@ -92,7 +89,7 @@ func TestARefusedUploadAndAWholeReply(t *testing.T) {
 			if test.stream != "" {
 				inStream, outStream = "{"+test.stream+serverTLS+"}", "{"+test.stream+clientTLS+"}"
 			}
-			refusaltest.Run(t, func(t *testing.T, given chan struct{}) (net.Destination, func(context.Context, *transport.Link) error) {
+			refusaltest.Run(t, func(t *testing.T, given chan struct{}) (net.Destination, func(context.Context, *buf.Link) error) {
 				port := coretest.FreePort(t)
 				coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0}}},
 				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s","settings":%s,"streamSettings":%s}],
@@ -100,9 +97,9 @@ func TestARefusedUploadAndAWholeReply(t *testing.T) {
 					port, test.protocol, test.server, inStream, answers(t, given)))
 				client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0,"downlinkOnly":0}}},
 				"outbounds":[{"tag":"out","protocol":"%s","settings":%s,"streamSettings":%s}]}`, test.protocol, fmt.Sprintf(test.client, port), outStream))
-				handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out").(*proxyman.Handler)
-				return net.TCPDestination(net.ParseAddress("192.0.2.1"), 80), func(ctx context.Context, link *transport.Link) error {
-					return handler.GetOutbound().Process(ctx, link, handler)
+				handler := client.Outbound.GetHandler("out").(*proxyman.Handler)
+				return net.TCPDestination(net.ParseAddress("192.0.2.1"), 80), func(ctx context.Context, link *buf.Link) error {
+					return handler.GetOutbound().Process(ctx, link)
 				}
 			})
 		})
@@ -152,15 +149,16 @@ func TestARefusedEndOfAnUploadStillHasItsReply(t *testing.T) {
 		"outbounds":[{"protocol":"freedom","settings":{"redirect":"%s","finalRules":[{"action":"allow"}]}}]}`, port, id, target.Addr()))
 	client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0,"downlinkOnly":0}}},
 		"outbounds":[{"tag":"out","protocol":"vmess","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"%s","security":"aes-128-gcm"}]}]}}]}`, port, id))
-	handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out").(*proxyman.Handler)
-	dialer := &refusingDialer{Dialer: handler, refuses: make(chan struct{}), refused: make(chan struct{})}
+	handler := client.Outbound.GetHandler("out").(*proxyman.Handler)
+	dialer := &refusingDialer{Dialer: handler.Transport, refuses: make(chan struct{}), refused: make(chan struct{})}
+	handler.Transport = dialer
 
 	uplink, upload := pipe.New()
 	reply, output := pipe.New()
 	ended := make(chan error, 1)
 	go func() {
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.ParseAddress("192.0.2.1"), 80)}})
-		err := handler.GetOutbound().Process(ctx, &transport.Link{Reader: uplink, Writer: output}, dialer)
+		err := handler.GetOutbound().Process(ctx, &buf.Link{Reader: uplink, Writer: output})
 		pipe.FailReply(ctx, output) // as the outbound's handler does
 		ended <- err
 	}()
@@ -227,14 +225,14 @@ func TestAServerThatEndsTheHandshakeGivesNoEmptyReply(t *testing.T) {
 			client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"downlinkOnly":0}}},
 				"outbounds":[{"tag":"out","protocol":"vless","streamSettings":{%s},"settings":{"vnext":[{"address":"127.0.0.1","port":%d,
 				"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}}]}`, stream, listener.Addr().(*stdnet.TCPAddr).Port))
-			handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out")
+			handler := client.Outbound.GetHandler("out")
 			uplink, upload := pipe.New()
 			if err := upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))); err != nil {
 				t.Fatal(err)
 			}
 			reply, output := pipe.New()
 			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.ParseAddress("192.0.2.1"), 80)}})
-			go handler.Dispatch(ctx, &transport.Link{Reader: uplink, Writer: output})
+			go handler.Dispatch(ctx, &buf.Link{Reader: uplink, Writer: output})
 			if got, err := reply.ReadMultiBufferTimeout(20 * time.Second); err != io.ErrClosedPipe {
 				t.Errorf("the app read %q, %v; want %v", got, err, io.ErrClosedPipe)
 			}

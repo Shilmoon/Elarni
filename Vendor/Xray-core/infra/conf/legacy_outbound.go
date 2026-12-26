@@ -230,15 +230,25 @@ func (m *MuxConfig) multiplex() (*MultiplexConfig, error) {
 	if !m.Enabled {
 		return nil, nil
 	}
-	c := &MultiplexConfig{Concurrency: m.Concurrency, XudpConcurrency: m.XudpConcurrency, XudpProxyUDP443: m.XudpProxyUDP443}
-	if c.Concurrency == 0 {
-		c.Concurrency = 8
+	c := &MultiplexConfig{MaxInnerConns: m.Concurrency, XudpMaxInnerConns: m.XudpConcurrency, XudpProxyUDP443: m.XudpProxyUDP443}
+	if c.MaxInnerConns == 0 {
+		c.MaxInnerConns = 8
 	}
-	if c.XudpConcurrency < 0 || (c.XudpConcurrency == 0 && c.Concurrency < 0) {
-		c.XudpConcurrency = -1
+	if c.XudpMaxInnerConns < 0 || (c.XudpMaxInnerConns == 0 && c.MaxInnerConns < 0) {
+		c.XudpMaxInnerConns = -1
 	}
-	c.Concurrency = max(c.Concurrency, 0)
+	c.MaxInnerConns = max(c.MaxInnerConns, 0)
 	return c, nil
+}
+
+// FlattenLegacy reads the names that "maxInnerConns" and "xudpMaxInnerConns" had at first. The new ones win.
+func (c *MultiplexConfig) FlattenLegacy() {
+	if c.MaxInnerConns == 0 {
+		c.MaxInnerConns = c.LegacyConcurrency
+	}
+	if c.XudpMaxInnerConns == 0 {
+		c.XudpMaxInnerConns = c.LegacyXudpConcurrency
+	}
 }
 
 // applyLegacyMux gives the "mux" of the outbound to a protocol that multiplexes itself.

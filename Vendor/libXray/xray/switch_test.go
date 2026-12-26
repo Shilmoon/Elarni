@@ -12,20 +12,19 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/app/dispatcher"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func runningFakeDNS(t *testing.T) featuredns.FakeDNSEngineRev0 {
 	t.Helper()
-	engine, ok := runningCore().(*core.Instance).GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngineRev0)
+	engine, ok := runningCore().(*core.Instance).FakeDNS.(featuredns.FakeDNSEngineRev0)
 	if !ok {
 		t.Fatal("the running core has no FakeDNS")
 	}
@@ -131,9 +130,9 @@ func TestSwitchKeepsTheQUICNames(t *testing.T) {
 	}
 	// routed sends payload as the first packet of a UDP flow of one pair of sockets, and tells the outbound it went to
 	routed := func(payload []byte) string {
-		d := runningCore().(*core.Instance).GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+		d := runningCore().(*core.Instance).Dispatcher.(*dispatcher.DefaultDispatcher)
 		_, before, _ := d.RecentConnections(0)
-		flow := context.WithValue(ctx, core.XrayKey(1), runningCore())
+		flow := runtime.ContextWithInstance(ctx, runningCore().(*core.Instance))
 		flow = session.ContextWithInbound(flow, &session.Inbound{Tag: "tun", Source: xnet.UDPDestination(xnet.ParseAddress("172.19.0.1"), 50000)})
 		flow = session.ContextWithOutbounds(flow, []*session.Outbound{{}})
 		flow = session.ContextWithContent(flow, &session.Content{SniffingRequest: session.SniffingRequest{
@@ -145,7 +144,7 @@ func TestSwitchKeepsTheQUICNames(t *testing.T) {
 		}
 		_, downlink := pipe.New(pipe.WithoutSizeLimit())
 		// a blackhole keeps a UDP flow for a while, so the decision is read while the flow lasts
-		go d.DispatchLink(flow, xnet.UDPDestination(xnet.ParseAddress("203.0.113.10"), 443), &transport.Link{Reader: reader, Writer: downlink})
+		go d.DispatchLink(flow, xnet.UDPDestination(xnet.ParseAddress("203.0.113.10"), 443), &buf.Link{Reader: reader, Writer: downlink})
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 			if _, _, entries := d.RecentConnections(before); len(entries) > 0 {
 				return entries[0].Outbound
@@ -191,7 +190,7 @@ func TestAFailedSwitchLeavesNoCore(t *testing.T) {
 	if runningCore() != (*core.Instance)(nil) || GetXrayState() {
 		t.Fatal("a core runs after a failed switch")
 	}
-	if ips, err := internet.LookupForIPContext(context.Background(), "forget.test", internet.DomainStrategy_USE_IP, nil); err == nil {
+	if ips, err := internet.LookupForIP(context.Background(), "forget.test", internet.DomainStrategy_USE_IP, nil); err == nil {
 		t.Fatal("the core that did not start still resolves for the system dialer: ", ips)
 	}
 	if err := RunXrayFromJSON(config); err != nil {

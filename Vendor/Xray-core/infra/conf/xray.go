@@ -16,7 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
-	core "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/transport/internet"
@@ -117,7 +117,7 @@ type InboundDetourConfig struct {
 }
 
 // Build implements Buildable.
-func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
+func (c *InboundDetourConfig) Build() (*configpb.InboundHandlerConfig, error) {
 	receiverSettings := &proxyman.ReceiverConfig{}
 
 	// TUN inbound doesn't need port configuration as it uses network interface instead
@@ -189,7 +189,7 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
 		return nil, errors.New("the masque transport can only be used by the masque inbound")
 	}
 
-	return &core.InboundHandlerConfig{
+	return &configpb.InboundHandlerConfig{
 		Tag:              c.Tag,
 		ReceiverSettings: serial.ToTypedMessage(receiverSettings),
 		ProxySettings:    serial.ToTypedMessage(ts),
@@ -247,7 +247,7 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 }
 
 // Build implements Buildable.
-func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
+func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) {
 	protocol := strings.ToLower(c.Protocol)
 	if protocol == "tuic" {
 		if err := validateTUICTransport(c); err != nil {
@@ -358,8 +358,8 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		return nil, errors.New("failed to build outbound handler for protocol ", c.Protocol).Base(err)
 	}
 
-	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "splithttp" {
-		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.Concurrency != 0 {
+	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "xhttp" {
+		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.MaxInnerConns != 0 {
 			errors.LogWarning(context.Background(), `ATTENTION: Using VLESS Multiplex over XHTTP XMUX`)
 		}
 	}
@@ -405,7 +405,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		}
 	}
 
-	return &core.OutboundHandlerConfig{
+	return &configpb.OutboundHandlerConfig{
 		SenderSettings: serial.ToTypedMessage(senderSettings),
 		Tag:            c.Tag,
 		ProxySettings:  serial.ToTypedMessage(ts),
@@ -550,7 +550,7 @@ func (c *Config) Override(o *Config, fn string) {
 }
 
 // Build implements Buildable.
-func (c *Config) Build() (*core.Config, error) {
+func (c *Config) Build() (*configpb.Config, error) {
 	if err := c.ValidateTUICChains(); err != nil {
 		return nil, err
 	}
@@ -564,7 +564,7 @@ func (c *Config) Build() (*core.Config, error) {
 		return nil, errors.New("failed to post-process configuration file").Base(err)
 	}
 
-	config := &core.Config{
+	config := &configpb.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),

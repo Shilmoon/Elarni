@@ -6,13 +6,12 @@ import (
 	"slices"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/quic"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // flowLookupContext enriches base (pinned snapshot) with the flow's logical ownership and selected
@@ -791,7 +790,7 @@ func (u *udpConnectionHandler) startSocketFlowLocked(key udpFlowKey, src, dst ne
 	}
 	conn.touch()
 	if u.alike != nil && !key.dst.IsValid() {
-		conn.route = routing_session.NewFlowRoute()
+		conn.route = routing.NewFlowRoute()
 	}
 	conn.confirmed.Store(gen)
 	if prev := u.udpConns[key]; prev != nil {

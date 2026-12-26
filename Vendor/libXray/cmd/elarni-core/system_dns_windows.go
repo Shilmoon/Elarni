@@ -16,8 +16,8 @@ import (
 	"unsafe"
 
 	libdns "github.com/xtls/libxray/dns"
+	features_dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/flightrecorder"
-	features_dns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"

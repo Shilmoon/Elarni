@@ -7,34 +7,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 )
-
-// NormalizeConfig validates the pool settings and returns nil when both are 0.
-// Elarni: older profiles say with an "xudpConcurrency" below 0 that UDP is not multiplexed.
-func NormalizeConfig(config *vless.Multiplex) (*vless.Multiplex, error) {
-	if config.GetConcurrency() < 0 {
-		return nil, errors.New(`multiplex "concurrency" must be non-negative`)
-	}
-	switch config.GetXudpProxyUDP443() {
-	case "", "reject", "allow", "skip":
-	default:
-		return nil, errors.New(`unknown "xudpProxyUDP443": `, config.GetXudpProxyUDP443())
-	}
-	if config.GetConcurrency() == 0 && config.GetXudpConcurrency() == 0 {
-		return nil, nil
-	}
-	return config, nil
-}
 
 // Client owns the logical stream pools.
 type Client struct {
@@ -43,19 +25,21 @@ type Client struct {
 	udp    *Pool
 }
 
-func NewClient(ctx context.Context, config *vless.Multiplex, open func(context.Context) (context.Context, *transport.Link, error)) *Client {
+func NewClient(ctx context.Context, config *vless.Multiplex, open func(context.Context) (context.Context, *buf.Link, error)) *Client {
 	c := &Client{config: config}
-	const maxReuseTimes = 1024
-	if config.Concurrency > 0 {
-		c.tcp = NewPool(ctx, ClientStrategy{MaxConcurrency: uint32(config.Concurrency), MaxConnection: maxReuseTimes}, open)
+	pool := func(maxInnerConns, maxReuseTimes int32) *Pool {
+		return NewPool(ctx, ClientStrategy{MaxInnerConns: uint32(maxInnerConns), MaxReuseTimes: uint32(maxReuseTimes)}, open)
 	}
-	if config.XudpConcurrency > 0 {
-		c.udp = NewPool(ctx, ClientStrategy{MaxConcurrency: uint32(config.XudpConcurrency), MaxConnection: maxReuseTimes}, open)
+	if config.MaxInnerConns > 0 {
+		c.tcp = pool(config.MaxInnerConns, config.MaxReuseTimes)
+	}
+	if config.XudpMaxInnerConns > 0 {
+		c.udp = pool(config.XudpMaxInnerConns, config.XudpMaxReuseTimes)
 	}
 	return c
 }
 
-func (c *Client) Dispatch(ctx context.Context, link *transport.Link) (bool, error) {
+func (c *Client) Dispatch(ctx context.Context, link *buf.Link) (bool, error) {
 	if c == nil {
 		return false, nil
 	}
@@ -72,7 +56,7 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link) (bool, erro
 				return false, nil
 			}
 		}
-		if c.config.GetXudpConcurrency() < 0 {
+		if c.config.GetXudpMaxInnerConns() < 0 { // Elarni: UDP is not multiplexed
 			return false, nil
 		}
 		if c.udp != nil {
@@ -95,7 +79,7 @@ func (d deferredWriterClose) Failed() bool { return d.failed }
 
 // Dispatch runs a logical child. The caller owns the application endpoints.
 // Elarni: a child whose reply was cut ends with an error, and the caller fails the application writer.
-func Dispatch(ctx context.Context, link *transport.Link, admit func(context.Context, *Session) error, finish ...func(context.Context)) error {
+func Dispatch(ctx context.Context, link *buf.Link, admit func(context.Context, *Session) error, finish ...func(context.Context)) error {
 	s := NewSession(ctx, link)
 	if err := admit(ctx, s); err != nil {
 		return err
@@ -141,7 +125,7 @@ type Pool struct {
 	workers  []*ClientWorker
 	watching bool // retireWorkers runs on each socket path change
 	strategy ClientStrategy
-	open     func(context.Context) (context.Context, *transport.Link, error)
+	open     func(context.Context) (context.Context, *buf.Link, error)
 }
 
 // opening is a carrier on its way. The flows that wait for it fail with it.
@@ -152,7 +136,7 @@ type opening struct {
 }
 
 // NewPool borrows ctx; open must return a context derived from its input context.
-func NewPool(ctx context.Context, strategy ClientStrategy, open func(context.Context) (context.Context, *transport.Link, error)) *Pool {
+func NewPool(ctx context.Context, strategy ClientStrategy, open func(context.Context) (context.Context, *buf.Link, error)) *Pool {
 	return &Pool{ctx: ctx, opening: make(map[routing.FlowOwnerKey][]*opening), strategy: strategy, open: open}
 }
 
@@ -199,10 +183,7 @@ func carrierContext(ctx, flow context.Context) context.Context {
 	if client := dns.FlowClient(flow, nil); client != nil {
 		ctx = dns.ContextWithFlowClient(ctx, client)
 	}
-	if features := internet.SystemDialerFeatures(flow); features != nil {
-		ctx = internet.ContextWithSystemDialerFeatures(ctx, features)
-	}
-	return ctx
+	return internet.ContextWithSystemDialerFeatures(ctx, internet.SystemDialerFeatures(flow))
 }
 
 func (p *Pool) Admit(ctx context.Context, s *Session) error {
@@ -226,7 +207,7 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 			}
 		}
 		i := slices.IndexFunc(p.opening[owner], func(o *opening) bool {
-			return p.strategy.MaxConcurrency == 0 || o.flows < p.strategy.MaxConcurrency
+			return p.strategy.MaxInnerConns == 0 || o.flows < p.strategy.MaxInnerConns
 		})
 		if i < 0 {
 			p.opening[owner] = append(p.opening[owner], mine)
@@ -312,8 +293,8 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 }
 
 type ClientStrategy struct {
-	MaxConcurrency uint32
-	MaxConnection  uint32
+	MaxInnerConns uint32
+	MaxReuseTimes uint32
 }
 
 type ClientWorker struct {
@@ -322,9 +303,9 @@ type ClientWorker struct {
 	owner    routing.FlowOwnerKey // Elarni: whose flows it carries
 }
 
-func NewClientWorker(ctx context.Context, stream transport.Link, strategy ClientStrategy) *ClientWorker {
+func NewClientWorker(ctx context.Context, stream buf.Link, strategy ClientStrategy) *ClientWorker {
 	c := &ClientWorker{carrier: newCarrier(ctx, stream, 16*time.Second, true), strategy: strategy}
-	go c.run(context.Background(), nil)
+	go c.run(ctx, nil)
 	return c
 }
 
@@ -363,8 +344,8 @@ func (m *ClientWorker) TryAdmit(ctx context.Context, s *Session) bool {
 	m.Lock()
 	defer m.Unlock()
 	if ctx.Err() != nil || m.Closed() || m.retired || m.count == 65535 ||
-		(m.strategy.MaxConcurrency > 0 && m.active >= int(m.strategy.MaxConcurrency)) ||
-		(m.strategy.MaxConnection > 0 && uint32(m.count) >= m.strategy.MaxConnection) {
+		(m.strategy.MaxInnerConns > 0 && m.active >= int(m.strategy.MaxInnerConns)) ||
+		(m.strategy.MaxReuseTimes > 0 && uint32(m.count) >= m.strategy.MaxReuseTimes) {
 		return false
 	}
 	s.parent, s.ID, s.phase, s.done = m.carrier, m.count+1, outputOpen, make(chan struct{})

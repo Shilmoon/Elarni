@@ -2,12 +2,13 @@ package xdns
 
 import (
 	"bytes"
+	"context"
 	gonet "net"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -34,14 +35,14 @@ func TestTwoResolversCarryDistinctQuestionsAndLargeReplies(t *testing.T) {
 		servers[addr] = server
 		cfg.Resolvers = append(cfg.Resolvers, &ResolverProto{Type: "udp", Addr: addr})
 	}
-	dialer := &finalmask.Dialer{DialUDP: func(dest net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, dest net.Destination) (net.PacketConn, net.Addr, error) {
 		c, err := gonet.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return &net.PacketConnWrapper{PacketConn: c, Dest: servers[dest.NetAddr()].LocalAddr()}, nil
+		return c, servers[dest.NetAddr()].LocalAddr(), nil
 	}}
-	conn, err := NewClient(cfg, dialer)
+	conn, err := NewClient(context.Background(), cfg, dialer)
 	if err != nil {
 		t.Fatal(err)
 	}

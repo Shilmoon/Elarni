@@ -20,8 +20,6 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
-	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -1732,7 +1730,7 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 	}
 	// Switch Recovery rule set -> authoritative DNSView changes immediately!
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	coreServerMu.Unlock()
 	if _, err := routes.Select("elarni-failover", "backup-freedom", "alt-dns-set"); err != nil {
 		t.Fatalf("routes.Select(alt-dns-set) failed: %v", err)
@@ -2695,7 +2693,7 @@ func TestPingRunningCoreRouteSwitchWhileQueuedRequeuesAndPacesNewOutbound(t *tes
 	}
 
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	coreServerMu.Unlock()
 	if _, err := routes.Select("elarni-failover", "ob-a", ""); err != nil {
 		t.Fatalf("Select(ob-a) failed: %v", err)

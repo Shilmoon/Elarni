@@ -1,6 +1,7 @@
 package xdns
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 var accountStart = time.Unix(1_700_000_000, 0)
@@ -286,23 +287,23 @@ func TestAccountAdmitsClientsUpToItsCap(t *testing.T) {
 	a, _ := testAccount(l)
 	var dials atomic.Int32
 	fail := false
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 		if dials.Add(1); fail {
-			return nil, errors.New("no socket")
+			return nil, nil, errors.New("no socket")
 		}
-		return &net.PacketConnWrapper{PacketConn: &inertPacketConn{done: make(chan struct{})}, Dest: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}}, nil
+		return &inertPacketConn{done: make(chan struct{})}, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
 	}}
 	config := ownershipConfig("192.0.2.53:53")
-	first, err := newClientOn(a, config.newMask(), dialer, new(counts))
+	first, err := newClientOn(context.Background(), a, config.newMask(), dialer, new(counts))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := newClientOn(a, config.newMask(), dialer, new(counts))
+	second, err := newClientOn(context.Background(), a, config.newMask(), dialer, new(counts))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	if _, err := newClientOn(a, config.newMask(), dialer, new(counts)); !errors.Is(err, errTooManyClients) || dials.Load() != 2 {
+	if _, err := newClientOn(context.Background(), a, config.newMask(), dialer, new(counts)); !errors.Is(err, errTooManyClients) || dials.Load() != 2 {
 		t.Fatalf("a third client: %v after %d dials, want %v after 2", err, dials.Load(), errTooManyClients)
 	}
 	first.Close()
@@ -312,11 +313,11 @@ func TestAccountAdmitsClientsUpToItsCap(t *testing.T) {
 	}
 	// a client that fails to start gives its place back
 	fail = true
-	if _, err := newClientOn(a, config.newMask(), dialer, new(counts)); err == nil || errors.Is(err, errTooManyClients) {
+	if _, err := newClientOn(context.Background(), a, config.newMask(), dialer, new(counts)); err == nil || errors.Is(err, errTooManyClients) {
 		t.Fatalf("a client without a socket: %v", err)
 	}
 	fail = false
-	third, err := newClientOn(a, config.newMask(), dialer, new(counts))
+	third, err := newClientOn(context.Background(), a, config.newMask(), dialer, new(counts))
 	if err != nil {
 		t.Fatalf("a client after a Close and a failed start: %v", err)
 	}

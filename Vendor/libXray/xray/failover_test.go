@@ -21,19 +21,18 @@ import (
 	"github.com/xtls/libxray/nodep"
 	"github.com/xtls/xray-core/app/dispatcher"
 	appdns "github.com/xtls/xray-core/app/dns"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/infra/conf"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/proxy"
 )
 
@@ -1366,13 +1365,13 @@ type lostQueries struct {
 func (*lostQueries) Type() interface{} { return nil }
 func (*lostQueries) Start() error      { return nil }
 func (*lostQueries) Close() error      { return nil }
-func (*lostQueries) DispatchLink(context.Context, xnet.Destination, *transport.Link) error {
+func (*lostQueries) DispatchLink(context.Context, xnet.Destination, *buf.Link) error {
 	return nil
 }
 
-func (q *lostQueries) Dispatch(context.Context, xnet.Destination) (*transport.Link, error) {
+func (q *lostQueries) Dispatch(context.Context, xnet.Destination) (*buf.Link, error) {
 	answers, _ := pipe.New(pipe.WithoutSizeLimit())
-	return &transport.Link{Reader: answers, Writer: q}, nil
+	return &buf.Link{Reader: answers, Writer: q}, nil
 }
 
 func (q *lostQueries) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -1414,7 +1413,7 @@ func TestFailoverHasAFailedLookupMadeAgainAfterTheMove(t *testing.T) {
 	queries := &lostQueries{ids: map[uint16]bool{}}
 	names := appdns.NewClassicNameServer(xnet.UDPDestination(xnet.ParseAddress("192.0.2.53"), 53), queries, true, false, 0, nil)
 	defer names.Close()
-	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), core.XrayKey(1), coreServer))
+	ctx, cancel := context.WithCancel(runtime.ContextWithInstance(context.Background(), coreServer))
 	defer cancel()
 	lookup := func() { go names.QueryIP(ctx, "site.test", featuredns.IPOption{IPv4Enable: true}) }
 	lookup()
@@ -1715,9 +1714,9 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 	}
 	defer func() { _ = server.Close() }()
 
-	routes := server.GetFeature(routing.RouterType()).(*router.Router)
-	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	open := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	routes := server.Router
+	manager := server.Outbound
+	open := server.Dispatcher.(*dispatcher.DefaultDispatcher)
 	healthOf := func(tag string) *proxyman.Health {
 		return manager.GetHandler(tag).(*proxyman.Handler).Health()
 	}
@@ -1804,8 +1803,8 @@ func TestFailoverReapClosesSilentConnectionsAtSameClockTick(t *testing.T) {
 	timings := testFailoverTimings()
 	c := startFailoverCore(t, timings)
 	server := runningCore().(*core.Instance)
-	open := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
-	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	open := server.Dispatcher.(*dispatcher.DefaultDispatcher)
+	manager := server.Outbound
 	healthA := manager.GetHandler("a").(interface{ Health() *proxyman.Health }).Health()
 	healthB := manager.GetHandler("b").(interface{ Health() *proxyman.Health }).Health()
 
@@ -2106,7 +2105,7 @@ func TestFailoverSilenceReapSparesPolicyGroupsDirectAndIdlePerAppSharingServer(t
 
 	// Owner-scoped policy reap of G1 closes ONLY G1 while G2 (sharing the exact same outbound
 	// handler "elarni-policy-client-b"!), Per-App, Direct, and Recovery A survive untouched.
-	open := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	open := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher)
 	if closed := open.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-b", 1); closed != 1 {
 		t.Fatalf("ClosePolicyGroupConnections(g1) = %d, want 1", closed)
 	}
@@ -2723,7 +2722,7 @@ func TestFailoverProbesAnXDNSMemberByACompletedAnswerOnly(t *testing.T) {
 		asked = nil
 		mu.Unlock()
 		f := &failover{spec: FailoverSpec{Balancer: "elarni-failover"}, timings: timings, scheduler: scheduler, server: server,
-			routes: server.GetFeature(routing.RouterType()).(*router.Router)}
+			routes: server.Router}
 		for _, page := range pages {
 			f.spec.Targets = append(f.spec.Targets, FailoverTarget{URL: "http://probe.test" + page})
 		}
@@ -2868,11 +2867,11 @@ func (pages *heldPages) selector(t *testing.T, xdns bool) *failover {
 	timings.probe = 5 * time.Second
 	timings.transfer = nodep.TransferLimits{Total: 5 * time.Second, Idle: 5 * time.Second, Pass: failoverBody / 2}
 	server := runningCore().(*core.Instance)
-	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := server.Outbound
 	f := &failover{spec: FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "b"},
 		Targets: []FailoverTarget{{URL: "http://probe.test/"}}, Transfers: []FailoverTarget{{URL: "http://probe.test/big"}}},
-		timings: timings, scheduler: testProbeScheduler(t), server: server, routes: server.GetFeature(routing.RouterType()).(*router.Router),
-		open: server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher), done: make(chan struct{}), turn: make(chan struct{})}
+		timings: timings, scheduler: testProbeScheduler(t), server: server, routes: server.Router,
+		open: server.Dispatcher.(*dispatcher.DefaultDispatcher), done: make(chan struct{}), turn: make(chan struct{})}
 	for _, tag := range []string{"a", "b"} {
 		f.members = append(f.members, &failoverMember{tag: tag, xdns: tag == "b" && xdns,
 			health: manager.GetHandler(tag).(*proxyman.Handler).Health()})

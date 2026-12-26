@@ -10,21 +10,18 @@ import (
 	"testing"
 	"time"
 
-	appstats "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
 )
 
 type udpRoundTripDispatcher struct {
 	routing.Dispatcher
-	dispatch func(*transport.Link) error
+	dispatch func(*buf.Link) error
 }
 
-func (d *udpRoundTripDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *udpRoundTripDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	return d.dispatch(link)
 }
 
@@ -50,8 +47,8 @@ func testUDPStatsPreservePacketDestinations(t *testing.T, payload []byte) {
 			observed := make(chan *net.Destination, 2)
 			replies := make(chan net.Destination, 2)
 			done := make(chan struct{})
-			var up, down, sessions appstats.Counter
-			dispatcher := &udpRoundTripDispatcher{dispatch: func(link *transport.Link) error {
+			var up, down, sessions testCounter
+			dispatcher := &udpRoundTripDispatcher{dispatch: func(link *buf.Link) error {
 				for i := range peers {
 					data, err := link.Reader.ReadMultiBuffer()
 					if err != nil {
@@ -328,7 +325,7 @@ func TestUDPToAFakeNameWithAnotherRouteStartsItsOwnFlow(t *testing.T) {
 	}, nil)
 	asked := make(chan net.Destination, fakeNameLimit+4)
 	answers := make(chan bool)
-	handler.alike = func(_ context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
+	handler.alike = func(_ context.Context, _ *routing.FlowRoute, dst net.Destination) bool {
 		asked <- dst
 		return <-answers
 	}
@@ -394,7 +391,7 @@ func TestUDPFakeNameOfAFlowThatWasNeverRoutedStartsItsOwnFlow(t *testing.T) {
 		return net.ParseAddress("203.0.113.6"), nil
 	}, nil)
 	// As the dispatcher answers: once the flow is routed or over.
-	handler.alike = func(_ context.Context, flow *routing_session.FlowRoute, _ net.Destination) bool {
+	handler.alike = func(_ context.Context, flow *routing.FlowRoute, _ net.Destination) bool {
 		_, _, _, routed := flow.WaitOwnership()
 		return routed
 	}
@@ -455,11 +452,11 @@ func TestUDPWriteReportsDeviceFailure(t *testing.T) {
 
 type udpTestDispatcher struct {
 	routing.Dispatcher
-	link chan *transport.Link
+	link chan *buf.Link
 	done chan struct{}
 }
 
-func (d *udpTestDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *udpTestDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	defer close(d.done)
 	d.link <- link
 	for {
@@ -474,7 +471,7 @@ func (d *udpTestDispatcher) DispatchLink(_ context.Context, _ net.Destination, l
 // Stopping the stack must end UDP sessions whose outbound still waits for packets (Elarni): they would
 // otherwise hold their goroutines and slots until the connection idle timeout.
 func TestStackShutdownClosesUDPReader(t *testing.T) {
-	dispatcher := &udpTestDispatcher{link: make(chan *transport.Link, 1), done: make(chan struct{})}
+	dispatcher := &udpTestDispatcher{link: make(chan *buf.Link, 1), done: make(chan struct{})}
 	handler := &Handler{ctx: context.Background(), config: &Config{}, dispatcher: dispatcher}
 	l := newLink()
 	l.out = func([]byte) {}
@@ -504,7 +501,7 @@ func TestUDPSocketGetsSeparateFlowForDNS(t *testing.T) {
 		type arrival struct{ flow, peer net.Destination }
 		arrivals := make(chan arrival, 8)
 		handler := &Handler{ctx: context.Background(), config: &Config{}}
-		handler.dispatcher = &udpRoundTripDispatcher{dispatch: func(link *transport.Link) error {
+		handler.dispatcher = &udpRoundTripDispatcher{dispatch: func(link *buf.Link) error {
 			var flow net.Destination
 			for {
 				mb, err := link.Reader.ReadMultiBuffer()

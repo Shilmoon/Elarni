@@ -11,14 +11,13 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
-	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: a check of the running core followed its routing rules, so an answer that came direct
@@ -285,12 +284,9 @@ func (c *runningCoreCheck) stale() bool {
 func resolveRunningCoreRouteWithFallback(server *core.Instance, sched *ProbeScheduler, rawURL string) runningCoreRouteInfo {
 	routeInfo := resolveRunningCoreRoutedOutbound(server, rawURL)
 	if routeInfo.outboundTag == "" && server != nil {
-		if manager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && manager != nil {
-			if def := manager.GetDefaultHandler(); def != nil {
-				routeInfo.outboundTag = def.Tag()
-				routeInfo.defaultHandler = def
-				return routeInfo
-			}
+		if def := server.Outbound.GetDefaultHandler(); def != nil {
+			routeInfo.outboundTag = def.Tag()
+			routeInfo.defaultHandler = def
 		}
 	}
 	return routeInfo
@@ -321,8 +317,8 @@ func resolveRunningCoreRoutedOutbound(server *core.Instance, rawURL string) runn
 	if err != nil || !dest.IsValid() {
 		return runningCoreRouteInfo{}
 	}
-	routes, ok := server.GetFeature(routing.RouterType()).(*router.Router)
-	if !ok || routes == nil {
+	routes := server.Router
+	if !routes.Enabled() {
 		return runningCoreRouteInfo{}
 	}
 	pinnedCtx := routes.Pin(context.Background())

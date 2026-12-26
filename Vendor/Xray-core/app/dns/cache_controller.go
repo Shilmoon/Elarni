@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
+	dns_feature "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/common/task"
-	dns_feature "github.com/xtls/xray-core/features/dns"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sync/singleflight"
@@ -77,14 +77,6 @@ func (c *CacheController) Close() error {
 
 	c.cancel()
 	return c.cacheCleanup.Close()
-}
-
-func (c *CacheController) context() context.Context {
-	return c.ctx
-}
-
-func (c *CacheController) done() <-chan struct{} {
-	return c.ctx.Done()
 }
 
 // CacheCleanup clears expired items from cache

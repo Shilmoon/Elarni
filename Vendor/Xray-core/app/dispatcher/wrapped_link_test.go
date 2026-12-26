@@ -10,16 +10,15 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // dispatchTo sends link through the dispatcher to an outbound that does end with it.
-func dispatchTo(t *testing.T, link *transport.Link, sniffing bool, end func(link *transport.Link)) {
+func dispatchTo(t *testing.T, link *buf.Link, sniffing bool, end func(link *buf.Link)) {
 	t.Helper()
 	sets := newFlowSets(t)
-	sets.handlers.again["own-direct"] = func(_ context.Context, link *transport.Link) { end(link) }
+	sets.handlers.again["own-direct"] = func(_ context.Context, link *buf.Link) { end(link) }
 	ctx := session.ContextWithContent(sets.ctx, &session.Content{SniffingRequest: session.SniffingRequest{Enabled: sniffing}})
 	common.Must(sets.dispatcher.DispatchLink(ctx, net.TCPDestination(net.ParseAddress("192.0.2.1"), 80), link))
 }
@@ -41,7 +40,7 @@ func TestAnEndedOutboundEndsTheUplinkOfADispatchedPipe(t *testing.T) {
 				for upload.WriteMultiBuffer(firstBytes()) == nil { // the second waits until the first is read
 				}
 			}()
-			dispatchTo(t, &transport.Link{Reader: uplink, Writer: reply}, sniffing, func(link *transport.Link) { common.Interrupt(link.Reader) })
+			dispatchTo(t, &buf.Link{Reader: uplink, Writer: reply}, sniffing, func(link *buf.Link) { common.Interrupt(link.Reader) })
 			select {
 			case <-ended:
 			case <-time.After(5 * time.Second):
@@ -76,7 +75,7 @@ func TestAnEndedUplinkLeavesTheConnectionOpenForTheReply(t *testing.T) {
 				reply, _ := io.ReadAll(app)
 				got <- reply
 			}()
-			dispatchTo(t, &transport.Link{Reader: wrap(closable), Writer: buf.NewWriter(conn)}, false, func(link *transport.Link) {
+			dispatchTo(t, &buf.Link{Reader: wrap(closable), Writer: buf.NewWriter(conn)}, false, func(link *buf.Link) {
 				common.Interrupt(link.Reader)
 				link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply")))
 			})

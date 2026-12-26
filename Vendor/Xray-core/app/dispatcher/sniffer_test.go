@@ -10,9 +10,8 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // A short first payload that no sniffer can match waited 200 ms for more data, which
@@ -47,9 +46,7 @@ func TestShortPayloadsThatMatchNoProtocolEndSniffingAtOnce(t *testing.T) {
 // A client of a server-first protocol sends nothing, so sniffing it waited the full 200 ms
 // before the outbound was even dialed, and the server's greeting with it.
 func TestServerFirstPortsSkipTheSniffWait(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+	ctx := context.Background()
 	for _, c := range []struct {
 		dest net.Destination
 		wait bool
@@ -61,7 +58,7 @@ func TestServerFirstPortsSkipTheSniffWait(t *testing.T) {
 	} {
 		reader, writer := pipe.New(pipe.WithoutSizeLimit())
 		start := time.Now()
-		_, err := sniffer(ctx, &cachedReader{reader: reader}, false, c.dest)
+		_, err := new(DefaultDispatcher).sniff(ctx, &cachedReader{reader: reader}, false, c.dest)
 		waited := time.Since(start) >= 150*time.Millisecond
 		writer.Close()
 		if err == nil || waited != c.wait {
@@ -74,8 +71,6 @@ func TestServerFirstPortsSkipTheSniffWait(t *testing.T) {
 // outside the list) is marked, so its outbound sends the request at once instead of waiting another
 // 100-500 ms for bytes that only come after the server's greeting.
 func TestSilentClientsAreMarkedAfterTheSniffWait(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	for _, c := range []struct {
 		name    string
 		dest    net.Destination
@@ -88,12 +83,12 @@ func TestSilentClientsAreMarkedAfterTheSniffWait(t *testing.T) {
 		{"silent UDP client", net.UDPDestination(net.LocalHostIP, 2525), "", false},
 	} {
 		content := &session.Content{}
-		ctx := session.ContextWithContent(context.WithValue(context.Background(), core.XrayKey(1), instance), content)
+		ctx := session.ContextWithContent(context.Background(), content)
 		reader, writer := pipe.New(pipe.WithoutSizeLimit())
 		if c.payload != "" {
 			common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte(c.payload))))
 		}
-		sniffer(ctx, &cachedReader{reader: reader}, false, c.dest)
+		new(DefaultDispatcher).sniff(ctx, &cachedReader{reader: reader}, false, c.dest)
 		writer.Close()
 		if content.ClientSilent != c.silent {
 			t.Errorf("%s: ClientSilent %v, want %v", c.name, content.ClientSilent, c.silent)
@@ -113,9 +108,7 @@ func TestClientHelloInSeveralSegmentsIsSniffed(t *testing.T) {
 	client.Close()
 	server.Close()
 
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+	ctx := context.Background()
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	go func() {
 		for _, part := range [][]byte{hello[:40], hello[40:300], hello[300:700], hello[700:]} {
@@ -123,7 +116,7 @@ func TestClientHelloInSeveralSegmentsIsSniffed(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()
-	result, err := sniffer(ctx, &cachedReader{reader: reader}, false, net.TCPDestination(net.LocalHostIP, 443))
+	result, err := new(DefaultDispatcher).sniff(ctx, &cachedReader{reader: reader}, false, net.TCPDestination(net.LocalHostIP, 443))
 	writer.Close()
 	if err != nil || result.Domain() != "split.example.com" {
 		t.Fatalf("a %d-byte ClientHello in four segments sniffed as %v, %v", len(hello), result, err)

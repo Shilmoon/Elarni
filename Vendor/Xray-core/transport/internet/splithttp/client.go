@@ -284,9 +284,10 @@ func (c *DefaultDialerClient) putUploadConn(conn *H1Conn) {
 	c.uploadConns = append(c.uploadConns, conn)
 }
 
-// HTTP/1.1 downloads and HTTP/2 close themselves; HTTP/3 and the HTTP/1.1
-// upload connections are closed here
+// HTTP/1.1 downloads close themselves; the idle HTTP/2 connections, HTTP/3 and
+// the HTTP/1.1 upload connections are closed here
 func (c *DefaultDialerClient) Close() error {
+	c.client.CloseIdleConnections()
 	transport := c.client.Transport
 	if h3Transport, ok := transport.(*http3.Transport); ok {
 		h3Transport.Close()

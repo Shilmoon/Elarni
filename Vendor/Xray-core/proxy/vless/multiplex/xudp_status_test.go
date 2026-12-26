@@ -9,8 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // The cleanup of the ended XUDP sessions reads the status of every session once a minute, while a flow starts.
@@ -18,7 +17,7 @@ import (
 func TestAnXUDPSessionStartsWhileTheCleanupReadsIt(t *testing.T) {
 	up, client := pipe.New(pipe.WithoutSizeLimit())
 	_, down := pipe.New(pipe.WithoutSizeLimit())
-	server := NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &transport.Link{Reader: up, Writer: down})
+	server := NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &buf.Link{Reader: up, Writer: down})
 	id := [8]byte{'s', 't', 'a', 't', 'u', 's'}
 	defer func() {
 		server.Close()
@@ -74,7 +73,7 @@ func TestAnXUDPSessionIsTakenOverAsItStarts(t *testing.T) {
 		for range 20 {
 			up, client := pipe.New(pipe.WithoutSizeLimit())
 			_, down := pipe.New(pipe.WithoutSizeLimit())
-			server := NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &transport.Link{Reader: up, Writer: down})
+			server := NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &buf.Link{Reader: up, Writer: down})
 			defer server.Close()
 			clients = append(clients, client)
 		}

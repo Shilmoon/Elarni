@@ -6,19 +6,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
 var (
-	_ dns.ContextClient        = (*DNS)(nil)
-	_ dns.ContextClient        = standby{}
 	_ dns.PolicyContextRetirer = (*DNS)(nil)
 	_ dns.PathMover            = (*DNS)(nil)
 )
@@ -65,20 +63,13 @@ func (s *DNS) NewView(name string, config *Config) (*DNS, error) {
 	if s.views[name] != nil {
 		return nil, errors.New("the rule set ", name, " has its DNS")
 	}
-	view, err := New(routing.ContextWithRuleSet(s.ctx, name), config)
+	// A name server that gives fake addresses takes them from the tunnel's one pool for all its rule sets.
+	view, err := New(routing.ContextWithRuleSet(s.ctx, name), config, s.dispatcher, s.fakeDNS)
 	if err != nil {
 		return nil, err
 	}
 	view.parent = s
 	view.pool = s.pool
-	for _, client := range view.clients {
-		// The fake addresses are the tunnel's (one pool for all its rule sets): a tunnel without
-		// them has left such a name server with nothing to answer with.
-		if fake, ok := client.server.(*FakeDNSServer); ok && fake.fakeDNSEngine == nil {
-			view.Close()
-			return nil, errors.New("the DNS of the rule set ", name, " gives fake addresses, and the tunnel has no FakeDNS")
-		}
-	}
 	if s.started {
 		if err := view.Start(); err != nil {
 			view.Close()
@@ -108,13 +99,8 @@ func (s *DNS) every() []*DNS {
 type standby struct{ *DNS }
 
 // LookupIP implements dns.Client. The answer is given to no app: it is not recorded as one.
-func (s standby) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	return s.lookupIP(domain, option, false)
-}
-
-// LookupIPContext implements dns.ContextClient for standby lookups (not recorded as app answers).
-func (s standby) LookupIPContext(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	return s.lookupIPContext(ctx, domain, option, false)
+func (s standby) LookupIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	return s.lookupIP(ctx, domain, option, false)
 }
 
 // Standby returns s for the lookups made to check a server that stands by while another is in
@@ -198,38 +184,6 @@ func (s *DNS) RetirePolicyGroup(policyGroup string, beforeGeneration uint64) {
 // ruleSet after a global Recovery move switches away from that rule set.
 func (s *DNS) RetireRuleSet(ruleSet string) {
 	s.pool.retireRuleSet(ruleSet)
-}
-
-// LookupIPContext implements dns.ContextClient: resolves domain inside the isolated F5 DNS
-// context carried on ctx (or falls back to the base view when ctx carries no F5 context).
-func (s *DNS) LookupIPContext(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	return s.lookupIPContext(ctx, domain, option, true)
-}
-
-func (s *DNS) lookupIPContext(ctx context.Context, domain string, option dns.IPOption, record bool) ([]net.IP, uint32, error) {
-	if s.script != nil {
-		return s.lookupIP(domain, option, record)
-	}
-	// Break recursive bootstrap lookups triggered from inside an isolated resolver dial.
-	if ctx != nil && ctx.Value(ownLinkKey{}) != nil {
-		return s.lookupIP(domain, option, record)
-	}
-	key, ok := s.dnsContextKeyFromLookup(ctx)
-	if !ok {
-		return s.lookupIP(domain, option, record)
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, 0, ctx.Err()
-	}
-	dc, clients, err := s.pool.acquire(s, ctx, key)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer dc.release()
-
-	lookupCtx, cancel := mergeLookupContext(dc.ctx, ctx)
-	defer cancel()
-	return s.lookupIPWith(lookupCtx, clients, domain, option, record)
 }
 
 func (s *DNS) handlerIncarnation(tag string) uint64 {
@@ -626,7 +580,7 @@ func newDNSContext(view *DNS, key routing.DNSContextKey, pinEgress bool, onClose
 
 	clients := make([]*Client, 0, len(view.clients))
 	for _, tmpl := range view.clients {
-		cloned, err := tmpl.cloneForContext(ctx)
+		cloned, err := tmpl.cloneForContext()
 		if err != nil {
 			cancel()
 			for _, made := range clients {

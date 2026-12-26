@@ -8,8 +8,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // A client can send what is no mux frame, so the server worker ends; its downlink must end too, or the inbound
@@ -17,7 +16,7 @@ import (
 func TestServerWorkerEndEndsItsDownlink(t *testing.T) {
 	uplink, carrier := pipe.New(pipe.WithoutSizeLimit())
 	downlink, answers := pipe.New(pipe.WithoutSizeLimit())
-	NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &transport.Link{Reader: uplink, Writer: answers})
+	NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &buf.Link{Reader: uplink, Writer: answers})
 	if err := carrier.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("GET / HTTP/1.1\r\nHost: v1.mux.cool\r\n\r\n"))}); err != nil {
 		t.Fatal(err)
 	}
@@ -49,10 +48,10 @@ func TestServerWorkerEndFreesABlockedWriter(t *testing.T) {
 	stuck := &stuckWriter{writing: make(chan struct{}), interrupted: make(chan struct{})}
 	uplink, carrier := pipe.New(pipe.WithoutSizeLimit())
 	written := make(chan error, 1)
-	NewServerWorker(context.Background(), func(_ context.Context, _ net.Destination, link *transport.Link) error {
+	NewServerWorker(context.Background(), func(_ context.Context, _ net.Destination, link *buf.Link) error {
 		written <- link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply")))
 		return nil
-	}, &transport.Link{Reader: uplink, Writer: stuck})
+	}, &buf.Link{Reader: uplink, Writer: stuck})
 	if err := writeFrames(&Session{ID: 1, target: net.TCPDestination(net.LocalHostIP, 443), first: true}, carrier, nil); err != nil {
 		t.Fatal(err)
 	}

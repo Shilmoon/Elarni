@@ -29,10 +29,10 @@ func silentIPv6Server(t *testing.T) (*udptest.SilentSocket, xnet.Port) {
 		}
 		port := xnet.Port(silent.LocalAddr().(*net.UDPAddr).Port)
 		listener, err := Listen(context.Background(), xnet.LocalHostIP, port, &internet.MemoryStreamConfig{
-			ProtocolName:     protocolName,
+			ProtocolName:     "hysteria",
 			ProtocolSettings: &Config{Auth: "p"},
 			SecuritySettings: &tls.Config{Certificate: []*tls.Certificate{serverCertificate()}},
-		}, func(conn stat.Connection) { conn.Close() })
+		}, func(_ context.Context, conn stat.Connection) { conn.Close() })
 		if err != nil {
 			silent.Close()
 			continue
@@ -53,12 +53,10 @@ func serverCertificate() *tls.Certificate {
 
 // nameClient is a stream config of its own, so each dial opens a new connection, that has the
 // core's DNS resolve the server name.
-func nameClient(t *testing.T) *internet.MemoryStreamConfig {
-	settings := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{Auth: "p"},
+func nameClient() *internet.MemoryStreamConfig {
+	return &internet.MemoryStreamConfig{ProtocolName: "hysteria", ProtocolSettings: &Config{Auth: "p"},
 		SecuritySettings: &tls.Config{ServerName: "localhost", AllowInsecure: true},
-		SocketSettings:   &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_USE_IP}}
-	t.Cleanup(func() { internet.ReleaseTransport(settings) })
-	return settings
+		FinalMask:        internet.FinalMask{SocketSettings: &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_USE_IP}}}
 }
 
 // ipv6First has settings try a name's IPv6 addresses first, as happyEyeballs' prioritizeIPv6 does.
@@ -81,7 +79,7 @@ func TestDialReachesTheNextAddressOfTheServerName(t *testing.T) {
 	dial := func() time.Duration {
 		t.Helper()
 		started := time.Now()
-		conn, err := Dial(udptest.LoopbackNamesContext(), dest, ipv6First(nameClient(t)))
+		conn, err := dialerOf(t, context.Background(), ipv6First(nameClient())).Dial(udptest.LoopbackNamesContext(), dest)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,16 +114,16 @@ func TestDialStopsAtAServerThatRefusesThePassword(t *testing.T) {
 	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
 	dialTimeout = 2 * time.Second
 	silent, port := silentIPv6Server(t)
-	wrongPassword := func() *internet.MemoryStreamConfig {
-		settings := nameClient(t)
+	wrongPassword := func() *dialer {
+		settings := nameClient()
 		settings.ProtocolSettings = &Config{Auth: "wrong"}
-		return settings
+		return dialerOf(t, context.Background(), settings)
 	}
-	_, alone := Dial(context.Background(), xnet.UDPDestination(xnet.LocalHostIP, port), wrongPassword())
+	_, alone := wrongPassword().Dial(context.Background(), xnet.UDPDestination(xnet.LocalHostIP, port))
 	if alone == nil || !strings.Contains(alone.Error(), "auth failed") {
 		t.Fatalf("a dial of the server's address with a wrong password gave %v", alone)
 	}
-	_, err := Dial(udptest.LoopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-refused.test"), port), wrongPassword())
+	_, err := wrongPassword().Dial(udptest.LoopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-refused.test"), port))
 	if err == nil || err.Error() != alone.Error() {
 		t.Fatalf("the name's dial gave %v, the address's %v", err, alone)
 	}
@@ -152,7 +150,7 @@ func TestDialNamesEachSilentAddressOfTheServerName(t *testing.T) {
 	}
 	port := xnet.Port(v6.LocalAddr().(*net.UDPAddr).Port)
 	started := time.Now()
-	_, err := Dial(udptest.LoopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-silent.test"), port), nameClient(t))
+	_, err := dialerOf(t, context.Background(), nameClient()).Dial(udptest.LoopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-silent.test"), port))
 	if took := time.Since(started); took > dialTimeout+500*time.Millisecond {
 		t.Fatalf("failed after %v, budget %v", took, dialTimeout)
 	}

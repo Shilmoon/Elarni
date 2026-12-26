@@ -13,7 +13,6 @@ import (
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 // A server that fails while a UDP flow waits for its VLESS+REALITY handshake: once the traffic
@@ -28,7 +27,7 @@ func TestFailoverEndsTheFlowsThatWaitForAServerItLeft(t *testing.T) {
 			timings := testFailoverTimings()
 			held := c.hold("direct.test")
 			// The account is kept from now on, before the selector starts: the fault comes first.
-			server.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("a").(*proxyman.Handler).Health()
+			server.Outbound.GetHandler("a").(*proxyman.Handler).Health()
 			// The answer to one datagram, "" for a flow that ended without one.
 			flow := func() <-chan string {
 				connection, err := core.Dial(context.Background(), server, xnet.UDPDestination(xnet.LocalHostIP, 5202))

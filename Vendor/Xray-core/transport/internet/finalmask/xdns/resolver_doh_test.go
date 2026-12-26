@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
@@ -50,10 +50,10 @@ func (c *refusingPacketConn) SetWriteDeadline(time.Time) error { return nil }
 // which this packet conn ends only by closing.
 func TestDOHResolverClosesThePacketConnOfAFailedHTTP3Dial(t *testing.T) {
 	conn := &refusingPacketConn{closed: make(chan struct{})}
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-		return &net.PacketConnWrapper{PacketConn: conn, Dest: &gonet.UDPAddr{IP: gonet.IPv4(127, 0, 0, 1), Port: 8443}}, nil
+	dialer := &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
+		return conn, &gonet.UDPAddr{IP: gonet.IPv4(127, 0, 0, 1), Port: 8443}, nil
 	}}
-	resolver, err := NewDOHResolver(&ResolverProto{
+	resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 		Type:      "https",
 		Addr:      "https://127.0.0.1:8443/dns-query",
 		Worker:    1,

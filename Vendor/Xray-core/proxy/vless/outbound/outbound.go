@@ -10,7 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	proxymanConfig "github.com/xtls/xray-core/app/proxyman"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
@@ -21,28 +23,18 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/xudp"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/encryption"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
-}
 
 // maxVLESSPreConns caps the connections made in advance (Elarni).
 const maxVLESSPreConns uint32 = 16
@@ -71,10 +63,7 @@ func wrapError(logical bool, msg string, err error) error {
 	return errors.New(msg).Base(err)
 }
 
-func isLogicalDialer(dialer internet.Dialer) bool {
-	d, ok := dialer.(interface{ UDPMasks() []finalmask.UDPMask })
-	return ok && finalmask.LogicalDestination(d.UDPMasks())
-}
+func (h *Handler) isLogical() bool { return internet.LogicalDestination(h.parent.UDPMasks()) }
 
 // logicalReader and logicalWriter are the ends of a carrier whose server is logical: what its sessions log of a
 // failure does not name the server either.
@@ -102,11 +91,12 @@ func (w logicalWriter) Close() error { return common.Close(w.Writer) }
 
 // Handler is an outbound connection handler for VLess protocol.
 type Handler struct {
+	parent        *proxyman.Handler
 	server        *protocol.ServerSpec
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	encryption    *encryption.ClientInstance
 	closeReverse  func()
-	ctx           context.Context // Elarni: has the core, and ends with Close
+	ctx           context.Context // ends with Close
 	stop          context.CancelFunc
 	multiplex     *multiplex.Client
 
@@ -123,6 +113,8 @@ type ConnExpire struct {
 
 // New creates a new VLess outbound handler.
 func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
 	if config.Vnext == nil {
 		return nil, errors.New(`no vnext found`)
 	}
@@ -131,23 +123,15 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
-	muxConfig, err := multiplex.NormalizeConfig(config.Multiplex)
-	if err != nil {
-		return nil, err
-	}
 	a := server.User.Account.(*vless.MemoryAccount)
-	dialer, _ := session.FullHandlerFromContext(ctx).(internet.Dialer)
-	if dialer == nil && (a.Reverse != nil || muxConfig != nil) {
-		return nil, errors.New("VLESS Reverse or multiplex requires an outbound dialer")
-	}
 
-	v := core.MustFromContext(ctx)
 	handler := &Handler{
+		parent:        parent,
 		server:        server,
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
+		policyManager: instance.Policy,
 	}
 
-	handler.ctx, handler.stop = context.WithCancel(core.ToBackgroundDetachedContext(ctx))
+	handler.ctx, handler.stop = context.WithCancel(ctx)
 
 	if a.Encryption != "" && a.Encryption != "none" {
 		s := strings.Split(a.Encryption, ".")
@@ -181,16 +165,16 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			})
 		}
 		handler.closeReverse = reverse.StartIntranet(rvsCtx,
-			v.GetFeature(routing.DispatcherType()).(routing.Dispatcher).DispatchLink,
-			func(ctx context.Context) (context.Context, *transport.Link, error) {
-				return handler.process(ctx, nil, dialer, protocol.RequestCommandRvs, false)
+			instance.Dispatcher.DispatchLink,
+			func(ctx context.Context) (context.Context, *buf.Link, error) {
+				return handler.process(ctx, nil, protocol.RequestCommandRvs, false)
 			})
 	}
 
-	if muxConfig != nil {
-		handler.multiplex = multiplex.NewClient(handler.ctx, muxConfig,
-			func(ctx context.Context) (context.Context, *transport.Link, error) {
-				return handler.process(ctx, nil, dialer, protocol.RequestCommandMux, false)
+	if config.Multiplex != nil {
+		handler.multiplex = multiplex.NewClient(handler.ctx, config.Multiplex,
+			func(ctx context.Context) (context.Context, *buf.Link, error) {
+				return handler.process(ctx, nil, protocol.RequestCommandMux, false)
 			})
 	}
 
@@ -210,7 +194,7 @@ func (h *Handler) Close() error {
 }
 
 // ensurePreConns starts the connections made in advance, unless h is closed (Elarni).
-func (h *Handler) ensurePreConns(dialer internet.Dialer, dest net.Destination) (chan *ConnExpire, bool) {
+func (h *Handler) ensurePreConns(dest net.Destination) (chan *ConnExpire, bool) {
 	h.preMu.Lock()
 	defer h.preMu.Unlock()
 	if h.ctx.Err() != nil {
@@ -220,13 +204,13 @@ func (h *Handler) ensurePreConns(dialer internet.Dialer, dest net.Destination) (
 		h.preConns = make(chan *ConnExpire)
 		for range min(h.testpre, maxVLESSPreConns) {
 			h.preWG.Add(1)
-			go h.preConnWorker(h.ctx, h.preConns, dialer, dest)
+			go h.preConnWorker(h.ctx, h.preConns, dest)
 		}
 	}
 	return h.preConns, true
 }
 
-func (h *Handler) preConnWorker(workerCtx context.Context, ch chan *ConnExpire, dialer internet.Dialer, dest net.Destination) {
+func (h *Handler) preConnWorker(workerCtx context.Context, ch chan *ConnExpire, dest net.Destination) {
 	defer h.preWG.Done()
 	wait := func(d time.Duration) bool {
 		timer := time.NewTimer(d)
@@ -245,12 +229,12 @@ func (h *Handler) preConnWorker(workerCtx context.Context, ch chan *ConnExpire, 
 			Name:   "vless",
 			Target: dest,
 		}})
-		conn, err := dialer.Dial(dialCtx, dest)
+		conn, err := h.parent.Dial(dialCtx, dest)
 		if err != nil {
 			if workerCtx.Err() != nil {
 				return
 			}
-			if isLogicalDialer(dialer) {
+			if h.isLogical() {
 				errors.LogWarning(dialCtx, "pre-connect failed")
 			} else {
 				errors.LogWarningInner(dialCtx, err, "pre-connect failed")
@@ -275,7 +259,7 @@ func (h *Handler) preConnWorker(workerCtx context.Context, ch chan *ConnExpire, 
 }
 
 // Process implements proxy.Outbound.Process().
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	if handled, err := h.multiplex.Dispatch(ctx, link); handled {
 		return err
 	}
@@ -283,18 +267,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	flow := h.server.User.Account.(*vless.MemoryAccount).Flow
 	vision := flow == vless.XRV || flow == vless.XRV+"-udp443"
 	if vision || !proxy.OnePeerRequest(outbounds[len(outbounds)-1].Target) {
-		_, _, err := h.process(ctx, link, dialer, 0, true)
+		_, _, err := h.process(ctx, link, 0, true)
 		return err
 	}
-	return proxy.CarryPeers(ctx, link, func(ctx context.Context, link *transport.Link, everyPeer bool) error {
-		_, _, err := h.process(ctx, link, dialer, 0, everyPeer)
+	return proxy.CarryPeers(ctx, link, func(ctx context.Context, link *buf.Link, everyPeer bool) error {
+		_, _, err := h.process(ctx, link, 0, everyPeer)
 		return err
 	})
 }
 
 // process runs one connection, or with a command returns the link of a carrier. The packets of a UDP one carry their
 // addresses with everyPeer (proxy/one_peer.go).
-func (h *Handler) process(ctx context.Context, link *transport.Link, dialer internet.Dialer, command protocol.RequestCommand, everyPeer bool) (nativeCtx context.Context, nativeLink *transport.Link, err error) {
+func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.RequestCommand, everyPeer bool) (nativeCtx context.Context, nativeLink *buf.Link, err error) {
 	native := command != 0
 	if native {
 		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: h.server.Destination}})
@@ -333,12 +317,9 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		return nil, nil, errors.New("XTLS rejected UDP/443 traffic")
 	}
 
-	perFlowGateway := ob.Gateway != nil
-	if pg, ok := dialer.(interface{ HasPerFlowGateway() bool }); ok && pg.HasPerFlowGateway() {
-		perFlowGateway = true
-	}
+	perFlowGateway := ob.Gateway != nil || h.parent.HasPerFlowGateway()
 	if h.testpre > 0 && !perFlowGateway {
-		preConns, ok := h.ensurePreConns(dialer, rec.Destination)
+		preConns, ok := h.ensurePreConns(rec.Destination)
 		if !ok {
 			return nil, nil, errors.New("closed handler")
 		}
@@ -358,19 +339,20 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}
 
-	logical := isLogicalDialer(dialer)
+	logical := h.isLogical()
 	if conn == nil {
 		if err := retry.ExponentialBackoff(5, 200).OnContext(ctx, func() error {
 			var err error
-			conn, err = dialer.Dial(dialCtx, rec.Destination)
+			conn, err = h.parent.Dial(dialCtx, rec.Destination)
 			return err
 		}); err != nil {
 			return nil, nil, wrapError(logical, "failed to find an available destination", err)
 		}
 	}
 	rawConn = conn
-	if native {
-		context.AfterFunc(ctx, func() { rawConn.Close() }) // Elarni: with its wrapper, for the account of the server (health.go)
+	stopClose := context.AfterFunc(ctx, func() { rawConn.Close() }) // Elarni: with its wrapper, for the account of the server (health.go)
+	if !native {
+		defer stopClose()
 	}
 
 	iConn := stat.TryUnwrapStatsConn(conn)
@@ -445,19 +427,8 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		ob.CanSpliceCopy = 3
 	}
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if !native && session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
-	}
-
 	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
-	timer = signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, sessionPolicy.Timeouts.ConnectionIdle)
+	timer = signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
 	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, target)
 
 	if requestAddons.Flow == vless.XRV {
@@ -603,10 +574,11 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		return nil
 	}
 
-	if newCtx != nil {
-		ctx = newCtx
+	// Elarni: the exchange ends with ctx by itself. A connection closed under it would pass for a server that refused
+	// the upload.
+	if !stopClose() {
+		return nil, nil, wrapError(logical, "connection ends", ctx.Err())
 	}
-
 	if err := exchange.Run(ctx, clientWriter, postRequest, getResponse); err != nil {
 		return nil, nil, wrapError(logical, "connection ends", err)
 	}

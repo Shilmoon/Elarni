@@ -1,6 +1,7 @@
 package share
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -15,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/app/dns/types"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -113,8 +114,8 @@ func TestSavedDoHSpellingsAskTheServerTheyName(t *testing.T) {
 			}
 			instance, stop := startTrafficCore(t, section)
 			defer stop()
-			resolver := instance.GetFeature(dns.ClientType()).(dns.Client)
-			ips, _, err := resolver.LookupIP("name.test", dns.IPOption{IPv4Enable: true})
+			resolver := instance.DNS
+			ips, _, err := resolver.LookupIP(context.Background(), "name.test", dns.IPOption{IPv4Enable: true})
 			if err != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(203, 0, 113, 7)) {
 				t.Fatalf("answered %v, %v", ips, err)
 			}

@@ -205,6 +205,8 @@ type Connection struct {
 
 	// orphaned tells that the outbound of the connection is closed (Elarni).
 	orphaned atomic.Bool
+	// dialer keeps this connection while it runs over DNS (Elarni).
+	dialer atomic.Pointer[dialer]
 }
 
 func (config *Config) dialMTU(writer io.Writer) (uint32, error) {
@@ -577,9 +579,9 @@ func (c *Connection) Terminate() {
 	c.sendingWorker.Release()
 	c.receivingWorker.Release()
 
-	dialedOverDNS.Lock()
-	delete(dialedOverDNS.of, c)
-	dialedOverDNS.Unlock()
+	if d := c.dialer.Load(); d != nil {
+		d.forget(c)
+	}
 }
 
 func (c *Connection) HandleOption(opt SegmentOption) {

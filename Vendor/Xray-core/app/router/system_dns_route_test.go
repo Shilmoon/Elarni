@@ -6,13 +6,13 @@ import (
 	"testing"
 
 	appdns "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/app/dns/types"
+	routingsession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -42,7 +42,7 @@ func (r *lanResolver) Exchange(_ context.Context, query []byte) ([]byte, error) 
 func TestASystemDNSAnswerIsRoutedByTheProfileAlone(t *testing.T) {
 	network := &lanResolver{}
 	t.Cleanup(dns.SetSystemResolver(network))
-	resolver, err := appdns.New(context.Background(), &appdns.Config{SystemLookup: &appdns.Config_SystemLookup{Domains: []string{"*.internal.lan"}}})
+	resolver, err := appdns.New(context.Background(), &appdns.Config{SystemLookup: &appdns.Config_SystemLookup{Domains: []string{"*.internal.lan"}}}, nil, nil)
 	common.Must(err)
 	common.Must(resolver.Start())
 	t.Cleanup(func() { resolver.Close() })
@@ -92,26 +92,16 @@ func TestASystemDNSAnswerIsRoutedByTheProfileAlone(t *testing.T) {
 type recordingContextDNS struct {
 	answers      map[string][]net.IP
 	ctxLookups   atomic.Int32
-	plainLookups atomic.Int32
+	plainLookups atomic.Int32 // those that System DNS may answer
 	skipSystemOK atomic.Bool
 }
 
-func (*recordingContextDNS) Type() interface{} { return dns.ClientType() }
-func (*recordingContextDNS) Start() error      { return nil }
-func (*recordingContextDNS) Close() error      { return nil }
-
-func (d *recordingContextDNS) LookupIP(domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
-	d.plainLookups.Add(1)
-	if ips, ok := d.answers[domain]; ok {
-		return ips, 60, nil
-	}
-	return nil, 0, dns.ErrEmptyResponse
-}
-
-func (d *recordingContextDNS) LookupIPContext(ctx context.Context, domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
+func (d *recordingContextDNS) LookupIP(ctx context.Context, domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
 	d.ctxLookups.Add(1)
 	if routing.SkipSystemDNSFromContext(ctx) {
 		d.skipSystemOK.Store(true)
+	} else {
+		d.plainLookups.Add(1)
 	}
 	if ips, ok := d.answers[domain]; ok {
 		return ips, 60, nil

@@ -15,8 +15,6 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // Elarni: a backup server whose tunnel would run under other rules and another DNS stands behind
@@ -112,11 +110,11 @@ func (c *setsCore) get(host string) string {
 }
 
 func (c *setsCore) router() *router.Router {
-	return runningCore().(*core.Instance).GetFeature(routing.RouterType()).(*router.Router)
+	return runningCore().(*core.Instance).Router
 }
 
 func (c *setsCore) dns() *appdns.DNS {
-	return runningCore().(*core.Instance).GetFeature(featuredns.ClientType()).(*appdns.DNS)
+	return runningCore().(*core.Instance).DNS.(*appdns.DNS)
 }
 
 func (c *setsCore) status() RuleSetsStatus {

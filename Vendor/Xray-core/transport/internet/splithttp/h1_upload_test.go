@@ -22,12 +22,11 @@ import (
 
 // h1Session dials a packet-up session over plain HTTP/1.1 to addr.
 func h1Session(t *testing.T, addr string) stat.Connection {
-	client := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
+	client := splithttp.OpenDialer(t, &internet.MemoryStreamConfig{
+		ProtocolName:     "xhttp",
 		ProtocolSettings: xhttpSettings(t, `{"path":"/x","mode":"packet-up"}`),
-	}
-	t.Cleanup(func() { internet.ReleaseTransport(client) })
-	conn, err := splithttp.Dial(context.Background(), destination(t, addr), client)
+	})
+	conn, err := client.Dial(context.Background(), destination(t, addr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,9 +39,9 @@ func countingXHTTP(t *testing.T) (string, *atomic.Int64, chan error) {
 	var received atomic.Int64
 	failed := make(chan error, 1)
 	ln, err := splithttp.ListenXH(context.Background(), net.LocalHostIP, freePort(t), &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
+		ProtocolName:     "xhttp",
 		ProtocolSettings: xhttpSettings(t, `{"path":"/x"}`),
-	}, func(conn stat.Connection) {
+	}, func(_ context.Context, conn stat.Connection) {
 		go func() {
 			defer conn.Close()
 			b := make([]byte, 64<<10)

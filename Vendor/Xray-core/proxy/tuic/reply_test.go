@@ -12,23 +12,20 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/xtls/xray-core/app/dispatcher"
-	policy_app "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
-	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
 	xTLS "github.com/xtls/xray-core/transport/internet/tls"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // answers replies to every TCP flow and ends it.
@@ -43,14 +40,13 @@ func (answers) NewConnectionEx(_ context.Context, conn net.Conn, _, _ M.Socksadd
 // (policy's UplinkOnly). A connection that is cut meanwhile keeps nothing.
 func TestAnEndedReplyIsReadAfterTheIdleTimeout(t *testing.T) {
 	c := tuicClient(t, newRelay(t, startService(t, answers{})))
-	c.policy = policy.DefaultManager{}
 	for _, cut := range []bool{false, true} {
 		connection, end := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.LocalHostIP, 80)}}))
 		defer end()
 		uplink, upload := pipe.New()
 		reply, output := pipe.New()
 		ended := make(chan error, 1)
-		go func() { ended <- c.Process(connection, &transport.Link{Reader: uplink, Writer: output}, noGateway{}) }()
+		go func() { ended <- c.Process(connection, &buf.Link{Reader: uplink, Writer: output}) }()
 		if err := upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("request"))); err != nil {
 			t.Fatal(err)
 		}
@@ -106,33 +102,34 @@ func (r *lateUpload) Interrupt() {
 // idle timeout must not take that for a cut and discard the reply, however late it comes.
 func TestTheDispatchersCleanupKeepsAnEndedReply(t *testing.T) {
 	at := startService(t, answers{}).(*net.UDPAddr)
-	instance, err := core.New(&core.Config{
-		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(&dispatcher.Config{}),
-			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
-			// The connection is idle as soon as the reply has ended.
-			serial.ToTypedMessage(&policy_app.Config{Level: map[uint32]*policy_app.Policy{0: {Timeout: &policy_app.Policy_Timeout{UplinkOnly: &policy_app.Second{Value: 0}}}}}),
-		},
-		Outbound: []*core.OutboundHandlerConfig{{
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{
-				SecurityType:     serial.GetMessageType(&xTLS.Config{}),
-				SecuritySettings: []*serial.TypedMessage{serial.ToTypedMessage(&xTLS.Config{ServerName: "localhost", AllowInsecure: true})},
-			}}),
-			ProxySettings: serial.ToTypedMessage(&ClientConfig{Address: xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), Port: uint32(at.Port), Uuid: userID[:], Password: "p", Heartbeat: int64(10 * time.Second)}),
+	var instance *runtime.Instance
+	handler := outboundtest.New(t, outboundtest.Outbound{
+		Settings: &proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{
+			SecurityType:     serial.GetMessageType(&xTLS.Config{}),
+			SecuritySettings: []*serial.TypedMessage{serial.ToTypedMessage(&xTLS.Config{ServerName: "localhost", AllowInsecure: true})},
 		}},
+		Instance: func(i *runtime.Instance) {
+			instance = i
+			i.Policy = refusaltest.UplinkOnly(0) // The connection is idle as soon as the reply has ended.
+		},
+	}, func(ctx context.Context) (proxy.Outbound, error) {
+		return NewClient(ctx, &ClientConfig{Address: xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), Port: uint32(at.Port), Uuid: userID[:], Password: "p", Heartbeat: int64(10 * time.Second)})
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	common.Must(instance.Start())
-	defer instance.Close()
+	outbounds, err := outbound.New(instance.Ctx, &proxyman.OutboundConfig{})
+	common.Must(err)
+	common.Must(outbounds.AddHandler(instance.Ctx, handler))
+	common.Must(outbounds.Start())
+	defer outbounds.Close()
+	d := new(dispatcher.DefaultDispatcher)
+	d.Init(outbounds, nil, instance.Policy, instance.Stats, nil)
+	common.Must(d.Start())
+	defer d.Close()
 
 	uplink, upload := pipe.New()
 	reply, output := pipe.New()
 	common.Must(upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("request"))))
 	app := &lateUpload{Reader: uplink, returned: make(chan struct{})}
-	d := instance.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
-	if err := d.DispatchLink(context.Background(), xnet.TCPDestination(xnet.LocalHostIP, 80), &transport.Link{Reader: app, Writer: output}); err != nil {
+	if err := d.DispatchLink(context.Background(), xnet.TCPDestination(xnet.LocalHostIP, 80), &buf.Link{Reader: app, Writer: output}); err != nil {
 		t.Fatal(err)
 	}
 	close(app.returned)
@@ -150,10 +147,10 @@ func TestTheDispatchersCleanupKeepsAnEndedReply(t *testing.T) {
 func TestAWholeReplyIsClosedBeforeItsConnection(t *testing.T) {
 	c := tuicClient(t, newRelay(t, startService(t, answers{})))
 	for _, drains := range []bool{false, true} {
-		c.policy = refusaltest.UplinkOnly{Duration: 0}
+		c.policy = refusaltest.UplinkOnly(0)
 		want := io.EOF
 		if drains {
-			c.policy, want = refusaltest.UplinkOnly{Duration: 50 * time.Millisecond}, io.ErrClosedPipe
+			c.policy, want = refusaltest.UplinkOnly(1), io.ErrClosedPipe
 		}
 		uplink, upload := pipe.New()
 		reply, output := pipe.New()
@@ -161,7 +158,7 @@ func TestAWholeReplyIsClosedBeforeItsConnection(t *testing.T) {
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.LocalHostIP, 80)}})
 		ended := make(chan error, 1)
 		go func() {
-			ended <- c.Process(ctx, &transport.Link{Reader: uplink, Writer: &refusaltest.LateClose{Writer: output, Drains: drains, Failed: make(chan struct{})}}, noGateway{})
+			ended <- c.Process(ctx, &buf.Link{Reader: uplink, Writer: &refusaltest.LateClose{Writer: output, Drains: drains, Failed: make(chan struct{})}})
 		}()
 		select {
 		case <-ended:

@@ -8,13 +8,11 @@ import (
 	"strings"
 
 	appdns "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/app/outbound"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
 	jsonreader "github.com/xtls/xray-core/infra/conf/json"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
@@ -125,9 +123,8 @@ func installRuleSets(server *core.Instance, configJSON string, section *ruleSets
 	if section == nil {
 		return sets
 	}
-	routes, _ := server.GetFeature(routing.RouterType()).(*router.Router)
-	names, _ := server.GetFeature(featuredns.ClientType()).(*appdns.DNS)
-	manager, _ := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	routes, manager := server.Router, server.Outbound
+	names, _ := server.DNS.(*appdns.DNS)
 	for place, raw := range section.Sets {
 		var named struct {
 			Name    string   `json:"name"`
@@ -135,7 +132,7 @@ func installRuleSets(server *core.Instance, configJSON string, section *ruleSets
 		}
 		_ = json.Unmarshal(raw, &named)
 		err := errors.New("this core holds no rule sets: it has no routing rules, DNS or outbounds of its own")
-		if routes != nil && names != nil && manager != nil {
+		if routes.Enabled() && names != nil {
 			err = sets.install(routes, names, manager, configJSON, raw)
 		}
 		if err != nil {
@@ -154,7 +151,7 @@ func installRuleSets(server *core.Instance, configJSON string, section *ruleSets
 	}
 	if start := section.Start; start != nil {
 		err := errors.New("this core has no routing rules or outbounds of its own")
-		if routes != nil && manager != nil {
+		if routes.Enabled() {
 			sets.startSeq, err = sets.start(routes, manager, start)
 		}
 		if err != nil {
@@ -209,7 +206,7 @@ func (s *ruleSets) install(routes *router.Router, names *appdns.DNS, manager out
 		if handler == nil || its == nil {
 			return fmt.Errorf("it has settings for the DNS outbound [%s], and there is none", tag)
 		}
-		dns, isDNS := handler.GetOutbound().(*proxydns.Handler)
+		dns, isDNS := handler.Proxy.(*proxydns.Handler)
 		if !isDNS {
 			return fmt.Errorf("it has settings for the DNS outbound [%s], and that is another outbound", tag)
 		}
@@ -298,7 +295,7 @@ func ReadRuleSets() (status RuleSetsStatus, running bool) {
 	}
 	status = RuleSetsStatus{Core: coreRuleSets.core, Installed: slices.Clone(coreRuleSets.installed),
 		Omitted: slices.Clone(coreRuleSets.omitted), StartRefused: coreRuleSets.startRefused}
-	if routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router); ok {
+	if routes := coreServer.Router; routes.Enabled() {
 		status.Seq, status.Set, status.Balancer, status.Member = routes.Selected()
 	}
 	return status, true

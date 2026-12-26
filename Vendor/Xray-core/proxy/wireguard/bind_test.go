@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"bytes"
+	"context"
 	goerrors "errors"
 	"net"
 	"net/netip"
@@ -30,7 +31,12 @@ func TestBindMovesDatagramBatchesWithReservedBytesAndCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	read, written := &stats.Counter{}, &stats.Counter{}
+	counters, err := stats.NewManager(context.Background(), &stats.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, _ := counters.RegisterCounter("read")
+	written, _ := counters.RegisterCounter("written")
 	b := &bind{reserved: []byte{7, 8, 9}, listenFunc: func() (net.PacketConn, bool, error) {
 		return &PacketCounterConnection{PacketConn: socket, ReadCounter: read, WriteCounter: written}, false, nil
 	}}

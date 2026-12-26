@@ -17,44 +17,54 @@ import (
 	"google.golang.org/grpc/connectivity"
 )
 
-// A pooled client's dialer holds the first dial's context, and with it the
-// core. Releasing a stopped core's stream config must close and forget its
-// clients, and leave other configs' clients alone.
-func TestReleaseForgetsOnlyThatConfigsClients(t *testing.T) {
-	dest := net.TCPDestination(net.LocalHostIP, net.Port(1))
-	released := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{}}
-	kept := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{}}
-	releasedConn, err := getGrpcClient(context.Background(), dest, released)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keptConn, err := getGrpcClient(context.Background(), dest, kept)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer internet.ReleaseTransport(kept)
+func newDialer(ctx context.Context, config *Config) *dialer {
+	d, _ := NewDialer(ctx, &internet.MemoryStreamConfig{ProtocolName: "grpc", ProtocolSettings: config})
+	return d.(*dialer)
+}
 
-	internet.ReleaseTransport(released)
-	globalDialerAccess.Lock()
-	_, releasedFound := globalDialerMap[dialerConf{dest, released}]
-	_, keptFound := globalDialerMap[dialerConf{dest, kept}]
-	globalDialerAccess.Unlock()
+// A client's connection must not outlive its outbound. Closing one's dialer must close and forget its
+// clients, a probe's too, and leave another dialer's clients alone.
+func TestCloseForgetsOnlyThatDialersClients(t *testing.T) {
+	dest := net.TCPDestination(net.LocalHostIP, net.Port(1))
+	released, kept := newDialer(context.Background(), &Config{}), newDialer(context.Background(), &Config{})
+	releasedConn, err := released.getGrpcClient(context.Background(), dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeConn, err := released.getGrpcClient(session.ContextWithProbe(context.Background()), dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptConn, err := kept.getGrpcClient(context.Background(), dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kept.Close()
+
+	if err := released.Close(); err != nil {
+		t.Error(err)
+	}
+	releasedFound, keptFound := pooled(released), pooled(kept)
 	if releasedFound || releasedConn.GetState() != connectivity.Shutdown {
 		t.Errorf("released client: pooled %v, state %v", releasedFound, releasedConn.GetState())
 	}
+	if probeConn.GetState() != connectivity.Shutdown {
+		t.Errorf("a probe's client is %v after its dialer closed", probeConn.GetState())
+	}
 	if !keptFound || keptConn.GetState() == connectivity.Shutdown {
-		t.Errorf("other config's client: pooled %v, state %v", keptFound, keptConn.GetState())
+		t.Errorf("other dialer's client: pooled %v, state %v", keptFound, keptConn.GetState())
+	}
+	if _, err := released.getGrpcClient(context.Background(), dest); err == nil {
+		t.Error("a closed dialer dialed again")
 	}
 }
 
 // gRPC's idle manager stops its timer on Close, and a stopped runtime timer
 // keeps its closure, and so the closed ClientConn, until the old 30 min idle
-// deadline. Through its dialer, the client must keep neither its first dial's
-// context nor that session's outbound: both reach the core.
+// deadline. Through the function that dials for it, the client must keep neither its
+// first dial's context nor that session's outbound: both reach the core.
 func TestClosedClientKeepsNoDialSession(t *testing.T) {
-	config := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{}}
-	client, values, outbound := dialWithSession(t, config)
-	internet.ReleaseTransport(config)
+	client, values, outbound := closedAfterDialWithSession(t)
 	for deadline := time.Now().Add(time.Second); (values.Value() != nil || outbound.Value() != nil) && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 		runtime.GC()
@@ -70,11 +80,15 @@ func TestClosedClientKeepsNoDialSession(t *testing.T) {
 
 type sessionKey struct{}
 
-func dialWithSession(t *testing.T, config *internet.MemoryStreamConfig) (*grpc.ClientConn, weak.Pointer[[64]byte], weak.Pointer[session.Outbound]) {
+func closedAfterDialWithSession(t *testing.T) (*grpc.ClientConn, weak.Pointer[[64]byte], weak.Pointer[session.Outbound]) {
 	values, outbound := new([64]byte), &session.Outbound{Name: "vless"}
+	d := newDialer(context.Background(), &Config{})
 	ctx := session.ContextWithOutbounds(context.WithValue(context.Background(), sessionKey{}, values), []*session.Outbound{outbound})
-	client, err := getGrpcClient(ctx, net.TCPDestination(net.LocalHostIP, net.Port(1)), config)
+	client, err := d.getGrpcClient(ctx, net.TCPDestination(net.LocalHostIP, net.Port(1)))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return client.ClientConn, weak.Make(values), weak.Make(outbound)
@@ -92,10 +106,8 @@ func TestDialgRPCPropagatesProbeDialObserverAndIsProbe(t *testing.T) {
 	_ = ln.Close()
 
 	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
-	config := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
-		ProtocolSettings: &Config{ServiceName: "TunService"},
-	}
+	d := newDialer(context.Background(), &Config{ServiceName: "TunService"})
+	defer d.Close()
 
 	var calls atomic.Int32
 	var sawProbe atomic.Bool
@@ -112,7 +124,7 @@ func TestDialgRPCPropagatesProbeDialObserverAndIsProbe(t *testing.T) {
 		return abortErr
 	})
 
-	conn, dialErr := Dial(ctx, dest, config)
+	conn, dialErr := d.Dial(ctx, dest)
 	if conn != nil {
 		_ = conn.Close()
 	}
@@ -130,10 +142,7 @@ func TestDialgRPCPropagatesProbeDialObserverAndIsProbe(t *testing.T) {
 		t.Fatalf("ProbeDialObserver resolvedAddr = %q, want %q", got, wantAddr)
 	}
 
-	globalDialerAccess.Lock()
-	_, pooled := globalDialerMap[dialerConf{dest, config}]
-	globalDialerAccess.Unlock()
-	if pooled {
-		t.Fatal("probe gRPC client must not be cached in globalDialerMap")
+	if pooled(d) {
+		t.Fatal("probe gRPC client must not be pooled")
 	}
 }

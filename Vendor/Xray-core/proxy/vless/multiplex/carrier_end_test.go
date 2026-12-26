@@ -10,8 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/bitmask"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // endRecorder is a session's output that tells how it was ended.
@@ -26,13 +25,13 @@ func pipedWorker(t *testing.T) (worker *ClientWorker, up *pipe.Reader, down *pip
 	t.Helper()
 	up, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, down := pipe.New(pipe.WithoutSizeLimit())
-	worker = NewClientWorker(context.Background(), transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
+	worker = NewClientWorker(context.Background(), buf.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 16})
 	t.Cleanup(func() { worker.Close(); down.Close(); up.Interrupt() })
 	return worker, up, down
 }
 
 // dispatchOn carries link in a session of worker.
-func dispatchOn(t *testing.T, worker *ClientWorker, link *transport.Link) *dispatched {
+func dispatchOn(t *testing.T, worker *ClientWorker, link *buf.Link) *dispatched {
 	t.Helper()
 	d, err := dispatchFlow(sessionContext(), link, workerAdmit(worker))
 	if err != nil {
@@ -57,7 +56,7 @@ func carrierWorker(t *testing.T) (*endRecorder, *pipe.Writer, *pipe.Reader, *pip
 	worker, upReader, downWriter := pipedWorker(t)
 	input, upload := pipe.New(pipe.WithoutSizeLimit())
 	output := &endRecorder{ended: make(chan string, 2)}
-	dispatchOn(t, worker, &transport.Link{Reader: input, Writer: output})
+	dispatchOn(t, worker, &buf.Link{Reader: input, Writer: output})
 	return output, downWriter, upReader, upload
 }
 
@@ -133,7 +132,7 @@ func TestMuxSessionCloseDoesNotHoldManagerLockWhileDraining(t *testing.T) {
 	worker, _, downWriter := pipedWorker(t)
 	in1, _ := pipe.New(pipe.WithoutSizeLimit())
 	out1 := &blockingCloseWriter{entered: make(chan struct{}), release: make(chan struct{})}
-	s1 := dispatchOn(t, worker, &transport.Link{Reader: in1, Writer: out1})
+	s1 := dispatchOn(t, worker, &buf.Link{Reader: in1, Writer: out1})
 	if err := downWriter.WriteMultiBuffer(endFrame(1, false)); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +148,7 @@ func TestMuxSessionCloseDoesNotHoldManagerLockWhileDraining(t *testing.T) {
 	out2 := &endRecorder{ended: make(chan string, 1)}
 	second := make(chan error, 1)
 	go func() {
-		_, err := dispatchFlow(sessionContext(), &transport.Link{Reader: in2, Writer: out2}, workerAdmit(worker))
+		_, err := dispatchFlow(sessionContext(), &buf.Link{Reader: in2, Writer: out2}, workerAdmit(worker))
 		second <- err
 	}()
 	select {
@@ -180,7 +179,7 @@ func TestXUDPDetachSerializesWithItsReplacement(t *testing.T) {
 	}()
 	server := func() *ServerWorker {
 		reader, _ := pipe.New(pipe.WithoutSizeLimit())
-		w := NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &transport.Link{Reader: reader, Writer: buf.Discard})
+		w := NewServerWorker(context.Background(), (&echoDispatcher{}).dispatch, &buf.Link{Reader: reader, Writer: buf.Discard})
 		t.Cleanup(func() { w.Close() })
 		return w
 	}
@@ -268,7 +267,7 @@ func TestServerEndOfADrainingSessionDoesNotHoldTheReader(t *testing.T) {
 			var flows []*dispatched
 			for _, w := range []buf.Writer{out1, out2} {
 				in, _ := pipe.New(pipe.WithoutSizeLimit())
-				flows = append(flows, dispatchOn(t, worker, &transport.Link{Reader: in, Writer: w}))
+				flows = append(flows, dispatchOn(t, worker, &buf.Link{Reader: in, Writer: w}))
 			}
 			s1 := flows[0]
 
@@ -333,7 +332,7 @@ func TestACutSessionLeavesItsReplyToBeRead(t *testing.T) {
 		worker, upReader, downWriter := pipedWorker(t)
 		input, _ := pipe.New(pipe.WithoutSizeLimit())
 		reply, output := pipe.New(pipe.WithoutSizeLimit())
-		flow := dispatchOn(t, worker, &transport.Link{Reader: input, Writer: output})
+		flow := dispatchOn(t, worker, &buf.Link{Reader: input, Writer: output})
 		// The server answers a session that it was told of.
 		opened, err := upReader.ReadMultiBuffer()
 		if err != nil {
@@ -400,7 +399,7 @@ func TestACutUnderAWriteIsNotTheEndOfTheReply(t *testing.T) {
 		defer cancel()
 		ended := make(chan error, 1)
 		go func() {
-			ended <- Dispatch(ctx, &transport.Link{Reader: input, Writer: output}, workerAdmit(worker))
+			ended <- Dispatch(ctx, &buf.Link{Reader: input, Writer: output}, workerAdmit(worker))
 		}()
 		waitFor(t, "the session did not start", func() bool { return worker.ActiveConnections() == 1 })
 		if err := writeFrames(&Session{ID: 1}, down, buf.MergeBytes(nil, []byte("reply"))); err != nil {

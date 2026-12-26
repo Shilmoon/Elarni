@@ -21,10 +21,9 @@ import (
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // An opened-before test starts copies of the test binary, other programs, which hold a
@@ -889,7 +888,7 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 	_, initial := startPolicyFixture(t, cfg, manifest)
 
 	// Enable passive health tracking on the shared policy outbound handler before opening flows.
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	health := manager.GetHandler("elarni-policy-client-b").(*proxyman.Handler).Health()
 	g1Owner, g2Owner := proxyman.PolicyGroupHealthOwner("elarni-policy-g1"), proxyman.PolicyGroupHealthOwner("elarni-policy-g2")
 
@@ -949,7 +948,7 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 	}
 
 	// Direct (freedom) traffic is classified as FlowOwnerDirect, never FlowOwnerFixed.
-	open := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	open := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher)
 	if closed := open.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerFixed}); closed != 0 {
 		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerFixed) closed %d connections, want 0 (must spare Direct)", closed)
 	}

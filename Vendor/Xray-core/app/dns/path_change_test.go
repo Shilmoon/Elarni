@@ -10,16 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/http2"
 )
@@ -31,7 +29,7 @@ func shortPathChangeTimers(t *testing.T, settle, grace time.Duration) {
 }
 
 func startedDNS(t *testing.T, server Server) {
-	d := &DNS{clients: []*Client{{server: server}}, pool: newContextPool()}
+	d := &DNS{cancel: func() {}, clients: []*Client{{server: server}}, pool: newContextPool()}
 	common.Must(d.Start())
 	t.Cleanup(func() { d.Close() })
 }
@@ -156,7 +154,7 @@ func (r countingRetirer) retire(grace time.Duration) { r.retired <- grace }
 func TestPathChangeBurstsRetireConnectionsAtMostTwice(t *testing.T) {
 	shortPathChangeTimers(t, 50*time.Millisecond, time.Second)
 	server := countingRetirer{retired: make(chan time.Duration, 16)}
-	d := &DNS{clients: []*Client{{server: server}}, pool: newContextPool()}
+	d := &DNS{cancel: func() {}, clients: []*Client{{server: server}}, pool: newContextPool()}
 	common.Must(d.Start())
 	for range 5 {
 		internet.SocketPathChanged()
@@ -183,7 +181,7 @@ type udpFlows struct {
 	ended  chan int
 }
 
-func (f *udpFlows) Dispatch(_ context.Context, dest net.Destination) (*transport.Link, error) {
+func (f *udpFlows) Dispatch(_ context.Context, dest net.Destination) (*buf.Link, error) {
 	flow := int(f.opened.Add(1)) - 1
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -205,13 +203,11 @@ func (f *udpFlows) Dispatch(_ context.Context, dest net.Destination) (*transport
 			buf.ReleaseMulti(mb)
 		}
 	}()
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	return &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 func udpTestContext(t *testing.T) context.Context {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	return context.WithValue(context.Background(), core.XrayKey(1), instance)
+	return context.Background()
 }
 
 func queryAWith(ctx context.Context, s Server, domain string, timeout time.Duration) error {
@@ -322,12 +318,12 @@ type dohLinks struct {
 	serve func(dial int, conn gonet.Conn)
 }
 
-func (d *dohLinks) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (d *dohLinks) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
 	far := cnc.NewConnection(cnc.ConnectionInputMulti(downWriter), cnc.ConnectionOutputMulti(upReader), cnc.ConnectionOnClose(downWriter))
 	go d.serve(int(d.dials.Add(1))-1, far)
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	return &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 func serveDoH(conn gonet.Conn) {

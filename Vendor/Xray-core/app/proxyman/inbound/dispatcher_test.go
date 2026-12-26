@@ -1,27 +1,41 @@
-package inbound
+package inbound_test
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/proxyman"
-	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/internal/coretest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/transport/internet"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
+// dispatcherRecorder takes the connections in place of an inbound's proxy.
+type dispatcherRecorder struct {
+	proxy.Inbound
+	got chan routing.Dispatcher
+}
+
+func (r dispatcherRecorder) Process(_ context.Context, _ net.Network, _ stat.Connection, dispatcher routing.Dispatcher) error {
+	r.got <- dispatcher
+	return nil
+}
+
 // The UDP association of a proxy inbound asks the dispatcher it was handed for the tunnel's moves, FakeDNS names and
-// QUIC peers (transport/internet/udp/moves.go). Behind a wrapper that only dispatches it heard of none, and every new
+// QUIC peers (app/routing/udp_moves.go). Behind a wrapper that only dispatches it heard of none, and every new
 // destination of an open socket stayed on the server the tunnel had left.
 func TestAnInboundGetsTheCoresOwnDispatcher(t *testing.T) {
-	stream := &internet.StreamConfig{ProtocolName: "tcp"}
+	port := net.Port(coretest.FreePort(t))
+	stream := &internet.StreamConfig{ProtocolName: "raw"}
 	instance, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&proxyman.InboundConfig{}), serial.ToTypedMessage(&proxyman.OutboundConfig{}),
@@ -30,7 +44,7 @@ func TestAnInboundGetsTheCoresOwnDispatcher(t *testing.T) {
 		Inbound: []*core.InboundHandlerConfig{{
 			Tag: "in",
 			ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
-				Listen: net.NewIPOrDomain(net.LocalHostIP), PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(1080)}}, StreamSettings: stream,
+				Listen: net.NewIPOrDomain(net.LocalHostIP), PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(port)}}, StreamSettings: stream,
 			}),
 			ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{UdpEnabled: true}),
 		}},
@@ -39,24 +53,26 @@ func TestAnInboundGetsTheCoresOwnDispatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = instance.Close() })
-	handler, err := instance.GetFeature(inbound.ManagerType()).(inbound.Manager).GetHandler(t.Context(), "in")
+	handler, err := instance.Inbound.GetHandler(t.Context(), "in")
 	if err != nil {
 		t.Fatal(err)
 	}
-	workers := handler.(*AlwaysOnInboundHandler).workers
-	if len(workers) == 0 {
-		t.Fatal("the inbound has no worker")
+	recorder := dispatcherRecorder{Inbound: handler.Proxy, got: make(chan routing.Dispatcher, 1)}
+	handler.Proxy = recorder
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
 	}
-	for _, w := range workers {
-		var got routing.Dispatcher
-		switch w := w.(type) {
-		case *tcpWorker:
-			got = w.dispatcher
-		case *udpWorker:
-			got = w.dispatcher
+	conn, err := net.Dial("tcp", net.TCPDestination(net.LocalHostIP, port).NetAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case got := <-recorder.got:
+		if got != instance.Dispatcher {
+			t.Errorf("the inbound dispatches with %T; want the core's dispatcher", got)
 		}
-		if got != instance.GetFeature(routing.DispatcherType()) {
-			t.Errorf("%T dispatches with %T; want the core's dispatcher", w, got)
-		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the inbound took no connection")
 	}
 }

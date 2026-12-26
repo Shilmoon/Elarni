@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 type contextDispatcher struct {
@@ -15,7 +15,7 @@ type contextDispatcher struct {
 	ctx context.Context
 }
 
-func (d *contextDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
+func (d *contextDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *buf.Link) error {
 	d.ctx = ctx
 	return nil
 }
@@ -29,7 +29,7 @@ func TestSecondPassKeepsTheSilentClientMark(t *testing.T) {
 		target := net.TCPDestination(net.DomainAddress("mail.example"), 2525)
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
 		ctx = session.ContextWithContent(ctx, &session.Content{ClientSilent: silent})
-		if err := l.Process(ctx, &transport.Link{}, nil); err != nil {
+		if err := l.Process(ctx, &buf.Link{}); err != nil {
 			t.Fatal(err)
 		}
 		if content := session.ContentFromContext(dispatcher.ctx); content == nil || content.ClientSilent != silent {
@@ -48,7 +48,7 @@ func TestLoopbacksKeepTheTagTheConnectionFirstCameInBy(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
 	ctx = session.ContextWithInbound(ctx, origin)
 	first := &contextDispatcher{}
-	if err := (&Loopback{inboundTag: "apps", dispatcherInstance: first}).Process(ctx, &transport.Link{}, nil); err != nil {
+	if err := (&Loopback{inboundTag: "apps", dispatcherInstance: first}).Process(ctx, &buf.Link{}); err != nil {
 		t.Fatal(err)
 	}
 	kept := session.InboundFromContext(first.ctx)
@@ -56,7 +56,7 @@ func TestLoopbacksKeepTheTagTheConnectionFirstCameInBy(t *testing.T) {
 		t.Fatalf("after the first loopback the inbound is %+v, want tag apps, origin tun, source %v", got, source)
 	}
 	second := &contextDispatcher{}
-	if err := (&Loopback{inboundTag: "provider", dispatcherInstance: second}).Process(session.ContextWithInbound(ctx, kept), &transport.Link{}, nil); err != nil {
+	if err := (&Loopback{inboundTag: "provider", dispatcherInstance: second}).Process(session.ContextWithInbound(ctx, kept), &buf.Link{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := session.InboundFromContext(second.ctx); got == nil || got.Tag != "provider" || got.OriginTag != "tun" || got.Source != source {
@@ -73,12 +73,12 @@ type cyclicDispatcher struct {
 	hops int
 }
 
-func (d *cyclicDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+func (d *cyclicDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	d.hops++
 	if d.hops > maxLoopbackHops+4 {
 		panic("loopback recursion was not capped")
 	}
-	return d.loop.Process(ctx, link, nil)
+	return d.loop.Process(ctx, link)
 }
 
 func TestCyclicLoopbackStopsAtHopLimit(t *testing.T) {
@@ -89,7 +89,7 @@ func TestCyclicLoopbackStopsAtHopLimit(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.LocalHostIP, 80)},
 	})
-	err := l.Process(ctx, &transport.Link{}, nil)
+	err := l.Process(ctx, &buf.Link{})
 	if err == nil {
 		t.Fatal("expected cyclic loopback to fail at hop limit")
 	}

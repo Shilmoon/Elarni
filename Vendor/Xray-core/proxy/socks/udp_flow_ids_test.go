@@ -13,17 +13,16 @@ import (
 	"testing"
 	"time"
 
+	featuredns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
-	featuredns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/internal/coretest"
-	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
 // A server gives a UDP flow that comes with an id it knows the socket it kept for that id, and ends the flow
 // that had it (XUDP): so a flow that lost its connection finds its port again. An app socket can have several
 // flows at a time, behind the Apple packet bridge (proxy/tun/udp_moves.go) and behind an ordinary SOCKS inbound
-// (transport/internet/udp/moves.go), and each needs an id of its own.
+// (app/routing/udp_moves.go), and each needs an id of its own.
 
 // idCores are a client and the server it goes through, both whole cores, with a relay between them that can cut
 // their connections.
@@ -111,7 +110,7 @@ func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool)
 			"sniffing":{"enabled":true,"destOverride":["fakedns","http","tls","quic"],"routeOnly":true}}],
 		"outbounds":[{"protocol":"%s",%s,"mux":{"enabled":%t}}]}`,
 		socksPort, bridge, protocol, fmt.Sprintf(client, relay), mux))
-	cores.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	cores.engine = instance.FakeDNS
 	return cores
 }
 
@@ -458,7 +457,7 @@ func TestAnAddressOfAnEndedFlowIsTheNamesBehindASOCKSOutbound(t *testing.T) {
 				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t,"userLevel":1},
 					"sniffing":{"enabled":true,"destOverride":["fakedns"],"routeOnly":true}}],
 				"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":%d}]}}]}`, socksPort, bridge, proxy))
-			cores := &idCores{engine: instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)}
+			cores := &idCores{engine: instance.FakeDNS}
 			app := associate(t, fmt.Sprintf("127.0.0.1:%d", socksPort))
 			for i, peer := range []net.Destination{address, cores.fake("first.test", address.Port)} {
 				if i > 0 {

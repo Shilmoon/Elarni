@@ -46,7 +46,7 @@ func shortHandshakes(t *testing.T) {
 func newFlow(c *Client) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	return c.dialTCP(ctx, xnet.TCPDestination(xnet.LocalHostIP, 80))
 }
 
 // Wi-Fi gone, mobile data not up yet: no route leads anywhere for a few seconds. The connection would carry
@@ -173,7 +173,7 @@ func TestOpenRetriesOnCurrentAfterErrRetired(t *testing.T) {
 
 	var calls int
 	var conn net.Conn
-	err := c.open(ctx, noGateway{}, func(ctx context.Context, client *quic.Client) error {
+	err := c.open(ctx, func(ctx context.Context, client *quic.Client) error {
 		calls++
 		if calls == 1 {
 			// Concurrent path change retires this upstream before DialConn opens a socket.

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/app/outbound"
 )
 
 // startingHandler tells when it starts and waits for release.

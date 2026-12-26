@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/idna"
 )
 

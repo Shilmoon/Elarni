@@ -15,8 +15,6 @@ import (
 
 	"github.com/xtls/libxray/nodep"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
-	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -1034,7 +1032,7 @@ func TestPolicyLatencyStopNoGoroutineLeaksAndRecoveryIsolation(t *testing.T) {
 
 	// Record initial global recoverySequence on the router.
 	coreServerMu.Lock()
-	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	routes := coreServer.Router
 	recBefore := routes.Moves()
 	coreServerMu.Unlock()
 

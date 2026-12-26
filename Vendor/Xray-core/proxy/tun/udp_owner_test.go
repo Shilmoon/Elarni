@@ -10,9 +10,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: on Android the flows of a UDP socket belong to the app that owned the socket as they began
@@ -35,7 +35,7 @@ func newOwnedFlows(t *testing.T) *ownedFlows {
 	f.udpConnectionHandler, f.started = fakeFlows(t, nil, nil)
 	f.checkPeers = true
 	f.clock = func() time.Time { return time.Now().Add(time.Duration(f.ahead.Load())) }
-	f.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+	f.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return true }
 	f.owner = func(net.Destination, net.Destination) *net.SocketOwner {
 		f.lookups.Add(1)
 		return net.NewSocketOwner(func() (int, string, string, error) {
@@ -248,7 +248,7 @@ func TestUDPPortTakenWhileDatagramsWait(t *testing.T) {
 					}
 				case "for routing":
 					to = peerAt(2, 3478)
-					f.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool {
+					f.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool {
 						waiting <- struct{}{}
 						<-on
 						return false

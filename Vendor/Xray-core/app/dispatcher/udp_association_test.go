@@ -7,23 +7,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
+	"github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet/udp"
 )
 
 // Elarni: an app socket behind a proxy inbound (a SOCKS UDP associate) is one association of
-// transport/internet/udp, one link routed by its first destination. These tests put one before
+// routing.UDPDispatcher, one link routed by its first destination. These tests put one before
 // the real dispatcher and the two rule sets of rule_sets_test.go: the tunnel's own rules send
 // 10.0.0.0/8 to the servers, the rule set "other" 192.0.2.0/24, and neither sends other UDP there.
 
 type udpAssociation struct {
 	t      *testing.T
 	sets   *flowSets
-	server *udp.Dispatcher
+	server *routing.UDPDispatcher
 	first  *net.Destination
 	got    chan string
 }
@@ -33,7 +33,7 @@ func newUDPAssociation(t *testing.T) *udpAssociation {
 	var links atomic.Int32
 	for _, tag := range []string{"a1", "b1", "default"} {
 		// An outbound that holds its flow and tells of each datagram it is handed.
-		a.sets.handlers.again[tag] = func(_ context.Context, link *transport.Link) {
+		a.sets.handlers.again[tag] = func(_ context.Context, link *buf.Link) {
 			index := links.Add(1)
 			for {
 				mb, err := link.Reader.ReadMultiBuffer()
@@ -47,8 +47,8 @@ func newUDPAssociation(t *testing.T) *udpAssociation {
 			}
 		}
 	}
-	a.server = udp.NewDispatcher(a.sets.dispatcher, func(_ context.Context, packet *udp_proto.Packet) { packet.Payload.Release() })
-	t.Cleanup(a.server.RemoveRay)
+	a.server = routing.NewUDPDispatcher(a.sets.dispatcher, func(_ context.Context, packet *udp.Packet) { packet.Payload.Release() })
+	t.Cleanup(func() { _ = a.server.Close() })
 	return a
 }
 
@@ -63,7 +63,7 @@ func (a *udpAssociation) send(address string) string {
 	payload := buf.New()
 	payload.WriteString("x")
 	payload.UDP = &to
-	a.server.Dispatch(session.ContextWithInbound(a.sets.ctx, &session.Inbound{Tag: "socks"}), *a.first, payload)
+	common.Must(a.server.Dispatch(session.ContextWithInbound(a.sets.ctx, &session.Inbound{Tag: "socks"}), *a.first, payload))
 	select {
 	case arrived := <-a.got:
 		return arrived

@@ -15,16 +15,16 @@ import (
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/configpb"
+	xruntime "github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy/freedom"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
@@ -74,7 +74,7 @@ type writesReply struct {
 	ended chan struct{} // if set, gets one for each app that ends its side
 }
 
-func (d writesReply) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d writesReply) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	if d.ready != nil {
 		d.ready(link.Writer.(*TCPWriter))
 	}
@@ -229,7 +229,7 @@ func TestAFullTableKeepsAnAppThatReadsOn(t *testing.T) {
 // connection to a server that sends a reply and its end at once.
 type slowCore struct {
 	*dispatcher.DefaultDispatcher
-	instance *core.Instance
+	instance *xruntime.Instance
 	server   net.Destination
 	released chan int // the outbound let go of a connection to the server, which had got this many bytes
 }
@@ -259,7 +259,7 @@ func newSlowCore(t *testing.T, rules ...*router.RoutingRule) *slowCore {
 		}
 	}()
 	direct := serial.ToTypedMessage(&freedom.Config{})
-	s.instance, err = core.New(&core.Config{
+	s.instance = startCore(t, &configpb.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}),
 			serial.ToTypedMessage(&policy.Config{Level: map[uint32]*policy.Policy{0: {Timeout: &policy.Policy_Timeout{
@@ -269,24 +269,17 @@ func newSlowCore(t *testing.T, rules ...*router.RoutingRule) *slowCore {
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
 			serial.ToTypedMessage(&router.Config{Rule: rules}),
 		},
-		Outbound: []*core.OutboundHandlerConfig{{Tag: "direct", ProxySettings: direct}, {Tag: "other", ProxySettings: direct},
+		Outbound: []*configpb.OutboundHandlerConfig{{Tag: "direct", ProxySettings: direct}, {Tag: "other", ProxySettings: direct},
 			{Tag: "block", ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.instance.Close() })
-	s.DefaultDispatcher = s.instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	s.DefaultDispatcher = s.instance.Dispatcher.(*dispatcher.DefaultDispatcher)
 	return s
 }
 
-func (s *slowCore) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+func (s *slowCore) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	if session.InboundFromContext(ctx).Source.Port%2 == 0 {
 		// as for an inbound whose users are counted
-		link.Writer = &dispatcher.SizeStatWriter{Counter: &testCounter{}, Writer: link.Writer}
+		link.Writer = &buf.SizeStatWriter{Counter: &testCounter{}, Writer: link.Writer}
 	}
 	return s.DefaultDispatcher.DispatchLink(ctx, s.server, link)
 }
@@ -295,11 +288,7 @@ func (s *slowCore) DispatchLink(ctx context.Context, _ net.Destination, link *tr
 // through it, of which it reads the first part.
 func (s *slowCore) tun(t *testing.T) (handler *Handler, ask func(port uint16) *gonet.TCPConn) {
 	t.Helper()
-	created, err := core.CreateObject(s.instance, &Config{Name: "test", MTU: 1500})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler = created.(*Handler)
+	handler = newTUN(t, s.instance)
 	handler.cancel()
 	handler.dispatcher = s
 	dial := dialAsOnWindows(t, handler)
@@ -402,7 +391,7 @@ func TestACutEndsTheReplyThatASlowAppStillReads(t *testing.T) {
 		do   func()
 	}{
 		{"a rule change", moved, func() {
-			rules := s.instance.GetFeature(routing.RouterType()).(*router.Router)
+			rules := s.instance.Router
 			common.Must(rules.ReloadRules(&router.Config{Rule: []*router.RoutingRule{fromPort("elarni-per-app-listed-0", 40001, "block")}}, false))
 			s.CloseMovedPerAppConnections()
 		}},
@@ -514,7 +503,7 @@ func TestAWholeReplyOutlivesAnOutboundThatEndsAtOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			held := newHeldWriter()
-			w := &dispatcher.SizeStatWriter{Counter: &testCounter{}, Writer: held.TCPWriter}
+			w := &buf.SizeStatWriter{Counter: &testCounter{}, Writer: held.TCPWriter}
 			if err := pipe.CloseReply(w, func() { end(w); held.readOn() }); err != nil {
 				t.Error(err)
 			}

@@ -4,18 +4,19 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
 	gonet "net"
 	"net/netip"
-	reflect "reflect"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"golang.zx2c4.com/wireguard/tun"
-
+	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
@@ -24,23 +25,20 @@ import (
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
 )
 
 type Handler struct {
+	ctx           context.Context // the outbound's: the device's sockets and lookups end with it
 	conf          *DeviceConfig
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	dns           dns.Client
 
 	streamSettings  *internet.MemoryStreamConfig
@@ -64,30 +62,8 @@ type Handler struct {
 }
 
 func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	d := v.GetFeature(dns.ClientType()).(dns.Client)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	tag := session.FullHandlerFromContext(ctx).Tag()
-	var uplinkCounter stats.Counter
-	var downlinkCounter stats.Counter
-	if len(tag) > 0 && p.ForSystem().Stats.OutboundUplink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "outbound>>>" + tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			uplinkCounter = c
-		}
-	}
-	if len(tag) > 0 && p.ForSystem().Stats.OutboundDownlink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "outbound>>>" + tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			downlinkCounter = c
-		}
-	}
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
 
 	if len(conf.Peers) == 0 {
 		return nil, errors.New("empty peers")
@@ -145,13 +121,14 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 	}
 
 	return &Handler{
+		ctx:           ctx,
 		conf:          conf,
-		policyManager: p,
-		dns:           d,
+		policyManager: instance.Policy,
+		dns:           instance.DNS,
 
-		streamSettings:  streamSettings,
-		uplinkCounter:   uplinkCounter,
-		downlinkCounter: downlinkCounter,
+		streamSettings:  parent.StreamSettings,
+		uplinkCounter:   parent.UplinkCounter,
+		downlinkCounter: parent.DownlinkCounter,
 
 		tun:          tun,
 		tnet:         tnet,
@@ -165,7 +142,7 @@ var _ proxy.LargePacketCarrier = (*Handler)(nil)
 func (h *Handler) CarriesLargePackets() {}
 
 // Process implements proxy.Outbound.Process.
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (processErr error) {
+func (h *Handler) Process(ctx context.Context, link *buf.Link) (processErr error) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -187,11 +164,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return err
 	}
 
-	timeoutOnly := session.TimeoutOnlyFromContext(ctx)
-	if timeoutOnly {
-		diagnosticCtx = context.WithoutCancel(diagnosticCtx) // names are looked up under it, for the flow
-	}
-
 	var addr netip.Addr
 	if ob.Target.Address.Family().IsDomain() {
 		ip, err := h.resolveRemote(diagnosticCtx, ob.Target.Address.String())
@@ -208,26 +180,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return errors.New("invalid target ", ob.Target)
 	}
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if timeoutOnly {
-		newCtx, newCancel = context.WithCancel(context.Background())
-	}
-
 	sessionPolicy := h.policyManager.ForLevel(0)
 	connection := ctx // Elarni: ends when the connection is cut; ctx below also when it is idle
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, sessionPolicy.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
 	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, ob.Target)
-
-	if newCtx != nil {
-		ctx = newCtx
-	}
 
 	var reader buf.Reader
 	var writer buf.Writer
@@ -335,36 +292,24 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 		if err != nil {
 			return nil, false, err
 		}
-		var pktConn net.PacketConn
 		// Elarni: WireGuard carries on from another interface: after a network change the socket may move there.
 		socketCtx := internet.ContextWithMovableSocket(ctx)
-		if h.streamSettings.FinalMask != nil {
-			// Elarni: a FinalMask returns its own PacketConn (e.g. udphop) rather than the inner system
-			// UDP socket, so closing an inner socket may not surface as net.ErrClosed to the bind.
-			// Treat FinalMask binds as untracked so pathChanged rebinds them on a network change.
-			conn, err := h.streamSettings.FinalMask.DialUDP(socketCtx, dest)
-			if err != nil {
-				return nil, false, err
-			}
-			pktConn = conn.(*net.PacketConnWrapper).PacketConn
-		} else {
-			var moves atomic.Bool
+		// Elarni: a UDP mask returns its own PacketConn (e.g. udphop) rather than the inner system
+		// UDP socket, so closing an inner socket may not surface as net.ErrClosed to the bind.
+		// Treat masked binds as untracked so pathChanged rebinds them on a network change.
+		masked := len(h.streamSettings.FinalMask.UDPMasks()) > 0
+		var moves atomic.Bool
+		if !masked {
 			socketCtx = internet.ContextWithTrackedSocket(socketCtx, func() { moves.Store(true) })
-			conn, err := internet.DialSystem(socketCtx, dest, h.streamSettings.SocketSettings)
-			if err != nil {
-				return nil, false, err
-			}
-			switch c := conn.(type) {
-			case *net.PacketConnWrapper:
-				pktConn = c.PacketConn
-				if _, isUDP := pktConn.(*gonet.UDPConn); isUDP {
-					tracked = moves.Load()
-				}
-			case *cnc.Connection:
-				pktConn = &internet.FakePacketConn{Conn: c} // through another outbound: not a socket of the bind's own
-			default:
-				panic(reflect.TypeOf(c))
-			}
+		}
+		conn, err := h.streamSettings.FinalMask.DialUDP(socketCtx, dest)
+		if err != nil {
+			return nil, false, err
+		}
+		pktConn, _ := internet.PacketConnFromConn(conn)
+		// through another outbound it is not a socket of the bind's own
+		if _, isUDP := pktConn.(*gonet.UDPConn); isUDP && !masked {
+			tracked = moves.Load()
 		}
 		if h.uplinkCounter != nil || h.downlinkCounter != nil {
 			pktConn = &PacketCounterConnection{
@@ -552,7 +497,9 @@ func (h *Handler) init(ctx context.Context) error {
 		return nil
 	}
 	if h.dev == nil {
-		h.dev = h.newDevice(context.WithoutCancel(ctx)) // the device outlives the dial that starts it
+		// The device outlives the dial that starts it, but not the outbound.
+		deviceCtx, _ := xctx.ContextWithParents(context.WithoutCancel(ctx), h.ctx)
+		h.dev = h.newDevice(deviceCtx)
 	}
 	dev := h.dev
 	h.mu.Unlock()
@@ -592,9 +539,12 @@ func (h *Handler) init(ctx context.Context) error {
 	return dev.Up()
 }
 
+// resolveLocal looks up the server's name for the device. Elarni: under the outbound's own context, not the dial's
+// that starts the device: a flow's context asks the DNS by the outbound the flow goes to, which is this one and
+// waits for the answer to start.
 func (h *Handler) resolveLocal(host string) (net.IP, error) {
 	return resolveDomain(host, h.conf.DomainStrategy, func(host string) ([]net.IP, error) {
-		ips, _, err := h.dns.LookupIP(host, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+		ips, _, err := h.dns.LookupIP(h.ctx, host, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
 		return ips, err
 	})
 }

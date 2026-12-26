@@ -12,7 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessoutbound "github.com/xtls/xray-core/proxy/vless/outbound"
@@ -79,9 +79,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 						Server: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(at.Address), Port: uint32(at.Port)},
 					}}),
 				} {
-					if err := core.AddOutboundHandler(f.instance, &core.OutboundHandlerConfig{Tag: tag, ProxySettings: settings}); err != nil {
-						t.Fatal(err)
-					}
+					addOutbound(t, f.instance, &configpb.OutboundHandlerConfig{Tag: tag, ProxySettings: settings})
 				}
 				_, send := openSocket(t, f, path, quicSniffing)
 				site, busy := c.site(f), c.busy

@@ -10,12 +10,10 @@ import (
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
 )
 
@@ -451,8 +449,8 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 			return ErrRestartNeeded
 		}
 	}
-	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	if rules == nil || !ok {
+	routes, manager := coreServer.Router, coreServer.Outbound
+	if rules == nil || !routes.Enabled() {
 		return ErrRestartNeeded
 	}
 	// The outbounds the reload adds and the missing servers' it restores are built first, none of
@@ -460,10 +458,6 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	// any is in use, on the path the restores' lookups were made on, which does not change until
 	// the selector has them: rules that fail, a path that changed, or one that does not build leave
 	// the core as it was.
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !managed || manager == nil {
-		return ErrRestartNeeded
-	}
 	swap, err := stageReload(manager, config, change.added, reopened)
 	if err != nil {
 		return err
@@ -507,7 +501,7 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	if !perAppRulesChanged(running, configJSON) {
 		return nil
 	}
-	if open, ok := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
+	if open, ok := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher); ok {
 		open.CloseMovedPerAppConnections()
 	}
 	return nil
@@ -522,13 +516,7 @@ func stageReload(manager outbound.Manager, config *core.Config, added []string, 
 			return nil, fmt.Errorf("xray_reload_failed: outbound tag %q already registered", tag)
 		}
 	}
-	var swap *restoreSwap
-	var err error
-	if len(reopened) != 0 {
-		swap, err = stageRestore(reopened)
-	} else if swap, err = stageOutbounds(); err != nil {
-		err = ErrRestartNeeded
-	}
+	swap, err := stageRestore(reopened)
 	if err != nil {
 		return nil, err
 	}
@@ -537,15 +525,8 @@ func stageReload(manager outbound.Manager, config *core.Config, added []string, 
 			if handler.Tag != tag {
 				continue
 			}
-			built, err := core.CreateObject(coreServer, handler)
-			added, isHandler := built.(outbound.Handler)
-			if err == nil && !isHandler {
-				err = errors.New("not an outbound handler")
-			}
+			added, err := newOutbound(coreServer, handler)
 			if err != nil {
-				if built != nil {
-					_ = common.Close(built)
-				}
 				swap.discard()
 				return nil, coreFailure("xray_reload_failed", err)
 			}
@@ -636,9 +617,8 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 			if corePolicy.manifest.Revision != expectedRevision || corePolicy != pol || runningConfig != running || coreRuleSets != held {
 				return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy state changed concurrently", ErrPolicyRevisionConflict)
 			}
-			routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-			manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-			if !ok || routes == nil || !managed || manager == nil {
+			routes, manager := coreServer.Router, coreServer.Outbound
+			if !routes.Enabled() {
 				return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
 			}
 			return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
@@ -658,9 +638,8 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 				if corePolicy.manifest.Revision != expectedRevision || corePolicy != pol || runningConfig != running || coreRuleSets != held {
 					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy state changed concurrently", ErrPolicyRevisionConflict)
 				}
-				routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-				manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-				if !ok || routes == nil || !managed || manager == nil {
+				routes, manager := coreServer.Router, coreServer.Outbound
+				if !routes.Enabled() {
 					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
 				}
 				restoreTo, rErr := restorable(reopened, restoreToken)
@@ -764,9 +743,8 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 			return PolicyGroupsSnapshot{}, ErrRestartNeeded
 		}
 	}
-	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if rules == nil || !ok || routes == nil || !managed || manager == nil {
+	routes, manager := coreServer.Router, coreServer.Outbound
+	if rules == nil || !routes.Enabled() {
 		return PolicyGroupsSnapshot{}, ErrRestartNeeded
 	}
 	if !isBlackholeHandler(manager.GetHandler(nextManifest.BlockTag)) {
@@ -871,7 +849,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	if perAppRulesChanged(running, configJSON) {
-		if open, ok := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
+		if open, ok := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher); ok {
 			open.CloseMovedPerAppConnections()
 		}
 	}

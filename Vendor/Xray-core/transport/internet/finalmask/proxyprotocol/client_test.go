@@ -11,7 +11,7 @@ import (
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // Elarni: the PROXY header names the client an inbound took the connection from. Without an inbound it is an
@@ -22,10 +22,7 @@ func TestTheHeaderNamesTheInboundsClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	mask := finalmask.NewFinalMask([]finalmask.TCPMask{&Config{Version: 1}}, nil,
-		func(_ context.Context, dest net.Destination) (net.Conn, error) {
-			return gonet.Dial("tcp4", dest.NetAddr())
-		}, nil, nil, nil)
+	mask := internet.NewFinalMask([]internet.TCPMask{&Config{Version: 1}}, nil, nil)
 	for name, inbound := range map[string]*session.Inbound{
 		"no inbound": nil, "an inbound without a source": {Tag: "in"},
 		"a client": {Source: net.TCPDestination(net.ParseAddress("192.0.2.7"), 1234)},

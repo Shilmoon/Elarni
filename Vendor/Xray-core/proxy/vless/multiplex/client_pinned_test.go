@@ -6,15 +6,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // heldProxy is what opens the carriers: it tells the context each is to dial by, and holds its connection.
@@ -22,18 +22,18 @@ type heldProxy struct {
 	dialed chan context.Context
 }
 
-func (p *heldProxy) open(ctx context.Context) (context.Context, *transport.Link, error) {
+func (p *heldProxy) open(ctx context.Context) (context.Context, *buf.Link, error) {
 	p.dialed <- ctx
 	reader, _ := pipe.New(pipe.WithoutSizeLimit())
 	_, writer := pipe.New(pipe.WithoutSizeLimit())
-	return ctx, &transport.Link{Reader: reader, Writer: writer}, nil
+	return ctx, &buf.Link{Reader: reader, Writer: writer}, nil
 }
 
 // pool returns the mux whose carriers p opens.
 func (p *heldProxy) pool(t *testing.T) *Pool {
 	ctx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
-	return NewPool(ctx, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16}, p.open)
+	return NewPool(ctx, ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 16}, p.open)
 }
 
 func (p *heldProxy) nextDial(t *testing.T, what string) context.Context {
@@ -71,7 +71,7 @@ func TestAMuxWorkerDialsByWhatTheFlowItWasMadeForIsPinnedTo(t *testing.T) {
 	defer end()
 	reader, _ := pipe.New(pipe.WithoutSizeLimit())
 	_, writer := pipe.New(pipe.WithoutSizeLimit())
-	if _, err := dispatchFlow(flow, &transport.Link{Reader: reader, Writer: writer}, pool.Admit); err != nil {
+	if _, err := dispatchFlow(flow, &buf.Link{Reader: reader, Writer: writer}, pool.Admit); err != nil {
 		t.Fatal(err)
 	}
 	worker := proxy.nextDial(t, "the worker did not start its connection")
@@ -111,7 +111,7 @@ func TestPoolAdmitsToTheAvailableWorker(t *testing.T) {
 		}
 		full.retire()
 
-		p := NewPool(context.Background(), ClientStrategy{}, func(context.Context) (context.Context, *transport.Link, error) {
+		p := NewPool(context.Background(), ClientStrategy{}, func(context.Context) (context.Context, *buf.Link, error) {
 			t.Error("the pool opened a new carrier")
 			return nil, nil, context.Canceled
 		})
@@ -152,7 +152,7 @@ func TestMuxPreservesOwnerAndProbeAndIsolatesWorkers(t *testing.T) {
 			_ = upW.Close()
 			dnR.Interrupt()
 		})
-		if _, err := dispatchFlow(flow, &transport.Link{Reader: upR, Writer: dnW}, pool.Admit); err != nil {
+		if _, err := dispatchFlow(flow, &buf.Link{Reader: upR, Writer: dnW}, pool.Admit); err != nil {
 			t.Fatalf("Dispatch(owner=%+v, probe=%v) failed: %v", owner, isProbe, err)
 		}
 		return cancel, upW, dnR
@@ -243,7 +243,7 @@ func TestASlowOpeningHoldsUpOnlyItsOwner(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	opening, release, refused := make(chan struct{}, 8), make(chan struct{}), errors.New("refused")
-	p := NewPool(ctx, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16}, func(ctx context.Context) (context.Context, *transport.Link, error) {
+	p := NewPool(ctx, ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 16}, func(ctx context.Context) (context.Context, *buf.Link, error) {
 		if owner, _ := routing.FlowOwnerFromContext(ctx); owner == slow {
 			opening <- struct{}{}
 			<-release
@@ -285,7 +285,7 @@ func newHeldOpen(t *testing.T, server *testServer) *heldOpen {
 	ctx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 	h := &heldOpen{started: make(chan chan error, 8), admitted: make(chan error, 8)}
-	h.Pool = NewPool(ctx, ClientStrategy{MaxConcurrency: 2, MaxConnection: 16}, func(ctx context.Context) (context.Context, *transport.Link, error) {
+	h.Pool = NewPool(ctx, ClientStrategy{MaxInnerConns: 2, MaxReuseTimes: 16}, func(ctx context.Context) (context.Context, *buf.Link, error) {
 		answer := make(chan error, 1)
 		h.started <- answer
 		select {
@@ -429,17 +429,17 @@ func TestAFailedOpeningFailsOnlyItsFlows(t *testing.T) {
 
 // Elarni: which UDP flows are multiplexed. Port 443 is refused at once, without a wait for what the app sends on.
 func TestWhichUDPFlowsAreMultiplexed(t *testing.T) {
-	if _, err := NormalizeConfig(&vless.Multiplex{Concurrency: -1}); err == nil {
-		t.Error(`a negative "concurrency" is accepted`)
+	if _, err := (&vless.Multiplex{MaxInnerConns: -1}).NormalizeConfig(); err == nil {
+		t.Error(`a negative "maxInnerConns" is accepted`)
 	}
-	if config, err := NormalizeConfig(&vless.Multiplex{XudpProxyUDP443: "skip"}); config != nil || err != nil {
+	if config, err := (&vless.Multiplex{XudpProxyUDP443: "skip"}).NormalizeConfig(); config != nil || err != nil {
 		t.Errorf("both at 0 give %v, %v", config, err)
 	}
 	for _, c := range []struct {
-		concurrency, xudp int32
-		udp443            string
-		port              net.Port
-		handled, opened   bool
+		innerConns, xudp int32
+		udp443           string
+		port             net.Port
+		handled, opened  bool
 	}{
 		{8, 0, "", 53, true, true},
 		{8, 8, "", 53, true, true},
@@ -451,12 +451,12 @@ func TestWhichUDPFlowsAreMultiplexed(t *testing.T) {
 		{8, 8, "allow", 443, true, true},
 		{8, -1, "allow", 443, false, false},
 	} {
-		config, err := NormalizeConfig(&vless.Multiplex{Concurrency: c.concurrency, XudpConcurrency: c.xudp, XudpProxyUDP443: c.udp443})
+		config, err := (&vless.Multiplex{MaxInnerConns: c.innerConns, XudpMaxInnerConns: c.xudp, XudpProxyUDP443: c.udp443}).NormalizeConfig()
 		if err != nil {
 			t.Fatal(err)
 		}
 		opened := false
-		client := NewClient(t.Context(), config, func(context.Context) (context.Context, *transport.Link, error) {
+		client := NewClient(t.Context(), config, func(context.Context) (context.Context, *buf.Link, error) {
 			opened = true
 			return nil, nil, errors.New("refused")
 		})

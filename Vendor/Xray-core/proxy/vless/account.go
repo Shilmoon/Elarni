@@ -72,3 +72,27 @@ func (a *MemoryAccount) ToProto() proto.Message {
 		Testseed:   a.Testseed,
 	}
 }
+
+// NormalizeConfig applies pool defaults in place and returns nil when both pools are 0.
+// Elarni: a XudpMaxInnerConns below 0, from a "mux" of older profiles, says that UDP is not multiplexed. With 0 it shares
+// the pool of TCP.
+func (config *Multiplex) NormalizeConfig() (*Multiplex, error) {
+	if config.MaxInnerConns < 0 || config.MaxReuseTimes < 0 || config.XudpMaxReuseTimes < 0 {
+		return nil, errors.New(`multiplex "maxInnerConns", "maxReuseTimes" and "xudpMaxReuseTimes" must be non-negative`)
+	}
+	switch config.XudpProxyUDP443 {
+	case "", "reject", "allow", "skip":
+	default:
+		return nil, errors.New(`unknown "xudpProxyUDP443": `, config.XudpProxyUDP443)
+	}
+	if config.MaxInnerConns == 0 && config.XudpMaxInnerConns == 0 {
+		return nil, nil
+	}
+	if config.MaxReuseTimes == 0 {
+		config.MaxReuseTimes = 1024
+	}
+	if config.XudpMaxReuseTimes == 0 {
+		config.XudpMaxReuseTimes = 1024
+	}
+	return config, nil
+}

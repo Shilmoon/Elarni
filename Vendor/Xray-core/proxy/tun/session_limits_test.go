@@ -10,10 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 func idleClock(idle time.Duration) *activity {
@@ -71,7 +70,7 @@ func TestSessionAdmissionEvictsLongestIdleSession(t *testing.T) {
 	}
 }
 
-func echoLink(link *transport.Link) error {
+func echoLink(link *buf.Link) error {
 	for {
 		data, err := link.Reader.ReadMultiBuffer()
 		if err != nil {
@@ -285,7 +284,7 @@ func TestAdmissionTreatsTableAsFullUnderMemoryPressure(t *testing.T) {
 // waiting out policy downlinkOnly, until the session is evicted or 2 s pass.
 type lingerDispatcher struct{ routing.Dispatcher }
 
-func (lingerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+func (lingerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	err := echoLink(link)
 	select {
 	case <-ctx.Done():
@@ -359,7 +358,7 @@ func TestFullUDPTableReplacesAnsweredDNSFlow(t *testing.T) {
 	t.Run("extra replies", func(t *testing.T) {
 		handler := &Handler{dnsAdmission: sessionAdmission{limit: 1, minIdle: time.Minute}}
 		f := newUDPFlowFixture(t, handler)
-		handler.dispatcher = &udpRoundTripDispatcher{dispatch: func(link *transport.Link) error {
+		handler.dispatcher = &udpRoundTripDispatcher{dispatch: func(link *buf.Link) error {
 			for first := true; ; first = false {
 				mb, err := link.Reader.ReadMultiBuffer()
 				if err != nil {
@@ -384,7 +383,7 @@ func TestFullUDPTableReplacesAnsweredDNSFlow(t *testing.T) {
 	t.Run("unanswered", func(t *testing.T) {
 		handler := &Handler{dnsAdmission: sessionAdmission{limit: 1, minIdle: time.Minute}}
 		f := newUDPFlowFixture(t, handler)
-		handler.dispatcher = &udpRoundTripDispatcher{dispatch: func(link *transport.Link) error {
+		handler.dispatcher = &udpRoundTripDispatcher{dispatch: func(link *buf.Link) error {
 			for {
 				mb, err := link.Reader.ReadMultiBuffer()
 				buf.ReleaseMulti(mb)
@@ -544,7 +543,7 @@ type streamDispatcher struct {
 	done    chan struct{}
 }
 
-func (d *streamDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+func (d *streamDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	for {
 		mb, err := link.Reader.ReadMultiBuffer()
 		buf.ReleaseMulti(mb)

@@ -117,7 +117,7 @@ type XmuxManager struct {
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
 	// Elarni (1.5): retired/rotated clients still draining active sessions stay tracked here
-	// until they close so releaseDialers closes them immediately on core Stop.
+	// until they close, so the dialer's Close closes them immediately on core Stop.
 	retiredMu sync.Mutex
 	retired   map[*XmuxClient]struct{}
 
@@ -168,6 +168,20 @@ func (m *XmuxManager) takeRetired() []*XmuxClient {
 	return clients
 }
 
+// detachClients takes every client out of the manager and returns them, the retired ones too.
+func (m *XmuxManager) detachClients() []*XmuxClient {
+	clients := append(m.xmuxClients, m.takeRetired()...)
+	m.xmuxClients = nil
+	return clients
+}
+
+func closeXmuxClients(clients []*XmuxClient) {
+	for _, xmuxClient := range clients {
+		xmuxClient.NotUsed.Store(true)
+		xmuxClient.closeNow()
+	}
+}
+
 func (m *XmuxManager) newXmuxClient(realtime bool) *XmuxClient {
 	xmuxClient := &XmuxClient{
 		XmuxConn:  m.newConnFunc(),
@@ -210,7 +224,7 @@ func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when l
 // holdXmuxClient returns a client held until the caller releases it, so another
 // dial cannot retire and close it before the caller's session starts running.
 // It also returns the clients it took out of use, for closeUnused once the caller
-// let go of globalDialerAccess.
+// let go of the dialer's mu.
 func (m *XmuxManager) holdXmuxClient(ctx context.Context) (xmuxClient *XmuxClient, removed []*XmuxClient) {
 	xmuxClient, removed = m.getXmuxClient(ctx, true)
 	xmuxClient.hold()
@@ -224,7 +238,7 @@ func (m *XmuxManager) GetExistingXmuxClient(ctx context.Context) *XmuxClient {
 }
 
 // getXmuxClient returns a client for a new session, and the clients it took out of use, which the
-// caller passes to closeUnused. Elarni: they used to be closed here, under globalDialerAccess.
+// caller passes to closeUnused. Elarni: they used to be closed here, under the dialer's mu.
 func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxClient, removed []*XmuxClient) {
 	for i := 0; i < len(m.xmuxClients); {
 		xmuxClient := m.xmuxClients[i]

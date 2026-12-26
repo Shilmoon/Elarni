@@ -8,9 +8,9 @@ import (
 
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
-	"github.com/xtls/xray-core/transport"
 )
 
 // refuses answers a TCP flow and ends it with the rest of its upload unread.
@@ -27,11 +27,10 @@ func (r refuses) NewConnectionEx(_ context.Context, conn net.Conn, _, _ M.Socksa
 }
 
 func TestARefusedUploadAndAWholeReply(t *testing.T) {
-	refusaltest.Run(t, func(t *testing.T, given chan struct{}) (xnet.Destination, func(context.Context, *transport.Link) error) {
+	refusaltest.Run(t, func(t *testing.T, given chan struct{}) (xnet.Destination, func(context.Context, *buf.Link) error) {
 		c := tuicClient(t, newRelay(t, startService(t, refuses{given: given})))
-		c.policy = refusaltest.Policy{}
-		return xnet.TCPDestination(xnet.LocalHostIP, 80), func(ctx context.Context, link *transport.Link) error {
-			return c.Process(ctx, link, noGateway{})
+		return xnet.TCPDestination(xnet.LocalHostIP, 80), func(ctx context.Context, link *buf.Link) error {
+			return c.Process(ctx, link)
 		}
 	})
 }

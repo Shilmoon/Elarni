@@ -13,21 +13,17 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	dnsapp "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
 	applog "github.com/xtls/xray-core/app/log"
 	apppolicy "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
-	_ "github.com/xtls/xray-core/app/proxyman/inbound"
-	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
-	appstats "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/internal/coretest"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/socks"
@@ -100,7 +96,7 @@ func startCore(t *testing.T, instance *core.Instance) featuredns.FakeDNSEngine {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { instance.Close() })
-	return instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	return instance.FakeDNS
 }
 
 const fakeIPv4, fakeIPv6 = "198.18.0.0/15", "fc00::/18"
@@ -138,7 +134,7 @@ func newSocketFlowsCore(t *testing.T, socketFlows bool, strategy internet.Domain
 	return &socketFlowsCore{
 		server:     server,
 		engine:     startCore(t, instance),
-		dispatcher: instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher),
+		dispatcher: instance.Dispatcher.(*dispatcher.DefaultDispatcher),
 	}
 }
 
@@ -967,7 +963,7 @@ type policySocksCore struct {
 	server string
 	engine featuredns.FakeDNSEngine
 	router *router.Router
-	stats  stats.Manager
+	stats  *stats.Instance
 }
 
 func newPolicySocksCore(t *testing.T, socketFlows bool, hosts map[string]string, rules []*router.RoutingRule, groups []router.PolicyGroupConfig) *policySocksCore {
@@ -979,9 +975,9 @@ func newPolicySocksCore(t *testing.T, socketFlows bool, hosts map[string]string,
 	const strategy = internet.DomainStrategy_FORCE_IP4
 	instance, server := newSocksCore(t, socketFlows, hosts, []string{fakeIPv4}, &router.Config{Rule: rules, BalancingRule: balancers},
 		[]*core.OutboundHandlerConfig{direct("forbidden-default", strategy), direct("exit-a", strategy), direct("exit-b", strategy), block("block")},
-		serial.ToTypedMessage(&appstats.Config{}),
+		serial.ToTypedMessage(&stats.Config{}),
 		serial.ToTypedMessage(&apppolicy.Config{System: &apppolicy.SystemPolicy{Stats: &apppolicy.SystemPolicy_Stats{OutboundUplink: true}}}))
-	r := instance.GetFeature(routing.RouterType()).(*router.Router)
+	r := instance.Router
 	if len(groups) > 0 {
 		if _, err := r.InstallPolicyGroups(router.PolicyConfig{
 			Revision: 1,
@@ -995,7 +991,7 @@ func newPolicySocksCore(t *testing.T, socketFlows bool, hosts map[string]string,
 		server: server,
 		engine: startCore(t, instance),
 		router: r,
-		stats:  instance.GetFeature(stats.ManagerType()).(stats.Manager),
+		stats:  instance.Stats,
 	}
 }
 
@@ -1266,7 +1262,7 @@ func TestSocksUDPLRUEvictionCancelsBlackholeOutbounds(t *testing.T) {
 
 			instance, server := newSocksCore(t, mode.socketFlows, nil, []string{fakeIPv4}, &router.Config{Rule: rules}, outbounds)
 			startCore(t, instance)
-			d := instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+			d := instance.Dispatcher.(*dispatcher.DefaultDispatcher)
 			app := associate(t, server)
 			for i := range totalRoutes {
 				dst := net.UDPDestination(net.ParseAddress("198.51.100.1"), net.Port(31000+i))

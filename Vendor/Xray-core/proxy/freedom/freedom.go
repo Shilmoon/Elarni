@@ -10,6 +10,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/crypto"
@@ -23,13 +28,8 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -63,21 +63,22 @@ func reloadEnvSettings() error {
 	return nil
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		h := &Handler{}
-		if streamSettings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok && streamSettings.SocketSettings != nil {
-			h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
-			h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
-		}
-		if err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
-			return h.Init(config.(*Config), pm)
-		}); err != nil {
-			return nil, err
-		}
-		return h, nil
-	}))
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	streamSettings := parent.StreamSettings
+	h := &Handler{parent: parent}
+	if streamSettings != nil && streamSettings.SocketSettings != nil {
+		h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
+		h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
+	}
+	if err := h.Init(config, instance.Policy); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
 
+func init() {
 	platform.RegisterEnvReload(reloadEnvSettings)
 
 	for i := range allNetworks {
@@ -110,7 +111,8 @@ type Firewall struct {
 
 // Handler handles Freedom connections.
 type Handler struct {
-	policyManager   policy.Manager
+	parent          *proxyman.Handler
+	policyManager   *policy.Instance
 	config          *Config
 	firewall        []*Firewall
 	resolveStrategy internet.DomainStrategy
@@ -219,7 +221,7 @@ func (h *Handler) matchRule(network net.Network, address net.Address, port net.P
 }
 
 // Init initializes the Handler with necessary parameters.
-func (h *Handler) Init(config *Config, pm policy.Manager) error {
+func (h *Handler) Init(config *Config, pm *policy.Instance) error {
 	h.config = config
 	h.policyManager = pm
 	if h.usesDialerProxy { // freedom is not the final outbound, firewall does not apply
@@ -358,11 +360,11 @@ func isValidAddress(addr *net.IPOrDomain) bool {
 	return a != net.AnyIP && a != net.AnyIPv6
 }
 
-// Process implements proxy.Outbound.
 // CarriesLargePackets implements proxy.LargePacketCarrier.
 func (h *Handler) CarriesLargePackets() {}
 
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+// Process implements proxy.Outbound.
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -385,7 +387,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if origTargetAddr == nil {
 		origTargetAddr = ob.Target.Address
 	}
-	dialer.SetOutboundGateway(ctx, ob)
 	outGateway := ob.Gateway
 	UDPOverride := net.UDPDestination(nil, 0)
 	if h.config.DestinationOverride != nil {
@@ -425,7 +426,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if dialDest.Address.Family().IsDomain() {
 			if defaultRule != nil || len(h.firewall) > 0 {
 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
-					ips, err := internet.LookupForIPContext(ctx, dialDest.Address.Domain(), strategy, outGateway)
+					ips, err := internet.LookupForIP(ctx, dialDest.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
 						if dns.IsTerminalContextError(err) {
@@ -473,7 +474,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
-		rawConn, err := dialer.Dial(ctx, dialDest)
+		rawConn, err := h.parent.Dial(ctx, dialDest)
 		if err != nil {
 			if dns.IsTerminalContextError(err) {
 				return err
@@ -487,7 +488,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			// A redirect's address (UDPOverride's too) stays the only destination.
 			if dialDest.Network == net.Network_TCP && dialDest.Address.Family().IsIPv6() && UDPOverride.Address == nil && ob.RouteTarget.Address != nil && ob.RouteTarget.Address.Family().IsDomain() &&
 				internet.SniffedNameIs(ctx, ob.RouteTarget.Address.Domain(), dialDest.Address.IP()) {
-				if ips, lookupErr := internet.LookupForIPContext(ctx, ob.RouteTarget.Address.Domain(), internet.DomainStrategy_USE_IP4, outGateway); lookupErr == nil {
+				if ips, lookupErr := internet.LookupForIP(ctx, ob.RouteTarget.Address.Domain(), internet.DomainStrategy_USE_IP4, outGateway); lookupErr == nil {
 					destination.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 					errors.LogInfo(ctx, "IPv6 dial failed, retrying ", ob.RouteTarget.Address, " at ", destination.Address)
 					return retry.Again(err) // even a timed-out or refused IPv6 dial
@@ -519,20 +520,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	defer conn.Close()
 	errors.LogInfo(ctx, "connection opened to ", destination, ", local endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
-	}
-
 	plcy := h.policy()
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, plcy.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, plcy.Timeouts.ConnectionIdle)
 
 	exchange := proxy.NewExchange(ctx, timer, plcy.Timeouts, ob.Target)
 	requestDone := func() error {
@@ -569,8 +559,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return nil
 	}
 
-	// Elarni: read before ctx may become newCtx, which does not carry the values of Process's.
-	flow := routing_session.FlowRouteFromContext(ctx)
+	flow := routing.FlowRouteFromContext(ctx)
 	responseDone := func() error {
 		if destination.Network == net.Network_TCP && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
 			var writeConn net.Conn
@@ -598,10 +587,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			return errors.New("failed to process response").Base(err)
 		}
 		return nil
-	}
-
-	if newCtx != nil {
-		ctx = newCtx
 	}
 
 	if err := exchange.Run(ctx, output, requestDone, responseDone); err != nil {
@@ -756,7 +741,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				} else {
 					shouldUseSystemResolver := true
 					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
-						ips, err := internet.LookupForIPContext(w.ctx, b.UDP.Address.Domain(), strategy, w.OutGateway)
+						ips, err := internet.LookupForIP(w.ctx, b.UDP.Address.Domain(), strategy, w.OutGateway)
 						if err != nil {
 							// drop packet if resolve failed when forceIP or on terminal F5 context error
 							if strategy.ForceIP() || dns.IsTerminalContextError(err) {

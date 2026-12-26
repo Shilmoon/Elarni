@@ -1,16 +1,17 @@
 package dns
 
 import (
+	"context"
 	go_errors "errors"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -103,7 +104,7 @@ func expectLookup(t *testing.T, d *DNS, option dns.IPOption, want []string) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ips, _, err = d.LookupIP("example.test", option)
+		ips, _, err = d.LookupIP(context.Background(), "example.test", option)
 	}()
 	receive(t, done, "answer within 5 s: the lookup waited for the next resolver or group")
 	if got := addresses(ips); want == nil && !go_errors.Is(err, dns.ErrEmptyResponse) || want != nil && err != nil || !slices.Equal(got, want) {

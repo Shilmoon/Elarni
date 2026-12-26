@@ -6,6 +6,7 @@ import (
 	gonet "net"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,8 +136,8 @@ func testDialReportsDownload(t *testing.T, mode string) {
 	}
 	port := net.Port(ln.Addr().(*gonet.TCPAddr).Port)
 	ln.Close()
-	server := &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: &Config{Path: "/x"}}
-	listener, err := ListenXH(context.Background(), net.LocalHostIP, port, server, func(conn stat.Connection) {
+	server := &internet.MemoryStreamConfig{ProtocolName: "xhttp", ProtocolSettings: &Config{Path: "/x"}}
+	listener, err := ListenXH(context.Background(), net.LocalHostIP, port, server, func(_ context.Context, conn stat.Connection) {
 		go func() {
 			defer conn.Close()
 			io.ReadFull(conn, make([]byte, 1))
@@ -148,8 +149,9 @@ func testDialReportsDownload(t *testing.T, mode string) {
 	}
 	defer listener.Close()
 
-	client := &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: &Config{Path: "/x", Mode: mode}}
-	conn, err := Dial(context.Background(), net.TCPDestination(net.LocalHostIP, port), client)
+	client := &internet.MemoryStreamConfig{ProtocolName: "xhttp", ProtocolSettings: &Config{Path: "/x", Mode: mode}}
+	d := OpenDialer(t, client).(*dialer)
+	conn, err := d.Dial(context.Background(), net.TCPDestination(net.LocalHostIP, port))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,9 +162,9 @@ func testDialReportsDownload(t *testing.T, mode string) {
 	if _, err := io.ReadFull(conn, make([]byte, 2*busyBytes)); err != nil {
 		t.Fatal(err)
 	}
-	globalDialerAccess.Lock()
-	manager, found := globalDialerMap[dialerConf{net.TCPDestination(net.LocalHostIP, port), client}]
-	globalDialerAccess.Unlock()
+	d.mu.Lock()
+	manager, found := d.xmux[dialerConf{net.TCPDestination(net.LocalHostIP, port), client}]
+	d.mu.Unlock()
 	if !found || !slices.ContainsFunc(manager.xmuxClients, func(c *XmuxClient) bool { return c.busy(time.Now()) }) {
 		t.Fatal("downloaded bytes were not reported to the xmux connection")
 	}
@@ -329,25 +331,23 @@ func TestXmuxCapsSessionsPerHTTP3Connection(t *testing.T) {
 	}
 }
 
+// managerDialer returns an open dialer whose connections m manages.
+func managerDialer(t *testing.T, m *XmuxManager) *dialer {
+	d := OpenDialer(t, &internet.MemoryStreamConfig{}).(*dialer)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.xmux[dialerConf{MemoryStreamConfig: d.settings}] = m
+	return d
+}
+
 // A burst of network changes retires the pool once at its start and once at its end, not once per change.
 func TestPathChangeBurstsCoalesce(t *testing.T) {
 	t.Cleanup(SetPathChangeTiming(time.Second, 200*time.Millisecond))
 	m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: 1, To: 1}}, func() XmuxConn { return openConn{} })
-	key := dialerConf{MemoryStreamConfig: &internet.MemoryStreamConfig{}}
-	globalDialerAccess.Lock()
-	if globalDialerMap == nil {
-		globalDialerMap = map[dialerConf]xmuxDialer{}
-	}
-	globalDialerMap[key] = xmuxDialer{m, func() {}}
-	globalDialerAccess.Unlock()
-	t.Cleanup(func() {
-		globalDialerAccess.Lock()
-		delete(globalDialerMap, key)
-		globalDialerAccess.Unlock()
-	})
+	d := managerDialer(t, m)
 	client := func() *XmuxClient {
-		globalDialerAccess.Lock()
-		defer globalDialerAccess.Unlock()
+		d.mu.Lock()
+		defer d.mu.Unlock()
 		return m.GetXmuxClient(context.Background())
 	}
 	first := client()
@@ -385,19 +385,11 @@ func (c *closableXmuxConn) Close() error {
 }
 
 // Elarni (1.5): retired/rotated XmuxClients still draining active sessions remain tracked so
-// releaseDialers (core Stop) closes them immediately instead of leaking them past core Stop.
-func TestReleaseDialersClosesRetiredXmuxClients(t *testing.T) {
+// the dialer's Close (core Stop) closes them immediately instead of leaking them past core Stop.
+func TestDialerCloseClosesRetiredXmuxClients(t *testing.T) {
 	conn := &closableXmuxConn{}
 	m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: 1, To: 1}}, func() XmuxConn { return conn })
-	streamSettings := &internet.MemoryStreamConfig{}
-	key := dialerConf{MemoryStreamConfig: streamSettings}
-	released := atomic.Bool{}
-	globalDialerAccess.Lock()
-	if globalDialerMap == nil {
-		globalDialerMap = map[dialerConf]xmuxDialer{}
-	}
-	globalDialerMap[key] = xmuxDialer{m, func() { released.Store(true) }}
-	globalDialerAccess.Unlock()
+	d := managerDialer(t, m)
 
 	client := m.GetXmuxClient(context.Background())
 	client.AddRunning()
@@ -409,19 +401,19 @@ func TestReleaseDialersClosesRetiredXmuxClients(t *testing.T) {
 		t.Fatal("retired client closed while still carrying an active session")
 	}
 
-	// Core Stop releases dialers: retired client must now be closed immediately.
-	releaseDialers(streamSettings)
-	if !released.Load() {
-		t.Fatal("dialer releaseCtx was not canceled")
+	// Core Stop closes the dialer: retired client must now be closed immediately.
+	d.Close()
+	if d.ctx.Err() == nil {
+		t.Fatal("dialer ctx was not canceled")
 	}
 	if !conn.closed.Load() {
-		t.Fatal("retired XmuxClient was not closed by releaseDialers")
+		t.Fatal("retired XmuxClient was not closed by the dialer's Close")
 	}
 }
 
-// Elarni (1.5): canceling releaseCtx on core Stop (releaseDialers) must abort a pending HTTP/3
+// Elarni (1.5): canceling the dialer's ctx on core Stop (Close) must abort a pending HTTP/3
 // dial immediately instead of waiting out setupTimeout.
-func TestReleaseDialersAbortsPendingH3Dial(t *testing.T) {
+func TestDialerCloseAbortsPendingH3Dial(t *testing.T) {
 	silent, err := gonet.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -431,7 +423,7 @@ func TestReleaseDialersAbortsPendingH3Dial(t *testing.T) {
 	dest := net.UDPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
 
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
+		ProtocolName:     "xhttp",
 		ProtocolSettings: &Config{Path: "/x"},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{
@@ -441,21 +433,22 @@ func TestReleaseDialersAbortsPendingH3Dial(t *testing.T) {
 		},
 	}
 
+	d := OpenDialer(t, streamSettings).(*dialer)
 	dialDone := make(chan error, 1)
 	go func() {
-		conn, err := Dial(context.Background(), dest, streamSettings)
+		conn, err := d.Dial(context.Background(), dest)
 		if conn != nil {
 			_ = conn.Close()
 		}
 		dialDone <- err
 	}()
 
-	// Wait briefly until the H3 dialer entry is registered, then release it.
+	// Wait briefly until the H3 entry is registered, then close the dialer.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		globalDialerAccess.Lock()
-		_, exists := globalDialerMap[dialerConf{dest, streamSettings}]
-		globalDialerAccess.Unlock()
+		d.mu.Lock()
+		_, exists := d.xmux[dialerConf{dest, streamSettings}]
+		d.mu.Unlock()
 		if exists {
 			break
 		}
@@ -466,7 +459,7 @@ func TestReleaseDialersAbortsPendingH3Dial(t *testing.T) {
 	}
 
 	start := time.Now()
-	releaseDialers(streamSettings)
+	d.Close()
 
 	select {
 	case err := <-dialDone:
@@ -474,9 +467,28 @@ func TestReleaseDialersAbortsPendingH3Dial(t *testing.T) {
 			t.Fatal("expected H3 dial to silent UDP endpoint to fail")
 		}
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("pending H3 dial took %v after releaseDialers, want immediate abort", elapsed)
+			t.Fatalf("pending H3 dial took %v after Close, want immediate abort", elapsed)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("pending H3 dial did not abort when releaseDialers canceled releaseCtx")
+		t.Fatal("pending H3 dial did not abort when Close canceled the dialer's ctx")
+	}
+}
+
+// A dial that comes after the outbound closed used to open connections that lived until their idle timeout.
+func TestClosedDialerRefusesDials(t *testing.T) {
+	d := OpenDialer(t, &internet.MemoryStreamConfig{ProtocolName: "xhttp", ProtocolSettings: &Config{Path: "/x"}}).(*dialer)
+	d.Close()
+	conn, err := d.Dial(context.Background(), net.TCPDestination(net.LocalHostIP, 9))
+	if err == nil {
+		conn.Close()
+		t.Fatal("a closed dialer dialed")
+	}
+	if !strings.Contains(err.Error(), "XHTTP dialer closed") {
+		t.Fatalf("error %v, want one that says the dialer is closed", err)
+	}
+	openDialers.Lock()
+	defer openDialers.Unlock()
+	if _, open := openDialers.all[d]; open {
+		t.Fatal("a closed dialer still waits for network changes")
 	}
 }

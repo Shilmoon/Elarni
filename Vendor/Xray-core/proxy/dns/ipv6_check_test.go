@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport/internet"
@@ -399,11 +399,11 @@ type hostsClient struct {
 	hosts map[string][]net.IP
 }
 
-func (c hostsClient) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (c hostsClient) LookupIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	if ips, ok := c.hosts[strings.TrimSuffix(domain, ".")]; ok {
 		return ips, 10, nil
 	}
-	return c.staticClient.LookupIP(domain, option)
+	return c.staticClient.LookupIP(ctx, domain, option)
 }
 
 func (c hostsClient) LookupHosts(domain string) []net.IP {
@@ -641,7 +641,6 @@ func TestAnAskerKeepsTheIPv6ThatTheRuleOfItsProgramCarries(t *testing.T) {
 
 // fakeRouter routes as pick says, and tells whether it has process rules
 type fakeRouter struct {
-	routing.DefaultRouter
 	processRules bool
 	pick         func(ctx *routing_session.Context) (outbound string, byProcess bool)
 	picks        int
@@ -654,6 +653,9 @@ func (r *fakeRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
 	outbound, byProcess := r.pick(ctx.(*routing_session.Context))
 	return fakeDecision{ctx, outbound, byProcess}, nil
 }
+
+// plainRouter does not tell whether it has process rules
+type plainRouter struct{ routePicker }
 
 type fakeDecision struct {
 	routing.Context
@@ -775,7 +777,7 @@ func TestTheOwnRouteOfAnAskerIsThatOfTheProgramBehindItsSocket(t *testing.T) {
 	if got := notFound(from)(dest, "example.test"); got != (askerRoute{}) || len(lookups) != 1 || router.picks != 0 {
 		t.Fatalf("a program not found: %+v after lookups %v and %d routing decisions, want one lookup and none", got, lookups, router.picks)
 	}
-	if ownRouteThrough(routing.DefaultRouter{}, fakeOutbounds{}, find) != nil {
+	if ownRouteThrough(plainRouter{}, fakeOutbounds{}, find) != nil {
 		t.Fatal("routing that cannot tell whether it has process rules is asked for askers")
 	}
 }

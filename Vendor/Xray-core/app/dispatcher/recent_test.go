@@ -8,15 +8,15 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type recentHandler struct {
@@ -24,12 +24,12 @@ type recentHandler struct {
 	config *serial.TypedMessage
 }
 
-func (h recentHandler) Start() error                              { return nil }
-func (h recentHandler) Close() error                              { return nil }
-func (h recentHandler) Tag() string                               { return h.tag }
-func (h recentHandler) Dispatch(context.Context, *transport.Link) {}
-func (h recentHandler) SenderSettings() *serial.TypedMessage      { return nil }
-func (h recentHandler) ProxySettings() *serial.TypedMessage       { return h.config }
+func (h recentHandler) Start() error                         { return nil }
+func (h recentHandler) Close() error                         { return nil }
+func (h recentHandler) Tag() string                          { return h.tag }
+func (h recentHandler) Dispatch(context.Context, *buf.Link)  {}
+func (h recentHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (h recentHandler) ProxySettings() *serial.TypedMessage  { return h.config }
 
 // blockingHandler has the firewall of a blackhole outbound (app/proxyman/outbound).
 type blockingHandler struct{ recentHandler }
@@ -191,7 +191,7 @@ func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
 		dR, dW := pipe.New(pipe.WithoutSizeLimit())
 		common.Interrupt(uW)
 		common.Interrupt(dR)
-		common.Must(f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: uR, Writer: dW}))
+		common.Must(f.d.DispatchLink(ctx, openTarget, &buf.Link{Reader: uR, Writer: dW}))
 	}
 
 	// Flow 1: loopback re-entry into G1 (gen 1 -> client-a), then switch G1 -> client-b (gen 2),

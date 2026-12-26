@@ -16,9 +16,9 @@ import (
 	"time"
 
 	appdns "github.com/xtls/xray-core/app/dns"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/core/runtime"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -644,7 +644,7 @@ func TestReserveReturnNotifiesFailedDNSLookup(t *testing.T) {
 	queries := &lostQueries{ids: map[uint16]bool{}}
 	names := appdns.NewClassicNameServer(xnet.UDPDestination(xnet.ParseAddress("192.0.2.53"), 53), queries, true, false, 0, nil)
 	defer names.Close()
-	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), core.XrayKey(1), coreServer))
+	ctx, cancel := context.WithCancel(runtime.ContextWithInstance(context.Background(), coreServer))
 	defer cancel()
 	lookup := func() { go names.QueryIP(ctx, "return.test", featuredns.IPOption{IPv4Enable: true}) }
 	lookup()

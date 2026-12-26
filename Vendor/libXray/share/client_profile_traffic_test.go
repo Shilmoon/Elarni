@@ -15,11 +15,11 @@ import (
 
 	realityserver "github.com/xtls/reality"
 	"github.com/xtls/xray-core/app/router"
+	routingsession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
 )
 
 // compiledConfig returns the Xray config the Rust library compiles for the operation.
@@ -103,7 +103,7 @@ func TestCompiledProviderXHTTPFragmentationCarriesTraffic(t *testing.T) {
 							trafficRoundTrip(t, client, network, address)
 						}
 					}
-					counter := client.GetFeature(stats.ManagerType()).(stats.Manager).GetCounter("outbound>>>elarni-fragment-0>>>traffic>>>uplink")
+					counter := client.Stats.GetCounter("outbound>>>elarni-fragment-0>>>traffic>>>uplink")
 					if enabled && (counter == nil || counter.Value() == 0) {
 						t.Fatal("traffic did not traverse the fragmentation helper")
 					}
@@ -140,7 +140,7 @@ func TestCompiledProviderRoutingListsMatchIndependently(t *testing.T) {
 			config["inbounds"] = []any{}
 			client, stop := startTrafficCore(t, config)
 			defer stop()
-			router := client.GetFeature(routing.RouterType()).(routing.Router)
+			router := client.Router
 			for _, inbound := range []string{"elarni-socks", "elarni-tun"} {
 				for _, network := range []net.Network{net.Network_TCP, net.Network_UDP} {
 					for _, fixture := range []struct{ domain, ip, tag string }{
@@ -252,7 +252,7 @@ func TestCompiledProviderChainsTraverseBothHops(t *testing.T) {
 		"policy": object{"system": object{"statsInboundUplink": true}}, "inbounds": inbounds,
 		"outbounds": []any{object{"protocol": "freedom", "settings": object{"finalRules": []any{object{"action": "allow", "ip": []string{"127.0.0.1/32", "::1/128"}}}}}}})
 	defer stopServer()
-	manager := server.GetFeature(stats.ManagerType()).(stats.Manager)
+	manager := server.Stats
 	for _, transportLayer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("transportLayer=%t", transportLayer), func(t *testing.T) {
 			before := map[string]int64{}
@@ -327,7 +327,7 @@ rules:
 		config["inbounds"] = []any{}
 		instance, stop := startTrafficCore(t, config)
 		defer stop()
-		tag := pickCompiledRoute(t, instance.GetFeature(routing.RouterType()).(routing.Router), "elarni-socks", net.TCPDestination(net.DomainAddress("anywhere.test"), 443))
+		tag := pickCompiledRoute(t, instance.Router, "elarni-socks", net.TCPDestination(net.DomainAddress("anywhere.test"), 443))
 		for _, outbound := range config["outbounds"].([]any) {
 			if outbound := outbound.(object); outbound["tag"] == tag {
 				settings, _ := json.Marshal(outbound["settings"])
@@ -379,7 +379,7 @@ func TestCompiledProviderImportedGroupsTrafficParityRefreshAndIsolation(t *testi
 			"inbounds":  []any{object{"tag": tag, "listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": object{"auth": "noauth", "udp": true}}},
 			"outbounds": []any{object{"protocol": "freedom", "settings": object{"targetStrategy": "UseIP", "finalRules": []any{object{"action": "allow", "ip": []string{"127.0.0.1/32", "::1/128"}}}}}},
 		})
-		mgr := srv.GetFeature(stats.ManagerType()).(stats.Manager)
+		mgr := srv.Stats
 		return port, &mgr, stop
 	}
 
@@ -500,7 +500,7 @@ rules:
 
 	client, stopClient := startTrafficCore(t, parsedCfg)
 	defer stopClient()
-	r := client.GetFeature(routing.RouterType()).(*router.Router)
+	r := client.Router
 	blockTag := manCollide["blockTag"].(string)
 	localMemTag := gLocal["members"].([]any)[0].(object)["tag"].(string)
 	provMem0 := gProv["members"].([]any)[0].(object)["tag"].(string)
@@ -680,7 +680,7 @@ rules:
 
 	ipClient, stopIPClient := startTrafficCore(t, parsedIPCfg)
 	defer stopIPClient()
-	ipRouter := ipClient.GetFeature(routing.RouterType()).(*router.Router)
+	ipRouter := ipClient.Router
 	if _, err := ipRouter.InstallPolicyGroups(router.PolicyConfig{
 		Revision: 1,
 		BlockTag: ipBlockTag,

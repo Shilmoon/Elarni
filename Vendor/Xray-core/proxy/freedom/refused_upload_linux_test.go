@@ -12,7 +12,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 )
 
 // uploading is an app that sends one part more once the server has closed.
@@ -110,8 +109,7 @@ func TestTheRestOfASplicedReplyFollowsARefusedUpload(t *testing.T) {
 			}()
 
 			app, worker, before := fullPair(t)
-			h := new(Handler)
-			common.Must(h.Init(&Config{}, closesWithApp{}))
+			h := newHandler(t, &Config{}, closesWithApp(0), (&ipv4OnlyDialer{}).Dial)
 			inbound := &session.Inbound{Conn: worker, CanSpliceCopy: 1}
 			var writer buf.Writer = notSpliced{t}
 			if test.late {
@@ -123,7 +121,7 @@ func TestTheRestOfASplicedReplyFollowsARefusedUpload(t *testing.T) {
 			ended := make(chan struct{})
 			go func() {
 				defer close(ended)
-				h.Process(ctx, &transport.Link{Reader: &uploading{closed: closed}, Writer: writer}, &ipv4OnlyDialer{})
+				h.Process(ctx, &buf.Link{Reader: &uploading{closed: closed}, Writer: writer})
 				worker.Close() // as the inbound does
 			}()
 			<-closed

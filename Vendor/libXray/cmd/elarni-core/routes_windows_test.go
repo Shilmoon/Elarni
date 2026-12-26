@@ -715,7 +715,7 @@ func dialXDNS(t *testing.T, resolver string) (net.Conn, error) {
 		t.Fatal(err)
 	}
 	settings, err := internet.ToMemoryStreamConfig(built)
-	if err != nil || settings.FinalMask == nil {
+	if err != nil || !settings.FinalMask.HasMasks() {
 		t.Fatalf("stream settings without their FinalMask: %v", err)
 	}
 	return settings.FinalMask.DialUDP(context.Background(), xnet.UDPDestination(xnet.DomainAddress("vpn.invalid"), 53))

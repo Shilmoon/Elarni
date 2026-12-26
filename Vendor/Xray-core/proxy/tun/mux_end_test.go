@@ -8,15 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // closedWindowApp is an app that reads 64 KiB and then closes its receive window until release.
@@ -78,7 +76,7 @@ func TestMuxEndWhileAsyncTCPWriterDrainsDoesNotHoldOtherSessions(t *testing.T) {
 		{"direct", func(w buf.Writer) (buf.Writer, func() int64) { return w, nil }},
 		{"user stats", func(w buf.Writer) (buf.Writer, func() int64) {
 			c := new(userCounter)
-			return &dispatcher.SizeStatWriter{Counter: c, Writer: w}, c.Value
+			return &buf.SizeStatWriter{Counter: c, Writer: w}, c.Value
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,7 +90,7 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 	defer upReader.Interrupt()
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer downWriter.Close()
-	worker := multiplex.NewClientWorker(context.Background(), transport.Link{Reader: downReader, Writer: upWriter}, multiplex.ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
+	worker := multiplex.NewClientWorker(context.Background(), buf.Link{Reader: downReader, Writer: upWriter}, multiplex.ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 16})
 	defer worker.Close()
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
 
@@ -120,7 +118,7 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 	var over []chan struct{}
 	for _, w := range []buf.Writer{first, second} {
 		input, _ := pipe.New(pipe.WithoutSizeLimit())
-		over = append(over, dispatchOn(t, ctx, worker, &transport.Link{Reader: input, Writer: w}))
+		over = append(over, dispatchOn(t, ctx, worker, &buf.Link{Reader: input, Writer: w}))
 	}
 
 	// 72 KiB of reply: the first 64 KiB go synchronously, the rest starts the async pipe, whose write the
@@ -191,7 +189,7 @@ func testMuxEndWhileAsyncTCPWriterDrains(t *testing.T, wrap func(buf.Writer) (bu
 
 // dispatchOn carries link in a session of worker, and ends the app's side after it as the outbound's handler does
 // (app/proxyman/outbound/handler.go). The result is closed then.
-func dispatchOn(t *testing.T, ctx context.Context, worker *multiplex.ClientWorker, link *transport.Link) chan struct{} {
+func dispatchOn(t *testing.T, ctx context.Context, worker *multiplex.ClientWorker, link *buf.Link) chan struct{} {
 	t.Helper()
 	admitted, over := make(chan bool, 1), make(chan struct{})
 	go func() {

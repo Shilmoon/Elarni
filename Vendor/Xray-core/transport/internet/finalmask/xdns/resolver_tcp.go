@@ -6,9 +6,10 @@ import (
 	"sync"
 	"time"
 
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // tcpAnswerTimeout bounds the wait of a worker for the answer to its query. Elarni: a resolver that drops a
@@ -19,26 +20,26 @@ const tcpAnswerTimeout = 5 * time.Second
 // TCPResolver sends each query on a connection of one of its workers, over DNS's 2-byte length framing,
 // and reads its answer there before the worker takes the next one.
 type TCPResolver struct {
+	ctx    context.Context
+	cancel context.CancelFunc
 	dest   net.Destination
-	dialer *finalmask.Dialer
+	dialer *internet.MaskDialer
 	// timeout is how long a worker waits for an answer: then its connection is closed (Elarni)
 	timeout time.Duration
 
-	udpAddr *net.UDPAddr
-	readCh  chan []byte
-	sendCh  chan *query
-	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	// conns are the connections of the workers, which Close closes to end a wait for an answer (Elarni)
-	conns map[net.Conn]struct{}
+	udpAddr   *net.UDPAddr
+	readCh    chan []byte
+	sendCh    chan *query
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.Mutex
 }
 
-func NewTCPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
-	return newTCPResolver(config, dialer, tcpAnswerTimeout)
+func NewTCPResolver(ctx context.Context, config *ResolverProto, dialer *internet.MaskDialer) (Resolver, error) {
+	return newTCPResolver(ctx, config, dialer, tcpAnswerTimeout)
 }
 
-func newTCPResolver(config *ResolverProto, dialer *finalmask.Dialer, timeout time.Duration) (*TCPResolver, error) {
+func newTCPResolver(ctx context.Context, config *ResolverProto, dialer *internet.MaskDialer, timeout time.Duration) (*TCPResolver, error) {
 	// Elarni: without a worker no query would be taken, and Send would wait until Close
 	if config.Worker < 1 || config.Worker > maxResolverWorkers {
 		return nil, errors.New("invalid worker: ", config.Worker)
@@ -47,14 +48,15 @@ func newTCPResolver(config *ResolverProto, dialer *finalmask.Dialer, timeout tim
 	if err != nil {
 		return nil, err
 	}
+	connCtx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), dialer.Owner())
 	r := &TCPResolver{
+		ctx:     connCtx,
+		cancel:  cancel,
 		dest:    dest,
 		dialer:  dialer,
 		timeout: timeout,
 		readCh:  make(chan []byte),
 		sendCh:  make(chan *query),
-		closeCh: make(chan struct{}),
-		conns:   make(map[net.Conn]struct{}),
 	}
 	// Elarni: the workers are counted before NewTCPResolver returns, so that Close waits for every one
 	for range config.Worker {
@@ -62,15 +64,6 @@ func newTCPResolver(config *ResolverProto, dialer *finalmask.Dialer, timeout tim
 		go r.worker()
 	}
 	return r, nil
-}
-
-func (r *TCPResolver) closed() bool {
-	select {
-	case <-r.closeCh:
-		return true
-	default:
-		return false
-	}
 }
 
 func (r *TCPResolver) setaddr(addr net.Addr) {
@@ -84,26 +77,6 @@ func (r *TCPResolver) setaddr(addr net.Addr) {
 	default:
 		panic(v)
 	}
-}
-
-// track adds conn to the connections that Close closes, false if Close has come first
-func (r *TCPResolver) track(conn net.Conn) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed() {
-		return false
-	}
-	r.conns[conn] = struct{}{}
-	return true
-}
-
-// drop closes the connection of a worker and forgets it
-func (r *TCPResolver) drop(conn *net.Conn) {
-	r.mu.Lock()
-	delete(r.conns, *conn)
-	r.mu.Unlock()
-	_ = (*conn).Close()
-	*conn = nil
 }
 
 func (r *TCPResolver) read(reader io.Reader, p []byte) (l int, err error) {
@@ -120,53 +93,65 @@ func (r *TCPResolver) read(reader io.Reader, p []byte) (l int, err error) {
 	return l, nil
 }
 
-func (r *TCPResolver) do(conn *net.Conn, buf *[4096 + 2]byte, p []byte) error {
-	if *conn == nil {
-		c, err := r.dialer.DialTCP(r.dest)
+// tcpResolverConn pairs a worker TCP connection with its r.ctx AfterFunc cancel hook
+// so Close() immediately unblocks pending Read/Write calls without double-closing.
+type tcpResolverConn struct {
+	net.Conn
+	stop func() bool
+	// shut closes Conn once, for Close, the answer timeout and the worker alike, and returns when it is
+	// closed (Elarni)
+	shut func()
+}
+
+func (c *tcpResolverConn) close() {
+	if c.Conn == nil {
+		return
+	}
+	c.stop()
+	c.shut()
+	*c = tcpResolverConn{}
+}
+
+func (r *TCPResolver) do(conn *tcpResolverConn, buf *[4096 + 2]byte, p []byte) error {
+	if conn.Conn == nil {
+		c, err := r.dialer.DialTCP(r.ctx, r.dest)
 		if err != nil {
 			return err
 		}
-		if !r.track(c) {
-			_ = c.Close()
-			return errors.New("closed")
-		}
-		*conn = c
+		shut := sync.OnceFunc(func() { _ = c.Close() })
+		*conn = tcpResolverConn{Conn: c, stop: context.AfterFunc(r.ctx, shut), shut: shut}
 		r.setaddr(c.RemoteAddr())
 	}
 
-	c := *conn
 	// Elarni: closing the connection ends the wait as a read deadline would, also for the connection of a
 	// dialerProxy, which may not keep one
-	timer := time.AfterFunc(r.timeout, func() { _ = c.Close() })
+	timer := time.AfterFunc(r.timeout, conn.shut)
 	l := len(p)
 	buf[0] = byte(l >> 8)
 	buf[1] = byte(l)
 	copy(buf[2:], p)
-	_, err := c.Write(buf[:2+len(p)])
-	if err != nil {
+	if _, err := conn.Write(buf[:2+len(p)]); err != nil {
 		timer.Stop()
-		r.drop(conn)
+		conn.close()
 		return err
 	}
 
 	b := pool4K.Get().([]byte)
-	l, err = r.read(c, b)
+	l, err := r.read(conn, b)
 	if !timer.Stop() {
 		// the connection is closed, even if the answer came just in time
-		r.drop(conn)
+		conn.close()
 		if err != nil {
 			err = errors.New("no answer within ", r.timeout).Base(err)
 		}
 	}
 	if err != nil {
-		if *conn != nil {
-			r.drop(conn)
-		}
+		conn.close()
 		pool4K.Put(b[:cap(b)])
 		return err
 	}
 	select {
-	case <-r.closeCh:
+	case <-r.ctx.Done():
 		pool4K.Put(b[:cap(b)])
 	case r.readCh <- b[:l]:
 	}
@@ -176,29 +161,20 @@ func (r *TCPResolver) do(conn *net.Conn, buf *[4096 + 2]byte, p []byte) error {
 func (r *TCPResolver) worker() {
 	defer r.wg.Done()
 
-	var conn net.Conn
-	defer func() {
-		if conn != nil {
-			r.drop(&conn)
-		}
-	}()
+	var conn tcpResolverConn
+	defer conn.close()
 	var buf [4096 + 2]byte
-	var q *query
-	for {
+	for r.ctx.Err() == nil {
+		var q *query
 		select {
-		case <-r.closeCh:
+		case <-r.ctx.Done():
 			return
-		default:
-			select {
-			case <-r.closeCh:
-				return
-			case q = <-r.sendCh:
-			}
+		case q = <-r.sendCh:
 		}
 		if !q.take() {
 			continue
 		}
-		if err := r.do(&conn, &buf, q.p); err != nil && !r.closed() {
+		if err := r.do(&conn, &buf, q.p); err != nil && r.ctx.Err() == nil {
 			// Elarni: without the error, which names the resolver
 			errors.LogError(context.Background(), "xdns: a query to a resolver failed")
 		}
@@ -225,29 +201,19 @@ func (r *TCPResolver) Read(p []byte) (n int, err error) {
 // worker busy the query waits until deadline and no longer, and is dropped then. A worker without a
 // connection dials before it writes, so a query may leave after its turn by as long as the dial takes.
 func (r *TCPResolver) Send(p []byte, deadline time.Time, depart func() error) error {
-	if r.closed() {
+	if r.ctx.Err() != nil {
 		return io.ErrClosedPipe
 	}
-	return handOver(r.sendCh, r.closeCh, p, deadline, depart)
+	return handOver(r.sendCh, r.ctx.Done(), p, deadline, depart)
 }
 
 // Close ends the workers and Read. Elarni: it closes the workers' connections and waits for the workers, as
 // the resolver before them did with its one connection: a worker that waited for an answer never saw Close,
 // so Read, and the xdns client above it, went on waiting after it
 func (r *TCPResolver) Close() {
-	r.mu.Lock()
-	if r.closed() {
-		r.mu.Unlock()
-		return
-	}
-	close(r.closeCh)
-	conns := r.conns
-	r.conns = nil
-	r.mu.Unlock()
-	for conn := range conns {
-		_ = conn.Close()
-	}
-	r.wg.Wait()
-	close(r.readCh)
-	// close(r.sendCh)
+	r.closeOnce.Do(func() {
+		r.cancel()
+		r.wg.Wait()
+		close(r.readCh)
+	})
 }

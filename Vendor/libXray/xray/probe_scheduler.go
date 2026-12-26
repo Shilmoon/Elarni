@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 const (
@@ -1605,10 +1605,7 @@ func resolvePermitTarget(req ProbeReserveRequest) (*ProbeScheduler, permitTarget
 	if !probeSessionActiveLocked(req.Session) {
 		return nil, permitTarget{}, fmt.Errorf("%w: active core session does not match", ErrPolicySessionChanged)
 	}
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !managed {
-		return nil, permitTarget{}, fmt.Errorf("%w: outbound manager unavailable", ErrPolicySessionChanged)
-	}
+	manager := coreServer.Outbound
 	found := permitTarget{tag: req.Target.OutboundTag}
 	if req.Target.Group != nil {
 		if corePolicy == nil || *req.Target.Group >= len(corePolicy.manifest.Groups) {

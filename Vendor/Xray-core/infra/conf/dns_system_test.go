@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	appdns "github.com/xtls/xray-core/app/dns"
-	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/infra/conf"
 )
 

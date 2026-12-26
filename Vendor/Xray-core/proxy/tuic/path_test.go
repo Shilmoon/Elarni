@@ -15,9 +15,12 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/xtls/xray-core/app/proxyman"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
-	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	xTLS "github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -127,24 +130,31 @@ func newRelay(t *testing.T, server net.Addr) *relay {
 	return r
 }
 
-type noGateway struct{ internet.Dialer }
-
-func (noGateway) SetOutboundGateway(context.Context, *session.Outbound) {}
+// clientOf is the outbound of config with sockopt, in a handler of its own, until the test ends.
+func clientOf(t *testing.T, config *ClientConfig, sockopt *internet.SocketConfig) *Client {
+	t.Helper()
+	config.Uuid, config.Password, config.Heartbeat = userID[:], "p", int64(10*time.Second)
+	handler := outboundtest.New(t, outboundtest.Outbound{Settings: &proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{
+		SecurityType:     serial.GetMessageType(&xTLS.Config{}),
+		SecuritySettings: []*serial.TypedMessage{serial.ToTypedMessage(&xTLS.Config{ServerName: "localhost", AllowInsecure: true})},
+		SocketSettings:   sockopt,
+	}}}, func(ctx context.Context) (proxy.Outbound, error) { return NewClient(ctx, config) })
+	c := handler.Proxy.(*Client)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
 
 // tuicClient is the outbound with its server behind network.
 func tuicClient(t *testing.T, network net.PacketConn) *Client {
 	at := network.LocalAddr().(*net.UDPAddr)
-	c := &Client{config: &ClientConfig{Address: xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), Port: uint32(at.Port), Uuid: userID[:], Password: "p", Heartbeat: int64(10 * time.Second)},
-		stream: &internet.MemoryStreamConfig{SecuritySettings: &xTLS.Config{ServerName: "localhost", AllowInsecure: true}}}
-	t.Cleanup(func() { c.Close() })
-	return c
+	return clientOf(t, &ClientConfig{Address: xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), Port: uint32(at.Port)}, nil)
 }
 
 // dialFlow opens a TCP flow as Process does, and returns the upstream that took it.
 func dialFlow(t *testing.T, c *Client) (net.Conn, *upstream) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client, err := c.initialize(ctx, noGateway{})
+	client, err := c.initialize(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +277,7 @@ func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
 	waitAnswered(t, old)
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel1()
-	fresh, err := c.dialTCP(ctx1, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	fresh, err := c.dialTCP(ctx1, xnet.TCPDestination(xnet.LocalHostIP, 80))
 	if err != nil {
 		t.Fatalf("a new flow failed while the old connection still answered: %v", err)
 	}
@@ -297,7 +307,7 @@ func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel2()
 	started := time.Now()
-	if late, err := c.dialTCP(ctx2, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+	if late, err := c.dialTCP(ctx2, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
 		late.Close()
 		t.Fatal("a new flow opened on a closed connection")
 	}
@@ -330,7 +340,7 @@ func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel2()
 	for i := range 2 { // the second comes while the next handshake waits
-		if bad, err := c2.dialTCP(ctx2, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+		if bad, err := c2.dialTCP(ctx2, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
 			bad.Close()
 			t.Errorf("flow %d after a TLS verification failure silently fell back to the retired connection", i+1)
 		} else if goerrors.Is(err, context.DeadlineExceeded) {

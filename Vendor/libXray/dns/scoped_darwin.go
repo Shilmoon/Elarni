@@ -63,7 +63,7 @@ import (
 	"time"
 	"unsafe"
 
-	features_dns "github.com/xtls/xray-core/features/dns"
+	features_dns "github.com/xtls/xray-core/app/dns/types"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"

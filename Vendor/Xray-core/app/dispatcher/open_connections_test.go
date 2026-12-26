@@ -4,32 +4,29 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // openedOutbound is what an outbound got of a connection: its context and its link.
 type openedOutbound struct {
 	ctx  context.Context
-	link *transport.Link
+	link *buf.Link
 }
 
 // idleHandler has the methods of an outbound handler that the tests do not look at.
@@ -50,7 +47,7 @@ type openHandler struct {
 }
 
 func (h *openHandler) Tag() string { return h.tag }
-func (h *openHandler) Dispatch(ctx context.Context, link *transport.Link) {
+func (h *openHandler) Dispatch(ctx context.Context, link *buf.Link) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	ob.Target.Address = net.DomainAddress("server-side.test")
@@ -87,7 +84,7 @@ func (h *reentryHandler) Tag() string { return h.tag }
 func (h *reentryHandler) ProxySettings() *serial.TypedMessage {
 	return &serial.TypedMessage{Type: "xray.proxy.loopback.Config"}
 }
-func (h *reentryHandler) Dispatch(ctx context.Context, link *transport.Link) {
+func (h *reentryHandler) Dispatch(ctx context.Context, link *buf.Link) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	inbound := *session.InboundFromContext(ctx)
@@ -107,7 +104,7 @@ type earlyHandler struct {
 }
 
 func (h *earlyHandler) Tag() string { return h.tag }
-func (h *earlyHandler) Dispatch(ctx context.Context, link *transport.Link) {
+func (h *earlyHandler) Dispatch(ctx context.Context, link *buf.Link) {
 	reader, writer := link.Reader, link.Writer
 	hold := func() {
 		for {
@@ -128,37 +125,6 @@ func (h *earlyHandler) Dispatch(ctx context.Context, link *transport.Link) {
 	hold()
 }
 
-// reloadingRouter is the fixture's router with a change of the rules that comes in right after its
-// next decision, before the dispatcher has the connection on its list.
-type reloadingRouter struct {
-	*router.Router
-	between func()
-}
-
-func (r *reloadingRouter) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.Handler, error) {
-	route, handler, err := r.Router.PickRouteHandler(ctx)
-	if between := r.between; between != nil {
-		r.between = nil
-		between()
-	}
-	return route, handler, err
-}
-
-// pausingRouter is the fixture's router with a stop right after each decision for a policy group, before the
-// dispatcher has the connection on its list or knows where a loopback leads it.
-type pausingRouter struct {
-	*router.Router
-	decided func(routing.PolicyRoute)
-}
-
-func (r *pausingRouter) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.Handler, error) {
-	route, handler, err := r.Router.PickRouteHandler(ctx)
-	if policy, ok := route.(routing.PolicyRoute); ok {
-		r.decided(policy)
-	}
-	return route, handler, err
-}
-
 type openHandlers struct {
 	outbound.Manager // nil: nothing asks for its other methods
 	sync.Mutex
@@ -176,6 +142,44 @@ func (m *openHandlers) GetDefaultHandler() outbound.Handler {
 	defer m.Unlock()
 	return m.handlers[m.fallback]
 }
+
+// decidedHandler is an outbound that calls decided when it is asked its tag, which the dispatcher does right after the
+// router chose it: before the connection is on its list, or it knows where a loopback leads it.
+type decidedHandler struct {
+	outbound.Handler
+	decided func()
+}
+
+func (h *decidedHandler) Tag() string {
+	h.decided()
+	return h.Handler.Tag()
+}
+
+// afterDecision runs do in the dispatch of the next connection that the router gives the outbound tag, right after that
+// decision.
+func (m *openHandlers) afterDecision(tag string, do func()) {
+	m.Lock()
+	defer m.Unlock()
+	handler := m.handlers[tag]
+	m.handlers[tag] = &decidedHandler{handler, sync.OnceFunc(func() {
+		m.Lock()
+		m.handlers[tag] = handler
+		m.Unlock()
+		do()
+	})}
+}
+
+// pauseAfterDecision holds the next connection that the router gives the outbound tag, right after that decision, until
+// release is closed; paused is closed when it is there.
+func (m *openHandlers) pauseAfterDecision(tag string, release <-chan struct{}) (paused chan struct{}) {
+	paused = make(chan struct{})
+	m.afterDecision(tag, func() {
+		close(paused)
+		<-release
+	})
+	return paused
+}
+
 func (m *openHandlers) RemoveHandler(_ context.Context, tag string) error {
 	m.Lock()
 	defer m.Unlock()
@@ -262,7 +266,7 @@ func (f *openFixture) dispatch(inbound string, port net.Port) *heldOpen {
 	held := &heldOpen{returned: make(chan struct{}), app: uplinkWriter, replies: downlinkReader}
 	go func() {
 		defer close(held.returned)
-		_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+		_ = f.d.DispatchLink(ctx, openTarget, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter})
 	}()
 	return held
 }
@@ -270,7 +274,7 @@ func (f *openFixture) dispatch(inbound string, port net.Port) *heldOpen {
 // routeNow routes a connection from the app at port as Dispatch does, on a link of two pipes,
 // but in this goroutine: its dispatch has returned when routeNow does. It returns the app's side
 // and what the outbound got.
-func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port) (*transport.Link, openedOutbound) {
+func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port) (*buf.Link, openedOutbound) {
 	t.Helper()
 	ctx = c.ContextWithID(ctx, session.NewID())
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)})
@@ -632,7 +636,7 @@ func TestAConnectionThatEndedLeavesNoContextInItsInbounds(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: struct{ *pipe.Reader }{uplinkReader}, Writer: downlinkWriter})
+		_ = f.d.DispatchLink(ctx, openTarget, &buf.Link{Reader: struct{ *pipe.Reader }{uplinkReader}, Writer: downlinkWriter})
 	}()
 	outbound = soon(t, f.opened, "no outbound took the connection")
 	if n := f.tracked(); n != 1 {
@@ -676,8 +680,6 @@ func TestAChangeBeforeAConnectionIsListedStillEndsIt(t *testing.T) {
 		fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"),
 		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
 	)
-	between := &reloadingRouter{Router: f.router}
-	f.d.router = between
 	change := func(rules ...*router.RoutingRule) func() {
 		return func() {
 			if err := f.router.ReloadRules(&router.Config{Rule: rules}, false); err != nil {
@@ -687,10 +689,10 @@ func TestAChangeBeforeAConnectionIsListedStillEndsIt(t *testing.T) {
 		}
 	}
 
-	between.between = change(
+	f.handlers.afterDecision("elarni-direct", change(
 		fromPort("elarni-per-app-listed-0", 50001, "elarni-block"),
 		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
-	)
+	))
 	held := f.dispatch("elarni-tun", 50001)
 	select {
 	case <-f.opened:
@@ -706,10 +708,10 @@ func TestAChangeBeforeAConnectionIsListedStillEndsIt(t *testing.T) {
 		t.Fatalf("%d connections tracked after the change ended the only one", n)
 	}
 
-	between.between = change(
+	f.handlers.afterDecision("elarni-app-0", change(
 		fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"),
 		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
-	)
+	))
 	if kept := f.open(t, "elarni-tun", 50002); kept.ended() {
 		t.Fatal("a change that left the connection's route as it is ended it")
 	}
@@ -718,15 +720,25 @@ func TestAChangeBeforeAConnectionIsListedStillEndsIt(t *testing.T) {
 	}
 }
 
+// webhookPosts counts what the webhooks tell in place of the network, also what a webhook tells as it closes: closing one
+// cancels its requests, and waits for them.
+type webhookPosts struct{ atomic.Int32 }
+
+func (p *webhookPosts) RoundTrip(request *http.Request) (*http.Response, error) {
+	p.Add(1)
+	_ = request.Body.Close()
+	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: request}, nil
+}
+
 // 178.4: asking the rules again about an open connection routes no connection, so a rule's
 // webhook is told only of the connection's own routing, not of the checks after each change.
 func TestACheckAfterAChangeTellsNoWebhook(t *testing.T) {
-	var posts atomic.Int32
-	hook := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { posts.Add(1) }))
-	defer hook.Close()
+	posts := new(webhookPosts)
+	defer func(previous http.RoundTripper) { http.DefaultTransport = previous }(http.DefaultTransport)
+	http.DefaultTransport = posts
 	hooked := func(outboundTag string) *router.RoutingRule {
 		rule := fromPort("elarni-per-app-listed-0", 50001, outboundTag)
-		rule.Webhook = &router.WebhookConfig{Url: hook.URL}
+		rule.Webhook = &router.WebhookConfig{Url: "http://webhook.test/"}
 		return rule
 	}
 	f := newOpenFixture(t, hooked("elarni-direct"))
@@ -827,11 +839,6 @@ func TestReroutingRacesNoDispatch(t *testing.T) {
 // completes while sniffing is waiting for the first bytes, DispatchLink's pre-pin generation must
 // trigger dispatchTracked's recheck so the connection is caught and never reaches the old Direct outbound.
 func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	t.Cleanup(func() { _ = instance.Close() })
-	baseCtx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-
 	initialCfg := &router.Config{
 		BalancingRule: []*router.BalancingRule{{Tag: "g1", OutboundSelector: []string{"none"}}},
 		Rule: []*router.RoutingRule{
@@ -848,7 +855,7 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 	}))
 
 	dispatchSniffing := func(port net.Port) (*heldOpen, *firstRead) {
-		ctx := c.ContextWithID(baseCtx, session.NewID())
+		ctx := c.ContextWithID(context.Background(), session.NewID())
 		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)})
 		ctx = session.ContextWithContent(ctx, &session.Content{
 			SniffingRequest: session.SniffingRequest{
@@ -867,7 +874,7 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 		held := &heldOpen{returned: make(chan struct{}), app: uplinkWriter, replies: downlinkReader}
 		go func() {
 			defer close(held.returned)
-			_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: blocker, Writer: downlinkWriter})
+			_ = f.d.DispatchLink(ctx, openTarget, &buf.Link{Reader: blocker, Writer: downlinkWriter})
 		}()
 		return held, blocker
 	}
@@ -1004,7 +1011,7 @@ func TestLogicalFlowOwnershipAndOwnerScopedReaping(t *testing.T) {
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
-		_ = f.d.DispatchLink(probeCtx, openTarget, &transport.Link{Reader: probeUpR, Writer: probeDnW})
+		_ = f.d.DispatchLink(probeCtx, openTarget, &buf.Link{Reader: probeUpR, Writer: probeDnW})
 	}()
 	soon(t, f.opened, "probe never reached outbound")
 	if n := f.tracked(); n != 7 {
@@ -1143,14 +1150,8 @@ func newPolicyFixture(t *testing.T) *openFixture {
 func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
 	t.Run("normal_dispatch_paused_before_registration", func(t *testing.T) {
 		f := newPolicyFixture(t)
-		paused := make(chan struct{})
 		release := make(chan struct{})
-		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
-			if route.PolicyGroup() == "elarni-policy-g1" && route.GetOutboundTag() == "elarni-policy-client-a" && route.GroupGeneration() == 1 {
-				close(paused)
-				<-release
-			}
-		}}
+		paused := f.handlers.pauseAfterDecision("elarni-policy-client-a", release)
 
 		inFlight := f.dispatch("elarni-tun", 52001)
 		soon(t, paused, "the dispatch was never routed")
@@ -1184,14 +1185,8 @@ func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
 
 	t.Run("loopback_reentry_paused_before_terminal_owner_publication", func(t *testing.T) {
 		f := newPolicyFixture(t)
-		paused := make(chan struct{})
 		release := make(chan struct{})
-		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
-			if route.PolicyGroup() == "elarni-policy-g1" && route.GetOutboundTag() == "elarni-policy-client-a" && route.GroupGeneration() == 1 {
-				close(paused)
-				<-release
-			}
-		}}
+		paused := f.handlers.pauseAfterDecision("elarni-policy-client-a", release)
 
 		inFlight := f.dispatch("elarni-tun", 52002)
 		soon(t, paused, "the loopback re-entry was never routed")
@@ -1328,14 +1323,8 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 
 	t.Run("1025_g1_reaps_coalesce_and_spare_paused_g2", func(t *testing.T) {
 		f := newPolicyFixture(t)
-		g2Paused := make(chan struct{})
 		releaseG2 := make(chan struct{})
-		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
-			if route.PolicyGroup() == "elarni-policy-g2" {
-				close(g2Paused)
-				<-releaseG2
-			}
-		}}
+		g2Paused := f.handlers.pauseAfterDecision("elarni-policy-client-a", releaseG2)
 
 		g2 := f.dispatch("elarni-tun", 52003)
 		soon(t, g2Paused, "G2 was never routed")
@@ -1364,26 +1353,15 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 
 	t.Run("1050_distinct_owner_reaps_preserve_isolation_and_reject_revoked_g1", func(t *testing.T) {
 		f := newPolicyFixture(t)
-		g1Paused := make(chan struct{})
-		g2Paused := make(chan struct{})
 		releaseG1 := make(chan struct{})
 		releaseG2 := make(chan struct{})
-		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
-			switch route.PolicyGroup() {
-			case "elarni-policy-g1":
-				close(g1Paused)
-				<-releaseG1
-			case "elarni-policy-g2":
-				close(g2Paused)
-				<-releaseG2
-			}
-		}}
-
+		// Both groups use the same outbound, so the dispatches are routed one after the other.
+		g1Paused := f.handlers.pauseAfterDecision("elarni-policy-client-a", releaseG1)
 		g1 := f.dispatch("elarni-tun", 52001)
+		soon(t, g1Paused, "G1 was never routed")
+		g2Paused := f.handlers.pauseAfterDecision("elarni-policy-client-a", releaseG2)
 		g2 := f.dispatch("elarni-tun", 52003)
-		for _, ch := range []chan struct{}{g1Paused, g2Paused} {
-			soon(t, ch, "a dispatch was never routed")
-		}
+		soon(t, g2Paused, "G2 was never routed")
 
 		// Issue >1,024 distinct-owner reaps PLUS one G1 reap.
 		for i := range 1050 {
@@ -1531,7 +1509,7 @@ func TestConcurrentInFlightCompletionNeverLeavesStaleRevocation(t *testing.T) {
 // failedHandler is an outbound that delivers a reply and then fails, with the app yet to read it.
 type failedHandler struct{ openHandler }
 
-func (h *failedHandler) Dispatch(ctx context.Context, link *transport.Link) {
+func (h *failedHandler) Dispatch(ctx context.Context, link *buf.Link) {
 	reader, writer := link.Reader, link.Writer
 	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply"))))
 	h.opened <- openedOutbound{ctx, link}

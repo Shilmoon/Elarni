@@ -567,7 +567,7 @@ func builtOutbound(t *testing.T, raw []byte) builtEndpoint {
 	stream := sender.(*proxyman.SenderConfig).StreamSettings
 	if stream == nil {
 		// A link always names its transport; no stream settings mean plain TCP.
-		stream = &internet.StreamConfig{ProtocolName: "tcp"}
+		stream = &internet.StreamConfig{ProtocolName: "raw"}
 	}
 	return builtEndpoint{proxy, stream}
 }

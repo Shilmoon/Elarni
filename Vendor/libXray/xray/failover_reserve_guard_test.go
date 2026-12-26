@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -313,9 +313,9 @@ func TestReserveRestoreIsAllOrNothing(t *testing.T) {
 	coreServerMu.Lock()
 	server := coreServer
 	coreServerMu.Unlock()
-	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := server.Outbound
 	previous := createRestoredOutbound
-	createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (any, error) {
+	createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (outbound.Handler, error) {
 		if config.Tag != "b" {
 			return previous(server, config)
 		}
@@ -443,7 +443,7 @@ func (c *reserveCore) checkStillMissing(tags ...string) {
 	status, _ := ReadFailover()
 	coreServerMu.Lock()
 	closed := closedOutbounds(runningConfig)
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	coreServerMu.Unlock()
 	for _, tag := range tags {
 		handler, _ := manager.GetHandler(tag).(*proxyman.Handler)
@@ -612,11 +612,11 @@ func TestReserveRestoringReloadShowsNothingWhileItStages(t *testing.T) {
 	c := newReserveCore(t, "a", "b")
 	status := c.startMissing(reserveTimings(), "a", "b")
 	coreServerMu.Lock()
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	coreServerMu.Unlock()
 	previous := createRestoredOutbound
 	t.Cleanup(func() { createRestoredOutbound = previous })
-	createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (any, error) {
+	createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (outbound.Handler, error) {
 		if manager.GetHandler("extra") != nil {
 			t.Error("the outbound the reload adds is in the core while its restores are staged")
 		}
@@ -676,8 +676,8 @@ func TestReserveRestorePublishesItsOutboundsInOneStep(t *testing.T) {
 		coreServerMu.Lock()
 		server := coreServer
 		coreServerMu.Unlock()
-		manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-		routes := server.GetFeature(routing.RouterType()).(routing.Router)
+		manager := server.Outbound
+		routes := server.Router
 		check = func() {
 			for _, tag := range []string{"a", "b"} {
 				handler, _ := manager.GetHandler(tag).(*proxyman.Handler)

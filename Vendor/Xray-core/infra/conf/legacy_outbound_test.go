@@ -164,7 +164,7 @@ func buildOutbound(t *testing.T, raw string) (proto.Message, error) {
 
 func TestLegacyMux(t *testing.T) {
 	multiplex := func(concurrency, xudp int32, udp443 string) *vless.Multiplex {
-		return &vless.Multiplex{Concurrency: concurrency, XudpConcurrency: xudp, XudpProxyUDP443: udp443}
+		return &vless.Multiplex{MaxInnerConns: concurrency, XudpMaxInnerConns: xudp, XudpProxyUDP443: udp443, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024}
 	}
 	for _, protocol := range []string{"vless", "vmess"} {
 		for _, test := range []struct {
@@ -203,12 +203,18 @@ func TestLegacyMux(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), `unknown "xudpProxyUDP443": other`) {
 			t.Errorf("%s, unknown xudpProxyUDP443: error %v", protocol, err)
 		}
-		built, err := buildOutbound(t, `{"protocol":"`+protocol+`","settings":{`+settings+`,"multiplex":{"concurrency":3}},"mux":{"enabled":true,"concurrency":16}}`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := multiplexOf(built); !proto.Equal(got, multiplex(3, 0, "reject")) {
-			t.Errorf(`%s: "settings.multiplex" beside "mux" built as %v`, protocol, got)
+		for native, want := range map[string]*vless.Multiplex{
+			`{"concurrency":3}`:                                       multiplex(3, 0, "reject"),
+			`{"concurrency":3,"xudpConcurrency":-1}`:                  multiplex(3, -1, "reject"),
+			`{"maxInnerConns":3}`:                                     multiplex(3, 0, "reject"),
+			`{"maxInnerConns":3,"concurrency":4,"xudpConcurrency":5}`: multiplex(3, 5, "reject"),
+		} {
+			built, err := buildOutbound(t, `{"protocol":"`+protocol+`","settings":{`+settings+`,"multiplex":`+native+`},"mux":{"enabled":true,"concurrency":16}}`)
+			if err != nil {
+				t.Errorf(`%s: "settings.multiplex" %s: %v`, protocol, native, err)
+			} else if got := multiplexOf(built); !proto.Equal(got, want) {
+				t.Errorf(`%s: "settings.multiplex" %s beside "mux" built as %v`, protocol, native, got)
+			}
 		}
 	}
 }

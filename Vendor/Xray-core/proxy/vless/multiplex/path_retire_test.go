@@ -13,10 +13,9 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Elarni: after a network change a mux connection opened on the old network may be silently dead; new
@@ -26,13 +25,13 @@ import (
 const replyWait = 2 * time.Second
 
 // dispatchFunc is what a server worker hands its sessions to.
-type dispatchFunc = func(context.Context, net.Destination, *transport.Link) error
+type dispatchFunc = func(context.Context, net.Destination, *buf.Link) error
 
 // echoDispatcher is the mux server's side: each session gets back what it sent. Closing the writer it
 // sends on ends gives the server's end of that session.
 type echoDispatcher struct{ ends chan buf.Writer }
 
-func (d *echoDispatcher) dispatch(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *echoDispatcher) dispatch(_ context.Context, _ net.Destination, link *buf.Link) error {
 	select {
 	case d.ends <- link.Writer:
 	default:
@@ -90,15 +89,15 @@ type testServer struct {
 	dispatch dispatchFunc   // optional override for sessions
 }
 
-func (s *testServer) open(ctx context.Context) (context.Context, *transport.Link, error) {
+func (s *testServer) open(ctx context.Context) (context.Context, *buf.Link, error) {
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
-	go s.serve(&transport.Link{Reader: upReader, Writer: downWriter})
-	return ctx, &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	go s.serve(&buf.Link{Reader: upReader, Writer: downWriter})
+	return ctx, &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 // serve is a connection over link until that ends.
-func (s *testServer) serve(link *transport.Link) {
+func (s *testServer) serve(link *buf.Link) {
 	c := &testCarrier{closed: make(chan struct{})}
 	s.mu.Lock()
 	s.carriers = append(s.carriers, c)
@@ -114,7 +113,7 @@ func (s *testServer) serve(link *transport.Link) {
 	if dispatch == nil {
 		dispatch = s.sessions.dispatch
 	}
-	server := NewServerWorker(context.Background(), dispatch, &transport.Link{Reader: upReader, Writer: downWriter})
+	server := NewServerWorker(context.Background(), dispatch, &buf.Link{Reader: upReader, Writer: downWriter})
 	defer server.Close()
 	// A connection ends both ways at once. Wait for the server worker to drain upWriter on EOF.
 	go func() {
@@ -156,7 +155,7 @@ func (s *testServer) dials() int {
 func dialingPool(t *testing.T, server *testServer) *Pool {
 	ctx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
-	return NewPool(ctx, ClientStrategy{MaxConcurrency: 8, MaxConnection: 1024}, server.open)
+	return NewPool(ctx, ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 1024}, server.open)
 }
 
 // admitFunc is how a session gets its carrier: Pool.Admit, or of one worker workerAdmit.
@@ -179,7 +178,7 @@ type dispatched struct {
 
 // dispatchFlow runs Dispatch as an outbound does, until the session has its carrier, and ends the app's side after it,
 // as the outbound's handler does (app/proxyman/outbound/handler.go).
-func dispatchFlow(ctx context.Context, link *transport.Link, admit admitFunc) (*dispatched, error) {
+func dispatchFlow(ctx context.Context, link *buf.Link, admit admitFunc) (*dispatched, error) {
 	d := &dispatched{over: make(chan struct{})}
 	admitted := make(chan error, 1)
 	go func() {
@@ -205,13 +204,13 @@ func dispatchFlow(ctx context.Context, link *transport.Link, admit admitFunc) (*
 type appSession struct {
 	upload   *pipe.Writer
 	download *pipe.Reader
-	link     *transport.Link
+	link     *buf.Link
 }
 
 func newAppSession() *appSession {
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
-	return &appSession{upload: upWriter, download: downReader, link: &transport.Link{Reader: upReader, Writer: downWriter}}
+	return &appSession{upload: upWriter, download: downReader, link: &buf.Link{Reader: upReader, Writer: downWriter}}
 }
 
 func sessionContext() context.Context {
@@ -400,7 +399,7 @@ func TestPathChangeBetweenPickAndSessionGoesToANewConnection(t *testing.T) {
 		ctx, stop := context.WithCancel(context.Background())
 		defer stop()
 		var dials atomic.Int32
-		p := NewPool(ctx, ClientStrategy{MaxConcurrency: 8, MaxConnection: 1024}, func(ctx context.Context) (context.Context, *transport.Link, error) {
+		p := NewPool(ctx, ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 1024}, func(ctx context.Context) (context.Context, *buf.Link, error) {
 			if dials.Add(1) == 1 {
 				opens <- struct{}{}
 				<-release
@@ -517,7 +516,7 @@ type uploadResult struct {
 	err  error
 }
 
-func (d *uploadSink) dispatch(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *uploadSink) dispatch(_ context.Context, _ net.Destination, link *buf.Link) error {
 	select {
 	case d.started <- struct{}{}:
 	default:

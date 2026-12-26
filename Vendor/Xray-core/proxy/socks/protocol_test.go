@@ -26,9 +26,16 @@ func TestUDPReaderDecodesRepliesFromDialedSocket(t *testing.T) {
 		}
 		defer server.Close()
 		var conn stat.Connection = &net.PacketConnWrapper{PacketConn: local, Dest: server.LocalAddr()}
-		var counter appstats.Counter
+		manager, err := appstats.NewManager(t.Context(), new(appstats.Config))
+		if err != nil {
+			t.Fatal(err)
+		}
+		counter, err := manager.RegisterCounter("downlink")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if counted {
-			conn = &stat.CounterConnection{Connection: conn, ReadCounter: &counter}
+			conn = &stat.CounterConnection{Connection: conn, ReadCounter: counter}
 		}
 		from := net.UDPDestination(net.ParseAddress("192.0.2.7"), 3478)
 		reply, err := socks.EncodeUDPPacket(&protocol.RequestHeader{Address: from.Address, Port: from.Port}, []byte("reply"))

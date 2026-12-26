@@ -43,7 +43,7 @@ func FreePort(t testing.TB) int {
 	return 0
 }
 
-// Start runs a core with this JSON config until the test ends. The test imports the features that it names.
+// Start runs a core with this JSON config until the test ends.
 func Start(t testing.TB, config string) *core.Instance {
 	t.Helper()
 	parsed, err := serial.LoadJSONConfig(strings.NewReader(config))

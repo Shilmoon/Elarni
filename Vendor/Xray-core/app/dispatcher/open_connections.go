@@ -8,14 +8,14 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Elarni: a change of per-app routing while connected replaces the router's rules in the running
@@ -75,12 +75,6 @@ type openConnections struct {
 // loopback outbound is the same connection, kept by its first decision.
 type openKey struct{}
 
-// routeMatcher is a router that can give a route without the side effects of routing a new
-// connection (router.Router.MatchRoute: no rule's webhook is told).
-type routeMatcher interface {
-	MatchRoute(routing.Context) (routing.Route, error)
-}
-
 func isLoopbackHandler(handler outbound.Handler) bool {
 	again, ok := handler.(reentering)
 	if !ok {
@@ -95,7 +89,7 @@ func isLoopbackHandler(handler outbound.Handler) bool {
 // finishInFlight releases this dispatch's active in-flight watermark once registration/terminal
 // publication has completed; perApp says a per-app rule took the decision; ownership is the
 // immutable dispatch-time logical owner.
-func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation, reapSeq uint64, finishInFlight func(), perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
+func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation, reapSeq uint64, finishInFlight func(), perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *buf.Link) {
 	isLoopback := isLoopbackHandler(handler)
 	if kept, _ := ctx.Value(openKey{}).(*openConnection); kept != nil {
 		finalOwner := ownership
@@ -212,7 +206,7 @@ func linkEnd(end any) <-chan struct{} {
 		return end.Done()
 	case *cachedReader:
 		return linkEnd(end.reader)
-	case *SizeStatWriter:
+	case *buf.SizeStatWriter:
 		return linkEnd(end.Writer)
 	}
 	return nil
@@ -536,13 +530,7 @@ func (d *DefaultDispatcher) routeOf(link *routing_session.Context) (tag string, 
 	if d.router == nil {
 		return "", false, false
 	}
-	var route routing.Route
-	var err error
-	if matcher, can := d.router.(routeMatcher); can {
-		route, err = matcher.MatchRoute(link)
-	} else {
-		route, err = d.router.PickRoute(link)
-	}
+	route, err := d.router.MatchRoute(link)
 	if err != nil {
 		if handler := d.ohm.GetDefaultHandler(); handler != nil {
 			return handler.Tag(), false, true

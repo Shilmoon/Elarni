@@ -7,7 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	features_dns "github.com/xtls/xray-core/features/dns"
+	features_dns "github.com/xtls/xray-core/app/dns/types"
 )
 
 // Elarni: System DNS through a platform resolver that answers asynchronously, as Android's

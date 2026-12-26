@@ -4,11 +4,11 @@ import (
 	"context"
 	"testing"
 
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Routing a sniffed TUN connection with IPOnDemand, against a resolver that answers at once (the

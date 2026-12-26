@@ -9,14 +9,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// Elarni: System DNS (features/dns/system.go). The names listed for it are asked of the network's
+// Elarni: System DNS (app/dns/types/system.go). The names listed for it are asked of the network's
 // resolver after the static hosts and before the name servers; a usable answer ends the lookup,
 // anything else leaves the lookup as it would have been without the step. Names not listed never
 // reach the network's resolver, not even when every name server fails.

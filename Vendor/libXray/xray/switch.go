@@ -8,8 +8,6 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/dns/fakedns"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/tun"
 )
 
@@ -96,13 +94,13 @@ func SwitchXrayFromJSON(configJSON string, started func()) error {
 
 // takeOverFakeDNS gives next, before it starts, the FakeDNS addresses previous gave out.
 func takeOverFakeDNS(next, previous *core.Instance) {
-	fakedns.TakeOver(next.GetFeature((*dns.FakeDNSEngine)(nil)), previous.GetFeature((*dns.FakeDNSEngine)(nil)))
+	fakedns.TakeOver(next.FakeDNS, previous.FakeDNS)
 }
 
 // takeOverQUICNames gives next, once started, the names of the QUIC connections previous routed.
 func takeOverQUICNames(next, previous *core.Instance) {
-	d, ok := next.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
-	old, known := previous.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	d, ok := next.Dispatcher.(*dispatcher.DefaultDispatcher)
+	old, known := previous.Dispatcher.(*dispatcher.DefaultDispatcher)
 	if ok && known {
 		d.TakeQUICNames(old)
 	}

@@ -6,50 +6,45 @@ import (
 	goerrors "errors"
 	"io"
 	"math/big"
+	"sync"
 	"sync/atomic"
 
-	"github.com/xtls/xray-core/common/dice"
-
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 	"google.golang.org/protobuf/proto"
 )
 
-func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter) {
+func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter) {
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
 
-	policy := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	if len(tag) > 0 && policy.ForSystem().Stats.OutboundUplink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
+	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundUplink {
 		name := "outbound>>>" + tag + ">>>traffic>>>uplink"
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
 			uplinkCounter = c
 		}
 	}
-	if len(tag) > 0 && policy.ForSystem().Stats.OutboundDownlink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
+	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundDownlink {
 		name := "outbound>>>" + tag + ">>>traffic>>>downlink"
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
@@ -58,6 +53,14 @@ func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter)
 	}
 
 	return uplinkCounter, downlinkCounter
+}
+
+type handlerKey struct{}
+
+// FromContext returns the parent handler during outbound construction.
+func FromContext(ctx context.Context) *Handler {
+	h, _ := ctx.Value(handlerKey{}).(*Handler)
+	return h
 }
 
 // logicalError hides the text of an error on a handler whose server is logical (such as a lazy TLS
@@ -73,14 +76,17 @@ func (e logicalError) Unwrap() error { return e.err }
 
 // Handler implements outbound.Handler.
 type Handler struct {
+	Ctx             context.Context
+	closeOnce       func() error
 	tag             string
 	senderSettings  *proxyman.SenderConfig
-	streamSettings  *internet.MemoryStreamConfig
+	StreamSettings  *internet.MemoryStreamConfig
+	Transport       internet.Dialer
 	proxyConfig     proto.Message
-	proxy           proxy.Outbound
-	remote          bool
-	uplinkCounter   stats.Counter
-	downlinkCounter stats.Counter
+	Proxy           proxy.Outbound
+	UplinkCounter   stats.Counter
+	DownlinkCounter stats.Counter
+	remote          bool // Elarni: hands the target to a server, see localProxies
 	// Elarni: what the handler's connections say about its server, once someone asked (health.go).
 	health atomic.Pointer[Health]
 }
@@ -102,16 +108,19 @@ var localProxies = map[string]bool{
 	"xray.proxy.wireguard.DeviceConfig": true,
 }
 
+// CreateProxy builds an outbound proxy and returns the decoded proxy config.
+type CreateProxy func(context.Context, *serial.TypedMessage) (proxy.Outbound, proto.Message, error)
+
 // NewHandler creates a new Handler based on the given configuration.
-func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbound.Handler, error) {
-	v := core.MustFromContext(ctx)
-	uplinkCounter, downlinkCounter := getStatCounter(v, config.Tag)
+func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm *policy.Instance, sm *stats.Instance, create CreateProxy) (outbound.Handler, error) {
+	uplinkCounter, downlinkCounter := getStatCounter(pm, sm, config.Tag)
 	h := &Handler{
 		tag:             config.Tag,
-		uplinkCounter:   uplinkCounter,
-		downlinkCounter: downlinkCounter,
+		UplinkCounter:   uplinkCounter,
+		DownlinkCounter: downlinkCounter,
 	}
 
+	var streamSettings *internet.StreamConfig
 	if config.SenderSettings != nil {
 		senderSettings, err := config.SenderSettings.GetInstance()
 		if err != nil {
@@ -125,40 +134,50 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 				}
 			}
 			h.senderSettings = s
-			mss, err := internet.ToMemoryStreamConfig(s.StreamSettings)
-			if err != nil {
-				return nil, errors.New("failed to parse stream settings").Base(err)
-			}
-			h.streamSettings = mss
+			streamSettings = s.StreamSettings
 		default:
 			return nil, errors.New("settings is not SenderConfig")
 		}
 	}
-
-	proxyConfig, err := config.ProxySettings.GetInstance()
+	mss, err := internet.ToMemoryStreamConfig(streamSettings)
 	if err != nil {
+		return nil, errors.New("failed to parse stream settings").Base(err)
+	}
+	transport := internet.Transports[mss.ProtocolName]
+	if transport.NewDialer == nil {
+		return nil, errors.New(mss.ProtocolName, " dialer not registered")
+	}
+	h.StreamSettings = mss
+
+	handlerCtx, cancel := context.WithCancel(context.WithValue(ctx, handlerKey{}, h))
+	h.Ctx = handlerCtx
+	// Elarni: the stopped timers of HTTP/2 and gRPC keep a closed transport, with its ctx, for up to 30 min. h.Ctx reaches
+	// the core; this one has only its system dialer's features, which hold the core weakly.
+	transportCtx, release := context.WithCancel(internet.ContextWithSystemDialerFeatures(context.Background(), internet.SystemDialerFeatures(h.Ctx)))
+	mss.FinalMask.OwnerCtx = transportCtx
+	transportDialer, err := transport.NewDialer(transportCtx, mss)
+	if err != nil {
+		cancel()
+		release()
 		return nil, err
 	}
+	h.Transport = transportDialer
+	proxyHandler, proxyConfig, err := create(h.Ctx, config.ProxySettings)
+	if err != nil {
+		cancel()
+		release()
+		_ = common.Close(transportDialer)
+		return nil, err
+	}
+	h.Proxy = proxyHandler
 	h.proxyConfig = proxyConfig
 	h.remote = !localProxies[config.ProxySettings.GetType()]
-
-	ctx = session.ContextWithFullHandler(ctx, h)
-
-	if h.streamSettings != nil {
-		ctx = session.ContextWithStreamSettings(ctx, h.streamSettings)
-	}
-
-	rawProxyHandler, err := common.CreateObject(ctx, proxyConfig)
-	if err != nil {
-		return nil, err
-	}
-
-	proxyHandler, ok := rawProxyHandler.(proxy.Outbound)
-	if !ok {
-		return nil, errors.New("not an outbound handler")
-	}
-
-	h.proxy = proxyHandler
+	h.closeOnce = sync.OnceValue(func() error {
+		cancel()
+		release()
+		return errors.Combine(common.Close(h.Proxy), common.Close(h.Transport))
+	})
+	context.AfterFunc(h.Ctx, func() { _ = h.Close() })
 	return h, nil
 }
 
@@ -171,9 +190,9 @@ func (h *Handler) Tag() string {
 // (Elarni F6), inspecting sockopt.domainStrategy, targetStrategy, and protocol domain_strategy
 // (e.g. WireGuard).
 func (h *Handler) PreferredIPStrategy() internet.DomainStrategy {
-	if h.streamSettings != nil && h.streamSettings.SocketSettings != nil &&
-		h.streamSettings.SocketSettings.DomainStrategy != internet.DomainStrategy_AS_IS {
-		return h.streamSettings.SocketSettings.DomainStrategy
+	if h.StreamSettings.SocketSettings != nil &&
+		h.StreamSettings.SocketSettings.DomainStrategy != internet.DomainStrategy_AS_IS {
+		return h.StreamSettings.SocketSettings.DomainStrategy
 	}
 	if h.senderSettings != nil && h.senderSettings.TargetStrategy != internet.DomainStrategy_AS_IS {
 		return h.senderSettings.TargetStrategy
@@ -194,14 +213,34 @@ func (h *Handler) PreferredIPStrategy() internet.DomainStrategy {
 	return internet.DomainStrategy_AS_IS
 }
 
-// Dispatch implements proxy.Outbound.Dispatch.
-func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
+// Dispatch implements outbound.Handler.
+func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 	// Elarni: a connection given to the server is use of it, whatever its proxy dials with. TUIC,
 	// WireGuard, ShadowQUIC and Hysteria open their own carriers: the account sees no bytes of
 	// theirs, and would take a server that carries everything for one nobody uses.
 	if health := h.health.Load(); health != nil {
 		health.noteDispatch(ctx)
 	}
+	// Migrating flows can outlive their original stream, but never their outbound.
+	if session.TimeoutOnlyFromContext(ctx) {
+		ctx = session.ContextWithTimeoutOnly(context.WithoutCancel(ctx), false)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	reader, writer := link.Reader, link.Writer
+	abort := func() {
+		cancel()
+		common.Interrupt(reader)
+		common.Interrupt(writer)
+	}
+	if h.Ctx.Err() != nil || ctx.Err() != nil {
+		abort()
+		return
+	}
+	stop := context.AfterFunc(h.Ctx, abort)
+	defer stop()
+
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	// Elarni: a server routes by name, and its own path may not reach the address the app picked
@@ -227,8 +266,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 			if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
 				strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
 			}
-			// The context carries this core's DNS; the process-wide one belongs to the last core started.
-			ips, err := internet.LookupForIPContext(ctx, ob.Target.Address.Domain(), strategy, nil)
+			ips, err := internet.LookupForIP(ctx, ob.Target.Address.Domain(), strategy, nil)
 			if err != nil {
 				if flightrecorder.Enabled() {
 					probe.Emit(ctx, "outbound_dns", err, 0)
@@ -237,8 +275,9 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 				if h.senderSettings.TargetStrategy.ForceIP() || dns.IsTerminalContextError(err) {
 					err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
 					session.SubmitOutboundErrorToOriginator(ctx, err)
-					common.Interrupt(link.Writer)
-					common.Interrupt(link.Reader)
+					if stop() {
+						abort()
+					}
 					return
 				}
 			} else {
@@ -248,22 +287,24 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 			}
 		}
 	}
-	reader, writer := link.Reader, link.Writer
+	if h.senderSettings != nil && h.senderSettings.Via != nil {
+		h.SetOutboundGateway(ctx, ob)
+	}
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
 		link.Reader = buf.NewEndpointOverrideReader(link.Reader, ob.Target.Address, ob.OriginalTarget.Address)
 		// Elarni: an inbound that notes its flow's route also maps replies back itself. Replies keep
 		// their real address so that it can give each one the address the app sent to at its port: a
 		// relabel by address alone would hide which port's service on that host answered.
-		if flow := routing_session.FlowRouteFromContext(ctx); flow == nil || !ob.Target.Address.Family().IsIP() || !flow.Resolve(ob.Target.Address) {
+		if flow := routing.FlowRouteFromContext(ctx); flow == nil || !ob.Target.Address.Family().IsIP() || !flow.Resolve(ob.Target.Address) {
 			link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 		}
 	}
-	if _, large := h.proxy.(proxy.LargePacketCarrier); ob.Target.Network == net.Network_UDP && !large {
+	if _, large := h.Proxy.(proxy.LargePacketCarrier); ob.Target.Network == net.Network_UDP && !large {
 		// Standard peers accept datagrams up to buf.Size; larger ones would be
 		// truncated, split, end the whole mux connection or crash an encoder.
 		link.Reader = buf.NewPacketSizeLimitReader(link.Reader, buf.Size)
 	}
-	err := h.proxy.Process(ctx, link, h)
+	err := h.Proxy.Process(ctx, link)
 	var completion interface{ DeferWriterClose() bool }
 	deferred := goerrors.As(err, &completion) && completion.DeferWriterClose()
 	// Elarni: the proxy tells whether the reply that is still being written came whole or was cut.
@@ -275,6 +316,9 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 			outcome = nil
 		}
 		probe.Emit(ctx, "outbound_done", outcome, 0)
+	}
+	if !stop() {
+		return
 	}
 	if deferred {
 		switch {
@@ -298,7 +342,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	if err != nil {
 		// Ensure outbound ray is properly closed.
 		var outErr error = errors.New("failed to process outbound traffic").Base(err)
-		if finalmask.LogicalDestination(h.UDPMasks()) {
+		if internet.LogicalDestination(h.UDPMasks()) {
 			outErr = logicalError{msg: "failed to process outbound traffic", err: err}
 		}
 		session.SubmitOutboundErrorToOriginator(ctx, outErr)
@@ -320,24 +364,22 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	common.Interrupt(reader)
 }
 
-func (h *Handler) DestIpAddress() net.IP {
-	return internet.DestIpAddress()
-}
-
 // HasPerFlowGateway reports whether this outbound's source address depends on individual flow metadata
 // (e.g. sendThrough="origin" or "srcip"), making pre-connected pooling unsafe across flows.
 func (h *Handler) HasPerFlowGateway() bool {
 	if h.senderSettings == nil || h.senderSettings.Via == nil {
 		return false
 	}
-	if h.streamSettings != nil && h.streamSettings.SocketSettings != nil && len(h.streamSettings.SocketSettings.DialerProxy) > 0 {
+	if h.StreamSettings.SocketSettings != nil && len(h.StreamSettings.SocketSettings.DialerProxy) > 0 {
 		return false
 	}
 	domain := h.senderSettings.Via.GetDomain()
 	return domain == "origin" || domain == "srcip"
 }
 
-// Dial implements internet.Dialer.
+// Dial opens a connection of this outbound to dest: UDP through its masks, anything else through its transport.
+// Elarni: the proxies dial here and not at the transport, so that every connection has the outbound's gateway,
+// ends with its probe, and counts for the account of the server as in the statistics.
 func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
 	if h.senderSettings != nil && h.senderSettings.Via != nil {
 		outbounds := session.OutboundsFromContext(ctx)
@@ -367,7 +409,13 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		dialCtx, release = context.WithCancel(ctx)
 		dial = health.dialBegan(ctx, release)
 	}
-	conn, err := internet.Dial(dialCtx, dest, h.streamSettings)
+	open := h.Transport.Dial
+	if dest.Network == net.Network_UDP {
+		open = func(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+			return h.StreamSettings.FinalMask.DialUDP(ctx, dest)
+		}
+	}
+	conn, err := open(dialCtx, dest)
 	if health != nil {
 		// A dial that ended because its own connection did says nothing about the server.
 		if !health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil) {
@@ -380,7 +428,7 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		if err == nil {
 			// A transport may keep using dialCtx for the connection (a gRPC stream, WebSocket
 			// early data): it is released with the connection.
-			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, release), nil
+			return health.watch(ctx, conn, h.DownlinkCounter, h.UplinkCounter, release), nil
 		}
 		release()
 	}
@@ -389,14 +437,16 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		release := context.AfterFunc(ctx, func() { _ = raw.Close() })
 		conn = &stat.CounterConnection{
 			Connection:   raw,
-			ReadCounter:  h.downlinkCounter,
-			WriteCounter: h.uplinkCounter,
+			ReadCounter:  h.DownlinkCounter,
+			WriteCounter: h.UplinkCounter,
 			Closed:       func() { release() },
 		}
 		return conn, nil
 	}
-	conn = h.getStatCouterConnection(conn)
-	return conn, err
+	if err != nil {
+		return nil, err
+	}
+	return h.WrapStatConn(conn), nil
 }
 
 func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) {
@@ -407,7 +457,7 @@ func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) 
 
 func (h *Handler) setOutboundGateway(ctx context.Context, ob *session.Outbound) error {
 	if ob.Gateway == nil && h.senderSettings != nil && h.senderSettings.Via != nil &&
-		(h.streamSettings == nil || h.streamSettings.SocketSettings == nil || len(h.streamSettings.SocketSettings.DialerProxy) == 0) {
+		(h.StreamSettings.SocketSettings == nil || len(h.StreamSettings.SocketSettings.DialerProxy) == 0) {
 		var domain string
 		addr := h.senderSettings.Via.AsAddress()
 		domain = h.senderSettings.Via.GetDomain()
@@ -439,33 +489,33 @@ func (h *Handler) setOutboundGateway(ctx context.Context, ob *session.Outbound) 
 	return nil
 }
 
-func (h *Handler) getStatCouterConnection(conn stat.Connection) stat.Connection {
-	if h.uplinkCounter != nil || h.downlinkCounter != nil {
+func (h *Handler) WrapStatConn(conn stat.Connection) stat.Connection {
+	if h.UplinkCounter != nil || h.DownlinkCounter != nil {
 		return &stat.CounterConnection{
 			Connection:   conn,
-			ReadCounter:  h.downlinkCounter,
-			WriteCounter: h.uplinkCounter,
+			ReadCounter:  h.DownlinkCounter,
+			WriteCounter: h.UplinkCounter,
 		}
 	}
 	return conn
 }
 
-// GetOutbound implements proxy.GetOutbound.
+// GetOutbound returns the proxy, for those who know a handler only by what it can do (Elarni).
 func (h *Handler) GetOutbound() proxy.Outbound {
-	return h.proxy
+	return h.Proxy
 }
 
 // Blocks reports whether the proxy sends nothing on (Elarni: a freedom outbound whose firewall blocks everything
 // is what a blackhole outbound was, and the dispatcher does not take it for a direct one).
 func (h *Handler) Blocks() bool {
-	blocking, ok := h.proxy.(interface{ Blocks() bool })
+	blocking, ok := h.Proxy.(interface{ Blocks() bool })
 	return ok && blocking.Blocks()
 }
 
 // NextInbound is the inbound whose routing takes this outbound's traffic next, when its proxy is
 // a loopback (Elarni: the dispatcher follows a route through it to the outbound it ends at).
 func (h *Handler) NextInbound() (string, bool) {
-	next, ok := h.proxy.(interface{ InboundTag() string })
+	next, ok := h.Proxy.(interface{ InboundTag() string })
 	if !ok {
 		return "", false
 	}
@@ -475,12 +525,18 @@ func (h *Handler) NextInbound() (string, bool) {
 // LoopbackServer returns its proxy's server when the proxy is a SOCKS or HTTP client whose server
 // is on this device (Elarni): routing does not send the program that serves it there.
 func (h *Handler) LoopbackServer() (net.Destination, bool) {
-	if client, ok := h.proxy.(interface {
+	if client, ok := h.Proxy.(interface {
 		LoopbackServer() (net.Destination, bool)
 	}); ok {
 		return client.LoopbackServer()
 	}
 	return net.Destination{}, false
+}
+
+// UDPMasks returns the UDP masks of the handler's stream, which it owns while it lives (Elarni: the runtime
+// metrics read the counts of its XDNS mask there).
+func (h *Handler) UDPMasks() []internet.UDPMask {
+	return h.StreamSettings.FinalMask.UDPMasks()
 }
 
 // Start implements common.Runnable.
@@ -490,18 +546,7 @@ func (h *Handler) Start() error {
 
 // Close implements common.Closable.
 func (h *Handler) Close() error {
-	common.Close(h.proxy)
-	internet.ReleaseTransport(h.streamSettings)
-	return nil
-}
-
-// UDPMasks returns the UDP masks of the handler's stream, which it owns while it lives (Elarni: the runtime
-// metrics read the counts of its XDNS mask there).
-func (h *Handler) UDPMasks() []finalmask.UDPMask {
-	if h.streamSettings == nil || h.streamSettings.FinalMask == nil {
-		return nil
-	}
-	return h.streamSettings.FinalMask.UDPMasks()
+	return h.closeOnce()
 }
 
 // SenderSettings implements outbound.Handler.

@@ -5,14 +5,14 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/proxyman/outbound"
+	routingsession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: a core that holds servers with other rules keeps a rule set, with its own DNS, for each
@@ -53,10 +53,7 @@ func (d *setDNS) moves() int {
 	return d.moved
 }
 
-func (*setDNS) Type() interface{} { return dns.ClientType() }
-func (*setDNS) Start() error      { return nil }
-func (*setDNS) Close() error      { return nil }
-func (d *setDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d *setDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.asked++

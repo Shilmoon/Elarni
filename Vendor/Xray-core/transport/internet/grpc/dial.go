@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtls/xray-core/common"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -27,48 +26,64 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
-	errors.LogInfo(ctx, "creating connection to ", dest)
+type dialer struct {
+	ctx      context.Context
+	settings *internet.MemoryStreamConfig
 
-	conn, err := dialgRPC(ctx, dest, streamSettings)
-	if err != nil {
-		return nil, errors.New("failed to dial gRPC").Base(err)
-	}
-	return stat.Connection(conn), nil
+	mu      sync.Mutex
+	closed  bool
+	clients map[net.Destination]*client
+	retired map[*client]struct{} // these close once their flows end: left at a socket path change, or a probe's
+	unwatch func()
 }
 
-func init() {
-	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
-	common.Must(internet.RegisterTransportReleaser(protocolName, releaseClients))
-}
-
-type dialerConf struct {
-	net.Destination
-	*internet.MemoryStreamConfig
-}
-
-// client is a pooled gRPC connection.
+// client is a gRPC connection of a dialer.
 type client struct {
 	*grpc.ClientConn
-	streamSettings *internet.MemoryStreamConfig
-	streams        atomic.Int32 // flows on it
-	retired        atomic.Bool  // set after a socket path change: it closes once its flows end
+	dialer  *dialer
+	streams atomic.Int32 // flows on it
+	retired atomic.Bool  // set after a socket path change: it closes once its flows end
 }
-
-var (
-	globalDialerMap    map[dialerConf]*client
-	retiredClients     map[*client]struct{}
-	globalDialerAccess sync.Mutex
-	watchPathOnce      sync.Once
-)
 
 // probeBound is how long a connection kept after a socket path change may take to answer.
 var probeBound = 5 * time.Second
 
+func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig) (internet.Dialer, error) {
+	return &dialer{
+		ctx:      ctx,
+		settings: streamSettings,
+		clients:  make(map[net.Destination]*client),
+		retired:  make(map[*client]struct{}),
+	}, nil
+}
+
+// Close closes the connections of the dialer, including those with streams in use.
+func (d *dialer) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	clients, retired, unwatch := d.clients, d.retired, d.unwatch
+	d.clients, d.retired, d.unwatch = nil, nil, nil
+	d.mu.Unlock()
+	if unwatch != nil {
+		unwatch()
+	}
+
+	var errs []error
+	for _, conn := range clients {
+		if err := conn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for conn := range retired {
+		conn.Close() // its last flow may have closed it at the same time: no error to report
+	}
+	return errors.Combine(errs...)
+}
+
 func (c *client) closeAndForget() {
-	globalDialerAccess.Lock()
-	delete(retiredClients, c)
-	globalDialerAccess.Unlock()
+	c.dialer.mu.Lock()
+	delete(c.dialer.retired, c)
+	c.dialer.mu.Unlock()
 	c.Close()
 }
 
@@ -90,19 +105,16 @@ func (c *client) answers(bound time.Duration) bool {
 
 // moved retires every pooled connection after the socket path changed: new flows dial on the
 // new path, and an old connection closes once its flows end, or at once if it stopped answering.
-func moved() {
-	globalDialerAccess.Lock()
-	if retiredClients == nil {
-		retiredClients = make(map[*client]struct{})
-	}
-	retired := make([]*client, 0, len(globalDialerMap))
-	for key, c := range globalDialerMap {
-		delete(globalDialerMap, key)
+func (d *dialer) moved() {
+	d.mu.Lock()
+	retired := make([]*client, 0, len(d.clients))
+	for dest, c := range d.clients {
+		delete(d.clients, dest)
 		c.retired.Store(true)
-		retiredClients[c] = struct{}{}
+		d.retired[c] = struct{}{}
 		retired = append(retired, c)
 	}
-	globalDialerAccess.Unlock()
+	d.mu.Unlock()
 	for _, c := range retired {
 		go func() {
 			if c.streams.Load() == 0 || !c.answers(probeBound) {
@@ -112,41 +124,20 @@ func moved() {
 	}
 }
 
-func watchPath() {
-	internet.WatchSocketPath(probeBound, moved)
+func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	errors.LogInfo(ctx, "creating connection to ", dest)
+
+	conn, err := d.dialgRPC(ctx, dest)
+	if err != nil {
+		return nil, errors.New("failed to dial gRPC").Base(err)
+	}
+	return stat.Connection(conn), nil
 }
 
-// releaseClients closes the gRPC connections dialed for streamSettings,
-// including streams in use, and forgets them. Their dialers hold the first
-// dial's context, and with it the stopped core.
-// shortcut: a dial that races the release re-creates its client, which then
-// stays in the map as before; remember released configs if that shows up on
-// devices.
-func releaseClients(streamSettings *internet.MemoryStreamConfig) {
-	var toClose []*client
-	globalDialerAccess.Lock()
-	for key, conn := range globalDialerMap {
-		if key.MemoryStreamConfig == streamSettings {
-			delete(globalDialerMap, key)
-			toClose = append(toClose, conn)
-		}
-	}
-	for conn := range retiredClients {
-		if conn.streamSettings == streamSettings {
-			delete(retiredClients, conn)
-			toClose = append(toClose, conn)
-		}
-	}
-	globalDialerAccess.Unlock()
-	for _, conn := range toClose {
-		conn.Close()
-	}
-}
+func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn, error) {
+	grpcSettings := d.settings.ProtocolSettings.(*Config)
 
-func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
-	grpcSettings := streamSettings.ProtocolSettings.(*Config)
-
-	conn, err := getGrpcClient(ctx, dest, streamSettings)
+	conn, err := d.getGrpcClient(ctx, dest)
 	if err != nil {
 		return nil, errors.New("Cannot dial gRPC").Base(err)
 	}
@@ -175,41 +166,42 @@ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *interne
 // getGrpcClient returns the pooled connection for dest, counting the caller's flow on it.
 // Scheduled probes use dedicated, unshared clients that propagate ProbeDialObserver and IsProbe
 // and close immediately when the probe stream ends so probes never share or poison user pools.
-func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*client, error) {
-	watchPathOnce.Do(watchPath)
-
+func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*client, error) {
 	isProbe := session.IsProbe(ctx)
 	dialObs := session.ProbeDialObserverFromContext(ctx)
 	unshared := isProbe || dialObs != nil
 
-	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
-	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
-	grpcSettings := streamSettings.ProtocolSettings.(*Config)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if err := d.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d.closed {
+		return nil, errors.New("gRPC dialer closed")
+	}
+
+	tlsConfig := tls.ConfigFromStreamSettings(d.settings)
+	realityConfig := reality.ConfigFromStreamSettings(d.settings)
+	grpcSettings := d.settings.ProtocolSettings.(*Config)
 
 	if !unshared {
-		globalDialerAccess.Lock()
-		defer globalDialerAccess.Unlock()
-
-		if globalDialerMap == nil {
-			globalDialerMap = make(map[dialerConf]*client)
-		}
-		if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
+		if client, found := d.clients[dest]; found && client.GetState() != connectivity.Shutdown {
 			client.streams.Add(1)
 			return client, nil
 		}
+		if d.unwatch == nil {
+			d.unwatch = internet.WatchSocketPath(probeBound, d.moved)
+		}
 	}
 
-	// The dialer outlives the client: gRPC's stopped idle timer keeps the closed
-	// ClientConn for up to 30 min. Keep copies of what dials read, not ctx, which
-	// reaches the core.
-	sessionID := c.IDFromContext(ctx)
-	// dialerProxy and domain lookups need this core's DNS and outbounds, not the
-	// process-wide ones that the last started core installed.
-	features := internet.SystemDialerFeatures(ctx)
-	var outbounds []*session.Outbound
-	for _, ob := range session.OutboundsFromContext(ctx) {
-		ob := *ob
-		outbounds = append(outbounds, &ob)
+	// Reconnects need the dial metadata, not the first stream's context.
+	id := c.IDFromContext(ctx)
+	chain := session.OutboundsFromContext(ctx)
+	outbounds := make([]*session.Outbound, len(chain))
+	for i, ob := range chain {
+		snapshot := *ob
+		outbounds[i] = &snapshot
 	}
 	var probeDialed atomic.Bool
 	dialOptions := []grpc.DialOption{
@@ -245,12 +237,11 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			}
 			address := net.ParseAddress(rawHost)
 
-			gctx = c.ContextWithID(gctx, sessionID)
+			gctx = c.ContextWithID(gctx, id)
 			gctx = session.ContextWithOutbounds(gctx, outbounds)
-			gctx = session.ContextWithTimeoutOnly(gctx, true)
-			if features != nil {
-				gctx = internet.ContextWithSystemDialerFeatures(gctx, features)
-			}
+			// dialerProxy and domain lookups need this core's DNS and outbounds, not the
+			// process-wide ones that the last started core installed.
+			gctx = internet.ContextWithSystemDialerFeatures(gctx, internet.SystemDialerFeatures(d.ctx))
 			if isProbe {
 				gctx = session.ContextWithProbe(gctx)
 			}
@@ -258,12 +249,7 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 				gctx = session.ContextWithProbeDialObserver(gctx, dialObs)
 			}
 
-			var c net.Conn
-			if streamSettings.FinalMask != nil {
-				c, err = streamSettings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
-			} else {
-				c, err = internet.DialSystem(gctx, net.TCPDestination(address, port), streamSettings.SocketSettings)
-			}
+			c, err := d.settings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
 			if err == nil {
 				if tlsConfig != nil {
 					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
@@ -333,14 +319,15 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 	setUserAgent(conn, userAgent)
 	conn.Connect()
-	pooled := &client{ClientConn: conn, streamSettings: streamSettings}
-	pooled.streams.Add(1)
+	c := &client{ClientConn: conn, dialer: d}
+	c.streams.Add(1)
 	if unshared {
-		pooled.retired.Store(true)
-	} else {
-		globalDialerMap[dialerConf{dest, streamSettings}] = pooled
+		c.retired.Store(true)
+		d.retired[c] = struct{}{}
+		return c, nil
 	}
-	return pooled, nil
+	d.clients[dest] = c
+	return c, nil
 }
 
 // setUserAgent overrides the user-agent on a ClientConn to remove the

@@ -3,10 +3,10 @@ package router
 import (
 	"testing"
 
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // A flow whose owner the lookup could not find may belong to a listed app. The rule "-1",

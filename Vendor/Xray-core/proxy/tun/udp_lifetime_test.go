@@ -7,53 +7,55 @@ import (
 	"testing"
 	"time"
 
-	appstats "github.com/xtls/xray-core/app/stats"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	dnsproxy "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/proxy/freedom"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-type udpIdlePolicy struct{ policy.DefaultManager }
-
-func (udpIdlePolicy) ForLevel(uint32) policy.Session {
-	p := policy.SessionDefault()
-	p.Timeouts.ConnectionIdle = 200 * time.Millisecond
-	return p
-}
-
 type udpIdleDNS struct{ featuredns.Client }
 
-func (udpIdleDNS) LookupIP(string, featuredns.IPOption) ([]net.IP, uint32, error) {
+func (udpIdleDNS) LookupIP(context.Context, string, featuredns.IPOption) ([]net.IP, uint32, error) {
 	return []net.IP{net.IP{127, 0, 0, 7}}, 60, nil
 }
 
-type udpIdleDialer struct{ internet.Dialer }
-
-func (udpIdleDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
-func (udpIdleDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
-	if dest.Address.String() != "127.0.0.1" {
-		return nil, errors.New("fixture permits loopback only")
+// udpIdleOutbound makes an outbound whose connections are idle after a second and reach only this host.
+func udpIdleOutbound(t *testing.T, build func(context.Context) (proxy.Outbound, error)) proxy.Outbound {
+	t.Helper()
+	idle, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
+		0: {Timeout: &policy.Policy_Timeout{ConnectionIdle: &policy.Second{Value: 1}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return (&internet.DefaultSystemDialer{}).Dial(ctx, nil, dest, nil)
+	return outboundtest.New(t, outboundtest.Outbound{
+		Dial: func(ctx context.Context, dest net.Destination) (net.Conn, error) {
+			if dest.Address.String() != "127.0.0.1" {
+				return nil, errors.New("fixture permits loopback only")
+			}
+			return (&internet.DefaultSystemDialer{}).Dial(ctx, nil, dest, nil)
+		},
+		Instance: func(s *runtime.Instance) { s.Policy, s.DNS = idle, udpIdleDNS{} },
+	}, build).Proxy
 }
 
 type udpIdleDispatcher struct {
 	routing.Dispatcher
-	process func(context.Context, *transport.Link, internet.Dialer) error
+	outbound proxy.Outbound
 }
 
-func (d *udpIdleDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (d *udpIdleDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest, OriginalTarget: dest}})
-	return d.process(ctx, link, udpIdleDialer{})
+	return d.outbound.Process(ctx, link)
 }
 
 // An abandoned OS UDP socket sends no close packet. Real DNS/direct outbounds
@@ -65,11 +67,9 @@ func TestUDPIdleOutboundsReleaseAdmission(t *testing.T) {
 			dest := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
 			payload := []byte("idle fixture")
 			if protocol == "dns" {
-				outbound := &dnsproxy.Handler{}
-				if err := outbound.Init(&dnsproxy.Config{}, udpIdleDNS{}, udpIdlePolicy{}); err != nil {
-					t.Fatal(err)
-				}
-				dispatcher.process = outbound.Process
+				dispatcher.outbound = udpIdleOutbound(t, func(ctx context.Context) (proxy.Outbound, error) {
+					return dnsproxy.New(ctx, &dnsproxy.Config{})
+				})
 				message := dnsmessage.Message{Header: dnsmessage.Header{ID: 42, RecursionDesired: true}, Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("fixture.invalid."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
 				var err error
 				payload, err = message.Pack()
@@ -77,11 +77,9 @@ func TestUDPIdleOutboundsReleaseAdmission(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				outbound := &freedom.Handler{}
-				if err := outbound.Init(&freedom.Config{}, udpIdlePolicy{}); err != nil {
-					t.Fatal(err)
-				}
-				dispatcher.process = outbound.Process
+				dispatcher.outbound = udpIdleOutbound(t, func(ctx context.Context) (proxy.Outbound, error) {
+					return freedom.New(ctx, &freedom.Config{})
+				})
 				echo, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
 				if err != nil {
 					t.Fatal(err)
@@ -99,7 +97,7 @@ func TestUDPIdleOutboundsReleaseAdmission(t *testing.T) {
 					}
 				}()
 			}
-			var up, down, sessions appstats.Counter
+			var up, down, sessions testCounter
 			handler := &Handler{ctx: context.Background(), config: &Config{}, dispatcher: dispatcher,
 				uplinkCounter: &up, downlinkCounter: &down, udpSessions: &sessions, udpAdmission: sessionAdmission{limit: 1}}
 			replies := make(chan []byte, 3)
@@ -130,8 +128,8 @@ func TestUDPIdleOutboundsReleaseAdmission(t *testing.T) {
 				// No explicit Close or cancellation before checking idle cleanup.
 				select {
 				case <-done:
-				case <-time.After(300 * time.Millisecond):
-					// The configured idle interval is 200ms. Allow scheduling slack,
+				case <-time.After(1500 * time.Millisecond):
+					// The configured idle interval is a second. Allow scheduling slack,
 					// but not a second full interval after a completed exchange.
 					t.Fatal("abandoned source retained admission beyond its idle timeout")
 				}

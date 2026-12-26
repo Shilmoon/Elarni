@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: a rule saved for one version of a Microsoft Store app (its package folder, the family

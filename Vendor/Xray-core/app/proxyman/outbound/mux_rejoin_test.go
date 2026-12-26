@@ -10,12 +10,9 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/internal/coretest"
-	_ "github.com/xtls/xray-core/main/distro/all"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // relay passes TCP connections on to a server and hands over each one, for the test to end it.
@@ -63,7 +60,7 @@ func TestAUDPFlowKeepsItsPortWhenItsMuxConnectionIsLost(t *testing.T) {
 	client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"tag":"out","protocol":"vless",
 		"settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{%s,"encryption":"none"}]}]},
 		"mux":{"enabled":true,"concurrency":8,"xudpConcurrency":8}}]}`, carrier, user))
-	handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out")
+	handler := client.Outbound.GetHandler("out")
 
 	at := net.DestinationFromAddr(peer.LocalAddr())
 	for i, original := range []net.Address{at.Address, net.ParseAddress("198.18.0.1")} {
@@ -82,7 +79,7 @@ func TestAUDPFlowKeepsItsPortWhenItsMuxConnectionIsLost(t *testing.T) {
 			if err := upload.WriteMultiBuffer(buf.MultiBuffer{datagram}); err != nil {
 				t.Fatal(err)
 			}
-			go handler.Dispatch(ctx, &transport.Link{Reader: uplink, Writer: reply})
+			go handler.Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
 			peer.SetReadDeadline(time.Now().Add(10 * time.Second))
 			_, from, err := peer.ReadFrom(make([]byte, 100))
 			if err != nil {
@@ -138,7 +135,7 @@ func TestADatagramThatOpensAFlowReachesItsOwnPort(t *testing.T) {
 			if err := upload.WriteMultiBuffer(datagrams); err != nil {
 				t.Fatal(err)
 			}
-			go client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out").Dispatch(ctx, &transport.Link{Reader: uplink, Writer: reply})
+			go client.Outbound.GetHandler("out").Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
 			defer answers.Interrupt()
 			defer upload.Interrupt()
 

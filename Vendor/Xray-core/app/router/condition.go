@@ -10,13 +10,12 @@ import (
 	"strings"
 	"time"
 
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/routing/dns"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 type Condition interface {
@@ -718,13 +717,13 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) (matched bool) {
 	// Process lookup needs the OS socket tuple, before sniffing/FakeDNS or DNS
 	// resolution changed the routing target.
 	lookupContext := ctx
-	if resolvable, ok := ctx.(*dns.ResolvableContext); ok {
+	if resolvable, ok := ctx.(*ResolvableContext); ok {
 		lookupContext = resolvable.Context
 	}
 	if named, ok := ctx.(nameOnlyContext); ok {
 		lookupContext = named.Context
 	}
-	if original, ok := lookupContext.(*routingsession.Context); ok && original.Outbound != nil && original.Outbound.OriginalTarget.IsValid() && original.Outbound.OriginalTarget.Address.Family().IsIP() {
+	if original, ok := lookupContext.(*routing_session.Context); ok && original.Outbound != nil && original.Outbound.OriginalTarget.IsValid() && original.Outbound.OriginalTarget.Address.Family().IsIP() {
 		dstIP = original.Outbound.OriginalTarget.Address.IP().String()
 		dstPort = uint16(original.Outbound.OriginalTarget.Port)
 	} else if ips := lookupContext.GetTargetIPs(); len(ips) > 0 {
@@ -732,7 +731,7 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) (matched bool) {
 		dstPort = uint16(lookupContext.GetTargetPort())
 	}
 
-	original, inSession := lookupContext.(*routingsession.Context)
+	original, inSession := lookupContext.(*routing_session.Context)
 	find := func() (pid int, name, path string, err error) {
 		if inSession && original.Inbound != nil && original.Inbound.Owner != nil {
 			pid, name, path, err = original.Inbound.Owner.Find() // asked as the flow arrived
@@ -767,7 +766,7 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) (matched bool) {
 	code = "not_matched"
 	matched, via := m.matchProcess(pid, name, absPath)
 	if via != "" {
-		if original, ok := lookupContext.(*routingsession.Context); ok {
+		if original, ok := lookupContext.(*routing_session.Context); ok {
 			original.NoteProcessAncestor(via)
 		}
 	}

@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -57,10 +57,7 @@ func (s *SilentSocket) Settled() int32 {
 // LoopbackNames is the core's DNS: every name has ::1 and then 127.0.0.1.
 type LoopbackNames struct{}
 
-func (LoopbackNames) Type() interface{} { return dns.ClientType() }
-func (LoopbackNames) Start() error      { return nil }
-func (LoopbackNames) Close() error      { return nil }
-func (LoopbackNames) LookupIP(_ string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (LoopbackNames) LookupIP(_ context.Context, _ string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var ips []net.IP
 	if option.IPv6Enable {
 		ips = append(ips, net.IPv6loopback)

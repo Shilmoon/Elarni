@@ -8,11 +8,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/xudp"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // udpFlowKey binds a flow to its app socket, so replies from any peer reach the app (full cone) and the
@@ -51,7 +51,7 @@ type udpConnectionHandler struct {
 	// alike reports whether the rules send what a socket sends to a peer, by its name when it is a FakeDNS
 	// address, to the outbound its flow went to; nil when nothing can tell, and every peer then stays in
 	// the socket's flow.
-	alike func(context.Context, *routing_session.FlowRoute, net.Destination) bool
+	alike func(context.Context, *routing.FlowRoute, net.Destination) bool
 	// checkPeers asks alike for literal IP and domain peers too, not only FakeDNS names and stale
 	// flows after a move (TUN and SocketFlows on Apple SOCKS5 UDP associations).
 	checkPeers bool
@@ -150,7 +150,7 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 				conn.done, conn.retire = conn.answered, conn.retireAnswered
 			}
 			if u.alike != nil && !key.dst.IsValid() {
-				conn.route = routing_session.NewFlowRoute()
+				conn.route = routing.NewFlowRoute()
 			}
 			if u.moves != nil {
 				conn.confirmed.Store(u.moves())
@@ -251,7 +251,7 @@ type udpConn struct {
 	// to the host of dst's name (Elarni)
 	names atomic.Pointer[fakeNames]
 	// where the dispatcher notes this flow's route, for a socket's flow whose names are checked against it
-	route *routing_session.FlowRoute
+	route *routing.FlowRoute
 	// The move of the tunnel the flow was routed under, or since found to go the way the rules in use
 	// send it; the socket's flow before this one, which keeps its peers; and whether this one has ended
 	// (Elarni: udp_moves.go).

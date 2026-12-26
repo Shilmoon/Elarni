@@ -15,9 +15,8 @@ func TestPacketUpDialRefusesPostSizeZero(t *testing.T) {
 	addr, _, _ := countingXHTTP(t)
 	settings := xhttpSettings(t, `{"path":"/x","mode":"packet-up"}`)
 	settings.ScMaxEachPostBytes = &splithttp.RangeConfig{From: 0, To: 1000000}
-	client := &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: settings}
-	t.Cleanup(func() { internet.ReleaseTransport(client) })
-	conn, err := splithttp.Dial(context.Background(), destination(t, addr), client)
+	client := splithttp.OpenDialer(t, &internet.MemoryStreamConfig{ProtocolName: "xhttp", ProtocolSettings: settings})
+	conn, err := client.Dial(context.Background(), destination(t, addr))
 	if err == nil {
 		conn.Close()
 		t.Fatal("the dial took a post size of 0")

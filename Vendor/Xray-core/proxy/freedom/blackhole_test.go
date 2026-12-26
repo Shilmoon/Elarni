@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestBlackholeClosesReplyCleanlyWithoutReset(t *testing.T) {
@@ -30,11 +30,8 @@ func TestBlackholeClosesReplyCleanlyWithoutReset(t *testing.T) {
 		{name: "http", reply: &Reply{Type: "http"}, wantBody: "HTTP/1.1 403 Forbidden"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := new(Handler)
 			// what a "blackhole" outbound of the configuration builds (infra/conf/blackhole.go)
-			if err := h.Init(&Config{Firewall: []*FirewallConfig{{Action: RuleAction_Block, Delay: &Range{}, Reply: tc.reply}}}, nil); err != nil {
-				t.Fatal(err)
-			}
+			h := newHandler(t, &Config{Firewall: []*FirewallConfig{{Action: RuleAction_Block, Delay: &Range{}, Reply: tc.reply}}}, nil, nil)
 			ln, err := stdnet.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -61,10 +58,10 @@ func TestBlackholeClosesReplyCleanlyWithoutReset(t *testing.T) {
 
 			go func() {
 				defer server.Close()
-				_ = h.Process(ctx, &transport.Link{
+				_ = h.Process(ctx, &buf.Link{
 					Reader: upR,
 					Writer: proxy.NewReplyWriter(server),
-				}, nil)
+				})
 			}()
 
 			got, err := io.ReadAll(client)

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 func TestPacketQueueOrderAndClose(t *testing.T) {
@@ -137,7 +137,7 @@ func TestUDPPeerRoutingPort53IsolationWithCheckPeers(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h, started := fakeFlows(t, nil, nil)
 			h.checkPeers = true
-			h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+			h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return true }
 
 			src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 41000)
 			dns1 := net.UDPDestination(net.ParseAddress("203.0.113.1"), 53)
@@ -208,7 +208,7 @@ func TestUDPPeerRoutingBoundedFlowsLRUEvictionAndExpiry(t *testing.T) {
 	}, func([]byte, net.Destination, net.Destination) error { return nil })
 	h.checkPeers = true
 	// Every distinct peer port gets an incompatible route so each new peer opens a split flow.
-	h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return false }
+	h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return false }
 	t.Cleanup(h.Close)
 
 	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 42000)
@@ -305,7 +305,7 @@ func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
 			}
 		}, func([]byte, net.Destination, net.Destination) error { return nil })
 		h.checkPeers = true
-		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool {
+		h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool {
 			return alikeAllow.Load()
 		}
 		t.Cleanup(h.Close)
@@ -404,7 +404,7 @@ func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
 		var gateOnce sync.Once
 		h, started := fakeFlows(t, nil, nil)
 		h.checkPeers = true
-		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool {
+		h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool {
 			<-gate
 			return false
 		}
@@ -473,7 +473,7 @@ func TestUDPPeerRoutingLRUEvictionCancelsDispatchAndDiscardsBuffers(t *testing.T
 		canceled.Add(1)
 	}, func([]byte, net.Destination, net.Destination) error { return nil })
 	h.checkPeers = true
-	h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return false }
+	h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return false }
 	t.Cleanup(h.Close)
 
 	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44000)
@@ -552,7 +552,7 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 				started <- c
 			}, func([]byte, net.Destination, net.Destination) error { return nil })
 			h.checkPeers = true
-			h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+			h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return true }
 			t.Cleanup(h.Close)
 
 			src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44100)
@@ -587,7 +587,7 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 	t.Run("LateResolveOverridesSpeculativeIPv6DNS", func(t *testing.T) {
 		h, started := fakeFlows(t, nil, nil)
 		h.checkPeers = true
-		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+		h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return true }
 		h.realDomain = func(_ context.Context, addr net.Address, _ net.AddressFamily) (net.Address, error) {
 			if addr.Family().IsDomain() && addr.Domain() == "dual.example.test" {
 				return net.ParseAddress("2001:db8::1"), nil
@@ -640,7 +640,7 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 func TestUDPPeerRoutingConcurrentCrossPortTranslationsIsolated(t *testing.T) {
 	h, started := fakeFlows(t, nil, nil)
 	h.checkPeers = true
-	h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+	h.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return true }
 
 	// Synchronize both concurrent lookups so they overlap before either commits.
 	var entered atomic.Int32

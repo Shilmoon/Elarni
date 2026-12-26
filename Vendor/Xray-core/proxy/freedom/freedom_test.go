@@ -14,17 +14,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type ipv4OnlyDialer struct {
@@ -33,7 +34,7 @@ type ipv4OnlyDialer struct {
 	ipv6Err error // how the IPv6 dial fails; unreachable by default
 }
 
-func (d *ipv4OnlyDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+func (d *ipv4OnlyDialer) Dial(ctx context.Context, dest net.Destination) (net.Conn, error) {
 	d.mu.Lock()
 	d.dials = append(d.dials, dest)
 	d.mu.Unlock()
@@ -43,21 +44,22 @@ func (d *ipv4OnlyDialer) Dial(ctx context.Context, dest net.Destination) (stat.C
 		}
 		return nil, errors.New("connect: network is unreachable")
 	}
-	conn, err := gonet.Dial("tcp", dest.NetAddr())
-	if err != nil {
-		return nil, err
-	}
-	return conn.(stat.Connection), nil
+	return gonet.Dial("tcp", dest.NetAddr())
 }
-func (*ipv4OnlyDialer) DestIpAddress() net.IP                                 { return nil }
-func (*ipv4OnlyDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+// newHandler makes the proxy of a direct outbound that dials with dial; nil settings are the default policy.
+func newHandler(t testing.TB, config *Config, settings *policy.Instance, dial outboundtest.Dial) *Handler {
+	t.Helper()
+	return outboundtest.New(t, outboundtest.Outbound{Dial: dial, Instance: func(instance *runtime.Instance) {
+		if settings != nil {
+			instance.Policy = settings
+		}
+	}}, func(ctx context.Context) (proxy.Outbound, error) { return New(ctx, config) }).Proxy.(*Handler)
+}
 
 type loopbackResolver struct{ asked []dns.IPOption }
 
-func (*loopbackResolver) Type() interface{} { return dns.ClientType() }
-func (*loopbackResolver) Start() error      { return nil }
-func (*loopbackResolver) Close() error      { return nil }
-func (r *loopbackResolver) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (r *loopbackResolver) LookupIP(_ context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	r.asked = append(r.asked, option)
 	if domain == "dual.example" && option.IPv4Enable {
 		return []net.IP{net.IP{127, 0, 0, 1}}, 60, nil
@@ -106,10 +108,6 @@ func testDirectIPv6DialFallsBack(t *testing.T, ipv6Err error) {
 	}()
 	port := net.Port(listener.Addr().(*gonet.TCPAddr).Port)
 
-	h := new(Handler)
-	if err := h.Init(&Config{}, policy.DefaultManager{}); err != nil {
-		t.Fatal(err)
-	}
 	resolver := &loopbackResolver{}
 	ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return resolver, nil })
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{
@@ -126,8 +124,9 @@ func testDirectIPv6DialFallsBack(t *testing.T, ipv6Err error) {
 	}
 	upWriter.Close()
 	dialer := &ipv4OnlyDialer{ipv6Err: ipv6Err}
+	h := newHandler(t, &Config{}, nil, dialer.Dial)
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: upReader, Writer: downWriter}, dialer) }()
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: upReader, Writer: downWriter}) }()
 	select {
 	case got := <-received:
 		if got != "tls client hello" {
@@ -154,10 +153,6 @@ func testDirectIPv6DialFallsBack(t *testing.T, ipv6Err error) {
 func TestDirectIPv6DialDoesNotReachANameOfAnotherHost(t *testing.T) {
 	for _, name := range []string{"decoy.example", "unknown.example"} {
 		t.Run(name, func(t *testing.T) {
-			h := new(Handler)
-			if err := h.Init(&Config{}, policy.DefaultManager{}); err != nil {
-				t.Fatal(err)
-			}
 			resolver := &loopbackResolver{}
 			ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return resolver, nil })
 			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{
@@ -170,7 +165,8 @@ func TestDirectIPv6DialDoesNotReachANameOfAnotherHost(t *testing.T) {
 			upWriter.Close()
 			// Refused: an error the dial is not repeated after, so the test does not wait out the retries.
 			dialer := &ipv4OnlyDialer{ipv6Err: syscall.ECONNREFUSED}
-			if err := h.Process(ctx, &transport.Link{Reader: upReader, Writer: downWriter}, dialer); err == nil {
+			h := newHandler(t, &Config{}, nil, dialer.Dial)
+			if err := h.Process(ctx, &buf.Link{Reader: upReader, Writer: downWriter}); err == nil {
 				t.Fatal("Process succeeded although the app's address is unreachable")
 			}
 			dialer.mu.Lock()
@@ -186,11 +182,7 @@ func TestDirectIPv6DialDoesNotReachANameOfAnotherHost(t *testing.T) {
 
 // A redirect names the only destination: its failed IPv6 dial must not reach the sniffed domain.
 func TestRedirectedIPv6DialKeepsItsDestination(t *testing.T) {
-	h := new(Handler)
 	redirect := &DestinationOverride{Server: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(net.ParseAddress("2001:db8::99")), Port: 443}}
-	if err := h.Init(&Config{DestinationOverride: redirect}, policy.DefaultManager{}); err != nil {
-		t.Fatal(err)
-	}
 	resolver := &loopbackResolver{}
 	ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return resolver, nil })
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{
@@ -201,7 +193,8 @@ func TestRedirectedIPv6DialKeepsItsDestination(t *testing.T) {
 	_, downWriter := pipe.New()
 	upWriter.Close()
 	dialer := &ipv4OnlyDialer{}
-	if err := h.Process(ctx, &transport.Link{Reader: upReader, Writer: downWriter}, dialer); err == nil {
+	h := newHandler(t, &Config{DestinationOverride: redirect}, nil, dialer.Dial)
+	if err := h.Process(ctx, &buf.Link{Reader: upReader, Writer: downWriter}); err == nil {
 		t.Fatal("the redirect target is unreachable, yet Process succeeded")
 	}
 	for _, dial := range dialer.dials {
@@ -227,16 +220,13 @@ func TestRefusedDirectDialFailsAtOnce(t *testing.T) {
 		t.Skip("a closed loopback port accepted a connection")
 	}
 	oneDial := time.Since(started)
-	h := new(Handler)
-	if err := h.Init(&Config{}, policy.DefaultManager{}); err != nil {
-		t.Fatal(err)
-	}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, port)}})
 	upReader, _ := pipe.New()
 	_, downWriter := pipe.New()
 	dialer := &ipv4OnlyDialer{}
+	h := newHandler(t, &Config{}, nil, dialer.Dial)
 	started = time.Now()
-	if err := h.Process(ctx, &transport.Link{Reader: upReader, Writer: downWriter}, dialer); err == nil {
+	if err := h.Process(ctx, &buf.Link{Reader: upReader, Writer: downWriter}); err == nil {
 		t.Fatal("the port refused, yet Process succeeded")
 	}
 	if elapsed := time.Since(started); elapsed > oneDial+500*time.Millisecond {
@@ -251,24 +241,24 @@ func TestUnconditionalBlockFastPath(t *testing.T) {
 	for _, network := range []net.Network{net.Network_TCP, net.Network_UDP} {
 		t.Run(network.String(), func(t *testing.T) {
 			const reply = "blocked"
-			h := new(Handler)
-			if err := h.Init(&Config{Firewall: []*FirewallConfig{{
+			// An unconditional block must finish without touching the dialer or resolving the domain.
+			h := newHandler(t, &Config{Firewall: []*FirewallConfig{{
 				Action: RuleAction_Block,
 				Delay:  &Range{},
 				Reply:  &Reply{Type: "custom", CustomResponseData: []byte(reply)},
-			}}}, nil); err != nil {
-				t.Fatal(err)
-			}
+			}}}, nil, func(_ context.Context, dest net.Destination) (net.Conn, error) {
+				t.Errorf("dialed %v", dest)
+				return nil, errors.New("blocked")
+			})
 			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 				Target: net.Destination{Network: network, Address: net.DomainAddress("blocked.invalid"), Port: 443},
 			}})
 			var output bytes.Buffer
-			link := &transport.Link{
+			link := &buf.Link{
 				Reader: buf.NewReader(bytes.NewReader(nil)),
 				Writer: &buf.BufferToBytesWriter{Writer: &output},
 			}
-			// An unconditional block must finish without touching the dialer or resolving the domain.
-			if err := h.Process(ctx, link, nil); err != nil {
+			if err := h.Process(ctx, link); err != nil {
 				t.Fatal(err)
 			}
 			if output.String() != reply {

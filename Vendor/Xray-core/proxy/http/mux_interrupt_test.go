@@ -10,15 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // The tests below carry the CONNECT tunnel through a real mux client worker, as an outbound with mux on
@@ -34,7 +33,7 @@ type throughMux struct {
 	served chan struct{}
 }
 
-func (d throughMux) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (d throughMux) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
 	link.Writer = &gatedReply{Writer: link.Writer, served: d.served}
 	err := multiplex.Dispatch(ctx, link, func(ctx context.Context, s *multiplex.Session) error {
@@ -112,7 +111,7 @@ func connectThroughMux(t *testing.T) (*stdnet.TCPConn, muxServer) {
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
 	t.Cleanup(func() { downWriter.Close(); upReader.Interrupt() })
-	worker := multiplex.NewClientWorker(context.Background(), transport.Link{Reader: downReader, Writer: upWriter}, multiplex.ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
+	worker := multiplex.NewClientWorker(context.Background(), buf.Link{Reader: downReader, Writer: upWriter}, multiplex.ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 16})
 	served := make(chan struct{})
 	client := connectServed(t, throughMux{worker: worker, served: served}, served)
 

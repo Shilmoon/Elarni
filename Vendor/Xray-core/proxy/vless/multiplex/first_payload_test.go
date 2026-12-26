@@ -7,9 +7,8 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Elarni: a client of a server-first protocol (SMTP, MySQL...) sends nothing until the server greets it,
@@ -30,10 +29,10 @@ func TestServerFirstPortsSkipTheFirstPayloadWait(t *testing.T) {
 	} {
 		reader, _ := pipe.New(pipe.WithoutSizeLimit()) // a client that has not written yet
 		answers, _ := pipe.New(pipe.WithoutSizeLimit())
-		worker := NewClientWorker(context.Background(), transport.Link{Reader: answers, Writer: buf.Discard}, ClientStrategy{})
+		worker := NewClientWorker(context.Background(), buf.Link{Reader: answers, Writer: buf.Discard}, ClientStrategy{})
 		defer worker.Close()
 		ctx := session.ContextWithOutbounds(c.ctx, []*session.Outbound{{Target: c.dest}})
-		s := NewSession(ctx, &transport.Link{Reader: reader, Writer: buf.Discard})
+		s := NewSession(ctx, &buf.Link{Reader: reader, Writer: buf.Discard})
 		if !worker.TryAdmit(ctx, s) {
 			t.Fatal("not admitted")
 		}

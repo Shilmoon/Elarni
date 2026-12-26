@@ -13,13 +13,13 @@ import (
 
 	"github.com/xtls/libxray/nodep"
 	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/outbound"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -326,10 +326,9 @@ func validatePolicyFallbackSpec(spec PolicyFallbackSpec) error {
 }
 
 func initPolicyControllerBaseLocked(spec PolicyFallbackSpec, timings policyFallbackTimings) (*policyFallbackController, error) {
-	routes, routed := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	open, dispatched := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
-	if !routed || routes == nil || !managed || manager == nil || !dispatched || open == nil {
+	routes, manager := coreServer.Router, coreServer.Outbound
+	open, dispatched := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher)
+	if !routes.Enabled() || !dispatched {
 		return nil, fmt.Errorf("%w: policy runtime unavailable", ErrPolicySessionChanged)
 	}
 	sched := coreProbeScheduler

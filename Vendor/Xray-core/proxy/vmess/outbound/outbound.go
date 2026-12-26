@@ -9,7 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -19,27 +20,27 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/xudp"
-	core "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 // Handler is an outbound connection handler for VMess protocol.
 type Handler struct {
+	parent        *proxyman.Handler
 	server        *protocol.ServerSpec
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	multiplex     *multiplex.Client
 	stopMultiplex context.CancelFunc
 }
 
 // New creates a new VMess outbound handler.
 func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
 	if config.Receiver == nil {
 		return nil, errors.New(`no vnext found`)
 	}
@@ -48,24 +49,16 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
-	muxConfig, err := multiplex.NormalizeConfig(config.Multiplex)
-	if err != nil {
-		return nil, err
-	}
-	v := core.MustFromContext(ctx)
 	handler := &Handler{
+		parent:        parent,
 		server:        server,
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
+		policyManager: instance.Policy,
 	}
-	if muxConfig != nil {
-		dialer, ok := session.FullHandlerFromContext(ctx).(internet.Dialer)
-		if !ok {
-			return nil, errors.New("VMess multiplex requires an outbound dialer")
-		}
-		poolCtx, stop := context.WithCancel(core.ToBackgroundDetachedContext(ctx))
+	if config.Multiplex != nil {
+		poolCtx, stop := context.WithCancel(ctx)
 		handler.stopMultiplex = stop
-		handler.multiplex = multiplex.NewClient(poolCtx, muxConfig, func(ctx context.Context) (context.Context, *transport.Link, error) {
-			return handler.process(ctx, nil, dialer, protocol.RequestCommandMux, false)
+		handler.multiplex = multiplex.NewClient(poolCtx, config.Multiplex, func(ctx context.Context) (context.Context, *buf.Link, error) {
+			return handler.process(ctx, nil, protocol.RequestCommandMux, false)
 		})
 	}
 
@@ -80,24 +73,24 @@ func (h *Handler) Close() error {
 }
 
 // Process implements proxy.Outbound.Process().
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	if handled, err := h.multiplex.Dispatch(ctx, link); handled {
 		return err
 	}
 	outbounds := session.OutboundsFromContext(ctx)
 	if !proxy.OnePeerRequest(outbounds[len(outbounds)-1].Target) {
-		_, _, err := h.process(ctx, link, dialer, 0, true)
+		_, _, err := h.process(ctx, link, 0, true)
 		return err
 	}
-	return proxy.CarryPeers(ctx, link, func(ctx context.Context, link *transport.Link, everyPeer bool) error {
-		_, _, err := h.process(ctx, link, dialer, 0, everyPeer)
+	return proxy.CarryPeers(ctx, link, func(ctx context.Context, link *buf.Link, everyPeer bool) error {
+		_, _, err := h.process(ctx, link, 0, everyPeer)
 		return err
 	})
 }
 
 // process runs one connection, or with a command returns the link of a carrier. The packets of a UDP one carry their
 // addresses with everyPeer (proxy/one_peer.go).
-func (h *Handler) process(ctx context.Context, link *transport.Link, dialer internet.Dialer, command protocol.RequestCommand, everyPeer bool) (_ context.Context, _ *transport.Link, err error) {
+func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.RequestCommand, everyPeer bool) (_ context.Context, _ *buf.Link, err error) {
 	native := command == protocol.RequestCommandMux
 	if native {
 		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: h.server.Destination}})
@@ -118,13 +111,9 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 	var conn stat.Connection
 
 	err = retry.ExponentialBackoff(5, 200).OnContext(ctx, func() error {
-		rawConn, err := dialer.Dial(ctx, rec.Destination)
-		if err != nil {
-			return err
-		}
-		conn = rawConn
-
-		return nil
+		var err error
+		conn, err = h.parent.Dial(ctx, rec.Destination)
+		return err
 	})
 	if err != nil {
 		return nil, nil, errors.New("failed to find an available destination").Base(err)
@@ -168,13 +157,10 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 
 	clientSession := encoding.NewClientSession(ctx, int64(behaviorSeed))
 	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
-	if session.TimeoutOnlyFromContext(ctx) {
-		ctx = context.WithoutCancel(ctx) // Elarni: the flow's XUDP id is made of its values
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
-	if native {
-		context.AfterFunc(ctx, func() { conn.Close() }) // Elarni: with its wrapper, for the account of the server (health.go)
+	if native { // Elarni: any other connection ends with ctx through the exchange. One closed under it would pass for a server that refused the upload
+		context.AfterFunc(ctx, func() { conn.Close() }) // with its wrapper, for the account of the server (health.go)
 	}
 	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, target)
 	defer func() {
@@ -265,9 +251,5 @@ func reloadEnvSettings() error {
 }
 
 func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
-
 	platform.RegisterEnvReload(reloadEnvSettings)
 }
