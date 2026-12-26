@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 )
 
 // heldDevice is a tun of the hold tests: reads take what is queued in in, an interruption makes every read fail
@@ -79,7 +79,7 @@ type seenDispatcher struct {
 	seen chan xnet.Destination
 }
 
-func (d *seenDispatcher) DispatchLink(_ context.Context, destination xnet.Destination, _ *transport.Link) error {
+func (d *seenDispatcher) DispatchLink(_ context.Context, destination xnet.Destination, _ *buf.Link) error {
 	d.seen <- destination
 	return nil
 }
@@ -88,14 +88,11 @@ func heldConfig() *Config { return &Config{Name: "held", MTU: 1500} }
 
 // newHeldHandler is a handler as a core builds it, whose dispatcher tells where its connections go.
 func newHeldHandler(t *testing.T, config *Config) (*Handler, chan xnet.Destination) {
-	instance, err := core.New(&core.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	instance := runtime.NewInstance(context.Background())
 	seen := make(chan xnet.Destination, 8)
-	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), core.XrayKey(1), instance))
+	ctx, cancel := context.WithCancel(instance.Ctx)
 	t.Cleanup(cancel)
-	return &Handler{ctx: ctx, cancel: cancel, config: config, policyManager: policy.DefaultManager{}, dispatcher: &seenDispatcher{seen: seen}}, seen
+	return &Handler{ctx: ctx, cancel: cancel, config: config, policyManager: new(policy.Instance), dispatcher: &seenDispatcher{seen: seen}}, seen
 }
 
 // runOver starts h over dev as Start does over the device it opens.

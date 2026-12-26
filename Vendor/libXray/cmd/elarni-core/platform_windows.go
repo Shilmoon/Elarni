@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -30,26 +29,6 @@ func deviceVersion() string {
 func recordingDirectories() []string { return windowsRecordingDirectories() }
 
 func processElevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
-
-var localProxyPath sync.Once
-
-// watchLocalProxyPath tells the core in this process, a local proxy, that the network it dials
-// through moved or the PC woke: no tunnel's owner watches it, and the core's failover would go on
-// counting failures of a network that is gone. Its sockets stay as they are, on the system's
-// routes; only a tunnel's are bound to the physical network (bindPhysicalRoutes).
-func watchLocalProxyPath() {
-	localProxyPath.Do(func() {
-		watchPhysicalRoutes()
-		go func() {
-			sleep := newResumeClock(windowsSuspended)
-			for range time.Tick(time.Second) {
-				if sleep.resumed() {
-					physicalNetwork.resume()
-				}
-			}
-		}()
-	})
-}
 
 func windowsAssetRoot() (string, error) {
 	root, err := os.UserCacheDir()
@@ -213,12 +192,7 @@ func catalogOperation(root, method string, payload json.RawMessage) (any, error)
 	return saveCatalogLocked(root, current, payload,
 		func(plain []byte) ([]byte, error) { return protectCatalog(plain, false) },
 		func(tempPath string) error {
-			from, e1 := windows.UTF16PtrFromString(tempPath)
-			to, e2 := windows.UTF16PtrFromString(path)
-			if e1 != nil || e2 != nil {
-				return errors.New("storage_unavailable")
-			}
-			return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+			return moveFile(tempPath, path, windows.MOVEFILE_REPLACE_EXISTING)
 		},
 	)
 }
@@ -243,10 +217,8 @@ func setAsideCatalog(root, path string, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	from, e1 := windows.UTF16PtrFromString(path)
-	to, e2 := windows.UTF16PtrFromString(target)
 	// Without MOVEFILE_REPLACE_EXISTING the move never replaces another file.
-	if e1 != nil || e2 != nil || windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH) != nil {
+	if moveFile(path, target, 0) != nil {
 		return nil, errors.New("storage_unavailable")
 	}
 	return map[string]any{"setAside": true, "name": filepath.Base(target)}, nil

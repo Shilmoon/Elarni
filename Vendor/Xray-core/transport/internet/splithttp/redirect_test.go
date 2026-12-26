@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 )
 
@@ -37,9 +37,9 @@ func TestXHTTPRedirectedPostIsNotDelivered(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 	digest := sha256.Sum256(server.Certificate().Raw)
-	settings := xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": "packet-up", "path": "/fixture"}})
-	defer internet.ReleaseTransport(settings)
-	conn, err := splithttp.Dial(context.Background(), xhttpFixtureDest(server.Listener), settings)
+	client := splithttp.OpenDialer(t, xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": "packet-up", "path": "/fixture"}}))
+	defer common.Close(client)
+	conn, err := client.Dial(context.Background(), xhttpFixtureDest(server.Listener))
 	if err != nil {
 		t.Fatal(err)
 	}

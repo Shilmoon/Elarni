@@ -8,11 +8,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/xudp"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // udpFlowKey binds a flow to its app socket, so replies from any peer reach the app (full cone) and the
@@ -51,7 +51,7 @@ type udpConnectionHandler struct {
 	// alike reports whether the rules send what a socket sends to a peer, by its name when it is a FakeDNS
 	// address, to the outbound its flow went to; nil when nothing can tell, and every peer then stays in
 	// the socket's flow.
-	alike func(context.Context, *routing_session.FlowRoute, net.Destination) bool
+	alike func(context.Context, *routing.FlowRoute, net.Destination) bool
 	// checkPeers asks alike for literal IP and domain peers too, not only FakeDNS names and stale
 	// flows after a move (TUN and SocketFlows on Apple SOCKS5 UDP associations).
 	checkPeers bool
@@ -77,6 +77,8 @@ type udpConnectionHandler struct {
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
 	handler := &udpConnectionHandler{
 		udpConns:         make(map[udpFlowKey]*udpConn),
+		pending:          make(map[udpFlowKey]*pendingPeer),
+		socketPending:    make(map[net.Destination]int),
 		handleConnection: handleConnection,
 		writePacket:      writePacket,
 	}
@@ -148,7 +150,7 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 				conn.done, conn.retire = conn.answered, conn.retireAnswered
 			}
 			if u.alike != nil && !key.dst.IsValid() {
-				conn.route = routing_session.NewFlowRoute()
+				conn.route = routing.NewFlowRoute()
 			}
 			if u.moves != nil {
 				conn.confirmed.Store(u.moves())
@@ -249,7 +251,7 @@ type udpConn struct {
 	// to the host of dst's name (Elarni)
 	names atomic.Pointer[fakeNames]
 	// where the dispatcher notes this flow's route, for a socket's flow whose names are checked against it
-	route *routing_session.FlowRoute
+	route *routing.FlowRoute
 	// The move of the tunnel the flow was routed under, or since found to go the way the rules in use
 	// send it; the socket's flow before this one, which keeps its peers; and whether this one has ended
 	// (Elarni: udp_moves.go).
@@ -272,22 +274,13 @@ type udpConn struct {
 	canceled bool
 }
 
-// attachCancel binds the flow's dispatch context cancel func. It returns false (and invokes cancel
-// immediately) if the flow was already evicted or closed before serve started.
+// attachCancel binds the flow's dispatch context cancel func. It returns false if the flow was already
+// evicted or closed before serve started; the caller then returns, which cancels the context.
 func (c *udpConn) attachCancel(cancel context.CancelFunc) bool {
 	c.cancelMu.Lock()
-	already := c.canceled
-	if !already {
-		c.cancel = cancel
-	}
-	c.cancelMu.Unlock()
-	if already {
-		if cancel != nil {
-			cancel()
-		}
-		return false
-	}
-	return true
+	defer c.cancelMu.Unlock()
+	c.cancel = cancel
+	return !c.canceled
 }
 
 // cancelDispatch marks the flow canceled and invokes any attached dispatch context cancel func.
@@ -485,8 +478,7 @@ func (c *udpConn) noteLiteralLocked(names *fakeNames, dst net.Destination) {
 	if first == nil && names.remoteFirst != nil && names.remoteFirst.Family().IsIP() {
 		first = names.remoteFirst
 	}
-	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
-		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
+	firstIsNamed := c.isFirstNamed()
 	if (first != nil && dst.Address != first) || (first == nil && !firstIsNamed) {
 		return
 	}
@@ -658,9 +650,7 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 	atFirst := first != nil && peer.Address == first
 	// A proxy outbound (Shadowsocks, Trojan, XUDP, ...) may resolve the flow's first FakeDNS or
 	// domain destination remotely and report the real server IP on replies without calling FlowRoute.Resolve.
-	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
-		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
-	remoteFirst := first == nil && firstIsNamed
+	remoteFirst := first == nil && c.isFirstNamed()
 	p := udpPeer{peer.Address, peer.Port}
 	names := c.names.Load()
 	if names == nil && remoteFirst {
@@ -705,9 +695,6 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 				return peer
 			}
 			if names.alike[udpPeer{c.dst.Address, peer.Port}] {
-				if names.remotePorts == nil {
-					names.remotePorts = make(map[net.Port]net.Address)
-				}
 				portAddr, ok := names.remotePorts[peer.Port]
 				if !ok {
 					portAddr = peer.Address

@@ -142,29 +142,11 @@ enum ProbeProcess {
     return envelope
   }
 
-  static func runSync(
-    method: String,
-    payload: [String: Any],
-    timeout: Int = 30,
-    environment: [String: String]? = nil,
-    executable: URL? = nil
-  ) throws -> Data {
-    guard let resolved = executable ?? executableURL() else { throw Failure.failed }
+  static func invokeEnvelopeSync(method: String, payload: [String: Any], timeout: Int = 30) throws -> [String: Any] {
+    guard let resolved = executableURL() else { throw Failure.failed }
     let input = try encodeRequest(method: method, payload: payload)
-    let lifetime = Lifetime()
-    return try execute(input: input, timeoutMilliseconds: max(1, timeout) * 1000,
-      environment: environment, executable: resolved, lifetime: lifetime)
-  }
-
-  static func invokeEnvelopeSync(
-    method: String,
-    payload: [String: Any],
-    timeout: Int = 30,
-    environment: [String: String]? = nil,
-    executable: URL? = nil
-  ) throws -> [String: Any] {
-    let data = try runSync(method: method, payload: payload, timeout: timeout,
-      environment: environment, executable: executable)
+    let data = try execute(input: input, timeoutMilliseconds: max(1, timeout) * 1000,
+      environment: nil, executable: resolved, lifetime: Lifetime())
     guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw Failure.failed
     }

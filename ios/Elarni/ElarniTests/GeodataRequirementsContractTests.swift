@@ -26,7 +26,7 @@ final class GeodataRequirementsContractTests: XCTestCase {
       let routeModel = payload["routeModel"] as? [String: Any] ?? [:], servers = payload["servers"] as? [Any] ?? [], related = payload["relatedProfiles"] as? [[String: Any]] ?? []
       // Exercise RoutingDomainDecoder.geodataRequirements in both iOS (includeRelated: false) and macOS (includeRelated: true) modes.
       for includeRelated in [false, true] {
-        let decoded = try RoutingDomainDecoder.geodataRequirements(routeModel: routeModel, servers: servers, relatedProfiles: related, includeRelated: includeRelated)
+        let decoded = try RoutingDomainDecoder.geodataRequirements(routeModel: routeModel, servers: servers, relatedProfiles: includeRelated ? related : [])
         var applePayload = payload; applePayload["includeRelated"] = includeRelated; applePayload["includeRelatedExternal"] = false; applePayload["preserveExternalCase"] = false
         let appleWant = try RoutingDomainDecoder.request("geodataRequirements", payload: applePayload)
         XCTAssertEqual(decoded.selectors, appleWant["selectors"] as? [String], "\(name): includeRelated=\(includeRelated) selectors")

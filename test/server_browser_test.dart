@@ -12,7 +12,7 @@ import 'package:elarni/server_locations.dart';
 import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
-import 'elarni_app_test.dart' show reveal;
+import 'elarni_app_test.dart' show desktopPreferences, reveal;
 import 'support/subscriptions_page.dart';
 
 const providerMessage =
@@ -65,22 +65,26 @@ SubscriptionSnapshot countryFixture() => SubscriptionSnapshot(
   ],
 );
 
+/// One subscription without a link: nothing to refresh.
+SubscriptionSnapshot localOnlyFixture() => SubscriptionSnapshot(
+  selectedNodeId: 'de',
+  subscriptions: [
+    SubscriptionGroup(
+      id: 'local',
+      name: 'My servers',
+      status: 'ready',
+      isLocal: true,
+      nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true, location: const ParsedServerLocation(code: 'DE', displayName: 'Frankfurt'))],
+    ),
+  ],
+);
+
 /// A start that remembers [groups] as closed: every other group of Home is
 /// open. Returns what the app stored last.
-String Function() closedGroups(WidgetTester tester, List<String> groups) {
-  var stored = jsonEncode({'closedGroups': groups});
-  final messenger = tester.binding.defaultBinaryMessenger;
-  messenger.setMockMethodCallHandler(DesktopIntegration.channel, (call) async {
-    if (call.method == 'getPreferences') return stored;
-    if (call.method == 'setPreferences')
-      stored = (call.arguments as Map)['json'] as String;
-    return null;
-  });
-  addTearDown(
-    () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-  );
-  return () => stored;
-}
+Map<String, Object?> Function() closedGroups(
+  WidgetTester tester,
+  List<String> groups,
+) => desktopPreferences(tester, jsonEncode({'closedGroups': groups}));
 
 class NoticeControl extends FakeTunnelControl {
   final links = <String>[];
@@ -150,23 +154,15 @@ class GatedRefreshControl extends NoticeControl {
 }
 
 class MetricsControl extends NoticeControl {
-  int packets = 0;
-  int stateReads = 0;
-  @override
-  Future<String> state() async {
-    stateReads++;
-    return phase;
-  }
-
-  @override
-  Future<Map<String, Object?>> runtimeMetrics() async {
-    metricsReads++;
-    return {
+  MetricsControl() {
+    onMetrics = () => {
       'backend': 'nativeTun2Proxy',
       'state': 'disconnected',
       'counters': {'packetsIn': packets},
     };
   }
+
+  int packets = 0;
 }
 
 void main() {
@@ -216,13 +212,9 @@ void main() {
   }
 
   test(
-    'location reads Rust snapshot metadata and cache without re-parsing in Dart',
+    'location reads Rust snapshot metadata without re-parsing in Dart',
     () {
-      addTearDown(() {
-        ServerLocation.clearCache();
-        appLocale = const Locale('en');
-      });
-      ServerLocation.clearCache();
+      addTearDown(() => appLocale = const Locale('en'));
       // Nodes without domain-parsed location metadata never invoke a Dart fallback parser.
       final unparsedNl = server('nl', '🇳🇱 Amsterdam 01', 'VLESS');
       final unparsedRu = server('ru', '🇷🇺 Moscow relay', 'VLESS');
@@ -231,11 +223,9 @@ void main() {
       expect(ServerLocation.isRussianEntry(unparsedNl), isFalse);
       expect(ServerLocation.of(unparsedRu), isNull);
       expect(ServerLocation.isRussianEntry(unparsedRu), isFalse);
-      expect(ServerLocation.fromName('🇳🇱 Amsterdam'), isNull);
-      expect(ServerLocation.displayName('🇳🇱 Amsterdam 01'), '🇳🇱 Amsterdam 01');
-      expect(ServerLocation.russianEntry('🇷🇺 → 🇩🇪'), isFalse);
+      expect(ServerLocation.isRussianEntry(server('ru-de', '🇷🇺 → 🇩🇪', 'VLESS')), isFalse);
 
-      // Direct node metadata and cached parses resolve localized country names and flags.
+      // Direct node metadata resolves localized country names and flags.
       final parsedNl = server('nl2', '🇳🇱 Amsterdam 01', 'VLESS', location: const ParsedServerLocation(code: 'NL', displayName: 'Amsterdam 01'));
       final flagOnlyEu = server('eu', '🇪🇺', 'VLESS', location: const ParsedServerLocation(code: 'EU'));
       final ruChain = server('chain', '🇷🇺 → 🇩🇪', 'VLESS', location: const ParsedServerLocation(russianEntry: true, displayName: '🇷🇺 → 🇩🇪'));
@@ -249,11 +239,10 @@ void main() {
       expect(ServerLocation.displayNameOf(ruChain), '🇷🇺 → 🇩🇪');
       expect(ServerLocation.isRussianEntry(ruChain), isTrue);
 
-      // Remembered parses back name-based lookups and nodes omitting inline location.
-      ServerLocation.remember('🇺🇸 New York', const ParsedServerLocation(code: 'US', displayName: 'New York'));
-      expect(ServerLocation.fromName('🇺🇸 New York')?.name, 'United States');
-      expect(ServerLocation.displayName('🇺🇸 New York'), 'New York');
-      expect(ServerLocation.of(server('us', '🇺🇸 New York', 'VLESS'))?.code, 'US');
+      final parsedUs = server('us', '🇺🇸 New York', 'VLESS', location: const ParsedServerLocation(code: 'US', displayName: 'New York'));
+      expect(ServerLocation.of(parsedUs)?.code, 'US');
+      expect(ServerLocation.of(parsedUs)?.name, 'United States');
+      expect(ServerLocation.displayNameOf(parsedUs), 'New York');
       expect(ServerLocation.fromCode('EU')?.name, 'European Union');
       appLocale = const Locale('ru');
       expect(ServerLocation.of(parsedNl)?.name, 'Нидерланды');
@@ -265,11 +254,7 @@ void main() {
   test(
     'desktop snapshots batch serverLocation through domain and populate ServerLocation',
     () {
-      addTearDown(() {
-        ServerLocation.clearCache();
-        appLocale = const Locale('en');
-      });
-      ServerLocation.clearCache();
+      addTearDown(() => appLocale = const Locale('en'));
       final calls = <List<Object?>>[];
       final catalog = DesktopCatalog(
         DesktopCatalog.empty(),
@@ -333,15 +318,16 @@ void main() {
       catalog.snapshot();
       expect(calls, hasLength(1));
       // UI lookups read the domain-parsed metadata instead of re-parsing in Dart.
-      expect(snap.subscriptions.first.nodes.first.location?.code, 'JP');
-      expect(ServerLocation.fromName('Custom label')?.code, 'JP');
-      expect(ServerLocation.russianEntry('Custom label'), isTrue);
-      expect(ServerLocation.displayName('Custom label'), 'Tokyo edge');
+      final [custom, flagOnly] = snap.subscriptions.first.nodes;
+      expect(custom.location?.code, 'JP');
+      expect(ServerLocation.of(custom)?.code, 'JP');
+      expect(ServerLocation.isRussianEntry(custom), isTrue);
+      expect(ServerLocation.displayNameOf(custom), 'Tokyo edge');
       // Flag-only display names localize dynamically with appLocale.
       appLocale = const Locale('en');
-      expect(ServerLocation.displayName('🇪🇺'), 'European Union');
+      expect(ServerLocation.displayNameOf(flagOnly), 'European Union');
       appLocale = const Locale('ru');
-      expect(ServerLocation.displayName('🇪🇺'), 'Европейский союз');
+      expect(ServerLocation.displayNameOf(flagOnly), 'Европейский союз');
     },
   );
 
@@ -351,13 +337,10 @@ void main() {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
       addTearDown(() {
         tester.binding.setSurfaceSize(null);
-        ServerLocation.clearCache();
         appLocale = const Locale('en');
       });
-      ServerLocation.clearCache();
-      // Confirm uncached names return null until snapshot metadata arrives.
-      expect(ServerLocation.fromName('Türkiye Istanbul'), isNull);
-      ServerLocation.clearCache();
+      // Without snapshot metadata a name has no location.
+      expect(ServerLocation.of(server('tr', 'Türkiye Istanbul', 'VLESS')), isNull);
       final batchSizes = <int>[];
       final catalog = DesktopCatalog(
         DesktopCatalog.empty(),
@@ -412,7 +395,7 @@ void main() {
       expect(last.location, isNotNull);
       expect(ServerLocation.of(first)?.code, 'TR');
       expect(ServerLocation.displayNameOf(first), 'Türkiye Istanbul');
-      // Group the snapshot in Home UI even after the global name cache evicted node #0.
+      // Group the snapshot in Home UI even after the catalog's name cache evicted node #0.
       final control = NoticeControl()..snapshot = snapshot;
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
@@ -740,18 +723,7 @@ void main() {
     testWidgets(
       'unchanged state and nested metrics preserve the server list on ${windows ? 'Windows' : 'macOS'}',
       (tester) async {
-        final messenger = tester.binding.defaultBinaryMessenger;
-        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-          call,
-        ) async {
-          return call.method == 'getPreferences' ? '{}' : null;
-        });
-        addTearDown(
-          () => messenger.setMockMethodCallHandler(
-            DesktopIntegration.channel,
-            null,
-          ),
-        );
+        desktopPreferences(tester);
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
         final fixture = countryFixture();
@@ -787,18 +759,7 @@ void main() {
     testWidgets(
       'an unchanged unavailable state does not rebuild the server list on ${windows ? 'Windows' : 'macOS'}',
       (tester) async {
-        final messenger = tester.binding.defaultBinaryMessenger;
-        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-          call,
-        ) async {
-          return call.method == 'getPreferences' ? '{}' : null;
-        });
-        addTearDown(
-          () => messenger.setMockMethodCallHandler(
-            DesktopIntegration.channel,
-            null,
-          ),
-        );
+        desktopPreferences(tester);
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
         final control = MetricsControl()
@@ -908,11 +869,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(pending.keys, ['de', 'unknown']);
         for (final id in ['de', 'unknown']) {
+          if (id == 'unknown') {
+            pending[id]!.completeError(PlatformException(code: 'ping_failed'));
+            continue;
+          }
           pending[id]!.complete(
             PingResult(
               nodeId: id,
-              status: id == 'unknown' ? 'failed' : 'success',
-              latencyMs: id == 'unknown' ? 1 : 0,
+              status: 'success',
+              latencyMs: 0,
               timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
             ),
           );
@@ -938,13 +903,8 @@ void main() {
               .data,
           '80 ms',
         );
-        pending['nl-vless']!.complete(
-          PingResult(
-            nodeId: 'nl-vless',
-            status: 'success',
-            latencyMs: -1,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          ),
+        pending['nl-vless']!.completeError(
+          PlatformException(code: 'ping_failed'),
         );
         await tester.pumpAndSettle();
         expect(
@@ -1153,26 +1113,16 @@ void main() {
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        DesktopIntegration.channel,
-        (call) async => call.method == 'getPreferences'
-            ? jsonEncode({'sort': 'latency'})
-            : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
-      );
+      desktopPreferences(tester, jsonEncode({'sort': 'latency'}));
       final control = NoticeControl()..snapshot = countryFixture();
-      control.onPing = (id) async => PingResult(
-        nodeId: id,
-        status: 'success',
-        latencyMs: {'nl-vless': -1, 'nl-trojan': 80, 'nl-vmess': 24}[id] ?? 100,
-        timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-      );
+      control.onPing = (id) async => id == 'nl-vless'
+          ? throw PlatformException(code: 'ping_failed')
+          : PingResult(
+              nodeId: id,
+              status: 'success',
+              latencyMs: {'nl-trojan': 80, 'nl-vmess': 24}[id] ?? 100,
+              timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+            );
       await tester.pumpWidget(ElarniApp(tunnelControl: control));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -1417,19 +1367,7 @@ void main() {
       await tester.pumpWidget(const SizedBox());
 
       // Subscriptions without a link have nothing to refresh.
-      final local = NoticeControl()
-        ..snapshot = SubscriptionSnapshot(
-          selectedNodeId: 'de',
-          subscriptions: [
-            SubscriptionGroup(
-              id: 'local',
-              name: 'My servers',
-              status: 'ready',
-              isLocal: true,
-              nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true, location: const ParsedServerLocation(code: 'DE', displayName: 'Frankfurt'))],
-            ),
-          ],
-        );
+      final local = NoticeControl()..snapshot = localOnlyFixture();
       await tester.pumpWidget(ElarniApp(tunnelControl: local));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('nav-subscriptions')));
@@ -1489,19 +1427,7 @@ void main() {
       await tester.pumpWidget(const SizedBox());
 
       // Subscriptions without a link have nothing to refresh.
-      final local = NoticeControl()
-        ..snapshot = SubscriptionSnapshot(
-          selectedNodeId: 'de',
-          subscriptions: [
-            SubscriptionGroup(
-              id: 'local',
-              name: 'My servers',
-              status: 'ready',
-              isLocal: true,
-              nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true, location: const ParsedServerLocation(code: 'DE', displayName: 'Frankfurt'))],
-            ),
-          ],
-        );
+      final local = NoticeControl()..snapshot = localOnlyFixture();
       await tester.pumpWidget(ElarniApp(tunnelControl: local));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('server-location')), findsOneWidget);
@@ -1620,21 +1546,7 @@ void main() {
     expect(sort, findsNothing);
     await tester.pumpWidget(const SizedBox());
 
-    var stored = '{}';
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'getPreferences') return stored;
-      if (call.method == 'setPreferences') {
-        stored = (call.arguments as Map)['json'] as String;
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
+    final stored = desktopPreferences(tester);
     await tester.pumpWidget(
       ElarniApp(tunnelControl: NoticeControl()..snapshot = countryFixture()),
     );
@@ -1651,14 +1563,14 @@ void main() {
     expect(checked('Favorites first'), isTrue);
     await tester.tap(item('Alphabetical'));
     await tester.pumpAndSettle();
-    expect(jsonDecode(stored)['sort'], 'alphabet');
+    expect(stored()['sort'], 'alphabet');
     await tester.tap(sort);
     await tester.pumpAndSettle();
     expect(checked('Alphabetical'), isTrue);
     await tester.tap(item('Favorites first'));
     await tester.pumpAndSettle();
-    expect(jsonDecode(stored)['favoritesFirst'], isFalse);
-    expect(jsonDecode(stored)['sort'], 'alphabet');
+    expect(stored()['favoritesFirst'], isFalse);
+    expect(stored()['sort'], 'alphabet');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

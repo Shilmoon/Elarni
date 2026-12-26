@@ -29,6 +29,7 @@ on:
       - scripts/check-linux-storage
       - scripts/check-linux-vpn
       - scripts/check-windows-vpn
+      - scripts/policy_fixture.py
       - scripts/shadowquic_fixture.py
       - scripts/tuic_fixture.py
       - test/windows_proxy_integration.dart

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	stdnet "net"
 	"strings"
 	"sync"
@@ -14,18 +13,16 @@ import (
 	"testing"
 	"time"
 
+	featuredns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
-	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/infra/conf/serial"
-	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/internal/coretest"
 )
 
 // A server gives a UDP flow that comes with an id it knows the socket it kept for that id, and ends the flow
 // that had it (XUDP): so a flow that lost its connection finds its port again. An app socket can have several
 // flows at a time, behind the Apple packet bridge (proxy/tun/udp_moves.go) and behind an ordinary SOCKS inbound
-// (transport/internet/udp/moves.go), and each needs an id of its own.
+// (app/routing/udp_moves.go), and each needs an id of its own.
 
 // idCores are a client and the server it goes through, both whole cores, with a relay between them that can cut
 // their connections.
@@ -94,9 +91,9 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
 
 func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool) *idCores {
 	t.Helper()
-	serverPort := lowPort(t)
+	serverPort := coretest.FreePort(t)
 	web, got := reflector(t, "127.0.0.1")
-	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1","third.test":"127.0.0.1","fourth.test":"127.0.0.1","far.test":"127.0.0.2","away.test":"127.0.0.2"}},
+	coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1","third.test":"127.0.0.1","fourth.test":"127.0.0.1","far.test":"127.0.0.2","away.test":"127.0.0.2"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s",%s}],
 		"routing":{"rules":[{"port":"53,443","outboundTag":"web"}]},
 		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}},
@@ -104,49 +101,17 @@ func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool)
 		serverPort, protocol, server, web.NetAddr()))
 	// A name that a flow's later datagrams go to is looked up by the client's DNS, also in the server: it is the one
 	// that the process made last. It has no address for three of the names, whatever the DNS of the machine says.
-	socksPort := lowPort(t) // now that the server holds its own
+	socksPort := coretest.FreePort(t) // now that the server holds its own
 	cores := &idCores{bridge: bridge, web: got, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
-	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
+	instance := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
 		"dns":{"hosts":{"first.test":"#3","second.test":"#3","third.test":"127.0.0.1","fourth.test":"127.0.0.1","far.test":"127.0.0.2","away.test":"#3"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
 			"sniffing":{"enabled":true,"destOverride":["fakedns","http","tls","quic"],"routeOnly":true}}],
 		"outbounds":[{"protocol":"%s",%s,"mux":{"enabled":%t}}]}`,
 		socksPort, bridge, protocol, fmt.Sprintf(client, relay), mux))
-	cores.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	cores.engine = instance.FakeDNS
 	return cores
-}
-
-func startIDCore(t *testing.T, config string) *core.Instance {
-	t.Helper()
-	parsed, err := serial.LoadJSONConfig(strings.NewReader(config))
-	if err != nil {
-		t.Fatal(err)
-	}
-	instance, err := core.New(parsed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { instance.Close() })
-	return instance
-}
-
-// lowPort picks a port below the ephemeral ranges: one that the system handed out could go to another process
-// before the core listens on it.
-func lowPort(t *testing.T) int {
-	t.Helper()
-	for range 64 {
-		port := 20000 + rand.IntN(12000)
-		if listener, err := stdnet.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
-			listener.Close()
-			return port
-		}
-	}
-	t.Fatal("no free port")
-	return 0
 }
 
 func (c *idCores) relay(t *testing.T, server string) int {
@@ -486,13 +451,13 @@ func TestAnAddressOfAnEndedFlowIsTheNamesBehindASOCKSOutbound(t *testing.T) {
 		t.Run(fmt.Sprintf("packet bridge %t", bridge), func(t *testing.T) {
 			address := net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478)
 			proxy, ended := startRealIPReportingProxy(t, address.Address.IP(), nil)
-			socksPort := lowPort(t)
-			instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
+			socksPort := coretest.FreePort(t)
+			instance := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
 				"policy":{"levels":{"0":{"connIdle":1}}},
 				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t,"userLevel":1},
 					"sniffing":{"enabled":true,"destOverride":["fakedns"],"routeOnly":true}}],
 				"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":%d}]}}]}`, socksPort, bridge, proxy))
-			cores := &idCores{engine: instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)}
+			cores := &idCores{engine: instance.FakeDNS}
 			app := associate(t, fmt.Sprintf("127.0.0.1:%d", socksPort))
 			for i, peer := range []net.Destination{address, cores.fake("first.test", address.Port)} {
 				if i > 0 {

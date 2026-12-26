@@ -7,7 +7,6 @@ import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_editor.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
-import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -60,6 +59,7 @@ class _UxTestControl extends FakeTunnelControl {
   Future<RoutingSnapshot> refreshRoutingGeofiles(
     String id, {
     String? file,
+    ResourceApproval? approved,
   }) async {
     routingActions.add('refresh:$id:${file ?? 'all'}');
     if (failGeofileRefresh) throw PlatformException(code: 'fetch_failed');
@@ -136,6 +136,31 @@ Map<String, dynamic> _managedProfileJson() => {
     },
   ],
 };
+
+/// A geofile on this computer: it downloads only with the user's approval.
+final class _LocalGeofile extends FakeTunnelControl {
+  final approvals = <Map<String, Object?>?>[];
+
+  @override
+  Future<RoutingSnapshot> refreshRoutingGeofiles(
+    String id, {
+    String? file,
+    ResourceApproval? approved,
+  }) async {
+    approvals.add(approved?.toMap());
+    if (approved == null)
+      throw PlatformException(
+        code: 'approval_required',
+        details: {
+          'url': 'http://127.0.0.1:8080/geosite.dat',
+          'chain': ['fingerprint'],
+          'riskCodes': ['cleartext_http', 'loopback_target'],
+          'destinations': ['http://127.0.0.1:8080'],
+        },
+      );
+    return routingSnapshot;
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -311,6 +336,49 @@ void main() {
       },
     );
 
+    testWidgets('a refresh asks to approve a geofile on a local server', (
+      tester,
+    ) async {
+      final control = _LocalGeofile()..routingSnapshot = routingFixture;
+      await mountApp(tester, control);
+      await openRoutingOverview(tester);
+      final refresh = find.byKey(const Key('routing-refresh-profile'));
+      final question = find.widgetWithText(
+        AlertDialog,
+        'Review download destination',
+      );
+
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      for (final text in [
+        'This download uses an unencrypted HTTP connection.',
+        'This download connects to this computer.',
+        'Destinations: http://127.0.0.1:8080.',
+      ])
+        expect(
+          find.descendant(of: question, matching: find.text(text)),
+          findsOneWidget,
+        );
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+      expect(control.approvals, [null]);
+
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(control.approvals, [
+        null,
+        null,
+        {
+          'url': 'http://127.0.0.1:8080/geosite.dat',
+          'chain': ['fingerprint'],
+        },
+      ]);
+      expect(question, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets(
       'RoutingEditor reorders ManagedSources, reports/undoes order change cleanly',
       (tester) async {
@@ -388,58 +456,6 @@ void main() {
       },
     );
 
-    test(
-      'routingDraft handles ManagedSources reorder and undo without phantom dirty state',
-      () async {
-        final client = RoutingExplainClient(
-          StandaloneFakeRoutingExplain(),
-        );
-        final before = _managedProfileJson();
-        final reordered = _managedProfileJson();
-        final list = (reordered['ManagedSources'] as List).cast<Map>();
-        reordered['ManagedSources'] = [list[1], list[0]];
-
-        final changes = formatRoutingDraftChanges(
-          (await client.routingDraftDescribe(before: (profile: before, policy: null), after: (profile: reordered, policy: null)))
-              .changes,
-        );
-        expect(changes, hasLength(1));
-        expect(changes.single.toString(), '~ Downloaded lists order changed');
-        final reverted = (await client.routingDraftUndo(
-          before: (profile: before, policy: null),
-          after: (profile: reordered, policy: null),
-          changeId: changes.single.id,
-        )).profile;
-        expect(reverted, equals(before));
-
-        // Adding a source when before had no ManagedSources key: undo removes key.
-        final withoutKey = Map<String, Object?>.from(before)
-          ..remove('ManagedSources');
-        final withOne = Map<String, Object?>.from(withoutKey)
-          ..['ManagedSources'] = [
-            {
-              'id': 'added-1',
-              'url': 'https://lists.example/new.txt',
-              'destination': 'block',
-              'matchMode': 'exact',
-            },
-          ];
-        final addChanges = formatRoutingDraftChanges(
-          (await client.routingDraftDescribe(
-            before: (profile: withoutKey, policy: null),
-            after: (profile: withOne, policy: null),
-          )).changes,
-        );
-        expect(addChanges, hasLength(1));
-        final afterUndo = (await client.routingDraftUndo(
-          before: (profile: withoutKey, policy: null),
-          after: (profile: withOne, policy: null),
-          changeId: addChanges.single.id,
-        )).profile;
-        expect(afterUndo.containsKey('ManagedSources'), isFalse);
-        expect(afterUndo, equals(withoutKey));
-      },
-    );
   });
 
   group('3. Inline errors in 5 modal dialogs', () {

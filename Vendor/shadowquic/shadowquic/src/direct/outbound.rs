@@ -24,17 +24,6 @@ use async_trait::async_trait;
 #[path = "udp_failure_tests.rs"]
 mod udp_failure_tests;
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    feature = "tproxy",
-    feature = "shadowquic-quinn",
-    feature = "dns-server",
-    feature = "statistics"
-))]
-#[path = "tproxy_udp_failure_tests.rs"]
-mod tproxy_udp_failure_tests;
-
 #[derive(Clone)]
 pub struct DirectOut {
     pub cfg: DirectOutCfg,

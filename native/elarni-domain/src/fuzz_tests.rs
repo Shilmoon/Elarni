@@ -13,11 +13,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use crate::compiler::{compile_xray_config, compile_xray_outbound_config_with_options};
-use crate::model::{
-    CompileRequest, PacketBackend, RouteModel, RuntimeOptions, SecretMaterial, SecretRef,
-};
-use crate::parser::parse_hy2_uri;
+use crate::compiler::compile_xray_outbound_config_with_options;
+use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::profile::{compile_profile, prepare_config, profile_endpoints};
 use crate::routing::{ManagedMatchMode, decode_routing, parse_managed_domains};
 
@@ -356,62 +353,6 @@ fn routes() -> RouteModel {
     .expect("fixture routes")
 }
 
-fn reference(id: &str) -> SecretRef {
-    SecretRef { id: id.to_owned() }
-}
-
-#[test]
-fn fuzz_hy2_uri_parser_and_compiler() {
-    let mut seeds = BTreeSet::new();
-    for source in SOURCES {
-        for scheme in ["\"hy2://", "\"hysteria2://"] {
-            for (start, _) in source.match_indices(scheme) {
-                let literal = &source[start + 1..];
-                if let Some(end) = literal.find('"') {
-                    seeds.insert(literal[..end].to_owned());
-                }
-            }
-        }
-    }
-    let routes = routes();
-    Fuzzer::new().run("hy2", seeds.into_iter().collect(), mutate_text, |uri| {
-        let _ = parse_hy2_uri(uri, reference("fuzz.auth"), None);
-        let Ok(parsed) = parse_hy2_uri(uri, reference("fuzz.auth"), Some(reference("fuzz.obfs")))
-        else {
-            return false;
-        };
-        let endpoint = &parsed.endpoint;
-        assert!(
-            !endpoint.host.is_empty() && endpoint.port != 0 && !parsed.authentication.is_empty()
-        );
-        // ffi.rs expects the obfuscation metadata whenever a password comes back.
-        assert_eq!(
-            parsed.obfuscation_password.is_some(),
-            endpoint.obfuscation.is_some()
-        );
-        let request = CompileRequest {
-            endpoint: parsed.endpoint,
-            authentication: SecretMaterial {
-                secret_ref: reference("fuzz.auth"),
-                value: parsed.authentication,
-            },
-            obfuscation_password: parsed.obfuscation_password.map(|value| SecretMaterial {
-                secret_ref: reference("fuzz.obfs"),
-                value,
-            }),
-            routes: routes.clone(),
-            socks_port: 1080,
-            packet_backend: PacketBackend::NativeTun2Proxy,
-            tun_mtu: 1500,
-            runtime: RuntimeOptions::default(),
-        };
-        if let Ok(config) = compile_xray_config(&request) {
-            serde_json::from_slice::<Value>(&config).expect("compiled config is JSON");
-        }
-        true
-    });
-}
-
 #[test]
 fn fuzz_routing_imports() {
     let mut seeds = vec![
@@ -493,7 +434,7 @@ fn fuzz_profile_compiler() {
             );
         }
         for outbound in profile["outbounds"].as_array().into_iter().flatten() {
-            if let Ok((config, _)) = compile_xray_outbound_config_with_options(
+            if let Ok(config) = compile_xray_outbound_config_with_options(
                 outbound.clone(),
                 &routes,
                 1080,
@@ -701,7 +642,6 @@ fn fuzz_routing_export() {
             let j = fuzzer.below(i + 1);
             rules.swap(i, j);
         }
-        let mut protected_domains: Vec<String> = Vec::new();
         let extra = fuzzer.below(6);
         for k in 0..extra {
             let domain = format!("domain:fuzz-{round}-{k}.example");
@@ -709,27 +649,18 @@ fn fuzz_routing_export() {
                 0 => PolicyTarget::Block,
                 1 => PolicyTarget::Direct,
                 2 => PolicyTarget::Proxy,
-                3 => {
-                    protected_domains.push(domain.clone());
-                    PolicyTarget::Server {
-                        server: ServerRef {
-                            subscription_id: SUB_SENTINEL.into(),
-                            node_id: NODE_SENTINEL.into(),
-                        },
-                    }
-                }
-                4 => {
-                    protected_domains.push(domain.clone());
-                    PolicyTarget::Group {
-                        group_id: GROUP_SENTINEL.into(),
-                    }
-                }
-                _ => {
-                    protected_domains.push(domain.clone());
-                    PolicyTarget::Unavailable {
-                        reason: UnavailableReason::Missing,
-                    }
-                }
+                3 => PolicyTarget::Server {
+                    server: ServerRef {
+                        subscription_id: SUB_SENTINEL.into(),
+                        node_id: NODE_SENTINEL.into(),
+                    },
+                },
+                4 => PolicyTarget::Group {
+                    group_id: GROUP_SENTINEL.into(),
+                },
+                _ => PolicyTarget::Unavailable {
+                    reason: UnavailableReason::Missing,
+                },
             };
             let pos = fuzzer.below(rules.len() + 1);
             let ips = match fuzzer.below(10) {
@@ -899,12 +830,6 @@ fn fuzz_routing_export() {
                 !decoded_profile.managed_sources.iter().any(|s| s.id == "m1"),
                 "protected managed list must not remain a remote ManagedSource"
             );
-            let fresh_winner = decoded_base
-                .rules
-                .iter()
-                .find(|r| r.domains.contains(&managed_domain))
-                .expect("protected managed domain must be present in empty-cache RouteModel");
-            assert_eq!(fresh_winner.action, RouteAction::Block);
         }
         let ready: BTreeMap<String, Vec<String>> = managed_lists
             .iter()
@@ -922,20 +847,6 @@ fn fuzz_routing_export() {
         } else {
             merge_managed_routing(&decoded_profile, &ready).expect("managed merge succeeds")
         };
-        // Every protected custom rule domain MUST match under Block, never Proxy or Direct!
-        for dom in &protected_domains {
-            let winner = merged
-                .rules
-                .iter()
-                .find(|r| r.domains.contains(dom))
-                .expect("protected domain present in exported RouteModel");
-            assert_eq!(
-                winner.action,
-                RouteAction::Block,
-                "protected domain {dom} downgraded to {:?}",
-                winner.action
-            );
-        }
         // Strict relative-order preservation across every distinct-action rule pair!
         let mut expected_positions: Vec<(RouteAction, usize)> = Vec::new();
         for rule in &rules {

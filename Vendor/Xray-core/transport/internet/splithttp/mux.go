@@ -117,7 +117,7 @@ type XmuxManager struct {
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
 	// Elarni (1.5): retired/rotated clients still draining active sessions stay tracked here
-	// until they close so releaseDialers closes them immediately on core Stop.
+	// until they close, so the dialer's Close closes them immediately on core Stop.
 	retiredMu sync.Mutex
 	retired   map[*XmuxClient]struct{}
 
@@ -168,6 +168,20 @@ func (m *XmuxManager) takeRetired() []*XmuxClient {
 	return clients
 }
 
+// detachClients takes every client out of the manager and returns them, the retired ones too.
+func (m *XmuxManager) detachClients() []*XmuxClient {
+	clients := append(m.xmuxClients, m.takeRetired()...)
+	m.xmuxClients = nil
+	return clients
+}
+
+func closeXmuxClients(clients []*XmuxClient) {
+	for _, xmuxClient := range clients {
+		xmuxClient.NotUsed.Store(true)
+		xmuxClient.closeNow()
+	}
+}
+
 func (m *XmuxManager) newXmuxClient(realtime bool) *XmuxClient {
 	xmuxClient := &XmuxClient{
 		XmuxConn:  m.newConnFunc(),
@@ -210,7 +224,7 @@ func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when l
 // holdXmuxClient returns a client held until the caller releases it, so another
 // dial cannot retire and close it before the caller's session starts running.
 // It also returns the clients it took out of use, for closeUnused once the caller
-// let go of globalDialerAccess.
+// let go of the dialer's mu.
 func (m *XmuxManager) holdXmuxClient(ctx context.Context) (xmuxClient *XmuxClient, removed []*XmuxClient) {
 	xmuxClient, removed = m.getXmuxClient(ctx, true)
 	xmuxClient.hold()
@@ -224,7 +238,7 @@ func (m *XmuxManager) GetExistingXmuxClient(ctx context.Context) *XmuxClient {
 }
 
 // getXmuxClient returns a client for a new session, and the clients it took out of use, which the
-// caller passes to closeUnused. Elarni: they used to be closed here, under globalDialerAccess.
+// caller passes to closeUnused. Elarni: they used to be closed here, under the dialer's mu.
 func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxClient, removed []*XmuxClient) {
 	for i := 0; i < len(m.xmuxClients); {
 		xmuxClient := m.xmuxClients[i]
@@ -237,8 +251,8 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 				", leftUsage = ", xmuxClient.leftUsage,
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
+			m.trackRetired(xmuxClient) // Elarni: before NotUsed, which lets the last session close and untrack it
 			xmuxClient.NotUsed.Store(true)
-			m.trackRetired(xmuxClient)
 			removed = append(removed, xmuxClient)
 			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
 		} else {
@@ -248,7 +262,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 
 	// UDP flows (calls, games, DNS) get connections of their own, one of
 	// maxConnections when it is set, because a download sharing their connection
-	// keeps up to its 4 MB HTTP/2 window queued at the server in front of them.
+	// keeps up to its HTTP/2 window, megabytes, queued at the server in front of them.
 	realtime := realtimeStream(ctx)
 	pool, connections := m.xmuxClients, m.connections
 	if connections != 1 {
@@ -344,8 +358,8 @@ func pick(xmuxClients []*XmuxClient) *XmuxClient {
 func (m *XmuxManager) retire() []*XmuxClient {
 	retired := m.xmuxClients
 	for _, xmuxClient := range retired {
+		m.trackRetired(xmuxClient) // before NotUsed, as in getXmuxClient
 		xmuxClient.NotUsed.Store(true)
-		m.trackRetired(xmuxClient)
 	}
 	m.xmuxClients = nil
 	return retired

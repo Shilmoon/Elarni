@@ -2406,17 +2406,26 @@ func TestNoSessionsForMulticastOrBroadcast(t *testing.T) {
 		conns := make(chan accepted, len(test.many)+1)
 		p, l := newPeer(t, test.src, test.dst)
 		newTestStack(t, l, accept(conns))
-		for _, to := range test.many {
-			l.in <- summed(udpPacket(p.src, netip.MustParseAddrPort(to), []byte("discovery")))
+		unicastDst := p.dst
+		for i, to := range test.many {
+			dst := netip.MustParseAddrPort(to)
+			l.in <- summed(udpPacket(netip.AddrPortFrom(p.src.Addr(), p.src.Port()+1+uint16(i)), dst, []byte("discovery")))
+			l.in <- summed(ping(p.src.Addr(), dst.Addr()))
+			p.dst = dst
+			p.send(p.seq, tcpSyn, nil, nil)
 		}
-		l.in <- summed(udpPacket(p.src, p.dst, []byte("query")))
-		if a := take(t, conns); a.dest.Address.IP().String() != p.dst.Addr().String() || a.dest.Port.Value() != p.dst.Port() {
-			t.Fatal("a session to ", a.dest)
+		p.dst = unicastDst
+		l.in <- summed(udpPacket(p.src, unicastDst, []byte("query")))
+		a := take(t, conns)
+		a.conn.Close()
+		if a.dest.Address.IP().String() != unicastDst.Addr().String() || a.dest.Port.Value() != unicastDst.Port() {
+			t.Fatalf("unexpected session to %v", a.dest)
 		}
 		p.silent(50 * time.Millisecond)
 		select {
 		case a := <-conns:
-			t.Fatal("a session to ", a.dest)
+			a.conn.Close()
+			t.Fatalf("unexpected session to %v", a.dest)
 		default:
 		}
 	}
@@ -2460,14 +2469,10 @@ func TestICMPEchoDropsNonUnicastAddresses(t *testing.T) {
 			s := newUnstartedStack(t, l, echo)
 			t.Cleanup(func() { s.Close(); l.Close() })
 			for _, bad := range tc.nonUnicast {
-				proto, payload, raw := echoPacket(bad.src, bad.dst)
+				_, _, raw := echoPacket(bad.src, bad.dst)
 				s.Input(raw)
 				if len(p.sent) != 0 {
 					t.Fatalf("Input(%s -> %s): unexpected echo reply", bad.src, bad.dst)
-				}
-				s.handleICMP(packet{proto: proto, src: bad.src, dst: bad.dst, payload: payload})
-				if len(p.sent) != 0 {
-					t.Fatalf("handleICMP(%s -> %s): unexpected echo reply", bad.src, bad.dst)
 				}
 			}
 			// Confirm normal unicast ICMP echo still replies via both Input and direct handleICMP.

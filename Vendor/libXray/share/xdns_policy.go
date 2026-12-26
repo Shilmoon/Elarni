@@ -1,7 +1,6 @@
 package share
 
 import (
-	"bytes"
 	"encoding/json"
 	"math"
 	"net/netip"
@@ -68,9 +67,7 @@ func validateXDNSCandidate(raw []byte) error {
 	if err != nil {
 		return xdnsRefuse(xdnsCategoryJSON, "not strict JSON")
 	}
-	literal := json.NewDecoder(bytes.NewReader(raw))
-	literal.UseNumber()
-	value, err := decodeStrictJSONFrom(literal)
+	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
 		return xdnsRefuse(xdnsCategoryJSON, "not strict JSON")
 	}
@@ -614,7 +611,7 @@ func xdnsMask(raw any, mtu int) ([]netip.Addr, error) {
 
 	for i, own := range names {
 		for _, name := range own {
-			built, err := xdns.NewDomain(name, effective[i].length, effective[i].label, []uint16{xdns.TypeTXT}, uint16(effective[i].edns0))
+			built, err := xdns.NewDomain(name, effective[i].length, effective[i].label, []uint16{xdns.TypeTXT}, uint16(effective[i].edns0), "")
 			if err != nil || built.Capacity() < xdnsMinCapacity {
 				return refuse(xdnsCategoryCapacity, "a question carries fewer than 64 bytes")
 			}

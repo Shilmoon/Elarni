@@ -7,14 +7,14 @@ import (
 
 	"github.com/xtls/xray-core/app/dns/fakedns"
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func (h *reentryHandler) NextInbound() (string, bool) { return h.tag, true }
@@ -30,23 +30,19 @@ func forName(t *testing.T, inbound, name, outboundTag string) *router.RoutingRul
 
 // openFlow opens a UDP flow from the app's socket at port, as the TUN does, and returns where its
 // route is noted once its outbound holds it.
-func (f *openFixture) openFlow(t *testing.T, port net.Port) *routing_session.FlowRoute {
+func (f *openFixture) openFlow(t *testing.T, port net.Port) *routing.FlowRoute {
 	t.Helper()
-	flow := routing_session.NewFlowRoute()
-	ctx := routing_session.ContextWithFlowRoute(context.Background(), flow)
+	flow := routing.NewFlowRoute()
+	ctx := routing.ContextWithFlowRoute(context.Background(), flow)
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, port)})
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		_ = f.d.DispatchLink(ctx, net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478), &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+		_ = f.d.DispatchLink(ctx, net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478), &buf.Link{Reader: uplinkReader, Writer: downlinkWriter})
 	}()
-	select {
-	case <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("no outbound took the flow from port %d", port)
-	}
+	soon(t, f.opened, "no outbound took the flow from port %d", port)
 	t.Cleanup(func() {
 		common.Interrupt(uplinkWriter)
 		common.Interrupt(downlinkReader)
@@ -101,7 +97,7 @@ func TestANameSharesAFlowOnlyWhenTheRulesSendItTheSameWay(t *testing.T) {
 func TestANameWaitsForItsFlowToBeRouted(t *testing.T) {
 	f := newOpenFixture(t)
 	f.handlers.fallback = "elarni-direct"
-	flow := routing_session.NewFlowRoute()
+	flow := routing.NewFlowRoute()
 	answered := make(chan bool, 1)
 	go func() {
 		answered <- f.d.SharesOutbound(context.Background(), flow, net.UDPDestination(net.ParseAddress("198.18.0.9"), 3478), net.UDPDestination(net.DomainAddress("plain.test"), 3478))
@@ -155,14 +151,6 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = fdns.Close() })
 	f.d.fdns = fdns
-	instance, err := core.New(&core.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.AddFeature(fdns); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = instance.Close() })
 	f.rules(t,
 		forName(t, "elarni-tun", "blocked.test", "elarni-block"),
 		forName(t, "elarni-tun", "other.test", "elarni-app-1"),
@@ -172,9 +160,8 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 	secondFake := net.UDPDestination(fdns.GetFakeIPForDomain("second.test")[0], 443)
 	blockedFake := net.UDPDestination(fdns.GetFakeIPForDomain("blocked.test")[0], 443)
 
-	flow := routing_session.NewFlowRoute()
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	ctx = routing_session.ContextWithFlowRoute(ctx, flow)
+	flow := routing.NewFlowRoute()
+	ctx := routing.ContextWithFlowRoute(context.Background(), flow)
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, 51000)})
 	ctx = session.ContextWithContent(ctx, &session.Content{
 		SniffingRequest: session.SniffingRequest{
@@ -189,21 +176,18 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		_ = f.d.DispatchLink(ctx, firstFake, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+		_ = f.d.DispatchLink(ctx, firstFake, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter})
 	}()
-	select {
-	case <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatal("flow was not dispatched")
-	}
+	soon(t, f.opened, "flow was not dispatched")
 	t.Cleanup(func() {
 		common.Interrupt(uplinkWriter)
 		common.Interrupt(downlinkReader)
 		<-returned
 	})
 
-	link, _, ok := flow.Wait()
-	if !ok {
+	first, _, _, ok := flow.WaitOwnership()
+	link, kept := first.(*routing_session.Context)
+	if !ok || !kept {
 		t.Fatal("flow did not settle")
 	}
 	// EvaluateFlowDecision resolves FakeDNS IP -> domain even when original == target.
@@ -215,7 +199,7 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 	if !f.d.SharesOutbound(context.Background(), flow, secondFake, net.UDPDestination(net.DomainAddress("second.test"), 443)) {
 		t.Fatal("translating caller should share flow for compatible FakeDNS name")
 	}
-	// Non-translating caller (transport/internet/udp, original == target) must not share flow for a different FakeDNS destination.
+	// Non-translating caller (routing.UDPDispatcher, original == target) must not share flow for a different FakeDNS destination.
 	if f.d.SharesOutbound(context.Background(), flow, secondFake, secondFake) {
 		t.Fatal("non-translating caller must not share flow for a distinct FakeDNS destination")
 	}
@@ -232,5 +216,33 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 	}
 	if domain, inPool := f.d.FakeDNSDomain(ctx, net.ParseAddress("203.0.113.1")); inPool || domain != "" {
 		t.Fatalf("FakeDNSDomain(literal IP) = (%q, %v), want (\"\", false)", domain, inPool)
+	}
+}
+
+// A core without routing has a router that is not configured: it has no rules, no outbounds to ask and no moves, so
+// every connection goes to the default outbound, and is kept until it ends as any other.
+func TestACoreWithoutRoutingSendsEverythingToTheDefaultOutbound(t *testing.T) {
+	f := newOpenFixture(t)
+	f.handlers.fallback = "elarni-direct"
+	f.d.router = new(router.Router)
+	held := f.open(t, "elarni-tun", 50001)
+	if got := session.OutboundsFromContext(held.outbound.ctx)[0].Tag; got != "elarni-direct" {
+		t.Fatalf("a connection went to %q, want the default outbound", got)
+	}
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked, want 1", n)
+	}
+	if n := f.d.CloseMovedPerAppConnections(); n != 0 || held.ended() {
+		t.Fatalf("a change of rules there are none of ended %d connections", n)
+	}
+	ctx := context.Background()
+	inUse, move := f.d.InUse(ctx)
+	inUseRoute, generation := f.d.InUseRoute(ctx)
+	if inUse != ctx || inUseRoute != ctx || move != 0 || generation != 0 || f.d.Moves() != 0 || f.d.RouteGeneration() != 0 {
+		t.Fatalf("a router without a configuration tells of move %d and generation %d", move, generation)
+	}
+	site := net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478)
+	if !f.d.SharesOutbound(ctx, f.openFlow(t, 50002), site, site) {
+		t.Fatal("a peer does not share the flow to the only outbound there is")
 	}
 }

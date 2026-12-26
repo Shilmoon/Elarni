@@ -4,9 +4,9 @@ import (
 	"context"
 	gotls "crypto/tls"
 	goerrors "errors"
+	"maps"
 	"net/http"
 	"net/url"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,13 +16,10 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
-	"github.com/xtls/xray-core/common"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -30,15 +27,14 @@ import (
 )
 
 type client struct {
-	lock         chan struct{}
-	instance     *core.Instance
-	forced       bool
-	dest         net.Destination
-	config       *Config
-	tlsConfig    *gotls.Config
-	socketConfig *internet.SocketConfig
-	finalMask    *finalmask.FinalMask
-	quicParams   *internet.QuicParams
+	ctx        context.Context // the dialer's: its end ends a dial under way
+	lock       chan struct{}
+	forced     bool
+	dest       net.Destination
+	config     *Config
+	tlsConfig  *gotls.Config
+	finalMask  internet.FinalMask
+	quicParams *internet.QuicParams
 
 	current *connection   // where new streams open
 	dialing *dialing      // the dial that callers without a connection share
@@ -170,7 +166,7 @@ func newQuicConfig(quicParams *internet.QuicParams) *quic.Config {
 // within budget. A connection authenticated, so its server answered: its address is remembered
 // at once.
 func (c *client) dial(ctx context.Context, budget time.Duration) (*connection, error) {
-	candidates, err := internet.UDPCandidates(ctx, c.dest, c.socketConfig, c.finalMask)
+	candidates, err := internet.UDPCandidates(ctx, c.dest, c.finalMask.SocketSettings, &c.finalMask)
 	if err != nil {
 		return nil, errors.New("failed to dial to dest").Base(err)
 	}
@@ -188,35 +184,15 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	}
 	quicConfig := newQuicConfig(quicParams)
 
-	var pktConn net.PacketConn
-	var udpAddr net.Addr
-	route := func() internet.RouteState { return internet.RouteUnknown } // a final mask may go elsewhere
 	// Elarni: QUIC carries on from another interface: after a network change the socket may move there.
-	socketCtx := internet.ContextWithMovableSocket(ctx)
-	if c.finalMask != nil {
-		conn, err := c.finalMask.DialUDP(socketCtx, dest)
-		if err != nil {
-			return nil, errors.New("failed to dial to dest").Base(err)
-		}
-		pktConn = conn.(*net.PacketConnWrapper).PacketConn
-		udpAddr = conn.RemoteAddr()
-	} else {
-		sockopt := c.socketConfig
-		conn, err := internet.DialSystem(socketCtx, dest, sockopt)
-		if err != nil {
-			return nil, errors.New("failed to dial to dest").Base(err)
-		}
-		switch c := conn.(type) {
-		case *net.PacketConnWrapper:
-			pktConn = c.PacketConn
-			udpAddr = c.RemoteAddr()
-			route = internet.PacketRouteState(ctx, dest, sockopt, udpAddr)
-		case *cnc.Connection:
-			pktConn = &internet.FakePacketConn{Conn: c}
-			udpAddr = &net.UDPAddr{IP: []byte{0, 0, 0, 0}}
-		default:
-			panic(reflect.TypeOf(c))
-		}
+	rawConn, err := c.finalMask.DialUDP(internet.ContextWithMovableSocket(ctx), dest)
+	if err != nil {
+		return nil, errors.New("failed to dial to dest").Base(err)
+	}
+	pktConn, udpAddr := internet.PacketConnFromConn(rawConn)
+	route := func() internet.RouteState { return internet.RouteUnknown } // a mask or another outbound may go elsewhere
+	if _, ok := rawConn.(*net.PacketConnWrapper); ok && len(c.finalMask.UDPMasks()) == 0 {
+		route = internet.PacketRouteState(ctx, dest, c.finalMask.SocketSettings, udpAddr)
 	}
 
 	tr := &quic.Transport{Conn: pktConn, DisableGSO: quicParams.DisableGSO}
@@ -275,7 +251,7 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	}
 
 	// udp, _ := strconv.ParseBool(resp.Header.Get(ResponseHeaderUDPEnabled))
-	remoteRx, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
+	remote_rx, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
 	tx := quicParams.BrutalUp
 	errors.LogDebug(context.Background(), "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)
 
@@ -284,12 +260,11 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	case "bbr":
 		congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 	case "", "brutal":
-		// as official Hysteria: the client's up rate turns Brutal on, the server's rx only caps it
 		if tx == 0 {
 			congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 		} else {
-			if remoteRx > 0 {
-				tx = min(tx, remoteRx)
+			if remote_rx > 0 {
+				tx = min(tx, remote_rx)
 			}
 			congestion.UseBrutal(conn, tx, quicParams.BrutalDisableLossCompensation)
 		}
@@ -300,6 +275,7 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	}
 
 	udpSM := &udpSessionManager{
+		ctx:  conn.Context(),
 		conn: conn,
 		m:    make(map[uint32]*InterConn),
 		next: 1,
@@ -408,11 +384,12 @@ func (c *client) waitForStep(ctx context.Context, d *dialing, over <-chan struct
 	return c.await(ctx, d, open)
 }
 
-// start starts d, with c locked.
+// start starts d, with c locked. The dial outlives the flow it began with, but not the outbound.
 func (c *client) start(ctx context.Context, d *dialing) {
 	budget := dialTimeout
-	dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
-	d.started, d.cancel = true, cancel
+	owned, release := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
+	dialCtx, cancel := context.WithTimeout(owned, budget)
+	d.started, d.cancel = true, func() { cancel(); release() }
 	go c.complete(dialCtx, d, budget)
 }
 
@@ -651,108 +628,81 @@ func (c *client) clean(force bool) {
 	}
 }
 
-type dialerConf struct {
-	net.Destination
-	*internet.MemoryStreamConfig
+type dialer struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	settings *internet.MemoryStreamConfig
+
+	mu      sync.RWMutex
+	closed  bool
+	clients map[net.Destination]*client
+	unwatch func() // set with the first client: an outbound that never dials needs no watcher and no cleaner (Elarni)
 }
 
-type clientManager struct {
-	sync.RWMutex
-	m            map[dialerConf]*client
-	watchMu      sync.Mutex
-	watchPending int
+func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig) (internet.Dialer, error) {
+	dialCtx, cancel := context.WithCancel(ctx)
+	return &dialer{
+		ctx:      dialCtx,
+		cancel:   cancel,
+		settings: streamSettings,
+		clients:  make(map[net.Destination]*client),
+	}, nil
 }
 
-func (m *clientManager) clean() {
+func (d *dialer) all() []*client {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return slices.Collect(maps.Values(d.clients))
+}
+
+// start starts, with d locked, what runs until Close.
+func (d *dialer) start() {
+	d.unwatch = internet.WatchSocketPath(probeBound, d.moved)
+	go d.cleanLoop()
+}
+
+func (d *dialer) cleanLoop() {
 	ticker := time.NewTicker(idleCleanupInterval)
-	for range ticker.C {
-		m.RLock()
-		entries := make(map[dialerConf]*client, len(m.m))
-		for k, c := range m.m {
-			entries[k] = c
-		}
-		m.RUnlock()
-		for k, c := range entries {
-			force := c.instance != nil && !c.instance.IsRunning()
-			c.clean(force)
-			if force {
-				m.Lock()
-				delete(m.m, k)
-				m.Unlock()
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
+			for _, c := range d.all() {
+				c.clean(false)
 			}
 		}
 	}
 }
 
-// watchPath retires every client's connection when the socket path changes. A burst of
-// signals while the checks run coalesces into one more pass.
-func (m *clientManager) watchPath(moves <-chan struct{}) {
-	for range moves {
-		m.RLock()
-		clients := make([]*client, 0, len(m.m))
-		for _, c := range m.m {
-			clients = append(clients, c)
-		}
-		m.RUnlock()
-		for _, c := range clients {
-			c.moved()
-		}
-		time.Sleep(probeBound)
-		m.watchMu.Lock()
-		m.watchPending--
-		m.watchMu.Unlock()
+// moved retires every client's connection after the socket path changed (Elarni).
+func (d *dialer) moved() {
+	for _, c := range d.all() {
+		c.moved()
 	}
 }
 
-func (m *clientManager) watchPathPending() bool {
-	m.watchMu.Lock()
-	defer m.watchMu.Unlock()
-	return m.watchPending > 0
-}
-
-func (m *clientManager) start() {
-	moves := make(chan struct{}, 1)
-	internet.OnSocketPathChange(func() {
-		m.watchMu.Lock()
-		select {
-		case moves <- struct{}{}:
-			m.watchPending++
-		default:
-		}
-		m.watchMu.Unlock()
-	})
-	go m.clean()
-	go m.watchPath(moves)
-}
-
-var (
-	manager     = &clientManager{m: make(map[dialerConf]*client)}
-	initmanager sync.Once
-)
-
-// releaseClients closes the QUIC connections dialed for streamSettings,
-// including streams in use, and forgets their clients. The cleaner closes a
-// stopped core's clients on its next tick only, and an outbound removed from a
-// running core keeps them alive with keepalives (XTLS/Xray-core#7100).
-// shortcut: a Dial that races the release re-creates its client, which then
-// stays in the map as before; remember released configs if that shows up on
-// devices.
-func releaseClients(streamSettings *internet.MemoryStreamConfig) {
-	var released []*client
-	manager.Lock()
-	for key, c := range manager.m {
-		if key.MemoryStreamConfig == streamSettings {
-			delete(manager.m, key)
-			released = append(released, c)
-		}
+// Close closes the QUIC connections of the outbound, including those in use, and ends the dials under way.
+func (d *dialer) Close() error {
+	d.cancel()
+	d.mu.Lock()
+	d.closed = true
+	clients, unwatch := d.clients, d.unwatch
+	d.clients, d.unwatch = nil, nil
+	d.mu.Unlock()
+	if unwatch != nil {
+		unwatch()
 	}
-	manager.Unlock()
-	for _, c := range released {
+
+	for _, c := range clients {
 		c.clean(true)
 	}
+	return nil
 }
 
-func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	streamSettings := d.settings
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	if tlsConfig == nil {
 		return nil, errors.New("tls config is nil")
@@ -761,40 +711,49 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	datagram := DatagramFromContext(ctx)
 	dest.Network = net.Network_UDP
 
-	initmanager.Do(manager.start)
-
-	dialerConfKey := dialerConf{dest, streamSettings}
-
-	manager.RLock()
-	c := manager.m[dialerConfKey]
-	manager.RUnlock()
+	d.mu.RLock()
+	if err := d.ctx.Err(); err != nil {
+		d.mu.RUnlock()
+		return nil, err
+	}
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, errors.New("hysteria dialer closed")
+	}
+	c := d.clients[dest]
+	d.mu.RUnlock()
 
 	if c == nil {
-		manager.Lock()
-		c = manager.m[dialerConfKey]
+		d.mu.Lock()
+		if err := d.ctx.Err(); err != nil {
+			d.mu.Unlock()
+			return nil, err
+		}
+		if d.closed {
+			d.mu.Unlock()
+			return nil, errors.New("hysteria dialer closed")
+		}
+		c = d.clients[dest]
 		if c == nil {
 			c = &client{
-				lock:         make(chan struct{}, 1),
-				instance:     core.FromContext(ctx),
-				dest:         dest,
-				config:       streamSettings.ProtocolSettings.(*Config),
-				tlsConfig:    tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
-				socketConfig: streamSettings.SocketSettings,
-				finalMask:    streamSettings.FinalMask,
-				quicParams:   streamSettings.QuicParams,
+				ctx:        d.ctx,
+				lock:       make(chan struct{}, 1),
+				dest:       dest,
+				config:     streamSettings.ProtocolSettings.(*Config),
+				tlsConfig:  tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
+				finalMask:  streamSettings.FinalMask,
+				quicParams: streamSettings.QuicParams,
 			}
-			manager.m[dialerConfKey] = c
+			d.clients[dest] = c
+			if d.unwatch == nil {
+				d.start()
+			}
 		}
-		manager.Unlock()
+		d.mu.Unlock()
 	}
 
 	if datagram {
 		return c.udp(ctx)
 	}
 	return c.tcp(ctx)
-}
-
-func init() {
-	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
-	common.Must(internet.RegisterTransportReleaser(protocolName, releaseClients))
 }

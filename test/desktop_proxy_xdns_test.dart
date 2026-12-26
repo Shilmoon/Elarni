@@ -6,6 +6,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 
 import 'support/connected_proxy.dart';
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 
 void main() {
@@ -134,16 +135,10 @@ void main() {
         await fixture.proxy.request('connect');
         connected = true;
         // Liveness checks once after Connect, before any health check.
-        for (var i = 0; i < 150 && checked.isEmpty; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        }
+        await waitUntil(() => checked.isNotEmpty);
         await pumpEventQueue();
         expect((await fixture.proxy.request('state'))['liveness'], verified ? 'ok' : isNull, reason: '$reason, liveness');
-        await fixture.proxy.request('configureAutomation', {
-          'schemaVersion': 1, 'enabled': true, 'policy': 'lowestLatency',
-          'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
-          'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-        });
+        await configureHealthCheck(fixture.proxy, 'lowestLatency', ['node-a', 'node-b']);
         // A lowest-latency round follows the health check: node-a first, then node-b.
         var status = <String, Object?>{};
         for (var i = 0; i < 150 && (status['status'] != 'healthy' || !checked.any((p) => measured(p) == 'node-b')); i++) {
@@ -186,11 +181,7 @@ void main() {
             : {'success': true, 'data': {'delay': 10}},
       );
       await fixture.proxy.request('connect');
-      await fixture.proxy.request('configureAutomation', {
-        'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback',
-        'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
-        'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-      });
+      await configureHealthCheck(fixture.proxy, 'orderedFallback', ['node-a', 'node-b']);
       var status = <String, Object?>{};
       for (var i = 0; i < 300 && (fixture.stored()['selectedNodeId'] != 'node-b' || status['status'] != 'selected'); i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));

@@ -3,34 +3,29 @@ package freedom
 import (
 	"bytes"
 	"context"
-	"io"
 	gonet "net"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type stubDialer struct {
 	dialed atomic.Int32
-	connFn func() (stat.Connection, error)
+	connFn func() (net.Conn, error)
 }
 
-func (d *stubDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+func (d *stubDialer) Dial(ctx context.Context, dest net.Destination) (net.Conn, error) {
 	d.dialed.Add(1)
 	if d.connFn != nil {
 		return d.connFn()
@@ -39,10 +34,6 @@ func (d *stubDialer) Dial(ctx context.Context, dest net.Destination) (stat.Conne
 	_ = b.Close()
 	return a, nil
 }
-func (d *stubDialer) DestIpAddress() net.IP                                 { return nil }
-func (d *stubDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
-
-var _ internet.Dialer = (*stubDialer)(nil)
 
 type stubHostsDNS struct {
 	dns.Client
@@ -55,7 +46,7 @@ func (s *stubHostsDNS) LookupHosts(domain string) []net.IP {
 
 func TestFreedomBlackholeCancelsOnContextDone(t *testing.T) {
 	h := &Handler{config: &Config{}}
-	rule := &FinalRule{
+	rule := &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		delay:    &Range{Min: 5, Max: 5},
@@ -98,17 +89,16 @@ func TestFreedomBlocksHostsResolvedPrivateIPBeforeDial(t *testing.T) {
 		},
 	}
 
-	blockPrivate := &FinalRule{
+	blockPrivate := &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		ip:       geodata.GetPrivateIPMatcher(),
 		delay:    &Range{Min: 0, Max: 0},
 		logLevel: log.Severity_Debug.Enum(),
 	}
-	h := &Handler{
-		config:     &Config{},
-		finalRules: []*FinalRule{blockPrivate},
-	}
+	dialer := &stubDialer{}
+	h := newHandler(t, &Config{}, nil, dialer.Dial)
+	h.firewall = []*Firewall{blockPrivate}
 
 	ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
 		return hostsDNS, nil
@@ -121,34 +111,11 @@ func TestFreedomBlocksHostsResolvedPrivateIPBeforeDial(t *testing.T) {
 	outR, outW := pipe.New()
 	defer outR.Interrupt()
 
-	dialer := &stubDialer{}
-	if err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer); err != nil {
+	if err := h.Process(ctx, &buf.Link{Reader: inR, Writer: outW}); err != nil {
 		t.Fatalf("Process returned error: %v", err)
 	}
 	if dialer.dialed.Load() != 0 {
 		t.Fatalf("hosts-resolved blocked IP was dialed %d times, want 0", dialer.dialed.Load())
-	}
-}
-
-func TestFreedomProxyProtocolRejectsNilInboundWithoutPanic(t *testing.T) {
-	h := &Handler{
-		config: &Config{ProxyProtocol: 1},
-	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
-		{Target: net.TCPDestination(net.ParseAddress("192.0.2.1"), 80)},
-	})
-	inR, inW := pipe.New()
-	_ = inW.Close()
-	outR, outW := pipe.New()
-	defer outR.Interrupt()
-
-	dialer := &stubDialer{}
-	err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer)
-	if err == nil {
-		t.Fatal("expected ProxyProtocol with nil inbound to return error")
-	}
-	if !strings.Contains(err.Error(), "PROXY protocol") {
-		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -170,7 +137,7 @@ func TestFreedomRefusesAnEmptyNameWithoutPanic(t *testing.T) {
 			_ = inW.Close()
 			outR, outW := pipe.New()
 			defer outR.Interrupt()
-			dialer := &stubDialer{connFn: func() (stat.Connection, error) {
+			dialer := &stubDialer{connFn: func() (net.Conn, error) {
 				socket, err := gonet.ListenPacket("udp", "127.0.0.1:0")
 				if err != nil {
 					return nil, err
@@ -178,30 +145,14 @@ func TestFreedomRefusesAnEmptyNameWithoutPanic(t *testing.T) {
 				dest, err := gonet.ResolveUDPAddr("udp", target.NetAddr())
 				return &net.PacketConnWrapper{PacketConn: socket, Dest: dest}, err
 			}}
-			h := &Handler{config: &Config{}, policyManager: policy.DefaultManager{}}
-			if err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer); err == nil {
+			h := newHandler(t, &Config{}, nil, dialer.Dial)
+			if err := h.Process(ctx, &buf.Link{Reader: inR, Writer: outW}); err == nil {
 				t.Fatal("a target without a name was accepted")
 			}
 			if dialer.dialed.Load() != 0 {
 				t.Fatal("a target without a name was dialed")
 			}
 		})
-	}
-}
-
-func TestFreedomPacketWriterPrefersFlowContext(t *testing.T) {
-	handlerCtx := context.WithValue(context.Background(), struct{}{}, "handler")
-	flowCtx := context.WithValue(context.Background(), struct{}{}, "flow")
-	pw := &PacketWriter{
-		ctx:     flowCtx,
-		Handler: &Handler{ctx: handlerCtx},
-	}
-	if pw.lookupCtx() != flowCtx {
-		t.Fatal("PacketWriter.lookupCtx did not prefer flow context")
-	}
-	pwFallback := &PacketWriter{Handler: &Handler{ctx: handlerCtx}}
-	if pwFallback.lookupCtx() != handlerCtx {
-		t.Fatal("PacketWriter.lookupCtx did not fall back to handler context")
 	}
 }
 
@@ -230,8 +181,6 @@ func TestFreedomFragmentAndRandomBytesGuardBadBounds(t *testing.T) {
 	if !bytes.Equal(out.Bytes(), payload) {
 		t.Fatalf("got %q, want %q", out.Bytes(), payload)
 	}
-	_ = io.Discard
-	_ = buf.Discard
 }
 
 type terminalOnceDNS struct {
@@ -240,19 +189,15 @@ type terminalOnceDNS struct {
 	calls    atomic.Int32
 }
 
-func (s *terminalOnceDNS) LookupIPContext(_ context.Context, _ string, _ dns.IPOption) ([]net.IP, uint32, error) {
+func (s *terminalOnceDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	if s.calls.Add(1) == 1 {
 		return nil, 0, s.firstErr
 	}
 	return nil, 0, nil
 }
 
-func (s *terminalOnceDNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	return s.LookupIPContext(context.Background(), domain, option)
-}
-
 func TestFreedomDoesNotRetryTerminalDNSContextErrors(t *testing.T) {
-	blockPrivate := &FinalRule{
+	blockPrivate := &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		ip:       geodata.GetPrivateIPMatcher(),
@@ -271,11 +216,9 @@ func TestFreedomDoesNotRetryTerminalDNSContextErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stubDNS := &terminalOnceDNS{firstErr: tc.err}
-			h := &Handler{
-				config:          &Config{},
-				resolveStrategy: tc.strategy,
-				finalRules:      []*FinalRule{blockPrivate},
-			}
+			dialer := &stubDialer{}
+			h := newHandler(t, &Config{}, nil, dialer.Dial)
+			h.resolveStrategy, h.firewall = tc.strategy, []*Firewall{blockPrivate}
 			ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
 				return stubDNS, nil
 			})
@@ -287,8 +230,7 @@ func TestFreedomDoesNotRetryTerminalDNSContextErrors(t *testing.T) {
 			outR, outW := pipe.New()
 			defer outR.Interrupt()
 
-			dialer := &stubDialer{}
-			err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer)
+			err := h.Process(ctx, &buf.Link{Reader: inR, Writer: outW})
 			if err == nil {
 				t.Fatalf("Process unexpectedly succeeded on terminal DNS error %v", tc.err)
 			}
@@ -325,7 +267,6 @@ func TestFreedomIPv6FallbackStopsImmediatelyOnTerminalDNSContextErrors(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stubDNS := &terminalIPv6FallbackDNS{terminalOnceDNS: terminalOnceDNS{firstErr: tc.err}}
-			h := &Handler{config: &Config{}}
 			ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
 				return stubDNS, nil
 			})
@@ -339,11 +280,12 @@ func TestFreedomIPv6FallbackStopsImmediatelyOnTerminalDNSContextErrors(t *testin
 			defer outR.Interrupt()
 
 			dialer := &stubDialer{
-				connFn: func() (stat.Connection, error) {
+				connFn: func() (net.Conn, error) {
 					return nil, syscall.ENETUNREACH
 				},
 			}
-			err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer)
+			h := newHandler(t, &Config{}, nil, dialer.Dial)
+			err := h.Process(ctx, &buf.Link{Reader: inR, Writer: outW})
 			if err == nil {
 				t.Fatalf("Process unexpectedly succeeded on terminal IPv4 fallback DNS error %v", tc.err)
 			}

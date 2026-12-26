@@ -264,22 +264,11 @@ struct IOSQuotaPresentation {
   }
 
   private static func counter(_ value: Any?) -> Int64? {
-    if let number = value as? Int64 { return number }
-    if let number = value as? Int { return Int64(number) }
-    if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
-      let doubleValue = number.doubleValue
-      guard doubleValue.isFinite, doubleValue >= 0, doubleValue == doubleValue.rounded(), doubleValue <= Double(Int64.max) else { return nil }
-      return number.int64Value
-    }
-    return nil
+    (value as? NSNumber) as? Int64
   }
 
   static func expireSeconds(_ metadata: [String: Any]) -> Double? {
-    if let value = metadata["expire"] as? Double { return value }
-    if let value = metadata["expire"] as? Int64 { return Double(value) }
-    if let value = metadata["expire"] as? Int { return Double(value) }
-    if let value = metadata["expire"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() { return value.doubleValue }
-    return nil
+    (metadata["expire"] as? NSNumber)?.doubleValue
   }
 
   init(metadata: [String: Any]) {
@@ -315,7 +304,7 @@ struct QuotaView: View {
   var body: some View {
     let metadata = IOSQuotaPresentation.mergedMetadata(source.metadata, fallbackUsage: fallbackUsage)
     let quota = IOSQuotaPresentation(metadata: metadata)
-    let expire = IOSQuotaPresentation.expireSeconds(metadata) ?? source.expireSeconds
+    let expire = IOSQuotaPresentation.expireSeconds(metadata)
     VStack(spacing: 12) {
       LabeledContent("Time") {
         if let expires = expire, expires.isFinite, expires >= 0 {
@@ -346,6 +335,12 @@ private struct ErrorPresentation: ViewModifier {
       }
       Button("Cancel", role: .cancel) { model.approval = nil }
     } message: { Text(approvalText(model.approval)) }
+    .alert("Review download destination", isPresented: Binding(get: { model.routingApproval != nil && model.errorPresenters.last == identity }, set: { if !$0 && model.errorPresenters.last == identity { model.routingApproval = nil } })) {
+      Button("Continue") { model.approveRoutingDownload() }
+      Button("Cancel", role: .cancel) { model.routingApproval = nil }
+    } message: {
+      if let need = model.routingApproval?.need.need { Text(downloadText(need.riskCodes, need.origins).joined(separator: " ")) }
+    }
     .onAppear { model.errorPresenters.removeAll { $0 == identity }; model.errorPresenters.append(identity) }
     .onDisappear { model.errorPresenters.removeAll { $0 == identity } }
   }
@@ -375,6 +370,15 @@ private struct AppConfirmButton: ViewModifier {
     content.buttonStyle(.borderedProminent).tint(appFill(model.preferences.accent))
   }
 }
+extension View {
+  /// Asks before a page with unsaved changes closes.
+  func discardDialog(_ isPresented: Binding<Bool>, message: Text, discard: @escaping () -> Void) -> some View {
+    confirmationDialog(String(localized: "Discard changes?"), isPresented: isPresented, titleVisibility: .visible) {
+      Button("Discard", role: .destructive, action: discard)
+      Button("Cancel", role: .cancel) {}
+    } message: { message }
+  }
+}
 extension View { func appConfirmButton() -> some View { modifier(AppConfirmButton()) } }
 struct SelectionMark: View {
   @Environment(IOSAppModel.self) private var model
@@ -394,12 +398,15 @@ struct SelectionMark: View {
     .transaction { $0.animation = nil }
   }
 }
+/// What an approval of a download is about: its risks, and each address it goes to.
+func downloadText(_ risks: [SubscriptionRiskCode], _ destinations: [String]) -> [String] {
+  risks.map { code in
+    switch code { case .cleartextHTTP: String(localized: "This download uses an unencrypted HTTP connection."); case .loopbackTarget: String(localized: "It contacts this device."); case .privateTarget: String(localized: "It contacts a private network address.") }
+  } + (destinations.isEmpty ? [] : [String(localized: "Destinations: \(destinations.joined(separator: ", ")).")])
+}
 func approvalText(_ warning: SubscriptionSafetyWarning?) -> String {
   guard let warning else { return "" }
-  let descriptions = warning.riskCodes.map { code in
-    switch code { case .cleartextHTTP: String(localized: "The subscription uses unencrypted HTTP."); case .loopbackTarget: String(localized: "It contacts this device."); case .privateTarget: String(localized: "It contacts a private network address.") }
-  }
-  return (descriptions + (warning.destinations.isEmpty ? [] : [String(localized: "Destinations: \(warning.destinations.joined(separator: ", ")).")]) +
+  return (downloadText(warning.riskCodes, warning.destinations) +
     [String(localized: "Continue only if you trust this subscription provider. Approval applies to this destination chain.")]).joined(separator: " ")
 }
 enum SaveStatus { case saving, saved }

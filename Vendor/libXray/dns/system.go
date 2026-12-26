@@ -6,11 +6,11 @@ import (
 	"net"
 	"syscall"
 
-	features_dns "github.com/xtls/xray-core/features/dns"
+	features_dns "github.com/xtls/xray-core/app/dns/types"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// Elarni: System DNS (Xray-core features/dns/system.go) asks the resolver of the network the
+// Elarni: System DNS (Xray-core app/dns/types/system.go) asks the resolver of the network the
 // device is on for the names a profile lists for it. What that resolver is differs by platform:
 //
 //   - Android: the physical network's own resolver, DnsResolver.rawQuery on that Network, which

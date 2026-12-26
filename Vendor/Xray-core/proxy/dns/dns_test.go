@@ -13,20 +13,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/internal/outboundtest"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -35,10 +36,7 @@ type staticClient struct {
 	err error
 }
 
-func (staticClient) Type() interface{} { return dns.ClientType() }
-func (staticClient) Start() error      { return nil }
-func (staticClient) Close() error      { return nil }
-func (c staticClient) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (c staticClient) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return c.ips, 60, c.err
 }
 
@@ -69,7 +67,7 @@ func TestHijackedQueriesAlwaysGetAnAnswer(t *testing.T) {
 	} {
 		messages := make(capturedMessages, 1)
 		timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
-		(&Handler{client: c.client}).handleIPQuery(7, c.qType, "example.test.", "", dnsAsker{}, messages, timer, 512)
+		(&Handler{client: c.client}).answerIPQuery(context.Background(), context.Background(), 7, c.qType, "example.test.", "", dnsAsker{}, messages, timer, 512)
 		timer.SetTimeout(0)
 		select {
 		case b := <-messages:
@@ -92,7 +90,7 @@ type failingFirst struct {
 	failures, lookups *int
 }
 
-func (c failingFirst) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (c failingFirst) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	if *c.lookups++; *c.lookups <= *c.failures {
 		return nil, 0, errors.New("returning nil for domain example.test").Base(errors.New("record not found"))
 	}
@@ -108,7 +106,7 @@ func TestALookupThatFailedIsMadeAgainOnceTheTrafficMoved(t *testing.T) {
 		t.Helper()
 		messages := make(capturedMessages, 1)
 		timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
-		(&Handler{client: client}).handleIPQuery(7, dnsmessage.TypeA, "example.test.", "", dnsAsker{}, messages, timer, 512)
+		(&Handler{client: client}).answerIPQuery(context.Background(), context.Background(), 7, dnsmessage.TypeA, "example.test.", "", dnsAsker{}, messages, timer, 512)
 		timer.SetTimeout(0)
 		var msg dnsmessage.Message
 		select {
@@ -171,13 +169,18 @@ func TestALookupThatFailedIsMadeAgainOnceTheTrafficMoved(t *testing.T) {
 	newer()
 }
 
+// dialWith gives h the outbound it has in a core, which opens its connections with dialer.
+func dialWith(t testing.TB, h *Handler, dialer internet.Dialer) {
+	t.Helper()
+	dial := func(ctx context.Context, dest net.Destination) (net.Conn, error) { return dialer.Dial(ctx, dest) }
+	h.parent = outboundtest.New(t, outboundtest.Outbound{Dial: dial}, func(context.Context) (proxy.Outbound, error) { return h, nil })
+}
+
 type udpDialer struct{ upstream *net.UDPAddr }
 
 func (d udpDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
 	return net.DialUDP("udp", nil, d.upstream)
 }
-func (udpDialer) DestIpAddress() net.IP                                 { return nil }
-func (udpDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 type capturedWrites chan buf.MultiBuffer
 
@@ -186,25 +189,35 @@ func (c capturedWrites) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
+// echoUpstream is a UDP server on loopback that answers each packet with "reply:" and the packet.
+func echoUpstream(t *testing.T) *net.UDPAddr {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	common.Must(err)
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		packet := make([]byte, 512)
+		for {
+			n, from, err := conn.ReadFromUDP(packet)
+			if err != nil {
+				return
+			}
+			conn.WriteToUDP(append([]byte("reply:"), packet[:n]...), from)
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr)
+}
+
 // The response side now reads only after a query dialed upstream; a query sent upstream must still
 // get the upstream's reply back.
 func TestQueriesSentUpstreamGetTheUpstreamReply(t *testing.T) {
-	upstream, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-	common.Must(err)
-	defer upstream.Close()
-	go func() {
-		packet := make([]byte, 512)
-		n, from, err := upstream.ReadFromUDP(packet)
-		if err == nil {
-			upstream.WriteToUDP(append([]byte("reply:"), packet[:n]...), from)
-		}
-	}()
+	upstream := echoUpstream(t)
 	h := &Handler{client: staticClient{}, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Direct}}}
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	defer writer.Close()
 	replies := make(capturedWrites, 1)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
-	go h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, udpDialer{upstream.LocalAddr().(*net.UDPAddr)})
+	dialWith(t, h, udpDialer{upstream})
+	go h.Process(ctx, &buf.Link{Reader: reader, Writer: replies})
 	query := testQuery()
 	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, query)))
 	select {
@@ -222,9 +235,20 @@ func testQuery() []byte {
 }
 
 func namedQuery(id uint16, name string, qType dnsmessage.Type) []byte {
+	return ednsQuery(id, name, qType, 0)
+}
+
+// ednsQuery is a query that announces ednsSize in an OPT record, or carries none when ednsSize is 0.
+func ednsQuery(id uint16, name string, qType dnsmessage.Type, ednsSize int) []byte {
 	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
 	common.Must(builder.StartQuestions())
 	common.Must(builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(name), Type: qType, Class: dnsmessage.ClassINET}))
+	if ednsSize != 0 {
+		common.Must(builder.StartAdditionals())
+		var opt dnsmessage.ResourceHeader
+		common.Must(opt.SetEDNS0(ednsSize, dnsmessage.RCodeSuccess, false))
+		common.Must(builder.OPTResource(opt, dnsmessage.OPTResource{}))
+	}
 	query, err := builder.Finish()
 	common.Must(err)
 	return query
@@ -259,27 +283,16 @@ func (d failingDialer) Dial(ctx context.Context, dest net.Destination) (stat.Con
 // it cannot be reached the query is lost, as it would be on the way there, but the asker's other
 // queries on the same flow still get their answers, and the next one for that server tries again.
 func TestAScopedServerThatCannotBeDialedLeavesTheFlowOpen(t *testing.T) {
-	upstream, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-	common.Must(err)
-	defer upstream.Close()
-	go func() {
-		packet := make([]byte, 512)
-		for {
-			n, from, err := upstream.ReadFromUDP(packet)
-			if err != nil {
-				return
-			}
-			upstream.WriteToUDP(append([]byte("reply:"), packet[:n]...), from)
-		}
-	}()
+	upstream := echoUpstream(t)
 	scoped := net.UDPDestination(net.ParseAddress("192.0.2.70"), 53)
 	h := &Handler{client: scopedClient{scoped: scoped}, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Direct}}}
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	replies := make(capturedWrites, 4)
-	dialer := failingDialer{udpDialer{upstream.LocalAddr().(*net.UDPAddr)}, scoped, make(chan net.Destination, 4)}
+	dialer := failingDialer{udpDialer{upstream}, scoped, make(chan net.Destination, 4)}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	dialWith(t, h, dialer)
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: reader, Writer: replies}) }()
 	dialFails := func(what string) {
 		t.Helper()
 		select {
@@ -338,19 +351,7 @@ func (d hangingScopedDialer) Dial(ctx context.Context, dest net.Destination) (st
 // Elarni: a scoped server whose dial hangs must not block the request loop from reading and
 // answering hijacked A/AAAA or default-upstream queries on the same flow.
 func TestHangingScopedDialDoesNotBlockOtherQueriesOnSameFlow(t *testing.T) {
-	upstream, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-	common.Must(err)
-	defer upstream.Close()
-	go func() {
-		packet := make([]byte, 512)
-		for {
-			n, from, err := upstream.ReadFromUDP(packet)
-			if err != nil {
-				return
-			}
-			upstream.WriteToUDP(append([]byte("reply:"), packet[:n]...), from)
-		}
-	}()
+	upstream := echoUpstream(t)
 
 	scoped := net.TCPDestination(net.ParseAddress("192.0.2.70"), 5300)
 	h := &Handler{
@@ -364,14 +365,15 @@ func TestHangingScopedDialDoesNotBlockOtherQueriesOnSameFlow(t *testing.T) {
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	replies := make(capturedWrites, 4)
 	dialer := hangingScopedDialer{
-		udpDialer: udpDialer{upstream.LocalAddr().(*net.UDPAddr)},
+		udpDialer: udpDialer{upstream},
 		hanging:   scoped,
 		started:   make(chan struct{}, 1),
 		canceled:  make(chan struct{}, 1),
 	}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	dialWith(t, h, dialer)
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: reader, Writer: replies}) }()
 
 	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(1, "voice.test.", dnsmessage.TypeSRV))))
 	select {
@@ -431,8 +433,6 @@ func (d tcpScopedDialer) Dial(_ context.Context, dest net.Destination) (stat.Con
 	}
 	return net.Dial("tcp", d.addr)
 }
-func (tcpScopedDialer) DestIpAddress() net.IP                                 { return nil }
-func (tcpScopedDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 // Elarni: when a UDP asker's query is forwarded to a tcp:// scoped server and the TCP answer
 // exceeds the asker's UDP limit (512 or EDNS, capped at 1232), the handler replies with TC=1 so
@@ -498,53 +498,8 @@ func TestUDPTCPScopedOversizedAnswerIsTruncated(t *testing.T) {
 	}
 	dialer := tcpScopedDialer{target: scoped, addr: ln.Addr().String()}
 
-	makeTXTQuery := func(id uint16, ednsSize int) []byte {
-		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
-		common.Must(b.StartQuestions())
-		common.Must(b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("voice.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}))
-		if ednsSize > 0 {
-			common.Must(b.StartAdditionals())
-			var opt dnsmessage.ResourceHeader
-			common.Must(opt.SetEDNS0(ednsSize, dnsmessage.RCodeSuccess, false))
-			common.Must(b.OPTResource(opt, dnsmessage.OPTResource{}))
-		}
-		out, err := b.Finish()
-		common.Must(err)
-		return out
-	}
-
-	exchange := func(network net.Network, query []byte) []byte {
-		t.Helper()
-		target := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
-		if network == net.Network_TCP {
-			target = net.TCPDestination(net.ParseAddress("192.0.2.53"), 53)
-			query = append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)
-		}
-		reader, writer := pipe.New(pipe.WithoutSizeLimit())
-		defer writer.Close()
-		replies := make(capturedWrites, 1)
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
-		go h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer)
-		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, query)))
-		select {
-		case mb := <-replies:
-			raw := []byte(mb.String())
-			buf.ReleaseMulti(mb)
-			if network == net.Network_TCP {
-				if len(raw) < 2 || int(binary.BigEndian.Uint16(raw)) != len(raw)-2 {
-					t.Fatalf("TCP answer length mismatch: %d bytes", len(raw))
-				}
-				raw = raw[2:]
-			}
-			return raw
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for reply")
-			return nil
-		}
-	}
-
 	// Oversized TCP answer to UDP asker with EDNS 1232 -> TC=1 within 1232 bytes.
-	gotUDP := exchange(net.Network_UDP, makeTXTQuery(11, 1232))
+	gotUDP := answerFor(t, h, net.Network_UDP, ednsQuery(11, "voice.test.", dnsmessage.TypeTXT, 1232), dialer)
 	var msgUDP dnsmessage.Message
 	common.Must(msgUDP.Unpack(gotUDP))
 	if !msgUDP.Truncated || msgUDP.ID != 11 || len(gotUDP) > 1232 || len(msgUDP.Questions) != 1 {
@@ -552,7 +507,7 @@ func TestUDPTCPScopedOversizedAnswerIsTruncated(t *testing.T) {
 	}
 
 	// Small TCP answer to UDP asker -> delivered whole, TC=0.
-	gotSmall := exchange(net.Network_UDP, makeTXTQuery(10, 0))
+	gotSmall := answerFor(t, h, net.Network_UDP, ednsQuery(10, "voice.test.", dnsmessage.TypeTXT, 0), dialer)
 	var msgSmall dnsmessage.Message
 	common.Must(msgSmall.Unpack(gotSmall))
 	if msgSmall.Truncated || msgSmall.ID != 10 || len(msgSmall.Answers) != 1 {
@@ -560,7 +515,7 @@ func TestUDPTCPScopedOversizedAnswerIsTruncated(t *testing.T) {
 	}
 
 	// Oversized TCP answer to TCP asker -> delivered whole, TC=0.
-	gotTCP := exchange(net.Network_TCP, makeTXTQuery(12, 1232))
+	gotTCP := answerFor(t, h, net.Network_TCP, ednsQuery(12, "voice.test.", dnsmessage.TypeTXT, 1232), dialer)
 	var msgTCP dnsmessage.Message
 	common.Must(msgTCP.Unpack(gotTCP))
 	if msgTCP.Truncated || msgTCP.ID != 12 || len(msgTCP.Answers) != 15 {
@@ -583,32 +538,32 @@ func (r *oneQueryReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 // queryFor is an A or AAAA query for example.test. that announces ednsSize in an OPT record, or
 // carries none when ednsSize is 0.
 func queryFor(qType dnsmessage.Type, ednsSize int) []byte {
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 9, RecursionDesired: true})
-	common.Must(builder.StartQuestions())
-	common.Must(builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("example.test."), Type: qType, Class: dnsmessage.ClassINET}))
-	if ednsSize != 0 {
-		common.Must(builder.StartAdditionals())
-		var opt dnsmessage.ResourceHeader
-		common.Must(opt.SetEDNS0(ednsSize, dnsmessage.RCodeSuccess, false))
-		common.Must(builder.OPTResource(opt, dnsmessage.OPTResource{}))
-	}
-	query, err := builder.Finish()
-	common.Must(err)
-	return query
+	return ednsQuery(9, "example.test.", qType, ednsSize)
 }
 
 // answerFor sends query to h on a flow of its own, as an app's stub resolver does over network,
-// and returns the answer without its TCP length.
-func answerFor(t *testing.T, h *Handler, network net.Network, query []byte) []byte {
+// and returns the answer without its TCP length. The flow's queries end with this one; with
+// a dialer, to an upstream, they stay open until the answer.
+func answerFor(t *testing.T, h *Handler, network net.Network, query []byte, dialer internet.Dialer) []byte {
 	t.Helper()
 	target := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
 	if network == net.Network_TCP {
 		target = net.TCPDestination(net.ParseAddress("192.0.2.53"), 53)
 		query = append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)
 	}
+	var queries buf.Reader = &oneQueryReader{query: query}
+	if dialer != nil {
+		reader, writer := pipe.New(pipe.WithoutSizeLimit())
+		defer writer.Close()
+		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, query)))
+		queries = reader
+	}
 	replies := make(capturedWrites, 1)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
-	go h.Process(ctx, &transport.Link{Reader: &oneQueryReader{query: query}, Writer: replies}, nil)
+	if dialer != nil {
+		dialWith(t, h, dialer)
+	}
+	go h.Process(ctx, &buf.Link{Reader: queries, Writer: replies})
 	select {
 	case mb := <-replies:
 		answer := []byte(mb.String())
@@ -656,7 +611,7 @@ func TestUDPAnswersKeepTheAddressesThatFitWhatTheAskerTakes(t *testing.T) {
 				ips, recordSize = ipv6, 28
 			}
 			h := &Handler{client: staticClient{ips: ips}, timeout: time.Minute}
-			answer := answerFor(t, h, c.network, queryFor(c.qType, c.ednsSize))
+			answer := answerFor(t, h, c.network, queryFor(c.qType, c.ednsSize), nil)
 			var msg dnsmessage.Message
 			if err := msg.Unpack(answer); err != nil {
 				t.Fatalf("answer of %d bytes does not parse: %v", len(answer), err)
@@ -711,7 +666,7 @@ func TestTCPAnswersLargerThanABufferAreSentWhole(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := &Handler{client: staticClient{ips: ips[:c.count]}, timeout: time.Minute}
-			answer := answerFor(t, h, net.Network_TCP, queryFor(dnsmessage.TypeAAAA, 0))
+			answer := answerFor(t, h, net.Network_TCP, queryFor(dnsmessage.TypeAAAA, 0), nil)
 			var msg dnsmessage.Message
 			if err := msg.Unpack(answer); err != nil {
 				t.Fatalf("answer of %d bytes does not parse: %v", len(answer), err)
@@ -756,7 +711,7 @@ func TestShortAnswersAreUnchanged(t *testing.T) {
 	h := &Handler{client: staticClient{ips: ips}, timeout: time.Minute}
 	for _, network := range []net.Network{net.Network_UDP, net.Network_TCP} {
 		for _, ednsSize := range []int{0, 1232} {
-			if got := answerFor(t, h, network, queryFor(dnsmessage.TypeA, ednsSize)); !bytes.Equal(got, want) {
+			if got := answerFor(t, h, network, queryFor(dnsmessage.TypeA, ednsSize), nil); !bytes.Equal(got, want) {
 				t.Errorf("%v with EDNS size %d: answer %x, want %x", network, ednsSize, got, want)
 			}
 		}
@@ -771,36 +726,24 @@ func BenchmarkLocallyAnsweredQueryFlow(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
-		link := &transport.Link{Reader: &oneQueryReader{query: query}, Writer: buf.Discard}
-		h.Process(ctx, link, nil) // ends with the flow's canceled context, as every flow does
+		link := &buf.Link{Reader: &oneQueryReader{query: query}, Writer: buf.Discard}
+		h.Process(ctx, link) // ends with the flow's canceled context, as every flow does
 	}
 }
 
 type pr21SystemObserverClient struct {
-	localHits   atomic.Int32
-	contextHits atomic.Int32
-	scopedDest  net.Destination
+	localHits  atomic.Int32
+	scopedDest net.Destination
 }
 
-func (*pr21SystemObserverClient) Type() interface{} { return dns.ClientType() }
-func (*pr21SystemObserverClient) Start() error      { return nil }
-func (*pr21SystemObserverClient) Close() error      { return nil }
-
-func (c *pr21SystemObserverClient) LookupIP(domain string, opt dns.IPOption) ([]net.IP, uint32, error) {
-	c.localHits.Add(1)
-	return c.answer(opt), 60, nil
-}
-
-func (c *pr21SystemObserverClient) LookupIPContext(_ context.Context, _ string, opt dns.IPOption) ([]net.IP, uint32, error) {
-	c.contextHits.Add(1)
-	return c.answer(opt), 60, nil
-}
-
-func (*pr21SystemObserverClient) answer(opt dns.IPOption) []net.IP {
-	if opt.IPv6Enable && !opt.IPv4Enable {
-		return []net.IP{net.ParseIP("2001:db8::53")}
+func (c *pr21SystemObserverClient) LookupIP(ctx context.Context, _ string, opt dns.IPOption) ([]net.IP, uint32, error) {
+	if _, isolated := routing.DNSContextFromContext(ctx); !isolated {
+		c.localHits.Add(1)
 	}
-	return []net.IP{net.ParseIP("198.51.100.53")}
+	if opt.IPv6Enable && !opt.IPv4Enable {
+		return []net.IP{net.ParseIP("2001:db8::53")}, 60, nil
+	}
+	return []net.IP{net.ParseIP("198.51.100.53")}, 60, nil
 }
 
 func (*pr21SystemObserverClient) UsesSystemDNS(domain string) bool {
@@ -841,9 +784,6 @@ func (d *pr21Dialer) Dial(ctx context.Context, dest net.Destination) (stat.Conne
 	}
 	return net.DialTCP("tcp", nil, d.tcpAddr)
 }
-
-func (*pr21Dialer) DestIpAddress() net.IP                                 { return nil }
-func (*pr21Dialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 // PR 21 (F6): tests A, AAAA, HTTPS, SVCB, and TXT over BOTH UDP and TCP DNS ingress with a
 // local/system DNS observer confirming ZERO protected names leak locally, plus controlled SERVFAIL
@@ -929,7 +869,8 @@ func TestProtectedDNSOverUDPAndTCPIngressZeroLocalLeakAndControlledError(t *test
 		ctx := routing.ContextWithDNSContext(context.Background(), protectedKey)
 		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}})
 		done := make(chan error, 1)
-		go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, d) }()
+		dialWith(t, h, d)
+		go func() { done <- h.Process(ctx, &buf.Link{Reader: reader, Writer: replies}) }()
 		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, wire)))
 		var payload []byte
 		select {
@@ -1029,9 +970,6 @@ type asyncDropDialer struct {
 	answerCount int
 }
 
-func (*asyncDropDialer) DestIpAddress() net.IP                                 { return nil }
-func (*asyncDropDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
-
 var _ internet.Dialer = (*asyncDropDialer)(nil)
 
 func (d *asyncDropDialer) Dial(_ context.Context, _ net.Destination) (stat.Connection, error) {
@@ -1077,6 +1015,42 @@ func (d *asyncDropDialer) Dial(_ context.Context, _ net.Destination) (stat.Conne
 	return stat.Connection(client), nil
 }
 
+// dnsReplies hands over the DNS messages of reader until one cannot be read.
+func dnsReplies(reader dns_proto.MessageReader) <-chan dnsmessage.Message {
+	replies := make(chan dnsmessage.Message, 8)
+	go func() {
+		defer close(replies)
+		for {
+			b, err := reader.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg dnsmessage.Message
+			err = msg.Unpack(b.Bytes())
+			b.Release()
+			if err != nil {
+				return
+			}
+			replies <- msg
+		}
+	}()
+	return replies
+}
+
+func nextReply(t *testing.T, replies <-chan dnsmessage.Message) dnsmessage.Message {
+	t.Helper()
+	select {
+	case msg, ok := <-replies:
+		if !ok {
+			t.Fatal("the DNS replies ended")
+		}
+		return msg
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DNS reply (client hung instead of receiving SERVFAIL)")
+	}
+	return dnsmessage.Message{}
+}
+
 // Round 1 audit (Finding 8): when an upstream accepts a protected forwarded query and then
 // closes asynchronously, both default and scoped protected forwarding must emit a controlled
 // SERVFAIL without hanging and without sending duplicate replies for already-answered queries.
@@ -1095,18 +1069,6 @@ func TestProtectedDNSAsyncUpstreamFailureReturnsSERVFAILWithoutDuplicates(t *tes
 		Member:          "exit-a",
 		OwnerGeneration: 1,
 	}
-	namedQuery := func(id uint16, name string, qt dnsmessage.Type) []byte {
-		m := dnsmessage.Message{
-			Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
-			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: qt, Class: dnsmessage.ClassINET}},
-		}
-		raw, err := m.Pack()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-
 	for _, tc := range []struct {
 		name        string
 		domain      string
@@ -1136,12 +1098,13 @@ func TestProtectedDNSAsyncUpstreamFailureReturnsSERVFAILWithoutDuplicates(t *tes
 			ctx = routing.ContextWithDNSContext(ctx, protectedKey)
 
 			done := make(chan error, 1)
+			dialWith(t, h, dialer)
 			go func() {
-				done <- h.Process(ctx, &transport.Link{Reader: uplinkR, Writer: downlinkW}, dialer)
+				done <- h.Process(ctx, &buf.Link{Reader: uplinkR, Writer: downlinkW})
 			}()
 
 			reqWriter := &dns_proto.TCPWriter{Writer: uplinkW}
-			respReader := dns_proto.NewTCPReader(downlinkR)
+			replies := dnsReplies(dns_proto.NewTCPReader(downlinkR))
 			sendQ := func(id uint16) {
 				b := buf.New()
 				_, _ = b.Write(namedQuery(id, tc.domain, dnsmessage.TypeTXT))
@@ -1149,71 +1112,33 @@ func TestProtectedDNSAsyncUpstreamFailureReturnsSERVFAILWithoutDuplicates(t *tes
 					t.Fatalf("WriteMessage(%d): %v", id, err)
 				}
 			}
-			readMsg := func() dnsmessage.Message {
-				t.Helper()
-				ch := make(chan dnsmessage.Message, 1)
-				errCh := make(chan error, 1)
-				go func() {
-					rb, err := respReader.ReadMessage()
-					if err != nil {
-						errCh <- err
-						return
-					}
-					defer rb.Release()
-					var msg dnsmessage.Message
-					if err := msg.Unpack(rb.Bytes()); err != nil {
-						errCh <- err
-						return
-					}
-					ch <- msg
-				}()
-				select {
-				case msg := <-ch:
-					return msg
-				case err := <-errCh:
-					t.Fatalf("ReadMessage failed: %v", err)
-				case <-time.After(2 * time.Second):
-					t.Fatalf("timed out waiting for DNS reply (client hung instead of receiving SERVFAIL)")
-				}
-				return dnsmessage.Message{}
-			}
-
 			if tc.answerFirst {
 				sendQ(101)
-				first := readMsg()
+				first := nextReply(t, replies)
 				if first.ID != 101 || first.RCode != dnsmessage.RCodeSuccess || len(first.Answers) != 1 {
 					t.Fatalf("first query = id %d rcode %v answers %d, want id 101 NOERROR with 1 TXT", first.ID, first.RCode, len(first.Answers))
 				}
 			}
 			sendQ(102)
-			failed := readMsg()
+			failed := nextReply(t, replies)
 			if failed.ID != 102 || failed.RCode != dnsmessage.RCodeServerFailure {
 				t.Fatalf("async-closed query = id %d rcode %v, want id 102 SERVFAIL", failed.ID, failed.RCode)
 			}
 
 			// Verify no duplicate reply arrives for id 101 or 102.
-			dupCh := make(chan dnsmessage.Message, 1)
-			dupDone := make(chan struct{})
-			go func() {
-				defer close(dupDone)
-				if rb, err := respReader.ReadMessage(); err == nil {
-					var m dnsmessage.Message
-					if m.Unpack(rb.Bytes()) == nil {
-						dupCh <- m
-					}
-					rb.Release()
-				}
-			}()
 			select {
-			case dup := <-dupCh:
-				t.Fatalf("unexpected duplicate reply after async failure: id=%d rcode=%v", dup.ID, dup.RCode)
+			case dup, ok := <-replies:
+				if ok {
+					t.Fatalf("unexpected duplicate reply after async failure: id=%d rcode=%v", dup.ID, dup.RCode)
+				}
 			case <-time.After(150 * time.Millisecond):
 			}
 			_ = uplinkW.Close()
 			cancel()
 			<-done
 			_ = downlinkW.Close()
-			<-dupDone
+			for range replies {
+			}
 		})
 	}
 }
@@ -1295,9 +1220,6 @@ func (d *scopedOverlapDialer) Dial(context.Context, net.Destination) (stat.Conne
 	return d.conn, nil
 }
 
-func (d *scopedOverlapDialer) DestIpAddress() net.IP                                 { return nil }
-func (d *scopedOverlapDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
-
 // Round 2 audit (Finding 8): deterministic overlapping-failure test verifying mutually exclusive
 // single-reply ownership between reader delivery (`completeQuery`) and concurrent failure handling
 // (`failClose`) for both default (`upstream`) and scoped (`Handler.Process` `pump` + `sendLoop`)
@@ -1317,18 +1239,6 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		copy(frame[2:], raw)
 		return frame
 	}
-	packQuery := func(id uint16, name string) []byte {
-		m := dnsmessage.Message{
-			Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
-			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
-		}
-		raw, err := m.Pack()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-
 	t.Run("default-upstream-failClose-beats-reader-two-frames", func(t *testing.T) {
 		var mu sync.Mutex
 		counts := map[uint16]int{}
@@ -1420,7 +1330,7 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		}
 		overlapConn := &scopedOverlapConn{
 			reader:     rawReader,
-			firstWant:  2 + len(packQuery(101, "scoped.corp.test.")),
+			firstWant:  2 + len(namedQuery(101, "scoped.corp.test.", dnsmessage.TypeTXT)),
 			wroteFirst: make(chan struct{}),
 		}
 		obs := &pr21SystemObserverClient{
@@ -1442,15 +1352,16 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		})
 
 		procDone := make(chan error, 1)
+		dialWith(t, h, dialer)
 		go func() {
-			procDone <- h.Process(ctx, &transport.Link{Reader: uplinkR, Writer: downlinkW}, dialer)
+			procDone <- h.Process(ctx, &buf.Link{Reader: uplinkR, Writer: downlinkW})
 		}()
 
 		reqWriter := &dns_proto.TCPWriter{Writer: uplinkW}
-		respReader := dns_proto.NewTCPReader(downlinkR)
+		replies := dnsReplies(dns_proto.NewTCPReader(downlinkR))
 		sendQ := func(id uint16) {
 			b := buf.New()
-			_, _ = b.Write(packQuery(id, "scoped.corp.test."))
+			_, _ = b.Write(namedQuery(id, "scoped.corp.test.", dnsmessage.TypeTXT))
 			if err := reqWriter.WriteMessage(b); err != nil {
 				t.Fatalf("WriteMessage(%d): %v", id, err)
 			}
@@ -1464,44 +1375,13 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		// Query 102 fails Write in sendLoop -> failClose claims BOTH 101 and 102 for SERVFAIL.
 		sendQ(102)
 
-		var mu sync.Mutex
 		counts := map[uint16]int{}
-		readReply := func() dnsmessage.Message {
-			t.Helper()
-			ch := make(chan dnsmessage.Message, 1)
-			errCh := make(chan error, 1)
-			go func() {
-				rb, err := respReader.ReadMessage()
-				if err != nil {
-					errCh <- err
-					return
-				}
-				defer rb.Release()
-				var m dnsmessage.Message
-				if err := m.Unpack(rb.Bytes()); err != nil {
-					errCh <- err
-					return
-				}
-				ch <- m
-			}()
-			select {
-			case m := <-ch:
-				return m
-			case err := <-errCh:
-				t.Fatalf("ReadMessage failed: %v", err)
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for scoped SERVFAIL")
-			}
-			return dnsmessage.Message{}
-		}
 		for range 2 {
-			m := readReply()
+			m := nextReply(t, replies)
 			if m.RCode != dnsmessage.RCodeServerFailure {
 				t.Fatalf("scoped failClose reply id=%d rcode=%v, want SERVFAIL", m.ID, m.RCode)
 			}
-			mu.Lock()
 			counts[m.ID]++
-			mu.Unlock()
 		}
 
 		// Release BOTH buffered TCP frames for 101 into the live scoped pump goroutine.
@@ -1513,21 +1393,11 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		}
 
 		// Verify pump emitted ZERO duplicate replies for 101 or 102.
-		extraCh := make(chan dnsmessage.Message, 1)
-		extraDone := make(chan struct{})
-		go func() {
-			defer close(extraDone)
-			if rb, err := respReader.ReadMessage(); err == nil {
-				var m dnsmessage.Message
-				if m.Unpack(rb.Bytes()) == nil {
-					extraCh <- m
-				}
-				rb.Release()
-			}
-		}()
 		select {
-		case dup := <-extraCh:
-			t.Fatalf("scoped pump forwarded duplicate buffered reply after failClose: id=%d rcode=%v", dup.ID, dup.RCode)
+		case dup, ok := <-replies:
+			if ok {
+				t.Fatalf("scoped pump forwarded duplicate buffered reply after failClose: id=%d rcode=%v", dup.ID, dup.RCode)
+			}
 		case <-time.After(150 * time.Millisecond):
 		}
 
@@ -1535,10 +1405,9 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		cancel()
 		<-procDone
 		_ = downlinkW.Close()
-		<-extraDone
+		for range replies {
+		}
 
-		mu.Lock()
-		defer mu.Unlock()
 		if counts[101] != 1 || counts[102] != 1 {
 			t.Fatalf("scoped overlapping two-frame failure reply counts = %v, want map[101:1 102:1]", counts)
 		}
@@ -1556,7 +1425,7 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 			t.Fatalf("failClose pending = %+v, want only id 102", pending)
 		}
 
-		su := &scopedUpstream{conn: &outboundConn{connReady: make(chan struct{}, 1)}, send: make(chan scopedQuery, 4)}
+		su := &scopedUpstream{upstream: upstream{conn: &outboundConn{connReady: make(chan struct{}, 1)}, send: make(chan scopedQuery, 4)}}
 		su.enqueue(scopedQuery{msg: buf.New(), domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 101, protected: true})
 		su.enqueue(scopedQuery{msg: buf.New(), domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 102, protected: true})
 		(<-su.send).msg.Release()

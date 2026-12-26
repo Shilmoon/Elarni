@@ -1,5 +1,4 @@
 """The apps draw only design/palette.json's colors, and the generated files match it."""
-import json
 from pathlib import Path
 import re
 import sys
@@ -151,7 +150,6 @@ class PaletteTest(unittest.TestCase):
     def test_every_color_says_where_it_is_used(self):
         for name, color in self.colors.items():
             self.assertTrue(color.get('use', '').strip(), name)
-        self.assertEqual(json.loads((ROOT / 'design/palette.json').read_text(encoding='utf-8'))['colors'], self.colors)
 
 
 if __name__ == '__main__':

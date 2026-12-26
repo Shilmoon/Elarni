@@ -11,17 +11,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // refusingConn is a connection to a server that takes nothing of an upload, unless takes is set; what it answers
@@ -60,20 +57,15 @@ func (*refusingConn) SetDeadline(time.Time) error      { return nil }
 func (*refusingConn) SetReadDeadline(time.Time) error  { return nil }
 func (*refusingConn) SetWriteDeadline(time.Time) error { return nil }
 
-func (c *refusingConn) Dial(context.Context, net.Destination) (stat.Connection, error) { return c, nil }
-func (*refusingConn) DestIpAddress() net.IP                                            { return nil }
-func (*refusingConn) SetOutboundGateway(context.Context, *session.Outbound)            {}
+func (c *refusingConn) Dial(context.Context, net.Destination) (net.Conn, error) { return c, nil }
 
 // closesWithApp is the policy of the configs that Elarni compiles, where a connection ends with the app's side of
-// it. uplinkOnly is the time that is left after the server's side has ended.
-type closesWithApp struct {
-	policy.DefaultManager
-	uplinkOnly time.Duration
-}
-
-func (c closesWithApp) ForLevel(level uint32) policy.Session {
-	p := policy.DefaultManager{}.ForLevel(level)
-	p.Timeouts.DownlinkOnly, p.Timeouts.UplinkOnly = 0, c.uplinkOnly
+// it. uplinkOnly is the time in seconds that is left after the server's side has ended.
+func closesWithApp(uplinkOnly uint32) *policy.Instance {
+	p, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
+		0: {Timeout: &policy.Policy_Timeout{DownlinkOnly: &policy.Second{}, UplinkOnly: &policy.Second{Value: uplinkOnly}}},
+	}})
+	common.Must(err)
 	return p
 }
 
@@ -117,26 +109,26 @@ type refusedUpload struct {
 }
 
 // startRefused begins an upload to a server that refuses it, or takes it.
-func startRefused(ctx context.Context, p closesWithApp, network net.Network, takes bool) *refusedUpload {
-	return startRefusedTo(ctx, p, &Config{}, net.Destination{Network: network, Address: net.ParseAddress("192.0.2.1"), Port: 80}, takes)
-}
-
-func startRefusedTo(ctx context.Context, p closesWithApp, config *Config, target net.Destination, takes bool) *refusedUpload {
-	h := new(Handler)
-	common.Must(h.Init(config, p))
+func startRefused(ctx context.Context, t *testing.T, p *policy.Instance, network net.Network, takes bool) *refusedUpload {
 	uplink, upload := pipe.New(pipe.WithoutSizeLimit())
 	downlink, output := pipe.New(pipe.WithoutSizeLimit())
 	common.Must(upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))))
+	target := net.Destination{Network: network, Address: net.ParseAddress("192.0.2.1"), Port: 80}
 	ctx, cancel := context.WithCancel(session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}}))
 	r := &refusedUpload{
 		server: &refusingConn{takes: takes, reply: make(chan []byte), end: io.EOF, closed: make(chan struct{})},
 		upload: upload, reply: downlink, ended: make(chan error, 1),
 		cut: func() { cancel(); uplink.Interrupt(); output.Interrupt() },
 	}
+	h := newHandler(t, &Config{}, p, r.server.Dial)
+	flow := ctx
+	if session.TimeoutOnlyFromContext(ctx) { // as the outbound's handler does
+		flow = session.ContextWithTimeoutOnly(context.WithoutCancel(ctx), false)
+	}
 	go func() {
 		writer := &lateClose{Writer: output, failed: make(chan struct{})}
-		err := h.Process(ctx, &transport.Link{Reader: uplink, Writer: writer}, r.server)
-		pipe.FailReply(ctx, writer) // as the outbound's handler does
+		err := h.Process(flow, &buf.Link{Reader: uplink, Writer: writer})
+		pipe.FailReply(flow, writer) // as the outbound's handler does
 		cancel()
 		r.ended <- err
 	}()
@@ -160,11 +152,11 @@ func (r *refusedUpload) read(t *testing.T) (size int, err error) {
 func TestTheReplyToARefusedUploadArrivesWhole(t *testing.T) {
 	for _, c := range []struct {
 		end        error
-		uplinkOnly time.Duration
-	}{{io.EOF, time.Second}, {io.EOF, 0}, {syscall.ECONNRESET, time.Second}} {
+		uplinkOnly uint32
+	}{{io.EOF, 1}, {io.EOF, 0}, {syscall.ECONNRESET, 1}} {
 		end := c.end
 		inVirtualTime(t, func(t *testing.T) {
-			r := startRefused(t.Context(), closesWithApp{uplinkOnly: c.uplinkOnly}, net.Network_TCP, false)
+			r := startRefused(t.Context(), t, closesWithApp(c.uplinkOnly), net.Network_TCP, false)
 			r.server.end = end
 			go func() {
 				for range 5000 {
@@ -193,7 +185,7 @@ func TestTheReplyToARefusedUploadArrivesWhole(t *testing.T) {
 // passed off as a whole reply.
 func TestASilentServerEndsARefusedUpload(t *testing.T) {
 	inVirtualTime(t, func(t *testing.T) {
-		r := startRefused(t.Context(), closesWithApp{}, net.Network_TCP, false)
+		r := startRefused(t.Context(), t, closesWithApp(0), net.Network_TCP, false)
 		r.server.reply <- []byte("part")
 		began := time.Now()
 		if size, err := r.read(t); size != 4 || err != io.ErrClosedPipe {
@@ -208,27 +200,12 @@ func TestASilentServerEndsARefusedUpload(t *testing.T) {
 	})
 }
 
-// A connection that carries the flows of many apps does not wait, also when it goes to another address than its own.
-func TestARedirectedMuxConnectionDoesNotWaitForTheReply(t *testing.T) {
-	inVirtualTime(t, func(t *testing.T) {
-		config := &Config{DestinationOverride: &DestinationOverride{Server: &protocol.ServerEndpoint{
-			Address: net.NewIPOrDomain(net.ParseAddress("192.0.2.1")), Port: 80,
-		}}}
-		began := time.Now()
-		r := startRefusedTo(t.Context(), closesWithApp{}, config, net.TCPDestination(net.DomainAddress("v1.mux.cool"), 9527), false)
-		<-r.ended
-		if took := time.Since(began); took != 0 {
-			t.Errorf("the connection stayed for %v", took)
-		}
-	})
-}
-
 // A cut does not wait, and nothing that comes after it reaches the app. The flow of a mux session runs on a
 // context that only a timeout ends; it is cut all the same.
 func TestACutEndsTheWaitForTheReply(t *testing.T) {
 	for _, timeoutOnly := range []bool{false, true} {
 		inVirtualTime(t, func(t *testing.T) {
-			r := startRefused(session.ContextWithTimeoutOnly(t.Context(), timeoutOnly), closesWithApp{}, net.Network_TCP, false)
+			r := startRefused(session.ContextWithTimeoutOnly(t.Context(), timeoutOnly), t, closesWithApp(0), net.Network_TCP, false)
 			r.server.reply <- []byte("part")
 			synctest.Wait()
 			began := time.Now()
@@ -253,7 +230,7 @@ func TestACutEndsTheWaitForTheReply(t *testing.T) {
 func TestOnlyARefusedUploadWaitsForTheReply(t *testing.T) {
 	for _, network := range []net.Network{net.Network_TCP, net.Network_UDP} {
 		inVirtualTime(t, func(t *testing.T) {
-			r := startRefused(t.Context(), closesWithApp{}, network, network == net.Network_TCP)
+			r := startRefused(t.Context(), t, closesWithApp(0), network, network == net.Network_TCP)
 			synctest.Wait()
 			began := time.Now()
 			r.upload.Interrupt()

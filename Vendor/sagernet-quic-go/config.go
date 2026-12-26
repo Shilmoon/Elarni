@@ -22,14 +22,6 @@ func (c *Config) maxRetryTokenAge() time.Duration {
 	return c.handshakeTimeout()
 }
 
-// initialPacketSize is the size of the first packets: the configured one, or the default.
-func (c *Config) initialPacketSize() protocol.ByteCount {
-	if c.InitialPacketSize == 0 {
-		return protocol.InitialPacketSize
-	}
-	return protocol.ByteCount(c.InitialPacketSize)
-}
-
 // initialPacketSizeIsFloor says if the application set InitialPacketSize as the smallest packet
 // size it accepts. The default and Chrome's size fall back to 1200 bytes instead.
 func (c *Config) initialPacketSizeIsFloor() bool {

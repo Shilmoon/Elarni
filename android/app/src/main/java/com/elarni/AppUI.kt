@@ -688,7 +688,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
                                 "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, navigate = ::navigate)
                                 "routeDNS" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns", navigate = ::navigate)
-                                "policyGroups" -> PolicyGroupsListScreen(catalog, state, state.busy, activity, ::navigate)
+                                "policyGroups" -> PolicyGroupsListScreen(catalog, state, state.busy, ::navigate)
                                 "policyGroup" -> PolicyGroupEditorScreen(catalog, id, state.busy, activity, ::navigate) { back() }
                                 "policyRepair" -> PolicyRepairScreen(catalog, state, state.busy, activity, ::navigate)
                                 "customDNS" -> CustomDnsEditor(catalog, state.busy, activity)
@@ -743,9 +743,6 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                         routingViewed,
                                         { routingViewed = it },
                                         ::navigate,
-                                        tunnelOpen = state.tunnelOpen,
-                                        tunnelKeepDiscovery = state.keepDiscovery,
-                                        lockdown = state.lockdown,
                                         appState = state,
                                         showConnections = routingConnectionsSheet,
                                         onShowConnections = { routingConnectionsSheet = true },
@@ -764,7 +761,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 if (!runs && waits == WaitStrip.WORDS) WaitingLine()
                                 else Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                                     LinearProgressIndicator(Modifier.weight(1f))
-                                    if (runs) TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
+                                    if (runs) TextButton({ if (state.refreshing) activity.repository.cancelUpdate() else activity.repository.cancel() }) { Text(tr(R.string.cancel)) }
                                 }
                             }
                         }
@@ -925,10 +922,6 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
         val serverUnused = state.connection == "connected" && state.trafficState == "serverUnused"
         val warned = serverUnused || noTraffic || stalled
-        remember(catalog, state.activeNode, noTraffic, state.usingPreviousConfig) { state.trojanMux(catalog) }?.let { running ->
-            if (catalog.configRefusal(running) == "sharing_disabled") HomeNotice(tr(R.string.mux_may_be_the_cause_provider), null)
-            else HomeNotice(tr(R.string.mux_may_be_the_cause), null, tr(R.string.turn_mux_off) to { activity.run("turnTrojanMuxOff", obj("id" to running)) })
-        }
         val warning = Palette.warning.current
         ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (warned) warning else null)
         Text(when (state.connection) { "connected" -> if (serverUnused) tr(R.string.connected_server_not_used) else if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
@@ -1457,15 +1450,11 @@ internal fun transportParts(node: JSONObject, dnsTunnel: String?): List<String> 
     else -> null
 }
 
-@Composable private fun DetailValue(label: String, value: String, caption: String? = null, actions: @Composable RowScope.() -> Unit = {}) {
-    Column {
+@Composable private fun DetailValue(label: String, value: String) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
             Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End)
-            actions()
         }
-        if (caption != null) Text(caption, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End)
-    }
 }
 
 // Display-only fallback: fill missing traffic/expiry counters from the live account page without persisting them.
@@ -1475,30 +1464,6 @@ internal fun metadataWithAccountUsage(metadata: JSONObject, account: JSONObject?
         listOf("upload", "download", "total", "expire").forEach { key ->
             if (!has(key) && !liveUsage.isNull(key)) put(key, liveUsage.get(key))
         }
-    }
-}
-
-internal data class DeviceIDCacheKey(
-    val id: String, val installationID: String, val url: String, val format: String,
-    val formatLink: String, val lastSuccessfulFetch: String, val deviceSalt: String, val httpHost: String,
-)
-
-internal fun deviceIDCacheKey(id: String, installationID: String, source: JSONObject): DeviceIDCacheKey {
-    val format = source.string("format", "source")
-    val lastFetch = if (source.isNull("lastSuccessfulFetch")) "" else source.opt("lastSuccessfulFetch")?.toString() ?: ""
-    return DeviceIDCacheKey(id, installationID, source.string("url"), format,
-        source.mapObject("links").string(format), lastFetch, source.string("deviceSalt"), source.mapObject("fetchOptions").string("httpHost"))
-}
-
-// Caches only non-null results so a transient failure retries on the next recomposition instead of sticking.
-internal class DeviceIDCache {
-    private var lastKey: DeviceIDCacheKey? = null
-    private var cached: String? = null
-    fun resolve(key: DeviceIDCacheKey, load: () -> String): String? {
-        if (key == lastKey && cached != null) return cached
-        val value = runCatching(load).getOrNull()
-        lastKey = key; cached = value
-        return value
     }
 }
 
@@ -1600,10 +1565,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
         if (remote) {
-            val deviceIDCache = remember { DeviceIDCache() }
-            val deviceID = deviceIDCache.resolve(deviceIDCacheKey(id, catalog.data.string("installationID"), source)) {
-                catalog.deviceID(id)
-            }
+            val deviceID = remember(catalog, source) { runCatching { catalog.deviceID(id) }.getOrNull() }
             SettingsGroup(footer = tr(R.string.elarni_sends_each_provider_a_different)) {
                 SettingsTile(tr(R.string.device_id), deviceID?.let { "${it.take(8)}…${it.takeLast(4)}" } ?: tr(R.string.unavailable),
                     below = if (metadata.optBoolean("deviceRegistered")) {{ Text(tr(R.string.registered_set_by_your_provider), style = MaterialTheme.typography.bodySmall, color = muted) }} else null,
@@ -1701,28 +1663,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }, confirmButton = { TextButton({ showingHidden = false }) { Text(tr(R.string.close)) } })
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
-    if (deletingSourceImpact) {
-        PolicyImpactDialog(
-            catalog = catalog,
-            title = tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
-            baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }) },
-            confirmLabel = tr(R.string.delete),
-            destructive = true,
-            mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
-            excludedRefs = (nodes + hidden).mapTo(HashSet()) { id to it.string("id") },
-            busy = busy,
-            activity = activity,
-            onDismiss = { deletingSourceImpact = false },
-            onProceed = { resolution, replacement ->
-                deletingSourceImpact = false
-                val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
-                    if (resolution != null) put("policyResolution", resolution)
-                    if (replacement != null) put("replacementServer", replacement)
-                }
-                activity.run("deleteSource", args) { navigate("", "") }
-            },
-        )
-    }
+    if (deletingSourceImpact) DeleteSourceImpactDialog(catalog, source, activity, busy, { deletingSourceImpact = false }) { navigate("", "") }
     deletingNodesImpact?.let { ids ->
         val count = trPlural(R.plurals.server_count, ids.size)
         PolicyImpactDialog(
@@ -1736,14 +1677,9 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             busy = busy,
             activity = activity,
             onDismiss = { deletingNodesImpact = null },
-            onProceed = { resolution, replacement ->
-                deletingNodesImpact = null
-                val args = obj("ids" to JSONArray(ids), "expectedRevision" to catalog.revision).apply {
-                    if (resolution != null) put("policyResolution", resolution)
-                    if (replacement != null) put("replacementServer", replacement)
-                }
-                activity.run("deleteNodes", args) { selecting = false; chosen = emptyList() }
-            },
+            command = "deleteNodes",
+            args = obj("ids" to JSONArray(ids)),
+            done = { selecting = false; chosen = emptyList() },
         )
     }
 }
@@ -1788,6 +1724,27 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     }, dismissButton = { TextButton(dismiss, enabled = !busy) { Text(tr(R.string.cancel)) } })
 }
 
+/** Deleting a subscription or a group whose servers routing rules may name. */
+@Composable private fun DeleteSourceImpactDialog(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit, done: () -> Unit = {}) {
+    val id = source.string("id")
+    val nodes = source.objects("nodes")
+    PolicyImpactDialog(
+        catalog = catalog,
+        title = tr(if (source.has("url")) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
+        baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }) },
+        confirmLabel = tr(R.string.delete),
+        destructive = true,
+        mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
+        excludedRefs = (nodes + source.objects("hiddenNodes")).mapTo(HashSet()) { id to it.string("id") },
+        busy = busy,
+        activity = activity,
+        onDismiss = dismiss,
+        command = "deleteSource",
+        args = obj("id" to id),
+        done = done,
+    )
+}
+
 // Touch and hold on a subscription, on Subscriptions and on Home: the actions of its page.
 @Composable private fun SourceMenu(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, open: Boolean, dnsTunnels: Set<String>, dismiss: () -> Unit) {
     val id = source.string("id")
@@ -1806,29 +1763,8 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
     if (deleting) {
-        if (catalog.hasPolicyState) {
-            val allNodes = source.objects("nodes") + source.objects("hiddenNodes")
-            PolicyImpactDialog(
-                catalog = catalog,
-                title = tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
-                baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) },
-                confirmLabel = tr(R.string.delete),
-                destructive = true,
-                mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
-                excludedRefs = allNodes.mapTo(HashSet()) { id to it.string("id") },
-                busy = busy,
-                activity = activity,
-                onDismiss = { deleting = false },
-                onProceed = { resolution, replacement ->
-                    deleting = false
-                    val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
-                        if (resolution != null) put("policyResolution", resolution)
-                        if (replacement != null) put("replacementServer", replacement)
-                    }
-                    activity.run("deleteSource", args)
-                },
-            )
-        } else AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers)) },
+        if (catalog.hasPolicyState) DeleteSourceImpactDialog(catalog, source, activity, busy, { deleting = false })
+        else AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers)) },
             text = { Text(remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) }) },
             confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) },
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.delete)) } },
@@ -1939,14 +1875,9 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
             busy = state.busy,
             activity = activity,
             onDismiss = { deletingNodeImpact = false },
-            onProceed = { resolution, replacement ->
-                deletingNodeImpact = false
-                val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
-                    if (resolution != null) put("policyResolution", resolution)
-                    if (replacement != null) put("replacementServer", replacement)
-                }
-                activity.run("deleteNode", args) { navigate("", "") }
-            },
+            command = "deleteNode",
+            args = obj("id" to id),
+            done = { navigate("", "") },
         )
     }
 }
@@ -2185,9 +2116,9 @@ internal fun noticeParagraphs(text: String): List<String> = text.replace("\r\n",
 }
 fun pingFresh(node: JSONObject, result: JSONObject, time: Double) = result.string("configurationRevision") == node.string("configurationRevision", node.string("id")) && time - result.optDouble("timestamp", 0.0) in 0.0..300.0
 // Failures of a test that did not run against the server: another test or no connection, a test method or profile
-// it does not support, a cancel, and settings, asset and storage checks.
+// it does not support, a cancel, and settings, asset and storage checks. So is every "probe_" code, the core's scheduler's.
 private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "per_app_target_chained", "assets_unavailable",
-    "probe_busy", "probe_cancelled", "cancelled", "not_found", "input_too_large")
+    "cancelled", "not_found", "input_too_large")
 /** A failed test that no check could run for ([Engine.uncheckable]): the server's state is unknown, not failed. */
 internal fun pingUncheckable(result: JSONObject) = result.string("status") == "failed" && result.optBoolean("uncheckable")
 /** What an exit check's line says when it did not succeed: one refused because no check can verify the server
@@ -2202,7 +2133,7 @@ internal fun subscriptionMoves(catalog: Catalog) = catalog.sources.filter { it.o
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false
     val code = result.string("error")
-    return code !in pingNotRun && listOf("invalid_", "storage_", "policy_").none(code::startsWith)
+    return code !in pingNotRun && listOf("invalid_", "storage_", "policy_", "probe_").none(code::startsWith)
 }
 internal fun connectionStatusRes(connection: String): Int? = when (connection) {
     "connected" -> R.string.connected
@@ -2475,7 +2406,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "per_app_needs_app" -> R.string.per_app_needs_app
     "per_app_proxy_own_port" -> R.string.per_app_proxy_own_port
     "per_app_too_many" -> R.string.up_to_256_apps_can_be_listed
-    "invalid_per_app", "app_unavailable" -> R.string.select_installed_android_apps_and_a
+    "invalid_per_app" -> R.string.select_installed_android_apps_and_a
     "invalid_automation" -> R.string.check_the_automation_s_group_selected
     "inbound_credentials_required" -> R.string.save_a_proxy_username_and_password
     "invalid_backup" -> R.string.the_backup_or_password_is_invalid
@@ -2524,7 +2455,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     PolicyRouting.ERR_ASSETS_MISSING -> R.string.policy_error_assets_missing
     PolicyRouting.ERR_DNS_CONFLICT -> R.string.policy_error_dns_conflict
     PolicyRouting.ERR_RUNTIME_UNSUPPORTED -> R.string.policy_error_runtime_unsupported
-    PolicyRouting.ERR_REVISION_CONFLICT, "revision_conflict" -> R.string.policy_error_revision_conflict
+    PolicyRouting.ERR_REVISION_CONFLICT -> R.string.policy_error_revision_conflict
     PolicyRouting.ERR_SESSION_CHANGED -> R.string.policy_error_session_changed
     PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE -> R.string.policy_error_export_not_representable
     else -> null

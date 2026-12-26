@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from script_loader import load_script  # noqa: E402
@@ -32,8 +33,9 @@ class CiWait(unittest.TestCase):
         self.status = 'completed'
         self.pauses = []
         self.module.gh = self.gh
-        self.module.time.sleep = self.pauses.append
-        self.addCleanup(setattr, self.module.time, 'sleep', __import__('time').sleep)
+        pause = mock.patch.object(self.module.time, 'sleep', self.pauses.append)
+        pause.start()
+        self.addCleanup(pause.stop)
 
     def gh(self, *args, check=True, timeout=None):
         self.calls.append(args)

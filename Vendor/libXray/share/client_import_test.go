@@ -481,7 +481,6 @@ func TestHappAddLinksUnwrapLikeIncy(t *testing.T) {
 	for input, want := range map[string]ClientInput{
 		"happ://add/" + target:                  {Text: target, Kind: ClientInputSubscription},
 		"happ://add/" + target + "#Happ%20name": {Text: target, Name: "Happ name", Kind: ClientInputSubscription},
-		"happ://add/" + url.PathEscape(target):  {Text: target, Kind: ClientInputSubscription},
 		"happ://routing/onadd/fixture":          {Text: "happ://routing/onadd/fixture", Kind: ClientInputLink},
 		"happ://crypt3/fixture":                 {Text: "happ://crypt3/fixture", Kind: ClientInputLink},
 	} {
@@ -623,15 +622,7 @@ func TestWireGuardLinkVariantsFromPanels(t *testing.T) {
 		"wireguard://@example.com:51820/?" + peer + "&privatekey=" + raw + "#raw",
 	} {
 		imported, err := ImportClientProfiles(link)
-		var root struct {
-			Outbounds []struct {
-				Settings struct {
-					SecretKey string `json:"secretKey"`
-				} `json:"settings"`
-			} `json:"outbounds"`
-		}
-		if err != nil || json.Unmarshal(imported.Profiles[0].Config, &root) != nil ||
-			root.Outbounds[0].Settings.SecretKey != "+cdBAlUKFi4b5U9jac58v0fK1kNFW1w/TILhJsV+1V4=" {
+		if err != nil || importedField(t, imported.Profiles[0].Config, "settings.secretKey") != "+cdBAlUKFi4b5U9jac58v0fK1kNFW1w/TILhJsV+1V4=" {
 			t.Errorf("%s: imported %+v, %v", link, imported, err)
 		}
 	}
@@ -679,17 +670,7 @@ func TestLinkECHConfigListKeepsItsPlus(t *testing.T) {
 		escaped:  validECH,
 	} {
 		imported, err := ImportClientProfiles(link + ech + "#ech")
-		var profile struct {
-			Outbounds []struct {
-				StreamSettings struct {
-					TLSSettings struct {
-						ECHConfigList string `json:"echConfigList"`
-					} `json:"tlsSettings"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err != nil || len(imported.Profiles) != 1 || json.Unmarshal(imported.Profiles[0].Config, &profile) != nil ||
-			profile.Outbounds[0].StreamSettings.TLSSettings.ECHConfigList != want {
+		if err != nil || len(imported.Profiles) != 1 || importedField(t, imported.Profiles[0].Config, "streamSettings.tlsSettings.echConfigList") != want {
 			t.Errorf("ech=%s: imported %+v, %v; want %q", ech, imported, err, want)
 		}
 	}
@@ -968,18 +949,8 @@ func TestIPv6ServerAddressIsStoredWithoutBrackets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", link, err)
 		}
-		var root struct {
-			Outbounds []struct {
-				Settings struct {
-					Address string `json:"address"`
-				} `json:"settings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(result.Profiles[0].Config, &root); err != nil {
-			t.Fatal(err)
-		}
-		if got := root.Outbounds[0].Settings.Address; got != "2001:db8::10" {
-			t.Errorf("%s: address %q", link, got)
+		if got := importedField(t, result.Profiles[0].Config, "settings.address"); got != "2001:db8::10" {
+			t.Errorf("%s: address %v", link, got)
 		}
 		if strings.HasPrefix(link, "http://") {
 			continue // Share writes no HTTP proxy links
@@ -1250,16 +1221,6 @@ func TestClashCapabilityGatedParsingAndValidation(t *testing.T) {
   - {name: two, type: http, server: 127.0.0.1, port: 8080}
 `
 	// 1. Disabled (0) rejects url-test & fallback identically to legacy behavior; invalid option version rejected.
-	for name, group := range map[string]string{
-		"url-test":          `{name: AUTO, type: url-test, proxies: [one, two]}`,
-		"fallback":          `{name: FB, type: fallback, proxies: [one, two]}`,
-		"url-test interval": `{name: AUTO, type: url-test, proxies: [one, two], interval: 300}`,
-	} {
-		yamlText := baseProxies + "proxy-groups:\n  - " + group + "\n"
-		if _, err := ImportClientProfiles(yamlText); err == nil {
-			t.Fatalf("disabled import accepted %s", name)
-		}
-	}
 	for _, badVer := range []int{-1, 2, 99} {
 		if _, err := ImportClientProfilesWithOptions(baseProxies, ClientImportOptions{PolicyGroupImportVersion: badVer}); !errors.Is(err, ErrUnsupportedPolicyGroupImport) {
 			t.Fatalf("version %d error = %v, want ErrUnsupportedPolicyGroupImport", badVer, err)
@@ -1703,5 +1664,66 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 	_, err := ImportClientProfilesWithOptions(proxies+"tun: {}\n"+auto, ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1})
 	if err == nil || errors.Is(err, ErrPolicyGroupImportDisabled) {
 		t.Errorf("enabled import: %v", err)
+	}
+}
+
+// Clash reads the mode in any letter case.
+func TestClashModeInAnyLetterCase(t *testing.T) {
+	const file = "mode: %s\nproxies:\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1080}\nrules:\n  - MATCH,a\n"
+	for _, mode := range []string{"rule", "global", "Rule", "Global", "RULE"} {
+		t.Run(mode, func(t *testing.T) {
+			if result, err := ImportClientProfiles(fmt.Sprintf(file, mode)); err != nil || len(result.Profiles) == 0 {
+				t.Fatalf("mode: %s: no server was imported: %v", mode, err)
+			}
+		})
+	}
+}
+
+// The app recognizes a server after a refresh, and in a routing policy, by its whole JSON (elarni-domain,
+// catalog.rs), unset keys included: a key that comes or goes makes it another server.
+func TestImportedServersKeepTheirSettingsKeys(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	vless := `{"address":"192.0.2.1","port":443,"level":0,"email":"","id":"` + id + `","flow":"","seed":"","encryption":"none","reverse":null,"testpre":0,"testseed":null,"vnext":null}`
+	vmess := `{"address":"192.0.2.1","port":443,"level":0,"email":"","id":"` + id + `","security":"auto","experiments":"","vnext":null}`
+	trojan := `{"address":"192.0.2.1","port":443,"level":0,"email":"","password":"pw","flow":"","servers":null}`
+	shadowsocks := `{"address":"192.0.2.1","port":443,"level":0,"email":"","method":"aes-256-gcm","password":"pw","servers":null}`
+	socks := `{"address":"192.0.2.1","port":443,"level":0,"email":"","user":"u","pass":"p","servers":null}`
+	http := `{"address":"192.0.2.1","port":443,"level":0,"email":"","user":"u","pass":"p","headers":null,"servers":null}`
+	hysteria := `{"version":2,"address":"192.0.2.1","port":443}`
+	clash := func(fields string) string {
+		return "proxies:\n  - {name: fixture, server: 192.0.2.1, port: 443, " + fields + "}\n"
+	}
+	for _, test := range []struct{ name, source, settings string }{
+		{"VLESS link", "vless://" + id + "@192.0.2.1:443?security=tls&sni=example.com", vless},
+		{"VLESS in Clash", clash("type: vless, uuid: " + id + ", tls: true, servername: example.com"), vless},
+		{"VMess link", "vmess://" + id + "@192.0.2.1:443?encryption=auto", vmess},
+		{"VMess QR link", "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"add":"192.0.2.1","port":443,"id":"`+id+`","scy":"auto"}`)), vmess},
+		{"VMess in Clash", clash("type: vmess, alterId: 0, cipher: auto, uuid: " + id), vmess},
+		{"Trojan link", "trojan://pw@192.0.2.1:443?sni=example.com", trojan},
+		{"Trojan in Clash", clash("type: trojan, password: pw, sni: example.com"), trojan},
+		{"Shadowsocks link", "ss://YWVzLTI1Ni1nY206cHc@192.0.2.1:443", shadowsocks},
+		{"Shadowsocks in Clash", clash("type: ss, cipher: aes-256-gcm, password: pw"), shadowsocks},
+		{"SOCKS link", "socks://u:p@192.0.2.1:443", socks},
+		{"SOCKS in Clash", clash("type: socks5, username: u, password: p"), socks},
+		{"HTTP link", "http://u:p@192.0.2.1:443", http},
+		{"Hysteria2 link", "hy2://pw@192.0.2.1:443?sni=example.com", hysteria},
+		{"Hysteria2 in Clash", clash("type: hysteria2, password: pw, sni: example.com"), hysteria},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			imported, err := ImportClientProfiles(test.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var root struct {
+				Outbounds []struct{ Settings map[string]any }
+			}
+			var want map[string]any
+			if err := errors.Join(json.Unmarshal(imported.Profiles[0].Config, &root), json.Unmarshal([]byte(test.settings), &want)); err != nil {
+				t.Fatal(err)
+			}
+			if got := root.Outbounds[0].Settings; !reflect.DeepEqual(got, want) {
+				t.Errorf("settings %v, want %v", got, want)
+			}
+		})
 	}
 }

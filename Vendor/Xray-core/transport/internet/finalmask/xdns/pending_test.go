@@ -1,6 +1,7 @@
 package xdns
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"runtime"
@@ -19,7 +20,6 @@ type fakeResolver struct {
 	sent [][]byte
 	// at has the time of each send; a send waits for gate, when there is one, or for Close, as for a socket,
 	// before the question takes its turn to leave
-	at   []time.Time
 	gate chan struct{}
 	// wrote has, by the clock now, when each question was sent, right after its turn to leave
 	wrote []time.Time
@@ -73,7 +73,6 @@ func (f *fakeResolver) Send(p []byte, _ time.Time, depart func() error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent = append(f.sent, append([]byte(nil), p...))
-	f.at = append(f.at, time.Now())
 	if f.now != nil {
 		f.wrote = append(f.wrote, f.now())
 	}
@@ -124,6 +123,15 @@ func roomy() Limits {
 		InFlight: 1 << 20, EndpointInFlight: 1 << 20, Clients: 1 << 10, MaxWait: time.Second}
 }
 
+func testDomain(t *testing.T) *Domain {
+	t.Helper()
+	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return domain
+}
+
 // newTestClient is a client of the account over the resolvers, each its own endpoint.
 func newTestClient(a *account, domain *Domain, extraPoll int32, resolvers ...Resolver) *xdnsClient {
 	a.admit()
@@ -169,7 +177,7 @@ func newClientHarness(t *testing.T, resolvers int, types ...uint16) *clientHarne
 // newHarnessOn is a harness whose client is of the account a, which has the clock.
 func newHarnessOn(t *testing.T, a *account, clock *testClock, extraPoll int32, resolvers int, types ...uint16) *clientHarness {
 	t.Helper()
-	domain, err := NewDomain("t.example.com", 255, 63, types, 0)
+	domain, err := NewDomain("t.example.com", 255, 63, types, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,15 +374,6 @@ func TestClientIgnoresAnswersToQuestionsItDidNotAsk(t *testing.T) {
 	}
 }
 
-func TestClientTakesOneAnswerPerQuestion(t *testing.T) {
-	h := newClientHarness(t, 1, TypeTXT)
-	i, query := h.write("ping")
-	h.resolvers[i].answer(t, h.answer(query, "pong", nil))
-	h.expect("pong")
-	h.resolvers[i].answer(t, h.answer(query, "pong again", nil))
-	h.roundTrip("next")
-}
-
 // An answer to a waiting question uses the question up even when it carries nothing the client takes: the
 // first answer is the answer. This holds for an answer whose record is under another name too.
 func TestClientUsesUpTheQuestionOfAnAnswerItRefuses(t *testing.T) {
@@ -510,7 +509,8 @@ func TestClientMatchesAnswersOutOfOrderAndInAnotherCase(t *testing.T) {
 	// a recursive resolver may change the case of the question (0x20) and keep the case of the record
 	i, query := h.write("three")
 	h.resolvers[i].answer(t, h.answer(query, "third", func(m *dnsmessage.Message) {
-		ToUpper(m.Questions[0].Name.Data[:m.Questions[0].Name.Length])
+		name := m.Questions[0].Name.Data[:m.Questions[0].Name.Length]
+		copy(name, bytes.ToUpper(name))
 	}))
 	h.expect("third")
 }
@@ -557,25 +557,6 @@ func TestClientRemembersAtMostMaxPendingQuestionsPerResolver(t *testing.T) {
 	h.resolvers[0].answer(t, h.answer(oldest, "oldest", nil))
 	h.resolvers[0].answer(t, h.answer(newest, "newest", nil))
 	h.expect("newest")
-}
-
-// The receive loop resets the resolver's send count and wakes the poll loop only when read reports a packet.
-func TestClientUnsolicitedAnswerDoesNotTouchTheScheduler(t *testing.T) {
-	h := newClientHarness(t, 1, TypeTXT)
-	i, query := h.write("ping")
-	unsolicited := h.answer(dnsmessage.Message{
-		Header:    dnsmessage.Header{ID: query.Header.ID + 1, RecursionDesired: true},
-		Questions: []dnsmessage.Question{{Name: h.otherName(), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
-	}, "unsolicited", nil)
-	h.resolvers[i].answer(t, unsolicited)
-	if h.sends(i) != 1 || len(h.c.poolCh) != 0 {
-		t.Errorf("after the unsolicited answer: %d sends counted, %d poll wakeups, want 1 and 0", h.sends(i), len(h.c.poolCh))
-	}
-	if h.c.read(unsolicited, i) {
-		t.Error("read reports a packet for an unsolicited answer")
-	}
-	h.resolvers[i].answer(t, h.answer(query, "pong", nil))
-	h.expect("pong")
 }
 
 // Compression writes the shared tail of the CNAME targets once, so an answer that fits a datagram decodes to

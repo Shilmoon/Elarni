@@ -5,10 +5,6 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
-/**
- * PR 36 Android deterministic release checkpoint, F7 capability intersection,
- * old-library refusal, and actual v1/v2 catalog rollback qualification (Plan §§4.7, 5.1, 6.1, 6.2).
- */
 class PolicyQualificationTest {
     private val installId = "b".repeat(64)
 
@@ -16,13 +12,6 @@ class PolicyQualificationTest {
         val err = runCatching(block).exceptionOrNull()
         assertTrue("Expected AppFailure($expected), got $err", err is AppFailure && err.code == expected)
     }
-
-    private fun xrayNode(id: String, host: String = "$id.example.invalid"): JSONObject = obj(
-        "id" to id, "name" to "Node $id", "format" to "xrayProfile",
-        "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless",
-            "settings" to obj("address" to host, "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"))))),
-        "configurationRevision" to "rev-$id",
-    )
 
     private fun baseV1Catalog(): Catalog = Catalog(obj(
         "version" to 1,
@@ -42,28 +31,6 @@ class PolicyQualificationTest {
         "selectedNodeId" to "nA",
     ))
 
-    private fun fixedPolicy() = obj(
-        "version" to 1,
-        "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to "c-fix", "domains" to JSONArray(listOf("full:fixed.example.invalid")),
-                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "nB"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )),
-    )
-
-    private fun groupPolicy(groupId: String = "g1") = obj(
-        "version" to 1,
-        "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to "c-grp", "domains" to JSONArray(listOf("full:group.example.invalid")),
-                "target" to obj("kind" to "group", "groupId" to groupId)),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )),
-    )
-
     private fun selectGroup(id: String = "g1") = obj(
         "id" to id, "name" to "Qual Group", "strategy" to "select",
         "members" to JSONArray(listOf(
@@ -79,9 +46,7 @@ class PolicyQualificationTest {
         var checkCalls = 0
         override fun policyCapabilities(): JSONObject = caps
         override fun runXrayFromJson(payload: JSONObject) { running = true }
-        override fun stopXray() { running = false }
         override fun xrayRunning(): Boolean = running
-        override fun readFailover(): JSONObject = obj()
         override fun activeCoreSessionId(): String = if (running) "sess-qual" else ""
         override fun readPolicyGroups(): JSONObject = obj(
             "session" to "sess-qual", "revision" to 1L, "policySequence" to 1L,
@@ -110,9 +75,6 @@ class PolicyQualificationTest {
         val compiled = PolicyRouting.RELEASE_CHECKPOINT
         assertEquals("A build that was not asked for more is legacy",
             PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag(System.getenv("ELARNI_POLICY_RELEASE")), compiled)
-        assertEquals(compiled.fixedTargetsEnabled, PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED)
-        assertEquals(compiled.policyGroupsEnabled, PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED)
-        assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
         val host = PolicyRouting.queryCapabilities(invoke = { _, _ -> obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1) })
         assertEquals(if (compiled.fixedTargetsEnabled) PolicyRouting.ROUTING_POLICY_VERSION else 0, host.manifest)
         assertEquals(if (compiled.policyGroupsEnabled) 1 else 0, host.selection)
@@ -132,14 +94,14 @@ class PolicyQualificationTest {
         val beforeProd = Catalog.canonical(prodCat.data)
         if (!compiled.fixedTargetsEnabled) {
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-                prodCat.updateRoutingPolicy("r1", fixedPolicy())
+                prodCat.updateRoutingPolicy("r1", serverPolicy("sub-a", "nB"))
             }
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-                Repository.saveRoutingWithPolicy(prodCat, "r1", """{"Name":"Route 1","RouteOrder":"block-proxy-direct"}""", fixedPolicy())
+                Repository.saveRoutingWithPolicy(prodCat, "r1", """{"Name":"Route 1","RouteOrder":"block-proxy-direct"}""", serverPolicy("sub-a", "nB"))
             }
             val fixedBackup = obj(
                 "version" to 2, "subscriptions" to JSONArray(),
-                "routes" to JSONArray(listOf(obj("id" to "r1", "profile" to obj("Name" to "R1", "RouteOrder" to "block-proxy-direct"), "policy" to fixedPolicy()))),
+                "routes" to JSONArray(listOf(obj("id" to "r1", "profile" to obj("Name" to "R1", "RouteOrder" to "block-proxy-direct"), "policy" to serverPolicy("sub-a", "nB")))),
                 "assignments" to JSONObject(), "policyGroups" to JSONArray(),
             )
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
@@ -206,12 +168,12 @@ class PolicyQualificationTest {
         val cat = baseV1Catalog()
         // LEGACY rejects fixed rule without upgrading v1 catalog.
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            cat.updateRoutingPolicy("r1", fixedPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.LEGACY)
+            cat.updateRoutingPolicy("r1", serverPolicy("sub-a", "nB"), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.LEGACY)
         }
         assertEquals(1, cat.version)
 
         // FIXED accepts fixed-target rule and lazily migrates to v2.
-        cat.updateRoutingPolicy("r1", fixedPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
+        cat.updateRoutingPolicy("r1", serverPolicy("sub-a", "nB"), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         assertEquals(2, cat.version)
         val beforeSnapshot = Catalog.canonical(cat.data)
 
@@ -223,7 +185,7 @@ class PolicyQualificationTest {
             cat.deletePolicyGroup("g1", releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            cat.updateRoutingPolicy("r1", groupPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
+            cat.updateRoutingPolicy("r1", groupPolicy("g1"), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
         val groupBackup = obj(
             "version" to 2,
@@ -283,7 +245,7 @@ class PolicyQualificationTest {
             attempt = recoveryAttempt,
             newlyResolvedByHost = mapOf("fixed-b.example.invalid" to Result.success(listOf(java.net.InetAddress.getByName("198.51.100.10")))),
             reprepare = { nextRev, _ ->
-                Engine.RepreparedRecovery(
+                Engine.Prepared(
                     config = JSONObject(),
                     configUtf8 = "{}",
                     policyManifest = fixedManifest.copy().put("revision", nextRev),
@@ -326,7 +288,7 @@ class PolicyQualificationTest {
 
         // Upgrade to v2 with a group and group-targeting rule.
         cat.upsertPolicyGroup(selectGroup(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
-        cat.updateRoutingPolicy("r1", groupPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        cat.updateRoutingPolicy("r1", groupPolicy("g1"), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         assertEquals(2, cat.version)
         assertEquals(1, cat.policyGroups.size)
         PolicyRouting.validateCatalogV2(cat)

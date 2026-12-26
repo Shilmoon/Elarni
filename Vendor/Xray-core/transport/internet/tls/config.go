@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"iter"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -17,11 +18,13 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"github.com/xtls/xray-core/common/cache"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/ocsp"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/crypto/x509roots/fallback/bundle"
 )
@@ -376,9 +379,8 @@ type policySessionCache struct {
 const maxPolicySessionCaches = 128
 
 var (
-	policySessionCachesMu   sync.Mutex
-	policySessionCaches     = make(map[[32]byte]*policySessionCache)
-	policySessionCacheOrder [][32]byte
+	policySessionCachesMu sync.Mutex
+	policySessionCaches   = cache.NewLru(maxPolicySessionCaches) // of *policySessionCache by trust policy
 )
 
 func (c *Config) trustPolicyKey() [32]byte {
@@ -430,23 +432,6 @@ func (c *Config) trustPolicyKey() [32]byte {
 		writeBytes(d[:])
 	}
 
-	names := slices.Clone(c.VerifyPeerCertByName)
-	slices.Sort(names)
-	binary.BigEndian.PutUint64(countBuf[:], uint64(len(names)))
-	h.Write(countBuf[:])
-	for _, name := range names {
-		writeBytes([]byte(name))
-	}
-
-	pins := make([][]byte, 0, len(c.PinnedPeerCertSha256))
-	pins = append(pins, c.PinnedPeerCertSha256...)
-	slices.SortFunc(pins, bytes.Compare)
-	binary.BigEndian.PutUint64(countBuf[:], uint64(len(pins)))
-	h.Write(countBuf[:])
-	for _, p := range pins {
-		writeBytes(p)
-	}
-
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
@@ -455,25 +440,15 @@ func (c *Config) trustPolicyKey() [32]byte {
 func getPolicySessionCache(key [32]byte) *policySessionCache {
 	policySessionCachesMu.Lock()
 	defer policySessionCachesMu.Unlock()
-	if cache, ok := policySessionCaches[key]; ok {
-		if idx := slices.Index(policySessionCacheOrder, key); idx >= 0 && idx != len(policySessionCacheOrder)-1 {
-			copy(policySessionCacheOrder[idx:], policySessionCacheOrder[idx+1:])
-			policySessionCacheOrder[len(policySessionCacheOrder)-1] = key
-		}
-		return cache
+	if existing, ok := policySessionCaches.Get(key); ok {
+		return existing.(*policySessionCache)
 	}
-	if len(policySessionCaches) >= maxPolicySessionCaches && len(policySessionCacheOrder) > 0 {
-		evict := policySessionCacheOrder[0]
-		policySessionCacheOrder = policySessionCacheOrder[1:]
-		delete(policySessionCaches, evict)
-	}
-	cache := &policySessionCache{
+	created := &policySessionCache{
 		ClientSessionCache: tls.NewLRUClientSessionCache(64),
 		utlsCache:          utls.NewLRUClientSessionCache(64),
 	}
-	policySessionCaches[key] = cache
-	policySessionCacheOrder = append(policySessionCacheOrder, key)
-	return cache
+	policySessionCaches.Put(key, created)
+	return created
 }
 
 // GetTLSConfig converts this Config into tls.Config.
@@ -663,20 +638,26 @@ func ConfigFromStreamSettings(settings *internet.MemoryStreamConfig) *Config {
 	return config
 }
 
-func ParseCurveName(curveNames []string) []tls.CurveID {
-	curveMap := map[string]tls.CurveID{
-		"curvep256":          tls.CurveP256,
-		"curvep384":          tls.CurveP384,
-		"curvep521":          tls.CurveP521,
-		"x25519":             tls.X25519,
-		"x25519mlkem768":     tls.X25519MLKEM768,
-		"secp256r1mlkem768":  tls.SecP256r1MLKEM768,
-		"secp384r1mlkem1024": tls.SecP384r1MLKEM1024,
-	}
+var CurveMap = sync.OnceValue(func() map[string]tls.CurveID {
+	CurveIDs := make(map[string]tls.CurveID)
+	var mu sync.Mutex
+	task.ParallelForN(math.MaxUint16+1, func(i int) error {
+		curveID := tls.CurveID(i)
+		if str := curveID.String(); !strings.HasPrefix(str, "CurveID(") {
+			lower := strings.ToLower(str)
+			mu.Lock()
+			CurveIDs[lower] = curveID
+			mu.Unlock()
+		}
+		return nil
+	})
+	return CurveIDs
+})
 
+func ParseCurveName(curveNames []string) []tls.CurveID {
 	var curveIDs []tls.CurveID
 	for _, name := range curveNames {
-		if curveID, ok := curveMap[strings.ToLower(name)]; ok {
+		if curveID, ok := CurveMap()[strings.ToLower(name)]; ok {
 			curveIDs = append(curveIDs, curveID)
 		} else {
 			errors.LogWarning(context.Background(), "unsupported curve name: "+name)

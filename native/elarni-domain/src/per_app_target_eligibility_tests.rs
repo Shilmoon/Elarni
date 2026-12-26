@@ -70,30 +70,17 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
         ),
         (
             "malformed server shapes are unchained",
-            batch(
-                vec![
-                    ("empty-outbounds", json!({"outbounds": []})),
-                    ("null-outbounds", json!({"outbounds": null})),
-                    ("string-outbounds", json!({"outbounds": "not-an-array"})),
-                    ("nonobj-first", json!({"outbounds": [123, bare(hop_dl())]})),
-                    ("null-server", Value::Null),
-                    ("int-server", json!(42)),
-                    ("string-server", json!("vless://example")),
-                    ("array-server", json!([bare(hop_dl())])),
-                    ("bool-server", json!(true)),
-                ],
-                vec![
-                    ("r.empty", "empty-outbounds"),
-                    ("r.null-ob", "null-outbounds"),
-                    ("r.str-ob", "string-outbounds"),
-                    ("r.nonobj", "nonobj-first"),
-                    ("r.null", "null-server"),
-                    ("r.int", "int-server"),
-                    ("r.str", "string-server"),
-                    ("r.arr", "array-server"),
-                    ("r.bool", "bool-server"),
-                ],
-            ),
+            self_rules(vec![
+                ("empty-outbounds", json!({"outbounds": []})),
+                ("null-outbounds", json!({"outbounds": null})),
+                ("string-outbounds", json!({"outbounds": "not-an-array"})),
+                ("nonobj-first", json!({"outbounds": [123, bare(hop_dl())]})),
+                ("null-server", Value::Null),
+                ("int-server", json!(42)),
+                ("string-server", json!("vless://example")),
+                ("array-server", json!([bare(hop_dl())])),
+                ("bool-server", json!(true)),
+            ]),
         ),
         (
             "path 1: streamSettings.sockopt.dialerProxy wrapped and bare",
@@ -181,177 +168,141 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
         ),
         (
             "path 4: downloadSettings.tlsSettings.echSockopt with and without penetrate",
-            batch(
-                vec![
-                    (
-                        "xhttp-ech-no-pen",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"penetrate": false}, "xhttpSettings": {"downloadSettings": ech_dl()}}),
-                        ),
+            self_rules(vec![
+                (
+                    "xhttp-ech-no-pen",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"penetrate": false}, "xhttpSettings": {"downloadSettings": ech_dl()}}),
                     ),
-                    (
-                        "xhttp-ech-pen",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": ech_dl()}}}),
-                        ),
+                ),
+                (
+                    "xhttp-ech-pen",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": ech_dl()}}}),
                     ),
-                    (
-                        "splithttp-ech-pen",
-                        wrapped(
-                            json!({"method": "SplitHTTP", "sockopt": {"penetrate": true}, "splithttpSettings": {"downloadSettings": ech_dl()}}),
-                        ),
+                ),
+                (
+                    "splithttp-ech-pen",
+                    wrapped(
+                        json!({"method": "SplitHTTP", "sockopt": {"penetrate": true}, "splithttpSettings": {"downloadSettings": ech_dl()}}),
                     ),
-                ],
-                vec![
-                    ("no-pen", "xhttp-ech-no-pen"),
-                    ("pen-extra", "xhttp-ech-pen"),
-                    ("splithttp-pen", "splithttp-ech-pen"),
-                ],
-            ),
+                ),
+            ]),
         ),
         (
             "penetrate true suppresses downloadSettings.sockopt only",
-            batch(
-                vec![
-                    (
-                        "pen-download-sockopt",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
-                        ),
+            self_rules(vec![
+                (
+                    "pen-download-sockopt",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
                     ),
-                    (
-                        "pen-main-sockopt",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"penetrate": true, "dialerProxy": "hop"}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
-                        ),
+                ),
+                (
+                    "pen-main-sockopt",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"penetrate": true, "dialerProxy": "hop"}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
                     ),
-                    (
-                        "pen-main-ech",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"penetrate": true}, "tlsSettings": {"echSockopt": {"dialerProxy": "hop"}}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
-                        ),
+                ),
+                (
+                    "pen-main-ech",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"penetrate": true}, "tlsSettings": {"echSockopt": {"dialerProxy": "hop"}}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
                     ),
-                    (
-                        "pen-download-ech",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": {"sockopt": {"dialerProxy": "hop"}, "tlsSettings": {"echSockopt": {"dialerProxy": "hop"}}}}}}),
-                        ),
+                ),
+                (
+                    "pen-download-ech",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": {"sockopt": {"dialerProxy": "hop"}, "tlsSettings": {"echSockopt": {"dialerProxy": "hop"}}}}}}),
                     ),
-                    (
-                        "pen-string-true",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"penetrate": "true"}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
-                        ),
+                ),
+                (
+                    "pen-string-true",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"penetrate": "true"}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
                     ),
-                ],
-                vec![
-                    ("only-dl-sockopt", "pen-download-sockopt"),
-                    ("with-main-sockopt", "pen-main-sockopt"),
-                    ("with-main-ech", "pen-main-ech"),
-                    ("with-dl-ech", "pen-download-ech"),
-                    ("string-penetrate", "pen-string-true"),
-                ],
-            ),
+                ),
+            ]),
         ),
         (
             "non-xhttp transports ignore downloadSettings",
-            batch(
-                vec![
-                    (
-                        "ws",
-                        wrapped(
-                            json!({"network": "ws", "xhttpSettings": {"downloadSettings": hop_dl()}}),
-                        ),
+            self_rules(vec![
+                (
+                    "ws",
+                    wrapped(
+                        json!({"network": "ws", "xhttpSettings": {"downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "grpc",
-                        wrapped(
-                            json!({"network": "grpc", "xhttpSettings": {"extra": {"downloadSettings": ech_dl()}}}),
-                        ),
+                ),
+                (
+                    "grpc",
+                    wrapped(
+                        json!({"network": "grpc", "xhttpSettings": {"extra": {"downloadSettings": ech_dl()}}}),
                     ),
-                    (
-                        "raw",
-                        wrapped(
-                            json!({"network": "raw", "splithttpSettings": {"downloadSettings": hop_dl()}}),
-                        ),
+                ),
+                (
+                    "raw",
+                    wrapped(
+                        json!({"network": "raw", "splithttpSettings": {"downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "tcp",
-                        wrapped(
-                            json!({"network": "tcp", "xhttpSettings": {"downloadSettings": hop_dl()}}),
-                        ),
+                ),
+                (
+                    "tcp",
+                    wrapped(
+                        json!({"network": "tcp", "xhttpSettings": {"downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "default-raw",
-                        wrapped(json!({"xhttpSettings": {"downloadSettings": hop_dl()}})),
-                    ),
-                ],
-                vec![
-                    ("ws", "ws"),
-                    ("grpc", "grpc"),
-                    ("raw", "raw"),
-                    ("tcp", "tcp"),
-                    ("default", "default-raw"),
-                ],
-            ),
+                ),
+                (
+                    "default-raw",
+                    wrapped(json!({"xhttpSettings": {"downloadSettings": hop_dl()}})),
+                ),
+            ]),
         ),
         (
             "xhttpSettings precedence and extra handling",
-            batch(
-                vec![
-                    (
-                        "xhttp-wins-unchained",
-                        wrapped(
-                            json!({"network": "splithttp", "xhttpSettings": {}, "splithttpSettings": {"downloadSettings": hop_dl()}}),
-                        ),
+            self_rules(vec![
+                (
+                    "xhttp-wins-unchained",
+                    wrapped(
+                        json!({"network": "splithttp", "xhttpSettings": {}, "splithttpSettings": {"downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "xhttp-null-falls-back",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": null, "splithttpSettings": {"downloadSettings": hop_dl()}}),
-                        ),
+                ),
+                (
+                    "xhttp-null-falls-back",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": null, "splithttpSettings": {"downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "xhttp-nonobj-falls-back",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": "bad", "splithttpSettings": {"downloadSettings": hop_dl()}}),
-                        ),
+                ),
+                (
+                    "xhttp-nonobj-falls-back",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": "bad", "splithttpSettings": {"downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "extra-null-uses-transport",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": {"extra": null, "downloadSettings": hop_dl()}}),
-                        ),
+                ),
+                (
+                    "extra-null-uses-transport",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": {"extra": null, "downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "extra-nonobj-shadows-transport",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": {"extra": "bad", "downloadSettings": hop_dl()}}),
-                        ),
+                ),
+                (
+                    "extra-nonobj-shadows-transport",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": {"extra": "bad", "downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "extra-empty-obj-shadows-transport",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": {"extra": {}, "downloadSettings": hop_dl()}}),
-                        ),
+                ),
+                (
+                    "extra-empty-obj-shadows-transport",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": {"extra": {}, "downloadSettings": hop_dl()}}),
                     ),
-                    (
-                        "extra-null-download",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": {"extra": {"downloadSettings": null}}}),
-                        ),
+                ),
+                (
+                    "extra-null-download",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": {"extra": {"downloadSettings": null}}}),
                     ),
-                ],
-                vec![
-                    ("xhttp-wins", "xhttp-wins-unchained"),
-                    ("xhttp-null", "xhttp-null-falls-back"),
-                    ("xhttp-nonobj", "xhttp-nonobj-falls-back"),
-                    ("extra-null", "extra-null-uses-transport"),
-                    ("extra-nonobj", "extra-nonobj-shadows-transport"),
-                    ("extra-empty", "extra-empty-obj-shadows-transport"),
-                    ("extra-null-dl", "extra-null-download"),
-                ],
-            ),
+                ),
+            ]),
         ),
         (
             "empty and null dialerProxy across all four slots are unchained",
@@ -372,61 +323,49 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
         ),
         (
             "invalid non-string dialerProxy returns unchained even when another slot is valid",
-            batch(
-                vec![
-                    ("main-int", wrapped(json!({"sockopt": {"dialerProxy": 1}}))),
-                    (
-                        "ech-bool",
-                        wrapped(json!({"tlsSettings": {"echSockopt": {"dialerProxy": true}}})),
+            self_rules(vec![
+                ("main-int", wrapped(json!({"sockopt": {"dialerProxy": 1}}))),
+                (
+                    "ech-bool",
+                    wrapped(json!({"tlsSettings": {"echSockopt": {"dialerProxy": true}}})),
+                ),
+                (
+                    "dl-sockopt-obj",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": {"downloadSettings": {"sockopt": {"dialerProxy": {}}}}}),
                     ),
-                    (
-                        "dl-sockopt-obj",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": {"downloadSettings": {"sockopt": {"dialerProxy": {}}}}}),
-                        ),
+                ),
+                (
+                    "dl-ech-arr",
+                    wrapped(
+                        json!({"network": "xhttp", "xhttpSettings": {"downloadSettings": {"tlsSettings": {"echSockopt": {"dialerProxy": []}}}}}),
                     ),
-                    (
-                        "dl-ech-arr",
-                        wrapped(
-                            json!({"network": "xhttp", "xhttpSettings": {"downloadSettings": {"tlsSettings": {"echSockopt": {"dialerProxy": []}}}}}),
-                        ),
+                ),
+                (
+                    "mixed-main-valid-ech-int",
+                    wrapped(
+                        json!({"sockopt": {"dialerProxy": "hop"}, "tlsSettings": {"echSockopt": {"dialerProxy": 1}}}),
                     ),
-                    (
-                        "mixed-main-valid-ech-int",
-                        wrapped(
-                            json!({"sockopt": {"dialerProxy": "hop"}, "tlsSettings": {"echSockopt": {"dialerProxy": 1}}}),
-                        ),
+                ),
+                (
+                    "mixed-main-valid-dl-bool-under-penetrate",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"dialerProxy": "hop", "penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": {"sockopt": {"dialerProxy": true}}}}}),
                     ),
-                    (
-                        "mixed-main-valid-dl-bool-under-penetrate",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"dialerProxy": "hop", "penetrate": true}, "xhttpSettings": {"extra": {"downloadSettings": {"sockopt": {"dialerProxy": true}}}}}),
-                        ),
+                ),
+                (
+                    "mixed-main-valid-dl-ech-arr",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"dialerProxy": "hop"}, "xhttpSettings": {"extra": {"downloadSettings": {"tlsSettings": {"echSockopt": {"dialerProxy": []}}}}}}),
                     ),
-                    (
-                        "mixed-main-valid-dl-ech-arr",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"dialerProxy": "hop"}, "xhttpSettings": {"extra": {"downloadSettings": {"tlsSettings": {"echSockopt": {"dialerProxy": []}}}}}}),
-                        ),
+                ),
+                (
+                    "mixed-dl-valid-main-obj",
+                    wrapped(
+                        json!({"network": "xhttp", "sockopt": {"dialerProxy": {}}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
                     ),
-                    (
-                        "mixed-dl-valid-main-obj",
-                        wrapped(
-                            json!({"network": "xhttp", "sockopt": {"dialerProxy": {}}, "xhttpSettings": {"extra": {"downloadSettings": hop_dl()}}}),
-                        ),
-                    ),
-                ],
-                vec![
-                    ("main-int", "main-int"),
-                    ("ech-bool", "ech-bool"),
-                    ("dl-sockopt-obj", "dl-sockopt-obj"),
-                    ("dl-ech-arr", "dl-ech-arr"),
-                    ("mixed-ech", "mixed-main-valid-ech-int"),
-                    ("mixed-dl-pen", "mixed-main-valid-dl-bool-under-penetrate"),
-                    ("mixed-dl-ech", "mixed-main-valid-dl-ech-arr"),
-                    ("mixed-main-obj", "mixed-dl-valid-main-obj"),
-                ],
-            ),
+                ),
+            ]),
         ),
         (
             "missing serverId reported in missing in rule order",

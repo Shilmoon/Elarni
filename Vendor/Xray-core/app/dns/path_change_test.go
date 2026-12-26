@@ -10,34 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/http2"
 )
-
-// answerA answers query with one A record, or returns nil when query does not parse.
-func answerA(query []byte) []byte {
-	var msg dnsmessage.Message
-	if msg.Unpack(query) != nil || len(msg.Questions) != 1 {
-		return nil
-	}
-	msg.Response = true
-	msg.Answers = []dnsmessage.Resource{{
-		Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-		Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}},
-	}}
-	answer, err := msg.Pack()
-	common.Must(err)
-	return answer
-}
 
 func shortPathChangeTimers(t *testing.T, settle, grace time.Duration) {
 	previousSettle, previousGrace := pathChangeSettle, pathChangeGrace
@@ -46,7 +29,7 @@ func shortPathChangeTimers(t *testing.T, settle, grace time.Duration) {
 }
 
 func startedDNS(t *testing.T, server Server) {
-	d := &DNS{clients: []*Client{{server: server}}}
+	d := &DNS{cancel: func() {}, clients: []*Client{{server: server}}, pool: newContextPool()}
 	common.Must(d.Start())
 	t.Cleanup(func() { d.Close() })
 }
@@ -89,24 +72,14 @@ func startDoHServer(t *testing.T, serve func(conn int, query []byte) []byte) *do
 	return s
 }
 
-func queryA(s Server, domain string, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	ips, _, err := s.QueryIP(ctx, domain, dns.IPOption{IPv4Enable: true})
-	if err == nil && len(ips) != 1 {
-		err = dns.ErrEmptyResponse
-	}
-	return err
-}
-
-func receive(t *testing.T, c chan int, what string) int {
+func receive[T any](t *testing.T, c <-chan T, what string) T {
 	t.Helper()
 	select {
 	case v := <-c:
 		return v
 	case <-time.After(5 * time.Second):
 		t.Fatalf("no %s", what)
-		return 0
+		panic("unreachable")
 	}
 }
 
@@ -120,16 +93,16 @@ func TestDoHMovesNewQueriesOffADeadConnectionOnAPathChange(t *testing.T) {
 		if conn == 0 && firstDead.Load() {
 			select {} // the old path swallows everything
 		}
-		return answerA(query)
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.1")
 	})
 	s := NewDoHNameServer(server.url, nil, true, true, false, 0, nil)
 	startedDNS(t, s)
-	if err := queryA(s, "warm.test", 5*time.Second); err != nil {
+	if err := queryAWith(context.Background(), s, "warm.test", 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	firstDead.Store(true)
 	internet.SocketPathChanged()
-	if err := queryA(s, "after.test", 2*time.Second); err != nil {
+	if err := queryAWith(context.Background(), s, "after.test", 2*time.Second); err != nil {
 		t.Fatalf("query after the path change: %v", err)
 	}
 	if receive(t, server.opened, "first connection") != 0 || receive(t, server.opened, "fresh connection") != 1 {
@@ -147,15 +120,15 @@ func TestDoHPathChangeKeepsInFlightQueriesOfAHealthyConnection(t *testing.T) {
 			close(received)
 			<-release
 		}
-		return answerA(query)
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.1")
 	})
 	s := NewDoHNameServer(server.url, nil, true, true, false, 0, nil)
 	startedDNS(t, s)
 	inFlight := make(chan error, 1)
-	go func() { inFlight <- queryA(s, "slow.test", 5*time.Second) }()
+	go func() { inFlight <- queryAWith(context.Background(), s, "slow.test", 5*time.Second) }()
 	<-received
 	internet.SocketPathChanged()
-	if err := queryA(s, "after.test", 2*time.Second); err != nil {
+	if err := queryAWith(context.Background(), s, "after.test", 2*time.Second); err != nil {
 		t.Fatalf("query after the path change: %v", err)
 	}
 	if receive(t, server.opened, "first connection") != 0 || receive(t, server.opened, "fresh connection") != 1 {
@@ -181,7 +154,7 @@ func (r countingRetirer) retire(grace time.Duration) { r.retired <- grace }
 func TestPathChangeBurstsRetireConnectionsAtMostTwice(t *testing.T) {
 	shortPathChangeTimers(t, 50*time.Millisecond, time.Second)
 	server := countingRetirer{retired: make(chan time.Duration, 16)}
-	d := &DNS{clients: []*Client{{server: server}}}
+	d := &DNS{cancel: func() {}, clients: []*Client{{server: server}}, pool: newContextPool()}
 	common.Must(d.Start())
 	for range 5 {
 		internet.SocketPathChanged()
@@ -202,19 +175,13 @@ func TestPathChangeBurstsRetireConnectionsAtMostTwice(t *testing.T) {
 
 // udpFlows is a routing.Dispatcher whose every Dispatch opens a flow that answer serves.
 type udpFlows struct {
+	routing.Dispatcher
 	opened atomic.Int32
 	answer func(flow int, query []byte) []byte
 	ended  chan int
 }
 
-func (*udpFlows) Type() interface{} { return nil }
-func (*udpFlows) Start() error      { return nil }
-func (*udpFlows) Close() error      { return nil }
-func (*udpFlows) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return nil
-}
-
-func (f *udpFlows) Dispatch(_ context.Context, dest net.Destination) (*transport.Link, error) {
+func (f *udpFlows) Dispatch(_ context.Context, dest net.Destination) (*buf.Link, error) {
 	flow := int(f.opened.Add(1)) - 1
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -236,13 +203,11 @@ func (f *udpFlows) Dispatch(_ context.Context, dest net.Destination) (*transport
 			buf.ReleaseMulti(mb)
 		}
 	}()
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	return &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 func udpTestContext(t *testing.T) context.Context {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	return context.WithValue(context.Background(), core.XrayKey(1), instance)
+	return context.Background()
 }
 
 func queryAWith(ctx context.Context, s Server, domain string, timeout time.Duration) error {
@@ -263,7 +228,7 @@ func TestUDPQueriesAreResentOnce(t *testing.T) {
 		if sent.Add(1) == 1 {
 			return nil // lost
 		}
-		return answerA(query)
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.1")
 	}}
 	s := NewClassicNameServer(net.UDPDestination(net.ParseAddress("192.0.2.53"), 53), flows, true, false, 0, nil)
 	s.resendAfter = 50 * time.Millisecond
@@ -286,7 +251,7 @@ func TestUDPPathChangeMovesNewQueriesAndKeepsInFlightAnswers(t *testing.T) {
 			close(received)
 			<-release // a healthy but slow old path
 		}
-		return answerA(query)
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.1")
 	}}
 	s := NewClassicNameServer(net.UDPDestination(net.ParseAddress("192.0.2.53"), 53), flows, true, false, 0, nil)
 	s.resendAfter = time.Hour
@@ -323,7 +288,7 @@ func TestALookupAskedAfterAskAnewDoesNotJoinAQuerySentBefore(t *testing.T) {
 		if dead.Load() {
 			return nil
 		}
-		return answerA(query)
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.1")
 	}}
 	s := NewClassicNameServer(net.UDPDestination(net.ParseAddress("192.0.2.53"), 53), flows, true, false, 0, nil)
 	s.resendAfter = time.Hour
@@ -348,30 +313,24 @@ func TestALookupAskedAfterAskAnewDoesNotJoinAQuerySentBefore(t *testing.T) {
 
 // dohLinks is a routing.Dispatcher that hands each dial's far end to serve, as a proxy outbound would.
 type dohLinks struct {
+	routing.Dispatcher
 	dials atomic.Int32
 	serve func(dial int, conn gonet.Conn)
 }
 
-func (*dohLinks) Type() interface{} { return nil }
-func (*dohLinks) Start() error      { return nil }
-func (*dohLinks) Close() error      { return nil }
-func (*dohLinks) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return nil
-}
-
-func (d *dohLinks) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (d *dohLinks) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
 	far := cnc.NewConnection(cnc.ConnectionInputMulti(downWriter), cnc.ConnectionOutputMulti(upReader), cnc.ConnectionOnClose(downWriter))
 	go d.serve(int(d.dials.Add(1))-1, far)
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	return &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 func serveDoH(conn gonet.Conn) {
 	(&http2.Server{}).ServeConn(conn, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/dns-message")
-		w.Write(answerA(query))
+		w.Write(reply(query, dnsmessage.RCodeSuccess, "192.0.2.1"))
 	})})
 }
 
@@ -399,8 +358,52 @@ func TestDoHQueryTimeoutLeavesTheConnectionBeingSetUp(t *testing.T) {
 	}
 }
 
-// Elarni: net/http sets a DoH connection up without any deadline, and later queries wait for that
-// setup, so a TLS handshake stalled on a dead path held every query until the proxy link died.
+// slowDoHLinks is dohLinks behind an outbound that takes until ready to dial.
+type slowDoHLinks struct {
+	*dohLinks
+	dialing chan struct{}
+	ready   chan struct{}
+}
+
+func (d *slowDoHLinks) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
+	d.dialing <- struct{}{}
+	<-d.ready
+	return d.dohLinks.Dispatch(ctx, dest)
+}
+
+// Elarni: the HTTP/2 client dials with the context of the query that came first. When that query ends,
+// the dial must go on for those that wait for it, instead of starting over.
+func TestDoHDialOutlivesTheQueryThatAskedForIt(t *testing.T) {
+	links := &slowDoHLinks{
+		dohLinks: &dohLinks{serve: func(_ int, conn gonet.Conn) { serveDoH(conn) }},
+		dialing:  make(chan struct{}, 4), ready: make(chan struct{}),
+	}
+	u, _ := url.Parse("https://dns.test/dns-query")
+	s := NewDoHNameServer(u, links, true, true, false, 0, nil)
+	defer s.Close()
+	ctx := udpTestContext(t)
+	firstCtx, cancel := context.WithCancel(ctx)
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.dohHTTPSContext(firstCtx, nil)
+		first <- err
+	}()
+	receive(t, links.dialing, "dial of the first query")
+	cancel()
+	if err := receive(t, first, "end of the first query"); err == nil {
+		t.Fatal("the first query answered before its connection was dialed")
+	}
+	close(links.ready)
+	if err := queryAWith(ctx, s, "later.test", 5*time.Second); err != nil {
+		t.Fatalf("query on the connection that the first one asked for: %v", err)
+	}
+	if links.dials.Load() != 1 {
+		t.Fatalf("%d dials, want the first query's to go on", links.dials.Load())
+	}
+}
+
+// Elarni: a DoH connection's setup outlives the query that asked for it, and later queries wait for that
+// setup, so without a deadline a TLS handshake stalled on a dead path held every query until the proxy link died.
 func TestDoHAbandonsAStalledConnectionSetup(t *testing.T) {
 	previous := dohSetupTimeout
 	dohSetupTimeout = 500 * time.Millisecond

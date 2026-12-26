@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
@@ -40,7 +39,6 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
 		if err != nil {
 			c.handshakeErr = err
-			c.First = false
 			c.mu.Unlock()
 			return 0, err
 		}
@@ -48,7 +46,6 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
 			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
 			c.handshakeErr = errors.New("unrecognized reply")
-			c.First = false
 			c.mu.Unlock()
 			return 0, c.handshakeErr
 		}
@@ -62,20 +59,12 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 		}
 	}
 	if c.reader != nil {
-		if len(b) == 0 {
-			c.mu.Unlock()
-			return 0, nil
+		n, err := c.reader.Read(b[:min(c.reader.Buffered(), len(b))])
+		if c.reader.Buffered() == 0 {
+			c.reader = nil
 		}
-		avail := c.reader.Buffered()
-		if avail > 0 {
-			n, err := c.reader.Read(b[:min(avail, len(b))])
-			if c.reader.Buffered() == 0 {
-				c.reader = nil
-			}
-			c.mu.Unlock()
-			return n, err
-		}
-		c.reader = nil
+		c.mu.Unlock()
+		return n, err
 	}
 	c.mu.Unlock()
 	return c.Conn.Read(b)
@@ -84,12 +73,7 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (_ net.Conn, err error) {
 	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
 
-	var pconn net.Conn
-	if streamSettings.FinalMask != nil {
-		pconn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
-	} else {
-		pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
-	}
+	pconn, err := streamSettings.FinalMask.DialTCP(ctx, dest)
 	if err != nil {
 		errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
 		return nil, err
@@ -159,6 +143,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 
 	err = req.Write(conn)
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
 
@@ -171,6 +156,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 	if transportConfiguration.Ed == 0 {
 		_, err = connRF.Read([]byte{})
 		if err != nil {
+			conn.Close()
 			return nil, err
 		}
 	}
@@ -193,8 +179,4 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		return nil, errors.New("failed to dial request to ", dest).Base(err)
 	}
 	return stat.Connection(conn), nil
-}
-
-func init() {
-	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 }

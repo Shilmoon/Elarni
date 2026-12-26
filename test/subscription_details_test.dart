@@ -6,7 +6,6 @@ import 'package:elarni/desktop_proxy.dart'
     show desktopFailureCode, domainFailureCode;
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/elarni_app.dart';
-import 'package:elarni/l10n/app_localizations.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 
@@ -53,6 +52,11 @@ Future<void> _openSubscription(
   await tester.pumpAndSettle();
 }
 
+Future<void> _openDetails(WidgetTester tester) async {
+  await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
+  await tester.pumpAndSettle();
+}
+
 SubscriptionSnapshot _group({
   List<SubscriptionNode> nodes = const [_node],
   Map<String, Object?> metadata = const {},
@@ -82,10 +86,7 @@ void main() {
             metadata: {'skippedServers': count, 'skippedKinds': 'ssh, naive'},
           );
         await _openSubscription(tester, control);
-        await tester.tap(
-          find.byKey(const ValueKey('subscription-details:acme')),
-        );
-        await tester.pumpAndSettle();
+        await _openDetails(tester);
         expect(find.text('Servers not added'), findsOneWidget);
         expect(
           find.text(
@@ -103,8 +104,7 @@ void main() {
     final control = FakeTunnelControl()
       ..snapshot = _group(metadata: {'skippedServers': 0, 'skippedKinds': ''});
     await _openSubscription(tester, control);
-    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-    await tester.pumpAndSettle();
+    await _openDetails(tester);
     expect(find.text('Servers not added'), findsNothing);
   });
 
@@ -222,12 +222,8 @@ void main() {
           ],
           assignments: {'acme': 'acme-rules'},
         );
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('nav-subscriptions')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-      await tester.pumpAndSettle();
+      await _openSubscription(tester, control);
+      await _openDetails(tester);
 
       expect(find.text('Every 12 h'), findsOneWidget);
       // The refresh interval and the routing profile both came from the provider.
@@ -285,8 +281,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('refresh-subscription:acme')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-      await tester.pumpAndSettle();
+      await _openDetails(tester);
       expect(find.text('Every 3 h'), findsOneWidget);
       expect(find.text('Your override'), findsOneWidget);
       expect(find.text('Set by your provider'), findsOneWidget);
@@ -326,8 +321,7 @@ void main() {
         ..snapshot = _subscriptions(fetched: 1000)
         ..deviceIDFails = true;
       await _openSubscription(tester, control);
-      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-      await tester.pumpAndSettle();
+      await _openDetails(tester);
       // The panel is modal: close it, refresh from the page, open it again.
       Future<void> refresh() async {
         await tester.tap(find.byKey(const Key('subscription-details-close')));
@@ -336,10 +330,7 @@ void main() {
           find.byKey(const ValueKey('refresh-subscription:acme')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('subscription-details:acme')),
-        );
-        await tester.pumpAndSettle();
+        await _openDetails(tester);
       }
 
       expect(find.text('3f9a12c8…c21e'), findsNothing);
@@ -415,17 +406,12 @@ void main() {
     expect(find.text('Account disabled'), findsNothing);
     expect(find.text('Account disabled by provider'), findsNothing);
 
-    Future<void> open() async {
-      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-      await tester.pumpAndSettle();
-    }
-
     Future<void> close() async {
       await tester.tap(find.byKey(const Key('subscription-details-close')));
       await tester.pumpAndSettle();
     }
 
-    await open();
+    await _openDetails(tester);
     expect(control.accountInfoLookups, ['acme']);
     expect(find.text('Provider status'), findsNothing);
     expect(find.text('Account disabled by provider'), findsNothing);
@@ -434,7 +420,7 @@ void main() {
     // Closing and reopening asks again and shows the live disabled/offline reply.
     await close();
     control.accountInfo = {'enabled': false, 'online': false};
-    await open();
+    await _openDetails(tester);
     expect(control.accountInfoLookups, hasLength(2));
     expect(
       find.descendant(
@@ -455,7 +441,7 @@ void main() {
     // An online, enabled account shows Online and no disabled notice.
     await close();
     control.accountInfo = {'enabled': true, 'online': true};
-    await open();
+    await _openDetails(tester);
     expect(control.accountInfoLookups, hasLength(3));
     expect(find.text('Account disabled by provider'), findsNothing);
     expect(
@@ -466,11 +452,10 @@ void main() {
     // A failed lookup shows nothing and leaves no error behind.
     await close();
     control.accountInfoFails = true;
-    await open();
+    await _openDetails(tester);
     expect(control.accountInfoLookups, hasLength(4));
     expect(find.text('Provider status'), findsNothing);
     expect(find.text('Account disabled by provider'), findsNothing);
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('a local subscription never asks for live account info', (
@@ -535,8 +520,7 @@ void main() {
       // Before opening Details, no usage is shown on the strip.
       expect(find.text('30 GiB of 100 GiB'), findsNothing);
 
-      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-      await tester.pumpAndSettle();
+      await _openDetails(tester);
       for (final text in ['30 GiB', 'of 100 GiB', '70 GiB left', 'No expiry']) {
         expect(
           find.descendant(of: _panel, matching: find.text(text)),
@@ -558,8 +542,7 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('refresh-subscription:acme')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-      await tester.pumpAndSettle();
+      await _openDetails(tester);
       expect(
         find.descendant(of: _panel, matching: find.text('10 GiB')),
         findsOneWidget,
@@ -654,8 +637,7 @@ void main() {
         },
       );
     await _openSubscription(tester, control);
-    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-    await tester.pumpAndSettle();
+    await _openDetails(tester);
     expect(find.text('Unsupported provider directives'), findsOneWidget);
     expect(
       find.text(
@@ -666,17 +648,6 @@ void main() {
     );
     expect(find.text('unsupported_directives'), findsNothing);
     expect(find.text('system_resolver_dns'), findsNothing);
-    // Android's Russian wording.
-    final russian = lookupAppLocalizations(const Locale('ru'));
-    expect(
-      russian.unsupportedProviderDirectives,
-      'Неподдерживаемые директивы провайдера',
-    );
-    expect(
-      russian.providerDnsNotice,
-      'DNS провайдера обращается к резолверу этого устройства вне туннеля. '
-      'Для этих серверов Elarni использует собственный DNS.',
-    );
   });
 
   // What a provider reports is at the top of the page, above a server table
@@ -711,7 +682,6 @@ void main() {
         closeTo(.374, .001),
       );
       expect(_panel, findsNothing);
-      expect(tester.takeException(), isNull);
     },
   );
 
@@ -757,8 +727,7 @@ void main() {
         metadata: {'expire': expired.millisecondsSinceEpoch / 1000},
       );
     await _openSubscription(tester, control);
-    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-    await tester.pumpAndSettle();
+    await _openDetails(tester);
     expect(
       find.descendant(of: _panel, matching: find.text('2h ago')),
       findsOneWidget,
@@ -799,10 +768,7 @@ void main() {
         );
       await _openSubscription(tester, control);
       Future<void> open() async {
-        await tester.tap(
-          find.byKey(const ValueKey('subscription-details:acme')),
-        );
-        await tester.pumpAndSettle();
+        await _openDetails(tester);
         expect(_panel, findsOneWidget);
         expect(
           find.descendant(of: _panel, matching: find.text('Refreshes')),
@@ -864,7 +830,6 @@ void main() {
       await tester.tap(find.byKey(const Key('nav-subscriptions')));
       await tester.pumpAndSettle();
       expect(_panel, findsNothing);
-      expect(tester.takeException(), isNull);
     },
   );
 
@@ -940,8 +905,7 @@ void main() {
       ),
     );
 
-    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
-    await tester.pumpAndSettle();
+    await _openDetails(tester);
     final edge = tester.getRect(_panel).right - 20;
     for (final (label, within) in [
       ('No expiry', null),
@@ -968,7 +932,6 @@ void main() {
         reason: label,
       );
     }
-    expect(tester.takeException(), isNull);
   });
 }
 

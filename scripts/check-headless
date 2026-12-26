@@ -11,7 +11,6 @@ import pwd
 import runpy
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -85,6 +84,13 @@ def check(bundle):
             assert bool(reply.get('success')) == success, (args, reply)
             assert result.returncode == (0 if success else 1), (args, result.returncode)
             return reply.get('data', reply)
+        def wait_status(ready, seconds, failure):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                state = command('status')
+                if ready(state): return state
+                time.sleep(.2)
+            raise AssertionError(failure + ': ' + json.dumps(state))
         def stop(daemon):
             os.killpg(daemon.pid, signal.SIGTERM)
             try:
@@ -203,13 +209,7 @@ def check(bundle):
             assert refused.returncode == 97, (refused.returncode, refused.stderr)
             traffic(); passed.append('local-proxy-login-and-traffic')
             # The core was given the backup and reports the server it sends new connections to.
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                running = command('status')
-                if running['automation'].get('core'): break
-                time.sleep(.2)
-            else:
-                raise AssertionError('the core reported no failover: ' + json.dumps(running))
+            running = wait_status(lambda state: state['automation'].get('core'), 10, 'the core reported no failover')
             assert running['automation']['core'] == {'activeNodeID': primary, 'switches': 0, 'exhausted': False,
                 'members': [{'nodeID': primary, 'state': 'active'}, {'nodeID': backup, 'state': 'standby'}]}, running
             assert 'elarni-failover' not in json.dumps(running['automation'])
@@ -238,15 +238,8 @@ def check(bundle):
                 # The backup's transfer check cannot reach its public pages from here; it ends in 8 s.
                 assert time.monotonic() < killed + 45, 'no request passed after the primary died: ' + json.dumps(command('status'))
                 time.sleep(.5)
-            deadline = time.monotonic() + 20
-            latest = None
-            while time.monotonic() < deadline:
-                latest = command('status')
-                if latest['selectedNodeId'] == backup and latest['automation']['status'] in ('healthy', 'selected'):
-                    break
-                time.sleep(.5)
-            else:
-                raise AssertionError('backup was not selected: ' + json.dumps(latest))
+            latest = wait_status(lambda state: state['selectedNodeId'] == backup and
+                                 state['automation']['status'] in ('healthy', 'selected'), 20, 'backup was not selected')
             moved = latest['automation']['core']
             assert moved['activeNodeID'] == backup and moved['switches'] == 1 and not moved['exhausted'], latest
             assert moved['members'][0]['nodeID'] == primary and moved['members'][0]['state'] == 'failed', latest
@@ -261,12 +254,7 @@ def check(bundle):
             traffic()
             stop(daemon)
             daemon = start()
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                state = command('status')
-                if state['state'] == 'connected': break
-                time.sleep(.2)
-            else: raise AssertionError('saved intent did not resume')
+            state = wait_status(lambda state: state['state'] == 'connected', 20, 'saved intent did not resume')
             assert state['selectedNodeId'] == backup
             traffic(); passed.append('service-restart-resumes-saved-intent')
             command('disconnect')
@@ -292,17 +280,28 @@ def check(bundle):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
             children.append(peer)
             assert json.loads(peer.stdout.readline()).get('ready'), 'VPN peer did not start'
-            command('call', 'configureAutomation', '-', data=json.dumps({
-                'schemaVersion': 1, 'enabled': False, 'policy': 'fixed',
-                'subscriptionID': '', 'nodeIDs': [], 'targets': []}))
-            known = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']}
-            command('import', '-', data=json.dumps({
-                'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [
-                    {'address': vpn['PEER4'], 'port': 18080,
-                     'users': [{'id': vpn['USER_ID'], 'encryption': 'none'}]}]}}],
-                'dns': {'servers': [{'address': vpn['PEER4'], 'port': 15353}]}}))
-            # The pasted JSON joins the local source; select the server it added.
-            selected, = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']} - known
+            def automation(enabled):
+                source = ''
+                if enabled:
+                    source, = {s['id'] for s in command('profiles')['subscriptions']
+                               for n in s['nodes'] if n['id'] == selected}
+                command('call', 'configureAutomation', '-', data=json.dumps({
+                    'schemaVersion': 1, 'enabled': enabled, 'policy': 'fixed',
+                    'subscriptionID': source, 'nodeIDs': [selected] if enabled else [],
+                    'targets': [{'id': 'fixture', 'url': f"http://{vpn['TARGET4']}:18081/fixture",
+                                 'expectedStatus': 200, 'expectedBody': vpn['BODY'].decode()}] if enabled else []}))
+            def add_server(number):
+                known = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']}
+                command('import', '-', data=json.dumps({
+                    'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [
+                        {'address': vpn['PEER4'], 'port': number,
+                         'users': [{'id': vpn['USER_ID'], 'encryption': 'none'}]}]}}],
+                    'dns': {'servers': [{'address': vpn['PEER4'], 'port': 15353}]}}))
+                # The pasted JSON joins the local source; return the server it added.
+                added, = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']} - known
+                return added
+            automation(False)
+            selected = add_server(18080)
             command('select', selected)
             command('settings', '-', data=json.dumps({'xrayTunEnabled': True, 'onDemandEnabled': True,
                 'includedRoutes': [vpn['TARGET4'] + '/32', vpn['TARGET6'] + '/128'], 'enforceRoutes': True}))
@@ -326,13 +325,9 @@ def check(bundle):
                 # The supervisor starts its worker through its pinned /proc/<pid>/fd/<n> executable.
                 supervisor = owned_pid(bundle / 'elarni-core', '--linux-supervisor')
                 try:
-                    children = {pid for task in Path(f'/proc/{supervisor}/task').iterdir()
-                                for pid in (task / 'children').read_text().split()}
-                    workers = [int(pid) for pid in children if b'--linux-worker' in Path(f'/proc/{pid}/cmdline').read_bytes()]
-                except FileNotFoundError:  # no supervisor, or one that is exiting
+                    return vpn['tunnel_processes'](supervisor)[1]
+                except (FileNotFoundError, AssertionError):  # no supervisor, one that is exiting, or no worker yet
                     return None
-                assert len(workers) <= 1, workers
-                return workers[0] if workers else None
             def wait_connected(previous_worker=None):
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
@@ -371,6 +366,11 @@ def check(bundle):
             # reports the server in use through the supervisor. Here the first server goes silent, as
             # one behind a filter does: its packets are dropped, nothing is refused.
             beside = ('ip', 'netns', 'exec', 'elarni-peer')
+            def silence(number):
+                vpn['run'](*beside, 'nft', 'add', 'table', 'inet', 'elarni-silent')
+                vpn['run'](*beside, 'nft', 'add', 'chain', 'inet', 'elarni-silent', 'input',
+                           '{ type filter hook input priority 0 ; }')
+                vpn['run'](*beside, 'nft', 'add', 'rule', 'inet', 'elarni-silent', 'input', 'tcp', 'dport', str(number), 'drop')
             first_core = Core(bundle / 'elarni-core', prefix=beside)
             upstreams.append((18079, first_core))
             first_core.request('runXrayFromJson', {'configJSON': json.dumps({
@@ -378,34 +378,19 @@ def check(bundle):
                 'inbounds': [{'listen': vpn['PEER4'], 'port': 18079, 'protocol': 'vless',
                               'settings': {'decryption': 'none', 'clients': [{'id': vpn['USER_ID']}]}}],
                 'outbounds': [{'protocol': 'freedom', 'settings': vpn['FIXTURE_FREEDOM']}]})})
-            known = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']}
-            command('import', '-', data=json.dumps({
-                'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [
-                    {'address': vpn['PEER4'], 'port': 18079,
-                     'users': [{'id': vpn['USER_ID'], 'encryption': 'none'}]}]}}],
-                'dns': {'servers': [{'address': vpn['PEER4'], 'port': 15353}]}}))
-            first, = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']} - known
+            first = add_server(18079)
             fixture = root / 'tunnel-checks.json'
             fixture.write_text(json.dumps([{'id': 'fixture', 'url': f"http://{vpn['TARGET4']}:18081/fixture",
                                             'expectedStatus': 200, 'expectedBody': vpn['BODY'].decode()}]))
             command('failover', first, selected, str(fixture))
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                running = command('status')
-                if running['state'] == 'connected' and running['selectedNodeId'] == first and running['automation'].get('core'):
-                    break
-                time.sleep(.2)
-            else:
-                raise AssertionError('the tunnel reported no failover: ' + json.dumps(running))
+            running = wait_status(lambda state: state['state'] == 'connected' and state['selectedNodeId'] == first and
+                                  state['automation'].get('core'), 30, 'the tunnel reported no failover')
             assert running['automation']['core'] == {'activeNodeID': first, 'switches': 0, 'exhausted': False,
                 'members': [{'nodeID': first, 'state': 'active'}, {'nodeID': selected, 'state': 'standby'}]}, running
             vpn_traffic()
             started, worker = running['runtime']['connectedSince'], worker_pid()
             assert started and worker is not None
-            vpn['run'](*beside, 'nft', 'add', 'table', 'inet', 'elarni-silent')
-            vpn['run'](*beside, 'nft', 'add', 'chain', 'inet', 'elarni-silent', 'input',
-                       '{ type filter hook input priority 0 ; }')
-            vpn['run'](*beside, 'nft', 'add', 'rule', 'inet', 'elarni-silent', 'input', 'tcp', 'dport', '18079', 'drop')
+            silence(18079)
             silenced = time.monotonic()
             while True:
                 try:
@@ -415,14 +400,9 @@ def check(bundle):
                     assert time.monotonic() < silenced + 45, \
                         f'no request passed after the first server went silent ({error!r}): ' + json.dumps(command('status'))
                     time.sleep(.5)
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                latest = command('status')
-                if latest['selectedNodeId'] == selected and latest['automation']['status'] in ('healthy', 'selected'):
-                    break
-                time.sleep(.5)
-            else:
-                raise AssertionError('the backup was not selected in the tunnel: ' + json.dumps(latest))
+            latest = wait_status(lambda state: state['selectedNodeId'] == selected and
+                                 state['automation']['status'] in ('healthy', 'selected'), 20,
+                                 'the backup was not selected in the tunnel')
             moved = latest['automation']['core']
             assert moved['activeNodeID'] == selected and moved['switches'] == 1 and not moved['exhausted'], latest
             assert moved['members'][0]['nodeID'] == first and moved['members'][0]['state'] == 'failed', latest
@@ -432,9 +412,7 @@ def check(bundle):
             passed.append('tunnel-moves-to-the-backup-without-a-restart')
             vpn['run'](*beside, 'nft', 'delete', 'table', 'inet', 'elarni-silent')
             # Without failover the core gets no backup: the tunnel starts again with the one server.
-            command('call', 'configureAutomation', '-', data=json.dumps({
-                'schemaVersion': 1, 'enabled': False, 'policy': 'fixed',
-                'subscriptionID': '', 'nodeIDs': [], 'targets': []}))
+            automation(False)
             wait_connected(worker); vpn_traffic()
             assert 'core' not in command('status')['automation']
             worker = worker_pid()
@@ -509,13 +487,8 @@ def check(bundle):
                 'targets': [{'id': 'fixture', 'url': f"http://{vpn['TARGET4']}:18081/seen/check",
                              'expectedStatus': 200, 'expectedBody': vpn['BODY'].decode()}]}))
             command('connect')
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                running = command('status')
-                if running['state'] == 'connected' and running['automation'].get('core'): break
-                time.sleep(.2)
-            else:
-                raise AssertionError('the core holds no backup under other rules: ' + json.dumps(running))
+            running = wait_status(lambda state: state['state'] == 'connected' and state['automation'].get('core'), 30,
+                                  'the core holds no backup under other rules')
             assert running['selectedNodeId'] == ruling and running['automation']['core'] == {
                 'activeNodeID': ruling, 'switches': 0, 'exhausted': False,
                 'members': [{'nodeID': ruling, 'state': 'active'}, {'nodeID': dead, 'state': 'standby'},
@@ -532,8 +505,7 @@ def check(bundle):
                 finally:
                     connection.close()
             def resolve(name):
-                labels = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
-                packet = struct.pack('!HHHHHH', 4124, 0x100, 1, 0, 0, 0) + labels + struct.pack('!HH', 1, 1)
+                packet = vpn['dns_packet'](1, name)
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                     client.settimeout(5)
                     client.sendto(packet, (vpn['STUB_DNS'], 53))
@@ -557,23 +529,15 @@ def check(bundle):
             assert started and worker is not None
             # The first server goes silent. A request that its profile sends through it tells the
             # core, and passes once the second profile, which sends it direct, is the one in use.
-            vpn['run'](*beside, 'nft', 'add', 'table', 'inet', 'elarni-silent')
-            vpn['run'](*beside, 'nft', 'add', 'chain', 'inet', 'elarni-silent', 'input',
-                       '{ type filter hook input priority 0 ; }')
-            vpn['run'](*beside, 'nft', 'add', 'rule', 'inet', 'elarni-silent', 'input', 'tcp', 'dport', '18080', 'drop')
+            silence(18080)
             silenced = time.monotonic()
             while ask(vpn['TARGET4'], 'moving') != 'direct':
                 assert time.monotonic() < silenced + 60, \
                     'the rules did not change after the first server went silent: ' + json.dumps(command('status'))
                 time.sleep(.5)
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                latest = command('status')
-                if latest['selectedNodeId'] == ruled and latest['automation']['status'] in ('healthy', 'selected'):
-                    break
-                time.sleep(.5)
-            else:
-                raise AssertionError('the backup under other rules was not selected: ' + json.dumps(latest))
+            latest = wait_status(lambda state: state['selectedNodeId'] == ruled and
+                                 state['automation']['status'] in ('healthy', 'selected'), 20,
+                                 'the backup under other rules was not selected')
             moved = latest['automation']['core']
             assert moved['activeNodeID'] == ruled and moved['switches'] == 1 and not moved['exhausted'], latest
             # The dead server's own rules send the page of the check direct, and the core left it.
@@ -598,9 +562,7 @@ def check(bundle):
             vpn['run'](*beside, 'nft', 'delete', 'table', 'inet', 'elarni-silent')
             # The steps below run the tunnel as the ones above left it.
             command('disconnect'); vpn['wait_clean']()
-            command('call', 'configureAutomation', '-', data=json.dumps({
-                'schemaVersion': 1, 'enabled': False, 'policy': 'fixed',
-                'subscriptionID': '', 'nodeIDs': [], 'targets': []}))
+            automation(False)
             for source in (local, warning['subscriptionId']): assign(source, None)
             command('settings', '-', data=json.dumps({'includedRoutes': routes}))
             command('select', selected)
@@ -608,22 +570,10 @@ def check(bundle):
             # A plain session reads the physical path only once its server stops passing traffic
             # (0.5.0); automation reads it every few seconds, and only it reconnects when the path
             # comes back. Its check goes through the tunnel to the fixture.
-            def automation(enabled):
-                source, = {s['id'] for s in command('profiles')['subscriptions']
-                           for n in s['nodes'] if n['id'] == selected}
-                command('call', 'configureAutomation', '-', data=json.dumps({
-                    'schemaVersion': 1, 'enabled': enabled, 'policy': 'fixed',
-                    'subscriptionID': source if enabled else '', 'nodeIDs': [selected] if enabled else [],
-                    'targets': [{'id': 'fixture', 'url': f"http://{vpn['TARGET4']}:18081/fixture",
-                                 'expectedStatus': 200, 'expectedBody': vpn['BODY'].decode()}] if enabled else []}))
             automation(True)
             vpn['run']('ip', 'link', 'set', 'rvclient', 'down')
             # The path is read every 5 s, after a health check under way ends.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if command('status')['automation']['status'] == 'offline': break
-                time.sleep(.2)
-            else: raise AssertionError('Physical path loss was not observed: ' + json.dumps(command('status')))
+            wait_status(lambda state: state['automation']['status'] == 'offline', 30, 'Physical path loss was not observed')
             command('disconnect'); vpn['wait_clean']()
             vpn['run']('ip', 'link', 'set', 'rvclient', 'up')
             time.sleep(3)

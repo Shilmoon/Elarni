@@ -43,7 +43,7 @@ impl SunnyQuicClient {
             .unwrap_or_else(|| panic!("dns resolver not found: {}", tag));
         Self {
             quic_conn: Mutex::new(None),
-            quic_end: ClientEndpoint::new(),
+            quic_end: ClientEndpoint::default(),
             socket_factory: Arc::new(UdpSocketFactory {
                 addr: cfg.addr.clone(),
                 interface: cfg.socket_opt.bind_interface.clone(),

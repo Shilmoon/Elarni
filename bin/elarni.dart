@@ -42,6 +42,9 @@ Future<String> content(String path) async {
   return utf8.decode(bytes);
 }
 
+Future<Map<String, Object?>> object(String path) async =>
+    headlessObject(jsonDecode(await content(path)));
+
 Future<void> main(List<String> arguments) async {
   var daemon = false;
   try {
@@ -139,10 +142,7 @@ Future<void> main(List<String> arguments) async {
         if (args.isEmpty || args.length > 2)
           throw const FormatException('expected_method_and_optional_json_file');
         request['method'] = args.first;
-        if (args.length == 2)
-          request['arguments'] = headlessObject(
-            jsonDecode(await content(args[1])),
-          );
+        if (args.length == 2) request['arguments'] = await object(args[1]);
       case 'import':
         if (args.length != 1)
           throw const FormatException('expected_input_file');
@@ -165,10 +165,7 @@ Future<void> main(List<String> arguments) async {
         if (args.length == 2) request['url'] = args[1];
       case 'settings':
         if (args.length > 1) throw const FormatException('unexpected_argument');
-        if (args.isNotEmpty)
-          request['settings'] = headlessObject(
-            jsonDecode(await content(args.single)),
-          );
+        if (args.isNotEmpty) request['settings'] = await object(args.single);
       case 'failover':
         if (args.length < 2 || args.length > 3)
           throw const FormatException('expected_primary_and_backup');
@@ -179,9 +176,7 @@ Future<void> main(List<String> arguments) async {
       case 'connections':
         if (args.length > 1) throw const FormatException('unexpected_argument');
         if (args.isNotEmpty) {
-          request['arguments'] = headlessObject(
-            jsonDecode(await content(args.single)),
-          );
+          request['arguments'] = await object(args.single);
         }
       case 'groups':
         if (args.isEmpty) throw const FormatException('expected_subcommand');
@@ -203,26 +198,20 @@ Future<void> main(List<String> arguments) async {
             if (args.length != 1) {
               throw const FormatException('expected_json_file');
             }
-            request['group'] = headlessObject(
-              jsonDecode(await content(args.single)),
-            );
+            request['group'] = await object(args.single);
           case 'update':
             if (args.length != 2) {
               throw const FormatException('expected_group_id_and_json_file');
             }
             request['id'] = args[0];
-            request['group'] = headlessObject(
-              jsonDecode(await content(args[1])),
-            );
+            request['group'] = await object(args[1]);
           case 'delete':
             if (args.isEmpty || args.length > 2) {
               throw const FormatException('expected_group_id');
             }
             request['id'] = args[0];
             if (args.length == 2) {
-              request['options'] = headlessObject(
-                jsonDecode(await content(args[1])),
-              );
+              request['options'] = await object(args[1]);
             }
           case 'select':
             if (args.length < 2 || args.length > 3) {
@@ -231,9 +220,7 @@ Future<void> main(List<String> arguments) async {
             request['id'] = args[0];
             request['memberId'] = args[1];
             if (args.length == 3) {
-              request['options'] = headlessObject(
-                jsonDecode(await content(args[2])),
-              );
+              request['options'] = await object(args[2]);
             }
           default:
             throw const FormatException('unknown_command');
@@ -255,18 +242,14 @@ Future<void> main(List<String> arguments) async {
               throw const FormatException('expected_profile_id_and_json_file');
             }
             request['id'] = args[0];
-            request['policy'] = headlessObject(
-              jsonDecode(await content(args[1])),
-            );
+            request['policy'] = await object(args[1]);
           case 'validate':
             if (args.isEmpty || args.length > 2) {
               throw const FormatException('expected_profile_id');
             }
             request['id'] = args[0];
             if (args.length == 2) {
-              request['policy'] = headlessObject(
-                jsonDecode(await content(args[1])),
-              );
+              request['policy'] = await object(args[1]);
             }
           case 'check':
             if (args.length != 2) {
@@ -280,17 +263,11 @@ Future<void> main(List<String> arguments) async {
             }
             if (args.length == 2) {
               request['id'] = args[0];
-              request['payload'] = headlessObject(
-                jsonDecode(await content(args[1])),
-              );
+              request['payload'] = await object(args[1]);
             } else if (args.single == '-') {
-              request['payload'] = headlessObject(
-                jsonDecode(await content('-')),
-              );
+              request['payload'] = await object('-');
             } else if (File(args.single).existsSync()) {
-              final decoded = headlessObject(
-                jsonDecode(await content(args.single)),
-              );
+              final decoded = await object(args.single);
               if (decoded.containsKey('mutation') ||
                   decoded.containsKey('mutations') ||
                   decoded.containsKey('kind')) {
@@ -305,9 +282,7 @@ Future<void> main(List<String> arguments) async {
             if (args.length != 1) {
               throw const FormatException('expected_json_file');
             }
-            request['confirmation'] = headlessObject(
-              jsonDecode(await content(args.single)),
-            );
+            request['confirmation'] = await object(args.single);
           default:
             throw const FormatException('unknown_command');
         }

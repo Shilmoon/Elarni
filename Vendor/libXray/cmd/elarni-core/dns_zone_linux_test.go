@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -22,40 +21,6 @@ import (
 // systemd-resolved's from the same port, and theirs to the network's resolver after an app's.
 func TestLinuxLookupsFromAUsedPortKeepTheirPathInANamespace(t *testing.T) {
 	runtime.LockOSThread()
-	namespace := func() int {
-		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-			t.Skip("a private network namespace needs root:", err)
-		}
-		fd, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { unix.Close(fd) })
-		return fd
-	}
-	enter := func(fd int) {
-		if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
-			t.Fatal(err)
-		}
-	}
-	up := func(name string, addresses ...string) {
-		link, err := netlink.LinkByName(name)
-		if err != nil {
-			t.Fatal(name, err)
-		}
-		for _, address := range addresses {
-			parsed, _ := netlink.ParseAddr(address)
-			if parsed.IP.To4() == nil {
-				parsed.Flags = unix.IFA_F_NODAD
-			}
-			if err := netlink.AddrAdd(link, parsed); err != nil {
-				t.Fatal(name, address, err)
-			}
-		}
-		if err := netlink.LinkSetUp(link); err != nil {
-			t.Fatal(name, err)
-		}
-	}
 	// answer replies to each lookup with who it is.
 	answer := func(who, address string) {
 		conn, err := net.ListenPacket("udp", address)
@@ -78,14 +43,9 @@ func TestLinuxLookupsFromAUsedPortKeepTheirPathInANamespace(t *testing.T) {
 	defer func(real func() (uint64, bool)) { linuxResolvedUID = real }(linuxResolvedUID)
 	linuxResolvedUID = func() (uint64, bool) { return resolvedUID, true }
 
-	other, host := namespace(), namespace()
-	up("lo")
-	network, err := reserveLinuxNetwork()
-	if errors.Is(err, errLinuxFirewallUnavailable) {
-		t.Skip("nftables is not installed")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	other, host := newNetworkNamespace(t), newNetworkNamespace(t)
+	linkUp(t, "lo")
+	network := testNetwork(t)
 	defer network.cleanup()
 	network.noZone = new(bool)
 	attrs := netlink.NewLinkAttrs()
@@ -93,12 +53,12 @@ func TestLinuxLookupsFromAUsedPortKeepTheirPathInANamespace(t *testing.T) {
 	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: "peer0", PeerNamespace: netlink.NsFd(other)}); err != nil {
 		t.Fatal(err)
 	}
-	up("eth9", "10.98.0.1/24", "fd98::1/64")
-	enter(other)
-	up("peer0", "10.98.0.53/24", "fd98::53/64")
+	linkUp(t, "eth9", "10.98.0.1/24", "fd98::1/64")
+	enterNetworkNamespace(t, other)
+	linkUp(t, "peer0", "10.98.0.53/24", "fd98::53/64")
 	answer("resolver", "10.98.0.53:53")
 	answer("resolver", "[fd98::53]:53")
-	enter(host)
+	enterNetworkNamespace(t, host)
 	answer("resolver", "127.0.0.53:53")
 	answer("tunnel", fmt.Sprintf("127.0.0.1:%d", network.DNSPort))
 	answer("tunnel", fmt.Sprintf("[::1]:%d", network.DNSPort))

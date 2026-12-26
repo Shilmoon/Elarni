@@ -24,9 +24,8 @@ use tokio::{
 pub use tokio_util::sync::CancellationToken;
 
 pub use {
-    args::{ArgDns, ArgProxy, Args},
+    args::{ArgProxy, Args},
     error::{BoxError, Error, Result},
-    traffic_status::{TrafficStatus, tun2proxy_set_traffic_status_callback},
 };
 
 mod args;
@@ -36,7 +35,6 @@ mod error;
 mod proxy_handler;
 mod session_info;
 mod socks;
-mod traffic_status;
 mod udp_socket;
 
 const DNS_PORT: u16 = 53;
@@ -130,7 +128,6 @@ where
     let server_addr = args.proxy.addr;
     let key = args.proxy.credentials.clone();
     let dns_addr = args.dns_addr;
-    let ipv6_enabled = args.ipv6_enabled;
 
     let mgr: Arc<dyn ProxyHandlerManager> = Arc::new(SocksProxyManager::new(server_addr, key));
 
@@ -138,9 +135,6 @@ where
     ipstack_config.mtu(mtu)?;
     let mut tcp_cfg = ipstack::TcpConfig::default();
     tcp_cfg.timeout = std::time::Duration::from_secs(args.tcp_timeout);
-    if let Some(mss) = args.tcp_mss {
-        tcp_cfg.options = Some(vec![ipstack::TcpOptions::MaximumSegmentSize(mss)]);
-    }
     ipstack_config.with_tcp_config(tcp_cfg);
     ipstack_config.udp_timeout(std::time::Duration::from_secs(args.udp_timeout));
 
@@ -174,10 +168,6 @@ where
             IpStackStream::Tcp(tcp) => {
                 let max_sessions = args.tcp_max_sessions;
                 if tcp_metrics.active_tcp.load(Relaxed) >= max_sessions {
-                    if args.exit_on_fatal_error {
-                        log::info!("Too many sessions that over {max_sessions}, exiting...");
-                        break;
-                    }
                     log::warn!("Too many sessions that over {max_sessions}, dropping new session");
                     tcp_metrics.dropped_tcp.fetch_add(1, Relaxed);
                     continue;
@@ -200,10 +190,6 @@ where
                     max_sessions = max_sessions.saturating_add(DNS_RESERVED_SESSIONS);
                 }
                 if udp_metrics.active_udp.load(Relaxed) >= max_sessions {
-                    if args.exit_on_fatal_error {
-                        log::info!("Too many sessions that over {max_sessions}, exiting...");
-                        break;
-                    }
                     log::warn!("Too many sessions that over {max_sessions}, dropping new session");
                     udp_metrics.dropped_udp.fetch_add(1, Relaxed);
                     continue;
@@ -216,18 +202,14 @@ where
                     if is_private_ip(info.dst.ip()) {
                         info.dst.set_ip(dns_addr); // !!! Here we change the destination address to remote DNS server!!!
                     }
-                    if args.dns == ArgDns::OverTcp {
-                        info.protocol = IpProtocol::Tcp;
-                        let proxy_handler = mgr.new_proxy_handler(info, false).await?;
-                        session_tasks.spawn(async move {
-                            let _session = guard;
-                            if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, ipv6_enabled).await {
-                                log::error!("{info} error \"{err}\"");
-                            }
-                        });
-                        continue;
-                    }
-                    assert_eq!(args.dns, ArgDns::Direct);
+                    info.protocol = IpProtocol::Tcp;
+                    let proxy_handler = mgr.new_proxy_handler(info, false).await?;
+                    session_tasks.spawn(async move {
+                        let _session = guard;
+                        if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler).await {
+                            log::error!("{info} error \"{err}\"");
+                        }
+                    });
                 } else {
                     // Elarni: every other destination of the app socket shares its association.
                     // Share the guard with a newly opened association so receive-only sockets stay
@@ -240,20 +222,6 @@ where
                             log::info!("Ending {info} with \"{err}\"");
                         }
                     });
-                    continue;
-                }
-                match mgr.new_proxy_handler(info, true).await {
-                    Ok(proxy_handler) => {
-                        session_tasks.spawn(async move {
-                            let _session = guard;
-                            if let Err(err) = handle_udp_associate_session(udp, proxy_handler, ipv6_enabled).await {
-                                log::info!("Ending {info} with \"{err}\"");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        log::error!("Failed to create UDP connection: {e}");
-                    }
                 }
             }
             IpStackStream::UnknownTransport(u) => {
@@ -299,7 +267,6 @@ fn echo_reply(protocol: u8, from: IpAddr, to: IpAddr, request: &[u8]) -> Option<
     if from.is_multicast() || from.is_unspecified() || matches!(from, IpAddr::V4(v4) if v4.is_broadcast()) {
         return None;
     }
-    // A group or broadcast address is nobody's source address: such a ping gets no reply here.
     let mut reply = request.to_vec();
     (reply[0], reply[2], reply[3]) = (answer, 0, 0);
     let mut sum = 0_u32;
@@ -335,7 +302,9 @@ fn datagram_buffer() -> Vec<u8> {
     Vec::with_capacity(u16::MAX as usize)
 }
 
-async fn copy_and_record_traffic<R, W>(reader: &mut R, writer: &mut W, is_tx: bool) -> tokio::io::Result<u64>
+/// Unlike `tokio::io::copy`, which reads on while a write waits and drops what it holds when that read fails,
+/// this passes on every byte it read before a cut.
+async fn copy<R, W>(reader: &mut R, writer: &mut W) -> tokio::io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin + ?Sized,
     W: tokio::io::AsyncWrite + Unpin + ?Sized,
@@ -347,10 +316,6 @@ where
             0 => break, // EOF
             n => {
                 total += n as u64;
-                let (tx, rx) = if is_tx { (n, 0) } else { (0, n) };
-                if let Err(e) = crate::traffic_status::traffic_status_update(tx, rx) {
-                    log::debug!("Record traffic status error: {e}");
-                }
                 writer.write_all(&buf[..n]).await?;
             }
         }
@@ -408,14 +373,14 @@ where
     SW: tokio::io::AsyncWrite + Unpin,
 {
     let upload = async {
-        let r = copy_and_record_traffic(&mut t_rx, &mut s_tx, true).await;
+        let r = copy(&mut t_rx, &mut s_tx).await;
         if let Err(err) = s_tx.shutdown().await {
             log::trace!("s_tx shutdown error {err}");
         }
         r
     };
     let reply = async {
-        let r = copy_and_record_traffic(&mut s_rx, &mut t_tx, false).await;
+        let r = copy(&mut s_rx, &mut t_tx).await;
         if r.is_ok()
             && let Err(err) = t_tx.shutdown().await
         {
@@ -433,101 +398,7 @@ where
     }
 }
 
-async fn handle_udp_associate_session(
-    mut udp_stack: IpStackUdpStream,
-    proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
-    ipv6_enabled: bool,
-) -> crate::Result<()> {
-    use socks5_impl::protocol::{StreamOperation, UdpHeader};
-
-    let (session_info, server_addr, udp_addr) = {
-        let handler = proxy_handler.lock().await;
-        (handler.get_session_info(), handler.get_server_addr(), handler.get_udp_associate())
-    };
-
-    log::info!("Beginning {session_info}");
-
-    // The association ends when its control connection closes. Keeping only
-    // the socket alive would leave UDP sending to an obsolete relay after a
-    // proxy restart, even when the SOCKS listener reuses the same TCP port.
-    let (mut server, udp_addr) = match udp_addr {
-        Some(udp_addr) => (None, udp_addr),
-        None => {
-            let mut server = create_tcp_stream(server_addr).await?;
-            let udp_addr = handle_proxy_session(&mut server, proxy_handler).await?;
-            (Some(server), udp_addr.ok_or("udp associate failed")?)
-        }
-    };
-
-    let udp_server = create_udp_stream(udp_addr).await?;
-
-    let mut buf1 = datagram_buffer();
-    let mut buf2 = datagram_buffer();
-    let mut control_buffer = [0_u8; 1];
-    loop {
-        buf1.clear();
-        buf2.clear();
-        tokio::select! {
-            len = async {
-                match server.as_mut() {
-                    Some(server) => server.read(&mut control_buffer).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if len? == 0 { break; }
-            }
-            len = udp_stack.read_buf(&mut buf1) => {
-                let len = len?;
-                if len == 0 {
-                    break;
-                }
-                let buf1 = &buf1[..len];
-
-                crate::traffic_status::traffic_status_update(len, 0)?;
-
-                // Add SOCKS5 UDP header to the incoming data
-                let mut s5_udp_data = Vec::<u8>::new();
-                UdpHeader::new(0, session_info.dst.into()).write_to_stream(&mut s5_udp_data)?;
-                s5_udp_data.extend_from_slice(buf1);
-
-                udp_server.send(&s5_udp_data).await?;
-            }
-            len = udp_server.recv_buf(&mut buf2) => {
-                let len = len?;
-                if len == 0 {
-                    break;
-                }
-                let buf2 = &buf2[..len];
-
-                crate::traffic_status::traffic_status_update(0, len)?;
-
-                // Remove SOCKS5 UDP header from the server data
-                let header = UdpHeader::retrieve_from_stream(&mut &buf2[..])?;
-                let data = &buf2[header.len()..];
-
-                // Elarni: only an answer that loses its IPv6 records is parsed and rebuilt; the rest
-                // goes on as received, without a copy.
-                if session_info.dst.port() == DNS_PORT && !ipv6_enabled {
-                    let mut message = dns::parse_data_to_dns_message(data, false)?;
-                    dns::remove_ipv6_entries(&mut message);
-                    udp_stack.write_all(&message.to_vec()?).await?;
-                } else {
-                    udp_stack.write_all(data).await?;
-                }
-            }
-        }
-    }
-
-    log::info!("Ending {session_info}");
-
-    Ok(())
-}
-
-async fn handle_dns_over_tcp_session(
-    mut udp_stack: IpStackUdpStream,
-    proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
-    ipv6_enabled: bool,
-) -> crate::Result<()> {
+async fn handle_dns_over_tcp_session(mut udp_stack: IpStackUdpStream, proxy_handler: Arc<Mutex<dyn ProxyHandler>>) -> crate::Result<()> {
     let (session_info, server_addr) = {
         let handler = proxy_handler.lock().await;
 
@@ -569,8 +440,6 @@ async fn handle_dns_over_tcp_session(
                 server.write_all(&buf).await?;
                 unanswered += 1;
                 idle.as_mut().reset(tokio::time::Instant::now() + DNS_TIMEOUT);
-
-                crate::traffic_status::traffic_status_update(buf.len(), 0)?;
             }
             len = server.read(&mut buf2) => {
                 let len = len?;
@@ -578,8 +447,6 @@ async fn handle_dns_over_tcp_session(
                     break;
                 }
                 pending.extend_from_slice(&buf2[..len]);
-
-                crate::traffic_status::traffic_status_update(0, len)?;
 
                 let mut to_send: VecDeque<Vec<u8>> = VecDeque::new();
                 loop {
@@ -595,21 +462,17 @@ async fn handle_dns_over_tcp_session(
                     let data = pending[2..len + 2].to_vec();
                     pending.drain(..len + 2);
 
-                    // Elarni: an answer is parsed only to drop its IPv6 records or for the trace line, not
-                    // to be rebuilt unchanged, which also ended the session on an answer the parser rejects.
-                    if ipv6_enabled && !log::log_enabled!(log::Level::Trace) {
+                    // Elarni: an answer is parsed only for the trace line, not to be rebuilt unchanged,
+                    // which also ended the session on an answer the parser rejects.
+                    if !log::log_enabled!(log::Level::Trace) {
                         to_send.push_back(data);
                         continue;
                     }
-                    let mut message = dns::parse_data_to_dns_message(&data, false)?;
+                    let message = dns::parse_data_to_dns_message(&data, false)?;
 
                     let name = dns::extract_domain_from_dns_message(&message)?;
                     let ip = dns::extract_ipaddr_from_dns_message(&message);
                     log::trace!("DNS over TCP query result: {name} -> {ip:?}");
-
-                    if !ipv6_enabled {
-                        dns::remove_ipv6_entries(&mut message);
-                    }
 
                     to_send.push_back(message.to_vec()?);
                 }
@@ -638,7 +501,6 @@ async fn handle_proxy_session(server: &mut TcpStream, proxy_handler: Arc<Mutex<d
     let mut launched = false;
     let mut proxy_handler = proxy_handler.lock().await;
     let dir = OutgoingDirection::ToServer;
-    let (mut tx, mut rx) = (0, 0);
 
     loop {
         if proxy_handler.connection_established() {
@@ -653,7 +515,6 @@ async fn handle_proxy_session(server: &mut TcpStream, proxy_handler: Arc<Mutex<d
             }
             server.write_all(data).await?;
             proxy_handler.consume_data(dir, len);
-            tx += len;
 
             launched = true;
         }
@@ -663,7 +524,6 @@ async fn handle_proxy_session(server: &mut TcpStream, proxy_handler: Arc<Mutex<d
         if len == 0 {
             return Err("server closed accidentially".into());
         }
-        rx += len;
         let event = IncomingDataEvent {
             direction: IncomingDirection::FromServer,
             buffer: &buf[..len],
@@ -675,10 +535,8 @@ async fn handle_proxy_session(server: &mut TcpStream, proxy_handler: Arc<Mutex<d
         if len > 0 {
             server.write_all(data).await?;
             proxy_handler.consume_data(dir, len);
-            tx += len;
         }
     }
-    crate::traffic_status::traffic_status_update(tx, rx)?;
     Ok(proxy_handler.get_udp_associate())
 }
 

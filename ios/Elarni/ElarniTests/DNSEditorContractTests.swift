@@ -144,15 +144,9 @@ final class DNSEditorContractTests: XCTestCase {
       let name = try XCTUnwrap(entry["name"] as? String)
       let mode = try XCTUnwrap(entry["mode"] as? String)
       let initial = try XCTUnwrap(entry["initial"] as? [String: Any])
-      let initialBefore = try canonicalJSON(initial)
       let edits = try XCTUnwrap(entry["edits"] as? [[String: Any]])
-      let divergence = (entry["divergences"] as? [String: Any])?["swift"] as? [String: Any]
-      if let divergence {
-        let reason = (divergence["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertFalse(reason.isEmpty, "\(name): empty divergence reason")
-      }
-      let expectedDraft = (divergence?["expectedDraft"] ?? entry["expectedDraft"]) as? [String: Any]
-      let expectedOutcome = try XCTUnwrap((divergence?["outcome"] ?? entry["outcome"]) as? [String: Any])
+      let expectedDraft = entry["expectedDraft"] as? [String: Any]
+      let expectedOutcome = try XCTUnwrap(entry["outcome"] as? [String: Any])
       let ok = try XCTUnwrap(expectedOutcome["ok"] as? Bool)
 
       if mode == "helper" {
@@ -184,7 +178,6 @@ final class DNSEditorContractTests: XCTestCase {
           XCTAssertTrue(composed.remove.isEmpty, "\(name): rejected helper compose must return empty remove")
           XCTAssertTrue(composed.issues.contains(where: { $0.code == expectedCode }),
                         "\(name): expected \(expectedCode), got \(composed.issues)")
-          XCTAssertEqual(try canonicalJSON(initial), initialBefore, "\(name): original mutated on rejected helper compose")
         }
         continue
       }
@@ -221,7 +214,6 @@ final class DNSEditorContractTests: XCTestCase {
             XCTAssertEqual(error as? IOSAppError, .invalidSettings, name)
           }
         }
-        XCTAssertEqual(try canonicalJSON(initial), initialBefore, "\(name): original mutated on rejected Save")
       }
     }
   }

@@ -44,15 +44,6 @@ func ReadFile(path string) ([]byte, error) {
 	return buf.ReadAllToBytes(reader)
 }
 
-func ReadAsset(file string) ([]byte, error) {
-	reader, _, err := OpenAsset(file)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	return buf.ReadAllToBytes(reader)
-}
-
 func OpenAsset(file string) (io.ReadCloser, int64, error) {
 	if NewAssetReader != nil {
 		reader, err := NewAssetReader(file)
@@ -84,11 +75,6 @@ func AssetVersion(file string) string {
 		return strconv.FormatInt(info.ModTime().UnixNano(), 10) + "/" + strconv.FormatInt(info.Size(), 10)
 	}
 	return ""
-}
-
-func StatAsset(file string) (os.FileInfo, error) {
-	_, info, err := getAssetFileLocation(file)
-	return info, err
 }
 
 func ResolveAsset(file string) (string, error) {

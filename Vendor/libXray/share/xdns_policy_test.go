@@ -164,7 +164,7 @@ func xdnsCapacityCases() []xdnsCapacityCase {
 	var cases []xdnsCapacityCase
 	add := func(name string, lenLimit, labelLimit, edns0 int) {
 		c := xdnsCapacityCase{Name: name, LenLimit: lenLimit, LabelLimit: labelLimit, EDNS0: edns0}
-		if built, err := xdns.NewDomain(name, lenLimit, labelLimit, []uint16{xdns.TypeTXT}, uint16(edns0)); err == nil {
+		if built, err := xdns.NewDomain(name, lenLimit, labelLimit, []uint16{xdns.TypeTXT}, uint16(edns0), ""); err == nil {
 			capacity := built.Capacity()
 			c.Capacity = &capacity
 		}
@@ -288,7 +288,7 @@ func TestXDNSCorpusStaysRefusedByPublicEntryPoints(t *testing.T) {
 		if err := ValidateClientFileAccess(profile); err == nil {
 			t.Errorf("%s: ValidateClientFileAccess accepted it", c.Name)
 		}
-		if _, err := WindowsTunnelConfig(profile, "Elarni"); err == nil {
+		if _, err := WindowsTunnelConfig(profile, "Elarni", nil); err == nil {
 			t.Errorf("%s: WindowsTunnelConfig accepted it", c.Name)
 		}
 	}

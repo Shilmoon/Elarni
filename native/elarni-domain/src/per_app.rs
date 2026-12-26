@@ -201,8 +201,6 @@ fn default_true() -> bool {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidateProxyRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub text: String,
     #[serde(default)]
     pub socks_port: Option<u16>,
@@ -262,8 +260,6 @@ pub fn validate_proxy(request: &ValidateProxyRequest) -> ValidateProxyResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidateSettingsRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub platform: String,
     pub mode: String,
     #[serde(default)]
@@ -467,8 +463,6 @@ fn rule_failure(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecodeProfileRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub text: String,
     pub platform: String,
     #[serde(default)]
@@ -600,7 +594,6 @@ pub fn decode_profile(request: &DecodeProfileRequest) -> DecodeProfileResponse {
     }
 
     let validation = validate_settings(&ValidateSettingsRequest {
-        op: "validateSettings".to_owned(),
         platform: profile_platform.to_owned(),
         mode: mode.to_owned(),
         processes: processes.clone(),
@@ -613,23 +606,12 @@ pub fn decode_profile(request: &DecodeProfileRequest) -> DecodeProfileResponse {
         self_package: request.self_package.clone(),
         clean: request.clean,
     });
-    if !validation.ok {
-        return DecodeProfileResponse {
-            schema_version: PER_APP_SCHEMA_VERSION,
-            ok: false,
-            cause: validation.cause,
-            rule: validation.rule,
-            profile_platform: Some(profile_platform.to_owned()),
-            own_port_rules: validation.own_port_rules,
-            version: None,
-            platform: None,
-            mode: None,
-            processes: None,
-            targets: None,
-            cleaned_mode: None,
-            cleaned_processes: None,
-            cleaned_targets: None,
-        };
+    if let Some(cause) = validation.cause {
+        let mut response = DecodeProfileResponse::err(cause);
+        response.rule = validation.rule;
+        response.profile_platform = Some(profile_platform.to_owned());
+        response.own_port_rules = validation.own_port_rules;
+        return response;
     }
 
     DecodeProfileResponse {
@@ -653,8 +635,6 @@ pub fn decode_profile(request: &DecodeProfileRequest) -> DecodeProfileResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EncodeProfileRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub platform: String,
     pub mode: String,
     #[serde(default)]
@@ -678,10 +658,17 @@ pub struct EncodeProfileResponse {
     pub version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    pub portable_targets: BTreeMap<String, String>,
 }
 
 pub fn encode_profile(request: &EncodeProfileRequest) -> EncodeProfileResponse {
+    let refused = |cause, rule| EncodeProfileResponse {
+        schema_version: PER_APP_SCHEMA_VERSION,
+        ok: false,
+        cause,
+        rule,
+        version: None,
+        text: None,
+    };
     let portable_targets: BTreeMap<String, String> = request
         .targets
         .iter()
@@ -690,7 +677,6 @@ pub fn encode_profile(request: &EncodeProfileRequest) -> EncodeProfileResponse {
         .collect();
 
     let validation = validate_settings(&ValidateSettingsRequest {
-        op: "validateSettings".to_owned(),
         platform: request.platform.clone(),
         mode: request.mode.clone(),
         processes: request.processes.clone(),
@@ -704,15 +690,7 @@ pub fn encode_profile(request: &EncodeProfileRequest) -> EncodeProfileResponse {
         clean: false,
     });
     if !validation.ok && !(request.allow_empty && validation.cause == Some("empty")) {
-        return EncodeProfileResponse {
-            schema_version: PER_APP_SCHEMA_VERSION,
-            ok: false,
-            cause: validation.cause,
-            rule: validation.rule,
-            version: None,
-            text: None,
-            portable_targets,
-        };
+        return refused(validation.cause, validation.rule);
     }
 
     let version: u8 = if portable_targets.is_empty() { 1 } else { 2 };
@@ -725,27 +703,10 @@ pub fn encode_profile(request: &EncodeProfileRequest) -> EncodeProfileResponse {
     if version == 2 {
         envelope.insert("targets".to_owned(), json!(&portable_targets));
     }
-    let Ok(text) = serde_json::to_string_pretty(&Value::Object(envelope)) else {
-        return EncodeProfileResponse {
-            schema_version: PER_APP_SCHEMA_VERSION,
-            ok: false,
-            cause: Some("unsupportedProfile"),
-            rule: None,
-            version: None,
-            text: None,
-            portable_targets,
-        };
-    };
+    let text =
+        serde_json::to_string_pretty(&Value::Object(envelope)).expect("string keys always print");
     if text.len() > MAX_PER_APP_PROFILE_BYTES {
-        return EncodeProfileResponse {
-            schema_version: PER_APP_SCHEMA_VERSION,
-            ok: false,
-            cause: Some("tooLarge"),
-            rule: None,
-            version: None,
-            text: None,
-            portable_targets,
-        };
+        return refused(Some("tooLarge"), None);
     }
 
     EncodeProfileResponse {
@@ -755,7 +716,6 @@ pub fn encode_profile(request: &EncodeProfileRequest) -> EncodeProfileResponse {
         rule: None,
         version: Some(version),
         text: Some(text),
-        portable_targets,
     }
 }
 
@@ -778,8 +738,6 @@ fn order_moved(affected: &BTreeSet<String>, processes: &[String]) -> Vec<String>
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeleteTargetsRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub targets: BTreeMap<String, String>,
     pub deleted_node_ids: Vec<String>,
     #[serde(default)]
@@ -831,14 +789,10 @@ pub fn delete_targets(request: &DeleteTargetsRequest) -> DeleteTargetsResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemapTargetsRequest {
-    #[allow(dead_code)]
-    pub op: String,
     pub targets: BTreeMap<String, String>,
     pub node_id_map: BTreeMap<String, String>,
     #[serde(default)]
     pub shown_node_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub identity_fallback: BTreeMap<String, String>,
     #[serde(default)]
     pub processes: Vec<String>,
 }
@@ -852,8 +806,8 @@ pub struct RemapTargetsResponse {
 }
 
 /// Remaps `node:<oldId>` targets after backup restore using `node_id_map` (filtered by
-/// `shown_node_ids` when supplied) and `identity_fallback`. Unrestored or hidden server
-/// targets become `"routing"` and are NEVER dropped.
+/// `shown_node_ids` when supplied). Unrestored or hidden server targets become `"routing"` and
+/// are NEVER dropped.
 pub fn remap_targets(request: &RemapTargetsRequest) -> RemapTargetsResponse {
     let shown: Option<HashSet<&str>> = request
         .shown_node_ids
@@ -866,17 +820,7 @@ pub fn remap_targets(request: &RemapTargetsRequest) -> RemapTargetsResponse {
 
     for (rule, target) in &request.targets {
         if let Some(old_id) = target.strip_prefix("node:") {
-            let resolved = request
-                .node_id_map
-                .get(old_id)
-                .filter(|id| is_shown(id))
-                .or_else(|| {
-                    request
-                        .identity_fallback
-                        .get(old_id)
-                        .filter(|id| is_shown(id))
-                });
-            if let Some(new_id) = resolved {
+            if let Some(new_id) = request.node_id_map.get(old_id).filter(|id| is_shown(id)) {
                 updated.insert(rule.clone(), format!("node:{new_id}"));
             } else {
                 updated.insert(rule.clone(), "routing".to_owned());
@@ -895,8 +839,8 @@ pub fn remap_targets(request: &RemapTargetsRequest) -> RemapTargetsResponse {
     }
 }
 
-/// Dispatches a `perAppRouting` payload after FFI shape guards have validated its JSON object,
-/// string discriminant fields, and nested map shapes.
+/// Dispatches a `perAppRouting` payload, without its `op`, after FFI shape guards have validated its
+/// JSON object, string discriminant fields, and nested map shapes.
 pub fn per_app_routing(op: &str, payload: Value) -> Result<Value, &'static str> {
     let serialized = match op {
         "validateProxy" => {

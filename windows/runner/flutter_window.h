@@ -6,6 +6,7 @@
 #include <flutter/method_channel.h>
 #include <flutter/encodable_value.h>
 
+#include <array>
 #include <memory>
 #include <shellapi.h>
 
@@ -29,10 +30,8 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
-  // The project to run.
   flutter::DartProject project_;
 
-  // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> platform_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> desktop_channel_;
@@ -43,6 +42,9 @@ class FlutterWindow : public Win32Window {
   // The tray icon's look Dart chose; busy alternates the off and connected icons.
   std::string tray_look_;
   bool tray_blink_ = false;
+  // The tray menu's labels in the app's language (open, connect, disconnect, quit); an empty one falls
+  // back to the runner's own, as before Dart starts.
+  std::array<std::wstring, 4> tray_labels_;
   bool headless_ = false;
   bool start_hidden_ = false;
   // Dart was told the window is hidden at a start hidden in the tray; showing it tells Dart again.

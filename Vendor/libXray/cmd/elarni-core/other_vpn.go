@@ -151,12 +151,5 @@ func otherVPNLine(names []string) string {
 	if len(names) == 0 {
 		return "no other VPN's adapter is up: DNS lookups leave through the tunnel only"
 	}
-	line := "DNS servers of these adapters stay reachable beside the tunnel:"
-	for i, name := range names {
-		if i > 0 {
-			line += ","
-		}
-		line += " " + name
-	}
-	return line
+	return "DNS servers of these adapters stay reachable beside the tunnel: " + strings.Join(names, ", ")
 }

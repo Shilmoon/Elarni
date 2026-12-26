@@ -6,11 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 type dialedDispatcher struct {
@@ -18,7 +17,7 @@ type dialedDispatcher struct {
 	dialed chan net.Destination
 }
 
-func (d *dialedDispatcher) Dispatch(_ context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *dialedDispatcher) Dispatch(_ context.Context, dest net.Destination) (*buf.Link, error) {
 	d.dialed <- dest
 	return nil, errors.New("only the destination matters")
 }
@@ -39,7 +38,7 @@ func TestDoHDialsPort443WhenTheURLNamesNone(t *testing.T) {
 		}
 		dispatcher := &dialedDispatcher{dialed: make(chan net.Destination, 8)}
 		server := NewDoHNameServer(resolver, dispatcher, resolver.Scheme == "h2c", true, false, 0, nil)
-		ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), core.XrayKey(1), new(core.Instance)), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_, err = server.dohHTTPSContext(ctx, []byte("query"))
 		cancel()
 		_ = server.Close()

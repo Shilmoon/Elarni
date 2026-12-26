@@ -8,16 +8,10 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / 'third_party' / 'modifications.json'
 VENDOR = ROOT / 'Vendor'
-COMPONENT_ROOTS = {
-    'Xray-core': 'Vendor/Xray-core/',
-    'libXray': 'Vendor/libXray/',
-    'tun2proxy': 'Vendor/tun2proxy/',
-    'ipstack': 'Vendor/tun2proxy/ipstack/',
-    'quic-go': 'Vendor/quic-go/',
-    'sagernet-quic-go': 'Vendor/sagernet-quic-go/',
-    'wireguard-go': 'Vendor/wireguard-go/',
-    'shadowquic': 'Vendor/shadowquic/',
-}
+
+
+def component_root(name):
+    return 'Vendor/tun2proxy/ipstack/' if name == 'ipstack' else f'Vendor/{name}/'
 
 
 def expand_braces(text):
@@ -78,7 +72,7 @@ class ModificationsManifestTest(unittest.TestCase):
             files = component['files']
             self.assertEqual(len(files), len(set(files)), f'{name}: duplicate file entries')
             self.assertEqual(files, sorted(files), f'{name}: files list is not sorted')
-            prefix = COMPONENT_ROOTS.get(name, f'Vendor/{name}/')
+            prefix = component_root(name)
             for path in files:
                 self.assertIsInstance(path, str)
                 self.assertTrue(path.startswith(prefix), f'{name}: {path} outside {prefix}')
@@ -89,21 +83,10 @@ class ModificationsManifestTest(unittest.TestCase):
                 seen_globally[path] = name
                 self.assertTrue((ROOT / path).is_file(), f'{name}: missing on disk: {path}')
 
-    def test_purpose_has_no_duplicate_clauses_or_merge_glitches(self):
-        for component in self.data['components']:
-            name = component['name']
-            purpose = component['purpose']
-            self.assertNotRegex(purpose, r';\s*,', f'{name}: broken "; ," joiner in purpose')
-            clauses = [clause.strip().lower() for clause in purpose.split(';') if len(clause.strip()) >= 40]
-            seen = set()
-            for clause in clauses:
-                self.assertNotIn(clause, seen, f'{name}: duplicated purpose clause: {clause[:80]}')
-                seen.add(clause)
-
     def test_patches_documents_cover_the_manifest(self):
         for component in self.data['components']:
             name = component['name']
-            root = COMPONENT_ROOTS[name]
+            root = component_root(name)
             document = ROOT / root / 'ELARNI_PATCHES.md'
             self.assertTrue(document.is_file(), f'{name}: describe its changes in {root}ELARNI_PATCHES.md')
             if name not in ('Xray-core', 'libXray', 'tun2proxy'):

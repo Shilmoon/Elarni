@@ -1,6 +1,4 @@
 """scripts/bump-version writes every copy of the version, and the copies agree with pubspec.yaml."""
-import importlib.machinery
-import importlib.util
 from pathlib import Path
 import re
 import shutil
@@ -9,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+
+from script_loader import load_script
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
@@ -91,9 +91,7 @@ class BumpVersion(unittest.TestCase):
                 self.assertEqual(self.texts(), before)
 
     def test_a_file_that_cannot_be_written_leaves_every_file_as_it_was(self):
-        loader = importlib.machinery.SourceFileLoader('bump_version', str(SCRIPTS / 'bump-version'))
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader('bump_version', loader))
-        loader.exec_module(module)
+        module = load_script('bump-version')
         for name in 'CHANGELOG.md.old', 'pubspec.yaml.new':
             (self.root / name).write_text("the maintainer's own file")
         before, write_text, replace = self.files(), Path.write_text, Path.replace

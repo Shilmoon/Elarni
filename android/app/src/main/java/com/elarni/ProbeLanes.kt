@@ -2,7 +2,6 @@ package com.elarni
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import org.json.JSONArray
 import org.json.JSONObject
 
 private const val PROBE_GAP_MS = 500L
@@ -12,13 +11,9 @@ internal val PROBE_NON_FAILURE_CODES = setOf(
     "probe_queue_timeout",
     "probe_rate_limited",
     "probe_busy",
-    "probe_budget_exhausted",
     "probe_cancelled",
     "probe_network_changed",
     "probe_scheduler_closed",
-    "queue_timeout",
-    "busy",
-    "budget_exhausted",
 )
 
 internal fun isProbeNonFailure(code: String): Boolean = code in PROBE_NON_FAILURE_CODES
@@ -27,8 +22,6 @@ internal fun isProbeNonFailure(code: String): Boolean = code in PROBE_NON_FAILUR
 internal data class ProbePermit(
     val permitId: String,
     val session: String,
-    val expiresAtMs: Long,
-    val ttlMs: Long,
 )
 
 /**
@@ -38,14 +31,13 @@ internal data class ProbePermit(
  */
 internal class ProbePermitCoordinator(
     private val sessionProvider: () -> String = { runCatching { Native.activeCoreSessionId() }.getOrDefault("") },
-    private val reserveCall: (JSONObject) -> JSONObject = Native::reserveProbeStart,
-    private val releaseCall: (JSONObject) -> JSONObject = Native::releaseProbeStart,
+    private val reserveCall: (JSONObject) -> JSONObject,
+    private val releaseCall: (JSONObject) -> JSONObject,
 ) {
     fun <T> withPermit(
         outboundTag: String? = null,
         groupSlot: Int? = null,
         memberSlot: Int? = null,
-        keys: Set<String> = emptySet(),
         priority: String = "normal",
         ttlMs: Long = 10_000L,
         maxQueueWaitMs: Long = 2_000L,
@@ -64,16 +56,11 @@ internal class ProbePermitCoordinator(
             "priority" to priority,
             "ttlMs" to ttlMs.coerceIn(1_000L, 60_000L),
             "maxQueueWaitMs" to maxQueueWaitMs.coerceIn(0L, 30_000L),
-        ).apply {
-            val cleaned = keys.filter(String::isNotBlank)
-            if (cleaned.isNotEmpty()) put("keys", JSONArray(cleaned))
-        }
+        )
         val reply = reserveCall(req)
         val permit = ProbePermit(
             permitId = reply.getString("permitId"),
             session = reply.string("session", session),
-            expiresAtMs = reply.optLong("expiresAtMs", 0L),
-            ttlMs = reply.optLong("ttlMs", ttlMs),
         )
         return try {
             block(permit)

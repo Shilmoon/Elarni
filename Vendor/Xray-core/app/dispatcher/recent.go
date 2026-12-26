@@ -5,10 +5,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: the connections view lists recent routing decisions with the app that routing found.
@@ -61,10 +61,8 @@ type RecentConnection struct {
 
 	// Internal dispatch-time identity used to map historical rows to session-local slots without
 	// exposing internal policy balancer tag names in JSON.
-	PolicyGroup      string                `json:"-"`
-	PolicyRuleTag    string                `json:"-"`
-	FlowRole         routing.FlowOwnerRole `json:"-"`
-	HasPolicySession bool                  `json:"-"`
+	PolicyGroup   string `json:"-"`
+	PolicyRuleTag string `json:"-"`
 }
 
 const recentCapacity = 500
@@ -107,8 +105,9 @@ func (r *recentConnections) kind(handler outbound.Handler) string {
 		switch settings.Type {
 		case "xray.proxy.freedom.Config":
 			kind = "direct"
-		case "xray.proxy.blackhole.Config":
-			kind = "block"
+			if blocks(handler) {
+				kind = "block"
+			}
 		case "xray.proxy.loopback.Config":
 			kind = "routing"
 		case "xray.proxy.dns.Config":
@@ -119,14 +118,7 @@ func (r *recentConnections) kind(handler outbound.Handler) string {
 	return kind
 }
 
-// record notes one routing decision for a connection from an app (a valid source); traffic the
-// core makes itself, such as DNS queries to servers, has none.
-func (r *recentConnections) record(id uint32, link *routing_session.Context, destination net.Destination, handler outbound.Handler, rule string) {
-	r.recordOwned(id, link, destination, handler, rule, routing.FlowOwnership{})
-}
-
 func applyRecentOwnership(entry *RecentConnection, ownership routing.FlowOwnership) {
-	entry.FlowRole = ownership.Role
 	entry.PolicyGroup = ownership.PolicyGroup
 	entry.PolicyGroupGeneration = ownership.GroupGeneration
 	if ownership.PolicyGroup != "" {
@@ -135,22 +127,19 @@ func applyRecentOwnership(entry *RecentConnection, ownership routing.FlowOwnersh
 		entry.PolicyRuleTag = ""
 	}
 	if ownership.HasPolicies || ownership.PolicyGroup != "" || ownership.ManifestRevision != 0 {
-		entry.HasPolicySession = true
 		entry.RuleSet = ownership.RuleSet
 		entry.PolicyRevision = ownership.ManifestRevision
 		entry.PolicyRouteGeneration = ownership.RouteGeneration
 	} else {
-		entry.HasPolicySession = false
 		entry.RuleSet = ""
 		entry.PolicyRevision = 0
 		entry.PolicyRouteGeneration = 0
 	}
-	entry.PolicyGroupSlot = nil
-	entry.PolicyMemberSlot = nil
-	entry.PolicyRuleSlot = nil
 }
 
-// recordOwned notes one routing decision with its immutable dispatch-time logical ownership.
+// recordOwned notes one routing decision for a connection from an app (a valid source); traffic the
+// core makes itself, such as DNS queries to servers, has none. It keeps the decision's immutable
+// dispatch-time logical ownership.
 // Across loopback re-entry, the single entry keeps the first decision's process attribution and
 // accumulated rule tags while updating its outbound, kind, and logical policy ownership to the
 // final decision.

@@ -11,14 +11,13 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
-	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: a check of the running core followed its routing rules, so an answer that came direct
@@ -188,14 +187,7 @@ func TransferRunningCore(ctx context.Context, outboundTag string, rawURL string,
 			ran = true
 			client := check.client(dialCtx, 0, false, adm.DialObserver())
 			transferResult = nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, client, rawURL, headerTimeout, limits)
-			switch transferResult.Verdict {
-			case nodep.TransferOK:
-				return ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: transferResult.Verdict, TransferBytes: transferResult.Bytes}
-			case nodep.TransferStalled:
-				return ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: transferResult.Verdict, TransferBytes: transferResult.Bytes}
-			default:
-				return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: transferResult.Verdict, TransferBytes: transferResult.Bytes, Err: transferResult.Err}
-			}
+			return transferRun(transferResult)
 		})
 		if check.stale() {
 			return nodep.TransferResult{Verdict: nodep.TransferInconclusive, Err: errStaleCore}, errStaleCore
@@ -292,16 +284,10 @@ func (c *runningCoreCheck) stale() bool {
 func resolveRunningCoreRouteWithFallback(server *core.Instance, sched *ProbeScheduler, rawURL string) runningCoreRouteInfo {
 	routeInfo := resolveRunningCoreRoutedOutbound(server, rawURL)
 	if routeInfo.outboundTag == "" && server != nil {
-		if manager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && manager != nil {
-			if def := manager.GetDefaultHandler(); def != nil {
-				routeInfo.outboundTag = def.Tag()
-				routeInfo.defaultHandler = def
-				return routeInfo
-			}
+		if def := server.Outbound.GetDefaultHandler(); def != nil {
+			routeInfo.outboundTag = def.Tag()
+			routeInfo.defaultHandler = def
 		}
-	}
-	if routeInfo.outboundTag == "" && sched != nil {
-		routeInfo.outboundTag = sched.PrimaryOutboundTag()
 	}
 	return routeInfo
 }
@@ -311,9 +297,6 @@ func resolveRunningCoreRouteWithFallback(server *core.Instance, sched *ProbeSche
 // rule webhooks), so running-core probes charge the actual target outbound's hostname/SNI/IP keys
 // and preserve exact passive health ownership when pinning the verified outbound tag on dispatch.
 func resolveRunningCoreRoutedOutbound(server *core.Instance, rawURL string) runningCoreRouteInfo {
-	if server == nil {
-		return runningCoreRouteInfo{}
-	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return runningCoreRouteInfo{}
@@ -334,8 +317,8 @@ func resolveRunningCoreRoutedOutbound(server *core.Instance, rawURL string) runn
 	if err != nil || !dest.IsValid() {
 		return runningCoreRouteInfo{}
 	}
-	routes, ok := server.GetFeature(routing.RouterType()).(*router.Router)
-	if !ok || routes == nil {
+	routes := server.Router
+	if !routes.Enabled() {
 		return runningCoreRouteInfo{}
 	}
 	pinnedCtx := routes.Pin(context.Background())
@@ -376,46 +359,26 @@ func resolveRunningCoreRoutedOutbound(server *core.Instance, rawURL string) runn
 // client dials through the running core with probe isolation and physical
 // dial-start observation, a new connection for each request unless keepAlive keeps one between them.
 func (c *runningCoreCheck) client(check context.Context, timeout time.Duration, keepAlive bool, dialObs session.ProbeDialObserver) *http.Client {
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{DisableKeepAlives: !keepAlive, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			destination, err := xnet.ParseDestination(network + ":" + address)
-			if err != nil {
-				return nil, err
-			}
-			dialCtx, dialCancel := context.WithCancel(check)
-			stopTransport := context.AfterFunc(ctx, dialCancel)
-			defer stopTransport()
-			if c.tag != "" {
-				// The server resolves the target.
-				dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
-			}
-			if c.route.outboundTag != "" {
-				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, c.route.outboundTag)
-			}
-			if c.route.owner.Role != routing.FlowOwnerUnknown {
-				dialCtx = routing.ContextWithFlowOwner(dialCtx, c.route.owner)
-			}
-			if dialObs != nil {
-				dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
-			}
-			// Run through the running core's verified routed outbound without proxyman.ContextWithProbe
-			// so passive health still observes a dead active server, while DialObserver enforces
-			// single-attempt dial semantics and 500 ms actual-dial-start spacing on coreProbeScheduler.
-			connection, err := core.Dial(dialCtx, c.server, destination)
-			if err != nil {
-				dialCancel()
-				return nil, err
-			}
-			return &checkConnection{
-				Conn:   connection,
-				cancel: dialCancel,
-				release: context.AfterFunc(check, func() {
-					dialCancel()
-					_ = connection.Close()
-				}),
-			}, nil
-		}},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := coreCheckClient(check, c.server, nil, func(dialCtx context.Context) (context.Context, error) {
+		if c.tag != "" {
+			// The server resolves the target.
+			dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
+		}
+		if c.route.outboundTag != "" {
+			dialCtx = session.SetForcedOutboundTagToContext(dialCtx, c.route.outboundTag)
+		}
+		if c.route.owner.Role != routing.FlowOwnerUnknown {
+			dialCtx = routing.ContextWithFlowOwner(dialCtx, c.route.owner)
+		}
+		if dialObs != nil {
+			dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
+		}
+		// Run through the running core's verified routed outbound without proxyman.ContextWithProbe
+		// so passive health still observes a dead active server, while DialObserver enforces
+		// single-attempt dial semantics and 500 ms actual-dial-start spacing on coreProbeScheduler.
+		return dialCtx, nil
+	})
+	client.Timeout = timeout
+	client.Transport.(*http.Transport).DisableKeepAlives = !keepAlive
+	return client
 }

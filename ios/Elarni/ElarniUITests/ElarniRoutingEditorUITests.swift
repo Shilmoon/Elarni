@@ -4,10 +4,7 @@ import XCTest
 final class ElarniRoutingEditorUITests: XCTestCase {
   @MainActor
   func testRoutingStructuredAndJSONEditorsPreserveRules() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     app.tabBars.buttons["Routing"].tap()
     app.buttons["New profile"].tap()
     // New profile asks only for a name; nothing is created without one.
@@ -79,10 +76,7 @@ final class ElarniRoutingEditorUITests: XCTestCase {
 
   @MainActor
   private func routingEditor(language: String?, words: EditorWords) throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString] + (language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
-    app.launch()
+    let app = launchApp(language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
     let suffix = language ?? "en"
     func shot(_ name: String) {
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-editor-\(name)-\(suffix)"; image.lifetime = .keepAlways; add(image)
@@ -190,6 +184,22 @@ final class ElarniRoutingEditorUITests: XCTestCase {
     app.segmentedControls["routing.editor.section"].buttons[words.advanced].tap()
     XCTAssertTrue(element("routing.editor.strategy").waitForExistence(timeout: 5))
     shot("advanced")
+    // Undo takes back one visit to a field and leaves the edits before it.
+    let name = app.textFields["routing.editor.name"], undoStep = app.buttons["routing.editor.undo"]
+    let before = bar.label
+    for _ in 0..<2 {
+      name.tap()
+      name.typeText("zz")
+      app.textFields["routing.editor.geosite"].tap()
+    }
+    let typed = try XCTUnwrap(name.value as? String)
+    XCTAssertEqual(typed.filter { $0 == "z" }.count, 4, typed)
+    undoStep.tap()
+    XCTAssertEqual((name.value as? String)?.filter { $0 == "z" }.count, 2)
+    undoStep.tap()
+    XCTAssertEqual(name.value as? String, "Path rules")
+    XCTAssertEqual(bar.label, before)
+    for _ in 0..<4 where !app.segmentedControls["routing.editor.section"].isHittable { app.swipeDown() }
     app.segmentedControls["routing.editor.section"].buttons[words.rules].tap()
 
     // Back with unsaved changes asks first; keeping them stays on the page.

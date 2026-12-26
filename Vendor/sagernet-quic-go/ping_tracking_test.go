@@ -5,7 +5,6 @@ package quic
 import (
 	"context"
 	"crypto/tls"
-	"io"
 	"net"
 	"os"
 	"sync/atomic"
@@ -36,24 +35,7 @@ func (c *rejectingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // dialEchoThrough dials a loopback echo server over pc and returns the connection with a stream that echoed.
 func dialEchoThrough(t *testing.T, pc net.PacketConn) (*Conn, *Stream) {
 	t.Helper()
-	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"t"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept(context.Background())
-			if err != nil {
-				return
-			}
-			go func() {
-				if str, err := conn.AcceptStream(context.Background()); err == nil {
-					io.Copy(str, str)
-				}
-			}()
-		}
-	}()
+	ln := listenEcho(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	conn, err := Dial(ctx, pc, ln.Addr(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"t"}}, &Config{})
@@ -151,4 +133,32 @@ func TestTrackedPingsQueuedTogetherAllComplete(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Elarni: a tracked PING whose write the socket refused was packed again at once, over a thousand times in
+// 20 ms, until the congestion window was full, and nothing new went out when the network was back.
+func TestARefusedTrackedPingIsRetriedWithAPause(t *testing.T) {
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	pc := &rejectingPacketConn{PacketConn: socket}
+	conn, str := dialEchoThrough(t, pc)
+
+	pc.reject.Store(true)
+	sent := conn.PingSent()
+	time.Sleep(200 * time.Millisecond)
+	refused := pc.rejected.Load()
+	pc.reject.Store(false)
+	// about 4 retries, and what loss recovery sends
+	if refused == 0 || refused > 30 {
+		t.Fatalf("%d writes in 200 ms while the socket refused them, want a few", refused)
+	}
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a refused PING was not sent once writes went through")
+	}
+	echoPing(t, str)
 }

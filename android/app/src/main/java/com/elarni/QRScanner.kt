@@ -110,11 +110,13 @@ class QRScanner(private val context: Context, private val found: (String) -> Uni
                     try { start(opened, surface, chosen, focus) } catch (_: Exception) { fail() }
                 }
                 override fun onDisconnected(closed: CameraDevice) {
+                    // Another app took the camera: this scanner's own close reports nothing here.
+                    val taken = device === closed || opening && resumed && !done
                     opening = false; closed.close()
-                    if (device === closed) release()
+                    if (taken) fail()
                     settle()
                 }
-                override fun onError(closed: CameraDevice, error: Int) { onDisconnected(closed); fail() }
+                override fun onError(closed: CameraDevice, error: Int) { opening = false; closed.close(); fail(); settle() }
             }, camera)
         } catch (_: Exception) { opening = false; fail() }
     }

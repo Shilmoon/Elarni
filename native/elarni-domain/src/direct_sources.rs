@@ -19,23 +19,19 @@ use crate::geodata::ListKind;
 use crate::outbound_registry::{POLICY_RULE_PREFIX, RULE_SET_HELPER_ROLE_SEGMENT};
 use crate::policy::some_non_null;
 use crate::policy_manifest::{
-    MAX_MANIFEST_GROUPS, MAX_MANIFEST_OWNERS, PRIMARY_FAILOVER_BALANCER, PolicyGroupLiveChoice,
-    PolicyManifest, fold_key, folded_entry, has_duplicate_folded_keys, has_policy_prefix_fold,
+    MAX_MANIFEST_GROUPS, PRIMARY_FAILOVER_BALANCER, PolicyGroupLiveChoice, PolicyManifest,
+    folded_entry, has_policy_prefix_fold,
 };
 use crate::profile::{outbound_dependencies_all, selected_tags};
 use crate::routing_explain::{
     Lookup, ProfileLists, Target, check_target, network_rules_take, site_matches,
 };
+use crate::rule_sets::RULE_SETS_KEY;
 
-/// Maximum entries accepted in `failedOutbounds` or `manualGroups`.
-pub(crate) const MAX_DIRECT_SOURCE_GROUPS: usize = 1_024;
+/// Maximum `elarniGroups` read from a profile, and options read from each.
+const MAX_DIRECT_SOURCE_GROUPS: usize = 1_024;
 
-closed_input!(
-    DirectSourcesGroupState,
-    DirectSourcesLiveState,
-    UnpreparedMemberRef,
-    ManualGroupSpec,
-);
+closed_input!(DirectSourcesGroupState, DirectSourcesLiveState);
 closed_text!(LiveGroupSelectionState);
 
 /// Live selection state of one managed policy group (PR 23 `directSources` v2).
@@ -63,37 +59,12 @@ pub(crate) struct DirectSourcesGroupState {
 pub(crate) struct DirectSourcesLiveState {
     #[serde(default)]
     pub(crate) groups: Vec<DirectSourcesGroupState>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    pub(crate) active_rule_set: Option<String>,
-    #[serde(default)]
-    pub(crate) recovery_state_unknown: bool,
 }
 
 impl DirectSourcesLiveState {
-    pub(crate) fn validate(
-        &self,
-        manifest: Option<&PolicyManifest>,
-        config: &Value,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn validate(&self, manifest: Option<&PolicyManifest>) -> Result<(), &'static str> {
         if self.groups.len() > MAX_MANIFEST_GROUPS {
             return Err("liveState.groups exceeds limit");
-        }
-        if self.recovery_state_unknown && self.active_rule_set.is_some() {
-            return Err("liveState.activeRuleSet conflicts with recoveryStateUnknown");
-        }
-        if let Some(ref set_name) = self.active_rule_set {
-            if set_name.is_empty() || set_name.chars().any(char::is_control) {
-                return Err("invalid liveState.activeRuleSet");
-            }
-            let exists = rule_sets_array(config).into_iter().flatten().any(|set| {
-                set.as_object()
-                    .and_then(|obj| folded_entry(obj, "name"))
-                    .and_then(Value::as_str)
-                    == Some(set_name.as_str())
-            });
-            if !exists {
-                return Err("unknown liveState.activeRuleSet");
-            }
         }
         let mut seen_slots = BTreeSet::new();
         for entry in &self.groups {
@@ -133,46 +104,7 @@ impl DirectSourcesLiveState {
     }
 }
 
-/// Identifies one policy group member `(group, member)` treated as unprepared/blocked.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct UnpreparedMemberRef {
-    pub(crate) group: u32,
-    pub(crate) member: u32,
-}
-
-pub(crate) fn validate_unprepared_members(
-    items: &[UnpreparedMemberRef],
-    manifest: Option<&PolicyManifest>,
-) -> Result<BTreeSet<(u32, u32)>, &'static str> {
-    if items.len() > MAX_MANIFEST_OWNERS {
-        return Err("unpreparedMembers exceeds limit");
-    }
-    let mut set = BTreeSet::new();
-    for item in items {
-        if let Some(manifest) = manifest {
-            let Some(group) = manifest.group_by_slot(item.group) else {
-                return Err("unknown group slot in unpreparedMembers");
-            };
-            if (item.member as usize) >= group.members.len() {
-                return Err("out-of-range member slot in unpreparedMembers");
-            }
-        }
-        set.insert((item.group, item.member));
-    }
-    Ok(set)
-}
-
-/// Optional manual provider group spec passed beside a compiled/prepared config.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ManualGroupSpec {
-    pub(crate) name: String,
-    pub(crate) options: Vec<String>,
-    pub(crate) selected: String,
-}
-
-/// Inactive manual alternatives preserved from provider `elarniGroups` (or `manualGroups`).
+/// Inactive manual alternatives preserved from provider `elarniGroups`.
 #[derive(Clone, Default)]
 pub(crate) struct ManualAlternatives {
     /// Group outbound tag -> transitive inactive leaf outbound tags still in `config["outbounds"]`.
@@ -183,55 +115,36 @@ pub(crate) struct ManualAlternatives {
 }
 
 impl ManualAlternatives {
-    fn has_direct_alt(&self, tag: &str, ends: &Ends<'_>, failed: &BTreeSet<String>) -> bool {
-        if failed.contains(tag) {
-            return false;
-        }
+    fn has_direct_alt(&self, tag: &str, ends: &Ends<'_>) -> bool {
         if self.direct_alt_tags.contains(tag) {
             return true;
         }
         self.group_alt_tags.get(tag).is_some_and(|alts| {
             alts.iter().any(|alt| {
-                !failed.contains(alt.as_str())
-                    && (ends.primary.get(alt.as_str()) == Some(&None)
-                        || ends.mixed.contains(alt.as_str()))
+                ends.primary.get(alt.as_str()) == Some(&None) || ends.mixed.contains(alt.as_str())
             })
         })
     }
 
-    fn alt_tags_in<'a>(
-        &self,
-        tag: &str,
-        outbounds: &BTreeMap<&'a str, &'a Value>,
-        failed: &BTreeSet<String>,
-    ) -> Vec<&'a str> {
-        if failed.contains(tag) {
-            return Vec::new();
-        }
+    fn alt_tags_in<'a>(&self, tag: &str, outbounds: &BTreeMap<&'a str, &'a Value>) -> Vec<&'a str> {
         self.group_alt_tags
             .get(tag)
             .into_iter()
             .flatten()
-            .filter(|alt| !failed.contains(alt.as_str()))
             .filter_map(|alt| outbounds.get_key_value(alt.as_str()).map(|(&k, _)| k))
             .collect()
     }
 }
 
-/// Supplemental manifest, live state, Strict DNS, preparation, and manual-group context for
-/// [`direct_sources_with_context`].
+/// Supplemental manifest, live state, Strict DNS, and manual-group context for
+/// [`collect_direct_sources_with_context`].
 #[derive(Default)]
 pub(crate) struct DirectSourcesContext<'a> {
     pub(crate) policy_manifest: Option<&'a PolicyManifest>,
     pub(crate) failover: Option<&'a crate::profile::ProfileFailover>,
     pub(crate) live_state: Option<&'a DirectSourcesLiveState>,
     pub(crate) system_dns_unavailable: bool,
-    pub(crate) failed_outbounds: BTreeSet<String>,
-    pub(crate) unprepared_members: BTreeSet<(u32, u32)>,
     pub(crate) manual_alternatives: ManualAlternatives,
-    /// Precomputed verified blackhole `blockTag` for the target config (`Some(tag)` avoids
-    /// rescanning `config["outbounds"]` across manual-group validation and recovery views).
-    pub(crate) verified_block_tag: Option<Option<&'a str>>,
 }
 
 /// The leaf options each group reaches through any groups it names, without the active one. The
@@ -380,14 +293,6 @@ pub(crate) fn extract_profile_manual_alternatives(profile: &Value) -> ManualAlte
     }
 }
 
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.len() >= prefix.len()
-        && text
-            .as_bytes()
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
 fn outbound_is_blackhole_only(config: &Value, tag: &str) -> bool {
     let Some(outbounds) = config
         .as_object()
@@ -424,7 +329,7 @@ fn policy_marker_block_tag(config: &Value) -> Option<&str> {
     outbound_is_blackhole_only(config, tag).then_some(tag)
 }
 
-pub(crate) fn effective_block_tag<'a>(
+fn effective_block_tag<'a>(
     config: &'a Value,
     manifest: Option<&'a PolicyManifest>,
 ) -> Option<&'a str> {
@@ -449,189 +354,6 @@ fn is_policy_reserved_tag(
         })
 }
 
-fn strip_generated_elarni_prefix(tag: &str) -> Option<(&str, &str)> {
-    const FALLBACK_PREFIXES: [&str; 18] = [
-        "x-elarni-",
-        "p-elarni-",
-        "z-elarni-",
-        "m-elarni-",
-        "r-elarni-",
-        "k-elarni-",
-        "n-elarni-",
-        "q-elarni-",
-        "0-elarni-",
-        "1-elarni-",
-        "2-elarni-",
-        "3-elarni-",
-        "4-elarni-",
-        "5-elarni-",
-        "6-elarni-",
-        "7-elarni-",
-        "8-elarni-",
-        "9-elarni-",
-    ];
-    for fallback in FALLBACK_PREFIXES {
-        if starts_with_ignore_ascii_case(tag, fallback) {
-            return Some((&tag[..fallback.len()], &tag[fallback.len()..]));
-        }
-    }
-    if starts_with_ignore_ascii_case(tag, "elarni") {
-        let rest = &tag["elarni".len()..];
-        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if rest.as_bytes().get(digits) == Some(&b'-') {
-            let prefix_len = "elarni".len() + digits + 1;
-            return Some((&tag[..prefix_len], &tag[prefix_len..]));
-        }
-    }
-    None
-}
-
-fn detected_generated_prefix(config: &Value) -> Option<&str> {
-    let inbounds = config
-        .as_object()
-        .and_then(|root| folded_entry(root, "inbounds"))
-        .and_then(Value::as_array)?;
-    for ib in inbounds {
-        let Some(tag) = ib
-            .as_object()
-            .and_then(|obj| folded_entry(obj, "tag"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        if let Some((ns_prefix, suffix)) = strip_generated_elarni_prefix(tag)
-            && ["in", "tun", "socks", "dns-in", "dns-client"]
-                .iter()
-                .any(|known| suffix.eq_ignore_ascii_case(known))
-        {
-            return Some(ns_prefix);
-        }
-    }
-    None
-}
-
-fn is_reserved_elarni_helper_tag(tag: &str) -> bool {
-    if tag.eq_ignore_ascii_case(PRIMARY_FAILOVER_BALANCER)
-        || starts_with_ignore_ascii_case(tag, PER_APP_RULE_PREFIX)
-    {
-        return true;
-    }
-    let Some((_, suffix)) = strip_generated_elarni_prefix(tag) else {
-        return false;
-    };
-    [
-        "direct",
-        "block",
-        "proxy",
-        "provider",
-        "dns",
-        "dns-forward",
-        "dns-proxy",
-        "dns-reentry",
-        "failover",
-        "policy-block",
-    ]
-    .iter()
-    .any(|reserved| suffix.eq_ignore_ascii_case(reserved))
-        || [
-            "app-",
-            "dns-bootstrap-",
-            "failover-",
-            "set-",
-            "frag-",
-            "fragment-",
-            "policy-",
-        ]
-        .iter()
-        .any(|reserved| starts_with_ignore_ascii_case(suffix, reserved))
-}
-
-fn is_reserved_manual_group_tag(
-    tag: &str,
-    prefix: &str,
-    detected_prefix: Option<&str>,
-    block_tag: Option<&str>,
-    manifest: Option<&PolicyManifest>,
-) -> bool {
-    is_policy_reserved_tag(tag, block_tag, manifest)
-        || is_reserved_elarni_helper_tag(tag)
-        || starts_with_ignore_ascii_case(tag, prefix)
-        || detected_prefix.is_some_and(|detected| starts_with_ignore_ascii_case(tag, detected))
-}
-
-/// Validates and converts caller-supplied `manualGroups` specs for prepared-config analysis.
-/// Rejects reserved policy tags (`elarni-policy-*`, `blockTag`, manifest tags) and Elarni helper
-/// tags in both group names and options so manual metadata can never repurpose a forced blackhole
-/// or managed outbound.
-pub(crate) fn extract_manual_group_specs(
-    specs: &[ManualGroupSpec],
-    config: &Value,
-    prefix: &str,
-    manifest: Option<&PolicyManifest>,
-    verified_block_tag: Option<Option<&str>>,
-) -> Result<ManualAlternatives, &'static str> {
-    if specs.len() > MAX_DIRECT_SOURCE_GROUPS {
-        return Err("manualGroups exceeds limit");
-    }
-    let block_tag = verified_block_tag.unwrap_or_else(|| effective_block_tag(config, manifest));
-    let detected_prefix = detected_generated_prefix(config);
-    let tags: BTreeSet<&str> = config["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|o| o["tag"].as_str().filter(|s| !s.is_empty()))
-        .collect();
-    let mut names = BTreeSet::new();
-    let mut parsed: Vec<(&str, Vec<&str>, &str)> = Vec::with_capacity(specs.len());
-    for spec in specs {
-        if spec.name.is_empty()
-            || spec.name.chars().any(char::is_control)
-            || is_reserved_manual_group_tag(
-                &spec.name,
-                prefix,
-                detected_prefix,
-                block_tag,
-                manifest,
-            )
-            || spec.options.is_empty()
-            || spec.options.len() > MAX_DIRECT_SOURCE_GROUPS
-            || !spec.options.iter().any(|o| o == &spec.selected)
-            || !tags.contains(spec.name.as_str())
-            || spec.options.iter().any(|o| {
-                o.chars().any(char::is_control)
-                    || !tags.contains(o.as_str())
-                    || is_reserved_manual_group_tag(o, prefix, detected_prefix, block_tag, manifest)
-            })
-            || !names.insert(spec.name.as_str())
-        {
-            return Err("invalid manualGroups entry");
-        }
-        parsed.push((
-            spec.name.as_str(),
-            spec.options.iter().map(String::as_str).collect(),
-            spec.selected.as_str(),
-        ));
-    }
-    let edges: BTreeMap<&str, Vec<&str>> = parsed
-        .iter()
-        .map(|(name, opts, _)| {
-            let next: Vec<&str> = opts
-                .iter()
-                .copied()
-                .filter(|opt| names.contains(opt))
-                .collect();
-            (*name, next)
-        })
-        .collect();
-    if crate::policy::validate_acyclic_group_graph(&edges).is_err() {
-        return Err("cycle in manualGroups");
-    }
-    Ok(ManualAlternatives {
-        group_alt_tags: collect_manual_group_alternatives(&parsed),
-        direct_alt_tags: BTreeSet::new(),
-    })
-}
-
 /// Returns whether a pre-compiled provider profile declares any manual `elarniGroups` select
 /// groups with at least one inactive alternative.
 pub(crate) fn profile_has_manual_groups(profile: &Value) -> bool {
@@ -653,517 +375,29 @@ pub(crate) fn profile_first_outbound_has_manual_direct_alternative(server: &Valu
     let Some(first_tag) = outbounds_arr.first().and_then(|o| o["tag"].as_str()) else {
         return false;
     };
-    let outbounds: BTreeMap<&str, &Value> = outbounds_arr
-        .iter()
-        .filter_map(|o| Some((o["tag"].as_str()?, o)))
-        .collect();
-    let empty_failed = BTreeSet::new();
     let ends = ends(
-        &outbounds,
-        &empty_failed,
+        &outbounds_by_tag(server),
         &manual,
         effective_block_tag(server, None),
         None,
     );
-    ends.mixed.contains(first_tag) || manual.has_direct_alt(first_tag, &ends, &empty_failed)
+    ends.mixed.contains(first_tag) || manual.has_direct_alt(first_tag, &ends)
 }
 
-fn canonical_field<'a>(
-    obj: &'a serde_json::Map<String, Value>,
-    canonical: &str,
-) -> Result<Option<&'a Value>, &'static str> {
-    let folded = fold_key(canonical);
-    for (key, value) in obj {
-        if fold_key(key) == folded {
-            if key != canonical {
-                return Err("non-canonical config key casing");
-            }
-            return Ok(Some(value));
-        }
-    }
-    Ok(None)
+/// The outbounds of [config] by their tags: the last one of a repeated tag.
+fn outbounds_by_tag(config: &Value) -> BTreeMap<&str, &Value> {
+    config["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|outbound| Some((outbound["tag"].as_str()?, outbound)))
+        .collect()
 }
 
-fn validate_optional_string<'a>(
-    val: Option<&'a Value>,
-    allow_null: bool,
-    allow_empty: bool,
-    err: &'static str,
-) -> Result<Option<&'a str>, &'static str> {
-    match val {
-        None => Ok(None),
-        Some(Value::Null) if allow_null => Ok(None),
-        Some(Value::String(s))
-            if (allow_empty || !s.is_empty()) && !s.chars().any(char::is_control) =>
-        {
-            Ok(Some(s.as_str()))
-        }
-        _ => Err(err),
-    }
-}
-
-fn validate_routing_section(routing: &Value) -> Result<(), &'static str> {
-    let Some(obj) = routing.as_object() else {
-        return Err("routing must be a JSON object");
-    };
-    validate_optional_string(
-        canonical_field(obj, "domainStrategy")?,
-        true,
-        true,
-        "invalid routing.domainStrategy",
-    )?;
-    if let Some(rules_val) = canonical_field(obj, "rules")?
-        && !rules_val.is_null()
-    {
-        let Some(rules) = rules_val.as_array() else {
-            return Err("routing.rules must be an array");
-        };
-        for rule in rules {
-            let Some(rule_obj) = rule.as_object() else {
-                return Err("routing rule must be an object");
-            };
-            for field in ["outboundtag", "balancertag", "ruletag"] {
-                if let Some(v) = folded_entry(rule_obj, field)
-                    && !v.is_null()
-                    && !v.is_string()
-                {
-                    return Err("invalid routing rule target");
-                }
-            }
-            if let Some(v) = folded_entry(rule_obj, "fallback")
-                && !v.is_null()
-                && !v.is_boolean()
-            {
-                return Err("invalid routing rule fallback");
-            }
-        }
-    }
-    if let Some(balancers_val) = canonical_field(obj, "balancers")?
-        && !balancers_val.is_null()
-    {
-        let Some(balancers) = balancers_val.as_array() else {
-            return Err("routing.balancers must be an array");
-        };
-        let mut seen_tags = BTreeSet::new();
-        for balancer in balancers {
-            let Some(b_obj) = balancer.as_object() else {
-                return Err("routing balancer must be an object");
-            };
-            let Some(tag) = validate_optional_string(
-                canonical_field(b_obj, "tag")?,
-                false,
-                false,
-                "invalid balancer tag",
-            )?
-            else {
-                return Err("balancer tag is required");
-            };
-            if !seen_tags.insert(tag) {
-                return Err("duplicate balancer tag");
-            }
-            validate_optional_string(
-                canonical_field(b_obj, "fallbackTag")?,
-                true,
-                true,
-                "invalid balancer fallbackTag",
-            )?;
-            if let Some(sel) = canonical_field(b_obj, "selector")?
-                && !sel.is_null()
-            {
-                let valid = match sel {
-                    Value::String(_) => true,
-                    Value::Array(items) => items.iter().all(Value::is_string),
-                    _ => false,
-                };
-                if !valid {
-                    return Err("invalid balancer selector");
-                }
-            }
-            if let Some(strat) = canonical_field(b_obj, "strategy")?
-                && !strat.is_null()
-            {
-                let Some(s_obj) = strat.as_object() else {
-                    return Err("invalid balancer strategy");
-                };
-                validate_optional_string(
-                    canonical_field(s_obj, "type")?,
-                    true,
-                    true,
-                    "invalid balancer strategy type",
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_dns_section(dns: &Value) -> Result<(), &'static str> {
-    let Some(obj) = dns.as_object() else {
-        return Err("dns must be a JSON object");
-    };
-    validate_optional_string(canonical_field(obj, "tag")?, true, true, "invalid dns.tag")?;
-    if let Some(hosts) = canonical_field(obj, "hosts")?
-        && !hosts.is_null()
-        && !hosts.is_object()
-    {
-        return Err("dns.hosts must be an object");
-    }
-    if let Some(servers_val) = canonical_field(obj, "servers")?
-        && !servers_val.is_null()
-    {
-        let Some(servers) = servers_val.as_array() else {
-            return Err("dns.servers must be an array");
-        };
-        for server in servers {
-            match server {
-                Value::String(s) if !s.is_empty() => {}
-                Value::Object(s_obj) => {
-                    if validate_optional_string(
-                        canonical_field(s_obj, "address")?,
-                        false,
-                        false,
-                        "invalid dns server address",
-                    )?
-                    .is_none()
-                    {
-                        return Err("dns server address is required");
-                    }
-                    if let Some(p) = canonical_field(s_obj, "port")?
-                        && !p.is_null()
-                        && p.as_u64().is_none()
-                    {
-                        return Err("invalid dns server port");
-                    }
-                    validate_optional_string(
-                        canonical_field(s_obj, "tag")?,
-                        true,
-                        true,
-                        "invalid dns server tag",
-                    )?;
-                }
-                _ => return Err("invalid dns.servers entry"),
-            }
-        }
-    }
-    if let Some(sys) = canonical_field(obj, "systemLookup")?
-        && !sys.is_null()
-    {
-        let Some(sys_obj) = sys.as_object() else {
-            return Err("dns.systemLookup must be an object");
-        };
-        if let Some(domains_val) = canonical_field(sys_obj, "domains")?
-            && !domains_val.is_null()
-        {
-            let Some(domains) = domains_val.as_array() else {
-                return Err("dns.systemLookup.domains must be an array");
-            };
-            if domains.iter().any(|d| !d.is_string()) {
-                return Err("invalid dns.systemLookup.domains entry");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_sockopt_and_tls(obj: &serde_json::Map<String, Value>) -> Result<(), &'static str> {
-    if let Some(sockopt) = canonical_field(obj, "sockopt")?
-        && !sockopt.is_null()
-    {
-        let Some(so_obj) = sockopt.as_object() else {
-            return Err("outbound sockopt must be an object");
-        };
-        validate_optional_string(
-            canonical_field(so_obj, "dialerProxy")?,
-            true,
-            true,
-            "invalid dialerProxy",
-        )?;
-    }
-    if let Some(tls) = canonical_field(obj, "tlsSettings")?
-        && !tls.is_null()
-    {
-        let Some(tls_obj) = tls.as_object() else {
-            return Err("outbound tlsSettings must be an object");
-        };
-        if let Some(ech) = canonical_field(tls_obj, "echSockopt")?
-            && !ech.is_null()
-        {
-            let Some(ech_obj) = ech.as_object() else {
-                return Err("outbound echSockopt must be an object");
-            };
-            validate_optional_string(
-                canonical_field(ech_obj, "dialerProxy")?,
-                true,
-                true,
-                "invalid echSockopt dialerProxy",
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Structurally validates a prepared Xray config passed to `directSources` (`config` or
-/// `configUtf8`), independently of whether a `policyManifest` is present. Rejects recursive
-/// duplicate case-folded keys, non-canonical section/field key casing, and invalid types for
-/// `outbounds`, `inbounds`, `routing`, `dns`, `observatory`, `elarniRuleSets`, and `elarniPolicy`.
-pub(crate) fn validate_prepared_config(config: &Value) -> Result<(), &'static str> {
-    let Some(root) = config.as_object() else {
-        return Err("config must be a JSON object");
-    };
-    if has_duplicate_folded_keys(config) {
-        return Err("duplicate case-folded keys in config");
-    }
-    let Some(outbounds_val) = canonical_field(root, "outbounds")? else {
-        return Err("config.outbounds is required");
-    };
-    let Some(outbounds) = outbounds_val.as_array() else {
-        return Err("config.outbounds must be an array");
-    };
-    if outbounds.is_empty() {
-        return Err("config.outbounds must not be empty");
-    }
-    let mut seen_outbounds = BTreeSet::new();
-    for item in outbounds {
-        let Some(ob) = item.as_object() else {
-            return Err("outbound entry must be an object");
-        };
-        let Some(proto) = validate_optional_string(
-            canonical_field(ob, "protocol")?,
-            false,
-            false,
-            "invalid outbound protocol",
-        )?
-        else {
-            return Err("outbound protocol is required");
-        };
-        let Some(tag) = validate_optional_string(
-            canonical_field(ob, "tag")?,
-            false,
-            false,
-            "invalid outbound tag",
-        )?
-        else {
-            return Err("outbound tag is required");
-        };
-        if !seen_outbounds.insert(tag) {
-            return Err("duplicate outbound tag");
-        }
-        if let Some(settings) = canonical_field(ob, "settings")?
-            && !settings.is_null()
-        {
-            let Some(s_obj) = settings.as_object() else {
-                return Err("outbound settings must be an object");
-            };
-            if proto.eq_ignore_ascii_case("loopback") {
-                validate_optional_string(
-                    canonical_field(s_obj, "inboundTag")?,
-                    true,
-                    true,
-                    "invalid loopback inboundTag",
-                )?;
-            } else if proto.eq_ignore_ascii_case("dns") {
-                validate_optional_string(
-                    canonical_field(s_obj, "address")?,
-                    true,
-                    true,
-                    "invalid dns outbound address",
-                )?;
-                validate_optional_string(
-                    canonical_field(s_obj, "network")?,
-                    true,
-                    true,
-                    "invalid dns outbound network",
-                )?;
-                if let Some(p) = canonical_field(s_obj, "port")?
-                    && !p.is_null()
-                    && p.as_u64().is_none()
-                {
-                    return Err("invalid dns outbound port");
-                }
-            }
-        }
-        if let Some(stream) = canonical_field(ob, "streamSettings")?
-            && !stream.is_null()
-        {
-            let Some(ss_obj) = stream.as_object() else {
-                return Err("outbound streamSettings must be an object");
-            };
-            validate_sockopt_and_tls(ss_obj)?;
-            for transport_key in ["xhttpSettings", "splithttpSettings"] {
-                if let Some(transport) = canonical_field(ss_obj, transport_key)?
-                    && !transport.is_null()
-                {
-                    let Some(t_obj) = transport.as_object() else {
-                        return Err("outbound transport settings must be an object");
-                    };
-                    if let Some(dl) = canonical_field(t_obj, "downloadSettings")?
-                        && !dl.is_null()
-                    {
-                        let Some(dl_obj) = dl.as_object() else {
-                            return Err("outbound downloadSettings must be an object");
-                        };
-                        validate_sockopt_and_tls(dl_obj)?;
-                    }
-                }
-            }
-        }
-        if let Some(proxy) = canonical_field(ob, "proxySettings")?
-            && !proxy.is_null()
-        {
-            let Some(p_obj) = proxy.as_object() else {
-                return Err("outbound proxySettings must be an object");
-            };
-            validate_optional_string(
-                canonical_field(p_obj, "tag")?,
-                true,
-                true,
-                "invalid proxySettings.tag",
-            )?;
-        }
-    }
-    if let Some(inbounds_val) = canonical_field(root, "inbounds")? {
-        let Some(inbounds) = inbounds_val.as_array() else {
-            return Err("config.inbounds must be an array");
-        };
-        for item in inbounds {
-            let Some(ib) = item.as_object() else {
-                return Err("inbound entry must be an object");
-            };
-            if validate_optional_string(
-                canonical_field(ib, "tag")?,
-                false,
-                false,
-                "invalid inbound tag",
-            )?
-            .is_none()
-            {
-                return Err("inbound tag is required");
-            }
-            validate_optional_string(
-                canonical_field(ib, "protocol")?,
-                true,
-                false,
-                "invalid inbound protocol",
-            )?;
-            if let Some(settings) = canonical_field(ib, "settings")?
-                && !settings.is_null()
-                && !settings.is_object()
-            {
-                return Err("inbound settings must be an object");
-            }
-        }
-    }
-    if let Some(routing) = canonical_field(root, "routing")? {
-        validate_routing_section(routing)?;
-    }
-    if let Some(dns) = canonical_field(root, "dns")? {
-        validate_dns_section(dns)?;
-    }
-    for obs_key in ["observatory", "burstObservatory"] {
-        if let Some(obs) = canonical_field(root, obs_key)?
-            && !obs.is_null()
-            && !obs.is_object()
-        {
-            return Err("observatory must be an object");
-        }
-    }
-    if let Some(marker) = canonical_field(root, "elarniPolicy")?
-        && !marker.is_object()
-    {
-        return Err("elarniPolicy must be an object");
-    }
-    if let Some(hosts) = canonical_field(root, "elarniFailoverHosts")?
-        && !hosts.is_object()
-    {
-        return Err("elarniFailoverHosts must be an object");
-    }
-    if let Some(rule_sets) = canonical_field(root, "elarniRuleSets")? {
-        let Some(rs_obj) = rule_sets.as_object() else {
-            return Err("elarniRuleSets must be an object");
-        };
-        if let Some(start) = canonical_field(rs_obj, "start")?
-            && !start.is_null()
-        {
-            let Some(start_obj) = start.as_object() else {
-                return Err("elarniRuleSets.start must be an object");
-            };
-            for key in ["set", "balancer", "member"] {
-                validate_optional_string(
-                    canonical_field(start_obj, key)?,
-                    true,
-                    true,
-                    "invalid elarniRuleSets.start field",
-                )?;
-            }
-        }
-        if let Some(sets_val) = canonical_field(rs_obj, "sets")?
-            && !sets_val.is_null()
-        {
-            let Some(sets) = sets_val.as_array() else {
-                return Err("elarniRuleSets.sets must be an array");
-            };
-            for set in sets {
-                let Some(set_obj) = set.as_object() else {
-                    return Err("elarniRuleSets.sets entry must be an object");
-                };
-                validate_optional_string(
-                    canonical_field(set_obj, "name")?,
-                    true,
-                    true,
-                    "invalid rule set name",
-                )?;
-                if let Some(members_val) = canonical_field(set_obj, "members")?
-                    && !members_val.is_null()
-                {
-                    let Some(members) = members_val.as_array() else {
-                        return Err("rule set members must be an array");
-                    };
-                    if members.iter().any(|m| !m.is_string()) {
-                        return Err("invalid rule set member");
-                    }
-                }
-                if let Some(rs_routing) = canonical_field(set_obj, "routing")?
-                    && !rs_routing.is_null()
-                {
-                    validate_routing_section(rs_routing)?;
-                }
-                if let Some(rs_dns) = canonical_field(set_obj, "dns")?
-                    && !rs_dns.is_null()
-                {
-                    validate_dns_section(rs_dns)?;
-                }
-                if let Some(dns_obs) = canonical_field(set_obj, "dnsOutbounds")?
-                    && !dns_obs.is_null()
-                {
-                    let Some(map) = dns_obs.as_object() else {
-                        return Err("rule set dnsOutbounds must be an object");
-                    };
-                    if map.values().any(|v| !v.is_object()) {
-                        return Err("rule set dnsOutbounds entry must be an object");
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn rule_sets_section(config: &Value) -> Option<&serde_json::Map<String, Value>> {
-    let root = config.as_object()?;
-    folded_entry(root, "elarnirulesets")?.as_object()
-}
-
-fn rule_sets_array(config: &Value) -> Option<&[Value]> {
-    let section = rule_sets_section(config)?;
-    folded_entry(section, "sets")?.as_array().map(Vec::as_slice)
-}
-
-fn rule_sets_start_set(config: &Value) -> Option<&str> {
-    let section = rule_sets_section(config)?;
-    let start = folded_entry(section, "start")?.as_object()?;
-    folded_entry(start, "set")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+/// The failover rule sets of [config] (rule_sets.rs).
+fn rule_sets_array(config: &Value) -> &[Value] {
+    let sets = config[RULE_SETS_KEY]["sets"].as_array();
+    sets.map_or(&[], Vec::as_slice)
 }
 
 /// The prefix of Elarni's own outbound tags in a `compileOutbound` config (compile_owned_config).
@@ -1616,10 +850,9 @@ pub(crate) struct Ends<'a> {
 }
 
 /// The [Ends] of [outbounds]: each is settled once however the dialers chain; a loop of dialers,
-/// any failed outbound, or the forced policy blackhole leads nowhere.
+/// or the forced policy blackhole leads nowhere.
 fn ends<'a>(
     outbounds: &BTreeMap<&'a str, &'a Value>,
-    failed_outbounds: &BTreeSet<String>,
     manual: &ManualAlternatives,
     block_tag: Option<&str>,
     manifest: Option<&PolicyManifest>,
@@ -1628,7 +861,7 @@ fn ends<'a>(
     let mut dialled: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
     let mut ready = Vec::new();
     for (tag, outbound) in outbounds {
-        if failed_outbounds.contains(*tag) || block_tag == Some(*tag) {
+        if block_tag == Some(*tag) {
             continue;
         }
         match outbound["protocol"].as_str() {
@@ -1668,16 +901,14 @@ fn ends<'a>(
             }
         }
     }
-    // Reverse edges from inactive manual option -> manual group (excluding failed and reserved
-    // policy tags so forced blackholes / managed tags never inherit manual alternatives).
+    // Reverse edges from inactive manual option -> manual group (excluding reserved policy
+    // tags so forced blackholes / managed tags never inherit manual alternatives).
     let mut manual_parents: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
     for &group_tag in outbounds.keys() {
-        if failed_outbounds.contains(group_tag)
-            || is_policy_reserved_tag(group_tag, block_tag, manifest)
-        {
+        if is_policy_reserved_tag(group_tag, block_tag, manifest) {
             continue;
         }
-        for alt in manual.alt_tags_in(group_tag, outbounds, failed_outbounds) {
+        for alt in manual.alt_tags_in(group_tag, outbounds) {
             if !is_policy_reserved_tag(alt, block_tag, manifest) {
                 manual_parents.entry(alt).or_default().push(group_tag);
             }
@@ -1688,14 +919,13 @@ fn ends<'a>(
     let mut seen_direct_source: BTreeSet<&'a str> = BTreeSet::new();
     let mut direct_ready: Vec<&'a str> = Vec::new();
     for &tag in outbounds.keys() {
-        if failed_outbounds.contains(tag) || is_policy_reserved_tag(tag, block_tag, manifest) {
+        if is_policy_reserved_tag(tag, block_tag, manifest) {
             continue;
         }
         let has_manual_direct = manual.direct_alt_tags.contains(tag)
             || manual.group_alt_tags.get(tag).is_some_and(|alts| {
                 alts.iter().any(|alt| {
-                    !failed_outbounds.contains(alt.as_str())
-                        && !is_policy_reserved_tag(alt, block_tag, manifest)
+                    !is_policy_reserved_tag(alt, block_tag, manifest)
                         && (primary.get(alt.as_str()) == Some(&None)
                             || mixed.contains(alt.as_str()))
                 })
@@ -1723,12 +953,10 @@ fn ends<'a>(
     let mut reentry_queue: Vec<(&'a str, &'a str)> = Vec::new();
     let max_reentry_pairs = MAX_WALK.saturating_mul(MAX_DIRECT_SOURCE_GROUPS);
     for &group_tag in outbounds.keys() {
-        if failed_outbounds.contains(group_tag)
-            || is_policy_reserved_tag(group_tag, block_tag, manifest)
-        {
+        if is_policy_reserved_tag(group_tag, block_tag, manifest) {
             continue;
         }
-        for alt in manual.alt_tags_in(group_tag, outbounds, failed_outbounds) {
+        for alt in manual.alt_tags_in(group_tag, outbounds) {
             if is_policy_reserved_tag(alt, block_tag, manifest) {
                 continue;
             }
@@ -1797,15 +1025,9 @@ fn resolve_target<'a>(
     members: &mut BTreeMap<&'a str, TargetResolution<'a>>,
 ) -> TargetResolution<'a> {
     let with_manual_alts = |active: Vec<&'a str>, mut alternatives: Vec<&'a str>| {
-        let mut idx = 0;
-        while idx < active.len() {
-            let candidate = active[idx];
+        for &candidate in &active {
             if !is_policy_reserved_tag(candidate, block_tag, context.policy_manifest) {
-                for alt in context.manual_alternatives.alt_tags_in(
-                    candidate,
-                    outbounds,
-                    &context.failed_outbounds,
-                ) {
+                for alt in (context.manual_alternatives).alt_tags_in(candidate, outbounds) {
                     if !is_policy_reserved_tag(alt, block_tag, context.policy_manifest)
                         && !alternatives.contains(&alt)
                     {
@@ -1813,7 +1035,6 @@ fn resolve_target<'a>(
                     }
                 }
             }
-            idx += 1;
         }
         TargetResolution {
             active,
@@ -1825,30 +1046,8 @@ fn resolve_target<'a>(
         if block_tag == Some(tag) {
             return TargetResolution::default();
         }
-        let active: Vec<&'a str> = if context.failed_outbounds.contains(tag) {
-            Vec::new()
-        } else {
-            outbounds
-                .get_key_value(tag)
-                .map(|(&tag, _)| tag)
-                .into_iter()
-                .collect()
-        };
-        let alternatives = if is_policy_reserved_tag(tag, block_tag, context.policy_manifest) {
-            Vec::new()
-        } else {
-            context
-                .manual_alternatives
-                .alt_tags_in(tag, outbounds, &context.failed_outbounds)
-                .into_iter()
-                .filter(|alt| !is_policy_reserved_tag(alt, block_tag, context.policy_manifest))
-                .collect()
-        };
-        return TargetResolution {
-            active,
-            alternatives,
-            unknown: false,
-        };
+        let active = outbounds.get_key_value(tag).map(|(&tag, _)| tag);
+        return with_manual_alts(active.into_iter().collect(), Vec::new());
     }
     let Some(tag) = rule.text("balancertag") else {
         return TargetResolution::default();
@@ -1858,24 +1057,18 @@ fn resolve_target<'a>(
         .or_insert_with(|| {
             // Managed policy balancer declared in PolicyManifest: resolve prepared members and
             // fail closed to `manifest.block_tag` (never `outbounds[0]`, even under observatory,
-            // and never expanded through `manualGroups`).
+            // and never expanded through manual groups).
             if let Some(manifest) = context.policy_manifest
                 && let Some(group) = manifest.group_by_balancer(tag)
             {
                 let live_choice = context
                     .live_state
                     .and_then(|live| live.choice_for(group.slot));
-                let resolved = manifest.resolve_group_members(
-                    group,
-                    live_choice,
-                    &context.failed_outbounds,
-                    &context.unprepared_members,
-                    |member_tag| {
-                        outbounds
-                            .get(member_tag)
-                            .is_some_and(|ob| ob["protocol"].as_str() != Some("blackhole"))
-                    },
-                );
+                let resolved = manifest.resolve_group_members(group, live_choice, |member_tag| {
+                    outbounds
+                        .get(member_tag)
+                        .is_some_and(|ob| ob["protocol"].as_str() != Some("blackhole"))
+                });
                 return TargetResolution {
                     active: resolved.active,
                     alternatives: resolved.alternatives,
@@ -1941,7 +1134,6 @@ fn resolve_target<'a>(
             {
                 for member in &failover.members {
                     if member.set.as_deref() == view_set_name
-                        && !context.failed_outbounds.contains(&member.tag)
                         && let Some((&canonical, ob)) = outbounds.get_key_value(member.tag.as_str())
                         && ob["protocol"].as_str() != Some("blackhole")
                         && !picks.contains(&canonical)
@@ -1962,49 +1154,31 @@ fn leads<'a>(
     resolved: &TargetResolution<'a>,
     ends: &Ends<'a>,
     manual: &ManualAlternatives,
-    failed_outbounds: &BTreeSet<String>,
     block_tag: Option<&str>,
     manifest: Option<&PolicyManifest>,
 ) -> Vec<(Lead<'a>, Certainty)> {
     let sure = |all: bool| [Certainty::Possible, Certainty::Certain][usize::from(all)];
     let all_active_direct = !resolved.active.is_empty()
-        && resolved.active.iter().all(|tag| {
-            !failed_outbounds.contains(*tag)
-                && block_tag != Some(*tag)
-                && ends.primary.get(tag) == Some(&None)
-        });
+        && (resolved.active.iter())
+            .all(|tag| block_tag != Some(*tag) && ends.primary.get(tag) == Some(&None));
     let mut leads = Vec::new();
     let mut reenters: BTreeMap<&'a str, Certainty> = BTreeMap::new();
     let mut push_reenter = |next: &'a str, cert: Certainty| {
         let kept = reenters.entry(next).or_insert(cert);
         *kept = (*kept).max(cert);
     };
-    for &tag in &resolved.active {
-        if failed_outbounds.contains(tag) || block_tag == Some(tag) {
+    // How surely each of them sends Direct, and back into the router.
+    let active = (sure(all_active_direct), sure(resolved.active.len() == 1));
+    let alternative = (Certainty::Possible, Certainty::Possible);
+    let active = resolved.active.iter().map(|&tag| (tag, active));
+    let alternatives = resolved.alternatives.iter().map(|&tag| (tag, alternative));
+    for (tag, (direct, reenter)) in active.chain(alternatives) {
+        if block_tag == Some(tag) {
             continue;
         }
         match ends.primary.get(tag) {
-            Some(None) => leads.push((Lead::Direct(tag), sure(all_active_direct))),
-            Some(Some(next)) => push_reenter(next, sure(resolved.active.len() == 1)),
-            None => {}
-        }
-        let reserved = is_policy_reserved_tag(tag, block_tag, manifest);
-        if ends.mixed.contains(tag) || (!reserved && manual.direct_alt_tags.contains(tag)) {
-            leads.push((Lead::Direct(tag), Certainty::Possible));
-        }
-        if let Some(alts) = ends.alt_reentries.get(tag) {
-            for &next in alts {
-                push_reenter(next, Certainty::Possible);
-            }
-        }
-    }
-    for &tag in &resolved.alternatives {
-        if failed_outbounds.contains(tag) || block_tag == Some(tag) {
-            continue;
-        }
-        match ends.primary.get(tag) {
-            Some(None) => leads.push((Lead::Direct(tag), Certainty::Possible)),
-            Some(Some(next)) => push_reenter(next, Certainty::Possible),
+            Some(None) => leads.push((Lead::Direct(tag), direct)),
+            Some(Some(next)) => push_reenter(next, reenter),
             None => {}
         }
         let reserved = is_policy_reserved_tag(tag, block_tag, manifest);
@@ -2024,6 +1198,25 @@ fn leads<'a>(
         leads.push((Lead::Unknown, Certainty::Possible));
     }
     leads
+}
+
+/// The source of a rule per-app routing or the policy layer tagged as its own.
+fn overlay_source(rule: &Rule) -> Option<Source> {
+    let tag = rule.text("ruletag")?;
+    if tag.starts_with(PER_APP_RULE_PREFIX) {
+        return Some(Source::PerApp);
+    }
+    tag.starts_with(POLICY_RULE_PREFIX).then_some(Source::Rules)
+}
+
+/// compile_routes / compile_policy_layer: site or network list, with optional overlay inbounds.
+fn list_only(rule: &Rule) -> bool {
+    rule.0.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "type" | "outboundtag" | "inboundtag" | "domain" | "ip"
+        )
+    })
 }
 
 /// One routing of a config: its main one, or a failover rule set's.
@@ -2084,12 +1277,7 @@ impl<'a> View<'a> {
     ) -> Self {
         let is_rule_set = view_set_name.is_some();
         let (routing, dns) = (&scope["routing"], &scope["dns"]);
-        let outbounds: BTreeMap<&str, &Value> = config["outbounds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|outbound| Some((outbound["tag"].as_str()?, outbound)))
-            .collect();
+        let outbounds = outbounds_by_tag(config);
         let provider_entry = outbounds
             .get(format!("{prefix}proxy").as_str())
             .filter(|outbound| profile && outbound["protocol"] == "loopback")
@@ -2132,7 +1320,6 @@ impl<'a> View<'a> {
         // Read once: a walk meets the same rule and the same dialers many times.
         let ends = ends(
             &outbounds,
-            &context.failed_outbounds,
             &context.manual_alternatives,
             block_tag,
             context.policy_manifest,
@@ -2163,7 +1350,6 @@ impl<'a> View<'a> {
                     resolved,
                     &ends,
                     &context.manual_alternatives,
-                    &context.failed_outbounds,
                     block_tag,
                     context.policy_manifest,
                 )
@@ -2234,22 +1420,8 @@ impl<'a> View<'a> {
                 .all(|tag| self.ingress_inbounds.contains(tag))
     }
 
-    fn unknown_source(&self, rule: &Rule) -> Source {
-        if rule
-            .text("ruletag")
-            .is_some_and(|tag| tag.starts_with(PER_APP_RULE_PREFIX))
-        {
-            return Source::PerApp;
-        }
-        if rule
-            .text("ruletag")
-            .is_some_and(|tag| tag.starts_with(POLICY_RULE_PREFIX))
-        {
-            return Source::Rules;
-        }
-        if rule.fallback() {
-            return Source::DefaultRoute;
-        }
+    /// What a rule of the config's own counts as: a provider profile's, or the request's.
+    fn own_source(&self) -> Source {
         if self.profile {
             Source::ProfileOwn
         } else {
@@ -2257,49 +1429,33 @@ impl<'a> View<'a> {
         }
     }
 
+    fn unknown_source(&self, rule: &Rule) -> Source {
+        if let Some(source) = overlay_source(rule) {
+            return source;
+        }
+        if rule.fallback() {
+            return Source::DefaultRoute;
+        }
+        self.own_source()
+    }
+
     /// The part of the request [rule], sending to the Direct outbound [tag], comes from; None for
     /// a rule the compiler does not write in a form this knows.
     pub(crate) fn source(&self, rule: &Rule, tag: &str) -> Option<Source> {
-        if rule
-            .text("ruletag")
-            .is_some_and(|tag| tag.starts_with(PER_APP_RULE_PREFIX))
-        {
-            return Some(Source::PerApp);
-        }
-        if rule
-            .text("ruletag")
-            .is_some_and(|tag| tag.starts_with(POLICY_RULE_PREFIX))
-        {
-            return Some(Source::Rules);
+        if let Some(source) = overlay_source(rule) {
+            return Some(source);
         }
         if tag == self.own_direct {
             if rule.fallback() {
                 return Some(Source::DefaultRoute);
             }
-            // compile_routes / compile_policy_layer: site or network list, with optional overlay inbounds.
-            return rule
-                .0
-                .keys()
-                .all(|key| {
-                    matches!(
-                        key.as_str(),
-                        "type" | "outboundtag" | "inboundtag" | "domain" | "ip"
-                    )
-                })
-                .then_some(Source::Rules);
+            return list_only(rule).then_some(Source::Rules);
         }
         if self.is_rule_set && tag.starts_with(&self.copied_prefix) {
             if rule.fallback() {
                 return Some(Source::DefaultRoute);
             }
-            if !self.profile
-                || (rule.0.keys().all(|key| {
-                    matches!(
-                        key.as_str(),
-                        "type" | "outboundtag" | "inboundtag" | "domain" | "ip"
-                    )
-                }) && self.is_elarni_ingress_overlay(rule))
-            {
+            if !self.profile || (list_only(rule) && self.is_elarni_ingress_overlay(rule)) {
                 return Some(Source::Rules);
             }
             return Some(Source::ProfileOwn);
@@ -2308,11 +1464,7 @@ impl<'a> View<'a> {
             .text("balancertag")
             .is_some_and(|bal| self.is_managed_policy_balancer(bal))
         {
-            return Some(if self.profile {
-                Source::ProfileOwn
-            } else {
-                Source::Rules
-            });
+            return Some(self.own_source());
         }
         self.profile.then_some(Source::ProfileOwn)
     }
@@ -2495,10 +1647,7 @@ impl<'a> View<'a> {
         }
         let block_tag = self.block_tag;
         for (tag, outbound) in &self.outbounds {
-            if self.context.failed_outbounds.contains(*tag)
-                || block_tag == Some(*tag)
-                || outbound["protocol"] != "dns"
-            {
+            if block_tag == Some(*tag) || outbound["protocol"] != "dns" {
                 continue;
             }
             // What it sends on leaves by its socket dialer, as a freedom's connections do (ends).
@@ -2521,11 +1670,8 @@ impl<'a> View<'a> {
                 || dialer.is_some_and(|dialer| {
                     self.ends.mixed.contains(dialer)
                         || (!dialer_reserved
-                            && self.context.manual_alternatives.has_direct_alt(
-                                dialer,
-                                &self.ends,
-                                &self.context.failed_outbounds,
-                            ))
+                            && (self.context.manual_alternatives)
+                                .has_direct_alt(dialer, &self.ends))
                 })
             {
                 asked.add(Asks::Unknown);
@@ -2548,11 +1694,8 @@ impl<'a> View<'a> {
                     }
                 }
                 if !dialer_reserved {
-                    for alt in self.context.manual_alternatives.alt_tags_in(
-                        dialer,
-                        &self.outbounds,
-                        &self.context.failed_outbounds,
-                    ) {
+                    let manual = &self.context.manual_alternatives;
+                    for alt in manual.alt_tags_in(dialer, &self.outbounds) {
                         if is_policy_reserved_tag(alt, block_tag, self.context.policy_manifest) {
                             continue;
                         }
@@ -2609,84 +1752,25 @@ impl<'a> View<'a> {
     }
 }
 
-fn is_live_outbound_tag(
-    outbounds: &BTreeMap<&str, &Value>,
-    failed: &BTreeSet<String>,
-    tag: &str,
-) -> bool {
-    !failed.contains(tag)
-        && outbounds
-            .get(tag)
-            .is_some_and(|ob| ob["protocol"].as_str() != Some("blackhole"))
+fn is_live_outbound_tag(outbounds: &BTreeMap<&str, &Value>, tag: &str) -> bool {
+    outbounds
+        .get(tag)
+        .is_some_and(|ob| ob["protocol"].as_str() != Some("blackhole"))
 }
 
-fn rule_set_has_live_member(
-    set: &Value,
-    outbounds: &BTreeMap<&str, &Value>,
-    failed: &BTreeSet<String>,
-) -> bool {
-    let Some(members) = set
-        .as_object()
-        .and_then(|obj| folded_entry(obj, "members"))
-        .and_then(Value::as_array)
-    else {
+fn rule_set_has_live_member(set: &Value, outbounds: &BTreeMap<&str, &Value>) -> bool {
+    let Some(members) = set["members"].as_array().filter(|m| !m.is_empty()) else {
         return true;
     };
-    if members.is_empty() {
-        return true;
-    }
     members.iter().any(|member| {
         member
             .as_str()
-            .is_some_and(|tag| is_live_outbound_tag(outbounds, failed, tag))
+            .is_some_and(|tag| is_live_outbound_tag(outbounds, tag))
     })
 }
 
-fn base_routing_has_live_member(
-    config: &Value,
-    sets: &[Value],
-    outbounds: &BTreeMap<&str, &Value>,
-    failed: &BTreeSet<String>,
-) -> bool {
-    let set_members: BTreeSet<&str> = sets
-        .iter()
-        .filter_map(|set| {
-            set.as_object()
-                .and_then(|obj| folded_entry(obj, "members"))
-                .and_then(Value::as_array)
-        })
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    if let Some(first) = config["outbounds"][0]["tag"].as_str()
-        && !set_members.contains(first)
-        && is_live_outbound_tag(outbounds, failed, first)
-    {
-        return true;
-    }
-    let Some(balancers) = config["routing"]["balancers"].as_array() else {
-        return false;
-    };
-    let Some(fb) = balancers
-        .iter()
-        .find(|b| b["tag"] == crate::policy_manifest::PRIMARY_FAILOVER_BALANCER)
-    else {
-        return false;
-    };
-    let selectors = strings(&fb["selector"]).unwrap_or_default();
-    let fallback = fb["fallbackTag"].as_str();
-    let picked = selected_tags(
-        |from| outbounds.range::<str, _>(from).map(|(tag, _)| *tag),
-        selectors,
-    );
-    picked
-        .into_iter()
-        .chain(fallback)
-        .any(|tag| !set_members.contains(tag) && is_live_outbound_tag(outbounds, failed, tag))
-}
-
-/// The views of [config]: its routing and each live failover rule set's (rule_sets.rs), honoring
-/// `elarniRuleSets.start.set` (promoted Recovery startup) and optional `live_state`.
+/// The views of [config]: its routing, and each live failover rule set's (rule_sets.rs), which
+/// only a switch to one of its servers brings into use.
 fn views<'a>(
     config: &'a Value,
     default: Option<&'a Value>,
@@ -2694,85 +1778,22 @@ fn views<'a>(
     context: &'a DirectSourcesContext<'a>,
     entries: Lookup<'a>,
 ) -> Vec<(View<'a>, Certainty)> {
-    let outbounds: BTreeMap<&str, &Value> = config["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|outbound| Some((outbound["tag"].as_str()?, outbound)))
-        .collect();
-    let sets = rule_sets_array(config).unwrap_or(&[]);
-    let live_sets: Vec<(Option<&'a str>, &'a Value)> = sets
-        .iter()
-        .filter(|set| rule_set_has_live_member(set, &outbounds, &context.failed_outbounds))
-        .map(|set| {
-            let name = set
-                .as_object()
-                .and_then(|obj| folded_entry(obj, "name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            (name, set)
-        })
-        .collect();
-    let recovery_unknown = context
-        .live_state
-        .is_some_and(|live| live.recovery_state_unknown);
-    let active_set = context
-        .live_state
-        .and_then(|live| live.active_rule_set.as_deref())
-        .or_else(|| rule_sets_start_set(config));
-    let active_set_live =
-        active_set.filter(|wanted| live_sets.iter().any(|(name, _)| *name == Some(*wanted)));
-
-    let block_tag = context
-        .verified_block_tag
-        .unwrap_or_else(|| effective_block_tag(config, context.policy_manifest));
-    let mut result = Vec::new();
-    let include_base = match active_set_live {
-        Some(_) => {
-            base_routing_has_live_member(config, sets, &outbounds, &context.failed_outbounds)
-        }
-        None => true,
+    let outbounds = outbounds_by_tag(config);
+    let block_tag = effective_block_tag(config, context.policy_manifest);
+    let view = |scope, name| {
+        let of = (prefix, profile, name);
+        View::new(config, scope, default, of, block_tag, context, entries)
     };
-    if include_base {
-        let base_reach = if recovery_unknown || active_set_live.is_some() {
-            Certainty::Possible
-        } else {
-            Certainty::Certain
-        };
-        result.push((
-            View::new(
-                config,
-                config,
-                default,
-                (prefix, profile, None),
-                block_tag,
-                context,
-                entries,
-            ),
-            base_reach,
-        ));
-    }
-    for (name, set) in live_sets {
-        let set_reach = if !recovery_unknown && active_set_live.is_some() && name == active_set_live
-        {
-            Certainty::Certain
-        } else {
-            Certainty::Possible
-        };
-        result.push((
-            View::new(
-                config,
-                set,
-                default,
-                (prefix, profile, Some(name.unwrap_or(""))),
-                block_tag,
-                context,
-                entries,
-            ),
-            set_reach,
-        ));
-    }
-    result
+    let live_sets = (rule_sets_array(config).iter())
+        .filter(|set| rule_set_has_live_member(set, &outbounds))
+        .map(|set| {
+            let name = set["name"].as_str().unwrap_or("");
+            (view(set, Some(name)), Certainty::Possible)
+        });
+    [(view(config, None), Certainty::Certain)]
+        .into_iter()
+        .chain(live_sets)
+        .collect()
 }
 
 /// The sources of Direct traffic in [config], compiled with Elarni's tags under [prefix], from a
@@ -2784,45 +1805,32 @@ pub(crate) fn direct_sources(
     profile: bool,
     lists: &ProfileLists,
 ) -> Value {
-    direct_sources_with_context(
-        config,
-        prefix,
-        profile,
-        lists,
-        &DirectSourcesContext::default(),
-    )
+    let context = DirectSourcesContext::default();
+    collect_direct_sources_with_context(config, prefix, profile, lists, &context).json()
 }
 
 /// Returns whether an admitted Recovery failover candidate (`member_tag`, optional `member_set`)
-/// is live in [config] under [context].
+/// is live in [config].
 pub(crate) fn recovery_candidate_is_live(
     config: &Value,
     member_tag: &str,
     member_set: Option<&str>,
-    context: &DirectSourcesContext<'_>,
 ) -> bool {
-    let outbounds: BTreeMap<&str, &Value> = config["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|outbound| Some((outbound["tag"].as_str()?, outbound)))
-        .collect();
-    if !is_live_outbound_tag(&outbounds, &context.failed_outbounds, member_tag) {
+    let outbounds = outbounds_by_tag(config);
+    if !is_live_outbound_tag(&outbounds, member_tag) {
         return false;
     }
     let Some(set_name) = member_set else {
         return true;
     };
-    rule_sets_array(config).into_iter().flatten().any(|set| {
-        set.as_object()
-            .and_then(|obj| folded_entry(obj, "name"))
-            .and_then(Value::as_str)
-            == Some(set_name)
-            && rule_set_has_live_member(set, &outbounds, &context.failed_outbounds)
-    })
+    rule_sets_array(config)
+        .iter()
+        .any(|set| set["name"] == set_name && rule_set_has_live_member(set, &outbounds))
 }
 
-/// Policy- and manifest-aware Direct-source analysis over [config], returning typed [`Sources`].
+/// Policy- and manifest-aware Direct-source analysis over [config], tracing managed policy
+/// balancers through [`DirectSourcesContext::policy_manifest`], optional live selections, manual
+/// alternatives, Strict DNS suppression, and `elarniRuleSets` Recovery.
 pub(crate) fn collect_direct_sources_with_context(
     config: &Value,
     prefix: &str,
@@ -2859,20 +1867,6 @@ pub(crate) fn collect_direct_sources_with_context(
         }
     }
     found
-}
-
-/// Policy- and manifest-aware Direct-source analysis over [config], tracing managed policy
-/// balancers through [`DirectSourcesContext::policy_manifest`], optional live selections, manual
-/// alternatives, failed/unprepared members, Strict DNS suppression, and `elarniRuleSets` Recovery.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn direct_sources_with_context(
-    config: &Value,
-    prefix: &str,
-    profile: bool,
-    lists: &ProfileLists,
-    context: &DirectSourcesContext<'_>,
-) -> Value {
-    collect_direct_sources_with_context(config, prefix, profile, lists, context).json()
 }
 
 /// Every rule of [config] and its rule sets that may send to a Direct outbound, with the source it

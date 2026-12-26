@@ -7,11 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,10 +62,7 @@ func TestProviderReserveResolvesNamesToProfiles(t *testing.T) {
 func TestProviderReserveRejectsInvalidPolicies(t *testing.T) {
 	valid := map[string]any{"v": 1, "primary": []string{"Auto"}, "reserve": []string{"Mobile A"}}
 	with := func(key string, value any) map[string]any {
-		policy := map[string]any{}
-		for k, v := range valid {
-			policy[k] = v
-		}
+		policy := maps.Clone(valid)
 		if value == nil {
 			delete(policy, key)
 		} else {
@@ -322,9 +319,6 @@ func TestReservePolicyComesOnlyFromAFinalHTTPSFeed(t *testing.T) {
 	}
 	if headers := value.(map[string]any)["headers"].(map[string]string); headers["elarni-reserve"] != "" || headers["profile-title"] != "Provider" {
 		t.Fatalf("cleartext headers = %v", headers)
-	}
-	if filled, _ := value.(map[string]any)["bodyMetadata"].([]string); slices.Contains(filled, "elarni-reserve") {
-		t.Fatalf("cleartext body metadata = %v", filled)
 	}
 
 	// HTTPS that moves to cleartext: the final answer decides.

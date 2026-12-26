@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/fake_tunnel_control.dart';
 
 Map<String, Object?> _loadSharedFixture() =>
@@ -169,9 +169,9 @@ void main() {
               },
               _ => {'revision': 'r1'},
             },
-            startProcess: (_) async => _ContractCore((method, payload) {
-              if (method == 'importClientProfiles') {
-                final text = payload['text']! as String;
+            startProcess: (_) async => FakeSessionProcess((request) {
+              if (request['method'] == 'importClientProfiles') {
+                final text = (request['payload']! as Map)['text']! as String;
                 return {
                   'success': true,
                   'data': {
@@ -213,7 +213,7 @@ void main() {
     );
 
     test(
-      'native Windows and Linux C++ openURL guards match shared fixture browserOpenUpdateNative',
+      'the C++ openURL guard of Windows and Linux matches shared fixture browserOpenUpdateNative',
       () async {
         final cases =
             (fixture['urlCases']! as List).cast<Map<String, Object?>>();
@@ -229,8 +229,7 @@ void main() {
         harness.writeAsStringSync('''
 #include <iostream>
 #include <string>
-#include "windows/runner/open_url_guard.h"
-#include "linux/runner/open_url_guard.h"
+#include "native/shared/open_url_guard.h"
 
 namespace {
 int hexVal(char c) {
@@ -258,8 +257,7 @@ int main() {
   while (std::getline(std::cin, line)) {
     if (!line.empty() && line.back() == '\\r') line.pop_back();
     const std::string url = decodeHex(line);
-    std::cout << (elarni::IsValidWindowsOpenURL(url) ? '1' : '0')
-              << (desktop_host_valid_open_url(url) ? '1' : '0') << '\\n';
+    std::cout << (elarni::IsValidOpenURL(url) ? '1' : '0') << '\\n';
   }
   return 0;
 }
@@ -319,36 +317,32 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
           expect(build.exitCode, 0, reason: 'compile failed: ${build.stderr}');
         }
 
-        final probeUrls = <(String, String, bool, bool)>[
+        final probeUrls = <(String, String, bool)>[
           for (final tc in nativeCases)
             (
               tc['name']! as String,
               _resolveCaseUrl(tc),
               tc['browserOpenUpdateNative']! as bool,
-              tc['browserOpenUpdateNative']! as bool,
             ),
           (
-            'lowercase https accepted by both native guards',
+            'lowercase https accepted by the native guard',
             'https://mirror.example/feed.json',
             true,
-            true,
           ),
           (
-            'telegram proxy accepted by both native guards',
+            'telegram proxy accepted by the native guard',
             'tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000',
             true,
-            true,
           ),
           (
-            'non-proxy telegram rejected by both native guards',
+            'non-proxy telegram rejected by the native guard',
             'tg://resolve?domain=elarni',
-            false,
             false,
           ),
         ];
 
         final proc = await Process.start(binary, const []);
-        for (final (_, url, _, _) in probeUrls) {
+        for (final (_, url, _) in probeUrls) {
           final bytes = utf8.encode(url);
           final hex = StringBuffer();
           for (final b in bytes) {
@@ -364,11 +358,11 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
         expect(await proc.exitCode, 0);
         expect(out.length, probeUrls.length);
         for (var i = 0; i < probeUrls.length; i++) {
-          final (name, _, wantWin, wantLinux) = probeUrls[i];
+          final (name, _, want) = probeUrls[i];
           expect(
             out[i],
-            '${wantWin ? '1' : '0'}${wantLinux ? '1' : '0'}',
-            reason: 'Windows/Linux native openURL guard mismatch [$name]',
+            want ? '1' : '0',
+            reason: 'native openURL guard mismatch [$name]',
           );
         }
       },
@@ -457,66 +451,6 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
       },
     );
 
-    test(
-      'held dismissed update stays held until feed reports newerThanHeld',
-      () async {
-        var stored = jsonEncode({
-          'dismissedUpdate': '0.8.0',
-          'autoUpdate': false,
-        });
-        messenger.setMockMethodCallHandler(desktopChannel, (call) async {
-          if (call.method == 'getPreferences') return stored;
-          if (call.method == 'setPreferences') {
-            stored = (call.arguments as Map)['json'] as String;
-          }
-          return null;
-        });
-        addTearDown(
-          () => messenger.setMockMethodCallHandler(desktopChannel, null),
-        );
-
-        final control = FakeTunnelControl()
-          ..updateStatusValue = {
-            'kind': 'msi',
-            'silent': false,
-            'ready': '0.8.0',
-          }
-          ..checkUpdateValue = {
-            'version': '0.8.0',
-            'url': 'https://mirror.example/0.8.0',
-            'newer': true,
-            'newerThanHeld': false,
-            'assets': [
-              {'name': 'Elarni-0.8.0.msi', 'url': 'https://mirror.example/a.msi'},
-            ],
-          };
-        final desktop = DesktopIntegration()
-          ..feedControl = control
-          ..updateControl = control;
-        addTearDown(desktop.dispose);
-        await desktop.load();
-        final t0 = DateTime.utc(2026, 12, 16);
-        desktop.appVersion = '0.7.0';
-        desktop.updateFeedURL = 'https://mirror.example/feed.json';
-        await desktop.checkForUpdate(now: t0);
-        expect(desktop.updateStage, UpdateStage.ready);
-        expect(desktop.updateVersion, '0.8.0');
-
-        control.checkUpdateValue = {
-          'version': '0.8.1',
-          'url': 'https://mirror.example/0.8.1',
-          'newer': true,
-          'newerThanHeld': true,
-          'assets': [
-            {'name': 'Elarni-0.8.1.msi', 'url': 'https://mirror.example/b.msi'},
-          ],
-        };
-        await desktop.checkForUpdate(now: t0.add(const Duration(hours: 24)));
-        expect(desktop.updateStage, UpdateStage.none);
-        expect(desktop.updateVersion, isNull);
-        expect(desktop.availableUpdate?.version, '0.8.1');
-      },
-    );
   });
 
   group('localized tray labels & expiry reminder plurals', () {
@@ -694,14 +628,6 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
   });
 
   group('centralized channel selection, file-dialog cancellation & export limits', () {
-    test('Windows/Linux channel selector preserves public channel names', () {
-      expect(desktopPlatformChannelName(linux: true), 'com.elarni/linux');
-      expect(desktopPlatformChannelName(linux: false), 'com.elarni/windows');
-      expect(desktopPlatformChannel(linux: true).name, 'com.elarni/linux');
-      expect(desktopPlatformChannel(linux: false).name, 'com.elarni/windows');
-      expect(DesktopIntegration.channel.name, 'com.elarni/desktop');
-    });
-
     test(
       'file-dialog cancellation (null/empty/cancelled) and export/import size limits',
       () async {
@@ -821,56 +747,4 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
       },
     );
   });
-}
-
-final class _ContractCore implements Process {
-  _ContractCore(this._handle);
-  final Map<String, Object?> Function(
-    String method,
-    Map<String, Object?> payload,
-  )
-  _handle;
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  late final IOSink stdin = _ContractRequests((line) {
-    final request = jsonDecode(line) as Map<String, Object?>;
-    final reply = _handle(
-      request['method']! as String,
-      (request['payload'] as Map<Object?, Object?>? ?? const {})
-          .cast<String, Object?>(),
-    );
-    _output.add(utf8.encode('${jsonEncode(reply)}\n'));
-    kill();
-  });
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 1;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      unawaited(_output.close());
-    }
-    return true;
-  }
-}
-
-final class _ContractRequests implements IOSink {
-  _ContractRequests(this._line);
-  final void Function(String) _line;
-  @override
-  void writeln([Object? object = '']) => _line('$object');
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async {}
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

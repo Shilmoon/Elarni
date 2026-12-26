@@ -3,10 +3,7 @@
 package net
 
 import (
-	"bufio"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"syscall"
@@ -57,15 +54,6 @@ func TestFlatpakAppReadsTheSandboxInfo(t *testing.T) {
 	}
 }
 
-// The test binary waits here when an identity test starts it as another program.
-func TestHelperProcessWaits(t *testing.T) {
-	if os.Getenv("ELARNI_IDENTITY_HELPER") != "1" {
-		return
-	}
-	fmt.Println("ready")
-	time.Sleep(30 * time.Second)
-}
-
 // An AppImage's programs run from its mount (APPDIR) and carry the image file (APPIMAGE); a
 // program the app started from elsewhere keeps the variables but is not the app.
 func TestAppImageOfARunningProgram(t *testing.T) {
@@ -92,19 +80,7 @@ func TestAppImageOfARunningProgram(t *testing.T) {
 	image := filepath.Join(dir, "Fixture-1.2.3-x86_64.AppImage")
 	// The kernel shows the new program's path before its environment, so wait until it runs.
 	start := func(path string) int {
-		command := exec.Command(path, "-test.run=^TestHelperProcessWaits$")
-		command.Env = append(os.Environ(), "ELARNI_IDENTITY_HELPER=1", "APPIMAGE="+image, "APPDIR="+mount)
-		output, err := command.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := command.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = command.Process.Kill(); _ = command.Wait() })
-		if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "ready\n" {
-			t.Fatalf("%s: %q %v", path, line, err)
-		}
+		command := startWaiting(t, path, "APPIMAGE="+image, "APPDIR="+mount)
 		if exe, err := getAbsPath(strconv.Itoa(command.Process.Pid)); err != nil || exe != path {
 			t.Fatalf("%s runs as %q: %v", path, exe, err)
 		}

@@ -19,29 +19,31 @@ import (
 	quic "github.com/sagernet/sing-quic/tuic"
 	M "github.com/sagernet/sing/common/metadata"
 	ST "github.com/sagernet/sing/common/tls"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	xTLS "github.com/xtls/xray-core/transport/internet/tls"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type Client struct {
 	mu       sync.Mutex
+	parent   *proxyman.Handler
 	config   *ClientConfig
 	stream   *internet.MemoryStreamConfig
-	policy   policy.Manager
+	policy   *policy.Instance
 	up, down stats.Counter
 	current  *upstream   // takes new flows
 	retired  []*upstream // keep their flows after a socket path change
@@ -78,22 +80,17 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if config.Address == nil || config.Port == 0 || config.Port > 65535 || len(config.Uuid) != 16 || config.Heartbeat <= 0 {
 		return nil, errors.New("invalid TUIC client configuration")
 	}
-	stream, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	if !ok || xTLS.ConfigFromStreamSettings(stream) == nil {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	if xTLS.ConfigFromStreamSettings(parent.StreamSettings) == nil {
 		return nil, errors.New("TUIC requires TLS")
 	}
-	v := core.MustFromContext(ctx)
-	c := &Client{config: config, stream: stream, policy: v.GetFeature(policy.ManagerType()).(policy.Manager)}
-	if h := session.FullHandlerFromContext(ctx); h != nil && h.Tag() != "" {
-		sm := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		c.up = sm.GetCounter("outbound>>>" + h.Tag() + ">>>traffic>>>uplink")
-		c.down = sm.GetCounter("outbound>>>" + h.Tag() + ">>>traffic>>>downlink")
-	}
-	return c, nil
+	return &Client{parent: parent, config: config, stream: parent.StreamSettings, policy: instance.Policy,
+		up: parent.UplinkCounter, down: parent.DownlinkCounter}, nil
 }
 
 // initialize keeps shared offers owned by this outbound, never by one stream.
-func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*upstream, error) {
+func (c *Client) initialize(ctx context.Context) (*upstream, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -103,22 +100,14 @@ func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*upstr
 		return c.current, nil
 	}
 	if c.unwatch == nil {
-		moves, done := make(chan struct{}, 1), make(chan struct{})
-		remove := internet.OnSocketPathChange(func() {
-			select {
-			case moves <- struct{}{}:
-			default:
-			}
-		})
-		c.unwatch = func() { remove(); close(done) }
-		go coalesce(moves, done, c.moved)
+		c.unwatch = internet.WatchSocketPath(probeBound, c.moved)
 	}
 	destination := xnet.UDPDestination(c.config.Address.AsAddress(), xnet.Port(c.config.Port))
 	owner := &session.Outbound{Target: destination, Name: "tuic"}
-	dialer.SetOutboundGateway(ctx, owner)
-	// Copy only the physical gateway; the upstream session owns no foreground request.
+	c.parent.SetOutboundGateway(ctx, owner)
+	// Copy only the physical gateway; the upstream session owns no foreground request. It ends with the outbound.
 	ownerCtx := session.ContextWithOutbounds(context.WithoutCancel(ctx), []*session.Outbound{owner})
-	ownerCtx, cancel := context.WithCancel(ownerCtx)
+	ownerCtx, cancel := xctx.ContextWithParents(ownerCtx, c.parent.Ctx)
 	tlsSettings := xTLS.ConfigFromStreamSettings(c.stream)
 	tlsConfig := tlsSettings.GetTLSConfig(xTLS.WithDestination(destination))
 	if len(tlsSettings.NextProtocol) == 0 {
@@ -197,19 +186,6 @@ func (u *upstream) any(ok func(*internet.CarrierWatch) bool) bool {
 	return false
 }
 
-// liveAnswered reports whether u has an open QUIC connection proven alive since the move.
-func (u *upstream) liveAnswered() bool {
-	for _, socket := range u.sockets.open() {
-		if !socket.watch.Proven() {
-			continue
-		}
-		if conn := socket.quic.Load(); conn != nil && conn.Context().Err() == nil {
-			return true
-		}
-	}
-	return false
-}
-
 // canFallback reports whether a fresh dial failed because the new path could not reach the server,
 // rather than because the server rejected TLS/auth or the caller gave up.
 // One address of the server's name that refused the dial is enough to refuse, whichever address failed
@@ -232,8 +208,8 @@ func refused(err error) bool {
 }
 
 // dialTCP opens a TCP flow on the connection new flows take (see open).
-func (c *Client) dialTCP(ctx context.Context, dialer internet.Dialer, target xnet.Destination) (conn net.Conn, err error) {
-	err = c.open(ctx, dialer, func(ctx context.Context, client *quic.Client) (err error) {
+func (c *Client) dialTCP(ctx context.Context, target xnet.Destination) (conn net.Conn, err error) {
+	err = c.open(ctx, func(ctx context.Context, client *quic.Client) (err error) {
 		conn, err = client.DialConn(ctx, M.ParseSocksaddr(target.NetAddr()))
 		return err
 	})
@@ -241,8 +217,8 @@ func (c *Client) dialTCP(ctx context.Context, dialer internet.Dialer, target xne
 }
 
 // listenUDP opens a UDP flow on the connection new flows take (see open).
-func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn net.PacketConn, err error) {
-	err = c.open(ctx, dialer, func(ctx context.Context, client *quic.Client) (err error) {
+func (c *Client) listenUDP(ctx context.Context) (conn net.PacketConn, err error) {
+	err = c.open(ctx, func(ctx context.Context, client *quic.Client) (err error) {
 		conn, err = client.ListenPacket(ctx)
 		return err
 	})
@@ -258,11 +234,11 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 // gets that handshake's result (see handshakes); a flow that gave up starts none. When a concurrent
 // path change retired the upstream initialize just returned (errRetired), it retries on the new
 // current connection before trying fallback.
-func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(context.Context, *quic.Client) error) error {
+func (c *Client) open(ctx context.Context, flow func(context.Context, *quic.Client) error) error {
 	var u *upstream
 	var err error
 	for range 2 {
-		u, err = c.initialize(ctx, dialer)
+		u, err = c.initialize(ctx)
 		if err != nil {
 			return err
 		}
@@ -284,7 +260,7 @@ func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(con
 				return err
 			}
 			// a socket path change ends the wait: the handshake goes on the new path
-			if u, err = c.initialize(ctx, dialer); err != nil {
+			if u, err = c.initialize(ctx); err != nil {
 				return err
 			}
 		}
@@ -352,23 +328,6 @@ func (c *Client) fallback(ctx context.Context) *upstream {
 	return nil
 }
 
-// coalesce runs pass once for a burst of signals on moves, at most once per probeBound.
-func coalesce(moves, done <-chan struct{}, pass func()) {
-	for {
-		select {
-		case <-moves:
-		case <-done:
-			return
-		}
-		pass()
-		select {
-		case <-time.After(probeBound):
-		case <-done:
-			return
-		}
-	}
-}
-
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -397,7 +356,7 @@ var _ proxy.LargePacketCarrier = (*Client)(nil)
 // CarriesLargePackets implements proxy.LargePacketCarrier.
 func (c *Client) CarriesLargePackets() {}
 
-func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 || !outbounds[len(outbounds)-1].Target.IsValid() {
 		return errors.New("TUIC target not specified")
@@ -417,7 +376,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	var closer io.Closer
 	var handshake func() error
 	if target.Network == xnet.Network_TCP {
-		conn, err := c.dialTCP(ctx, dialer, target)
+		conn, err := c.dialTCP(ctx, target)
 		if err != nil {
 			return err
 		}
@@ -435,7 +394,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		conn = &stat.CounterConnection{Connection: conn, ReadCounter: c.down, WriteCounter: c.up}
 		closer, reader, writer = conn, buf.NewReader(conn), buf.NewWriter(conn)
 	} else if target.Network == xnet.Network_UDP {
-		conn, err := c.listenUDP(ctx, dialer)
+		conn, err := c.listenUDP(ctx)
 		if err != nil {
 			return err
 		}
@@ -745,10 +704,6 @@ func (c *ownedSocket) SetQUICConn(conn *quicgo.Conn) {
 // acknowledgement (no datagram queue to wait in), and packets received count as answers. The probe
 // went out once the packet with the PING was written, not when it was queued.
 func (c *ownedSocket) carrier() internet.CarrierProbe {
-	route := c.route
-	if route == nil {
-		route = func() internet.RouteState { return internet.RouteUnknown }
-	}
 	return internet.CarrierProbe{
 		Probe: func() bool {
 			conn := c.quic.Load()
@@ -768,7 +723,7 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			}
 			return 0
 		},
-		Route: route,
+		Route: c.route,
 		Done:  c.closed,
 		Fail: func() {
 			if conn := c.quic.Load(); conn != nil {
@@ -784,9 +739,7 @@ func (c *ownedSocket) Close() error {
 	var err error
 	c.once.Do(func() {
 		err = c.Conn.Close()
-		if c.closed != nil {
-			close(c.closed)
-		}
+		close(c.closed)
 		c.done()
 	})
 	return err
@@ -959,12 +912,6 @@ func (r *packetReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	destination := r.lastDest // each buffer gets its own copy: later handlers rewrite it
 	b.UDP = &destination
 	return buf.MultiBuffer{b}, nil
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ClientConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewClient(ctx, config.(*ClientConfig))
-	}))
 }
 
 // errRedialWait refuses a handshake that would start within the wait after a failed one.

@@ -13,14 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // The tests below follow proxy/socks/interrupt_test.go: an app behind the system proxy opens a CONNECT
@@ -32,10 +31,10 @@ const established = "HTTP/1.1 200 Connection established\r\n\r\n"
 type cutMidReply struct {
 	routing.Dispatcher
 	read chan struct{}
-	end  func(link *transport.Link)
+	end  func(link *buf.Link)
 }
 
-func (d cutMidReply) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d cutMidReply) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("part"))}); err != nil {
 		return err
 	}
@@ -58,27 +57,8 @@ func connectThrough(t *testing.T, dispatcher routing.Dispatcher) *stdnet.TCPConn
 // connectServed is connectThrough that closes served once the inbound's worker has closed its socket.
 func connectServed(t *testing.T, dispatcher routing.Dispatcher, served chan struct{}) *stdnet.TCPConn {
 	t.Helper()
-	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	client, err := stdnet.Dial("tcp4", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := serve(t, dispatcher, served)
 	t.Cleanup(func() { client.Close() })
-	conn, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &Server{config: &ServerConfig{}, policyManager: policy.DefaultManager{}}
-	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{})
-	go func() {
-		server.Process(ctx, net.Network_TCP, conn, dispatcher)
-		conn.Close() // as the inbound's worker does
-		close(served)
-	}()
 	client.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := client.Write([]byte("CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n")); err != nil {
 		t.Fatal(err)
@@ -87,12 +67,12 @@ func connectServed(t *testing.T, dispatcher routing.Dispatcher, served chan stru
 	if _, err := io.ReadFull(client, reply); err != nil || string(reply) != established {
 		t.Fatalf("read %q, %v; want the CONNECT answer", reply, err)
 	}
-	return client.(*stdnet.TCPConn)
+	return client
 }
 
 // readAfterCut reads the part the outbound sent through the tunnel, lets the outbound end, and returns
 // how the connection ended.
-func readAfterCut(t *testing.T, end func(link *transport.Link)) error {
+func readAfterCut(t *testing.T, end func(link *buf.Link)) error {
 	t.Helper()
 	read := make(chan struct{})
 	client := connectThrough(t, cutMidReply{read: read, end: end})
@@ -120,7 +100,7 @@ func isReset(err error) bool {
 // ended) interrupts the link: the app behind the system proxy gets a reset, not the FIN that would pass
 // the cut tunnel for a finished one.
 func TestConnectOutboundInterruptResetsTheClient(t *testing.T) {
-	err := readAfterCut(t, func(link *transport.Link) { common.Interrupt(link.Writer) })
+	err := readAfterCut(t, func(link *buf.Link) { common.Interrupt(link.Writer) })
 	if !isReset(err) {
 		t.Fatalf("the interrupted tunnel ended with %v; want a reset", err)
 	}
@@ -128,7 +108,7 @@ func TestConnectOutboundInterruptResetsTheClient(t *testing.T) {
 
 // A reply that ended keeps its FIN, also when the outbound fails afterwards.
 func TestConnectFinishedReplyKeepsItsEnd(t *testing.T) {
-	err := readAfterCut(t, func(link *transport.Link) {
+	err := readAfterCut(t, func(link *buf.Link) {
 		common.Close(link.Writer)
 		common.Interrupt(link.Writer)
 	})
@@ -146,7 +126,7 @@ type answerAfterRequest struct {
 	answer chan struct{}
 }
 
-func (d answerAfterRequest) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d answerAfterRequest) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	var got []byte
 	for {
 		mb, err := link.Reader.ReadMultiBuffer()
@@ -211,13 +191,13 @@ type plainReply struct {
 	output chan *pipe.Writer
 }
 
-func (d plainReply) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (d plainReply) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	uplink, upload := pipe.New(pipe.WithoutSizeLimit())
 	reply, output := pipe.New(pipe.WithoutSizeLimit())
 	go buf.Copy(uplink, buf.Discard)
 	common.Must(output.WriteMultiBuffer(buf.MergeBytes(nil, []byte(d.reply))))
 	d.output <- output
-	return &transport.Link{Reader: reply, Writer: upload}, nil
+	return &buf.Link{Reader: reply, Writer: upload}, nil
 }
 
 // The app keeps its connection to the proxy after a response. What the server sent past that response has no
@@ -226,7 +206,7 @@ func TestPlainHTTPLetsGoOfWhatFollowsTheResponse(t *testing.T) {
 	near, far := stdnet.Pipe()
 	defer near.Close()
 	dispatcher := plainReply{reply: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nreplyMORE", output: make(chan *pipe.Writer, 1)}
-	server := &Server{config: &ServerConfig{}, policyManager: policy.DefaultManager{}}
+	server := &Server{config: &ServerConfig{}, policyManager: new(policy.Instance)}
 	go server.Process(session.ContextWithInbound(context.Background(), &session.Inbound{}), net.Network_TCP, far, dispatcher)
 	near.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := near.Write([]byte("GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Connection: keep-alive\r\n\r\n")); err != nil {
@@ -254,7 +234,7 @@ type partialReply struct {
 	fails bool
 }
 
-func (d partialReply) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (d partialReply) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	uplink, upload := pipe.New(pipe.WithoutSizeLimit())
 	reply, output := pipe.New(pipe.WithoutSizeLimit())
 	go buf.Copy(uplink, buf.Discard)
@@ -267,7 +247,7 @@ func (d partialReply) Dispatch(context.Context, net.Destination) (*transport.Lin
 			output.Close()
 		}
 	}()
-	return &transport.Link{Reader: reply, Writer: upload}, nil
+	return &buf.Link{Reader: reply, Writer: upload}, nil
 }
 
 // A reply without a length ends with its connection. One that was cut short must not look whole: the client

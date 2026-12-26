@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/netip"
 	"time"
 
@@ -25,13 +23,7 @@ func parsePingEndpointRequest(payload json.RawMessage) (pingEndpointRequest, err
 		Port    int    `json:"port"`
 		Timeout int    `json:"timeout"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil {
-		return pingEndpointRequest{}, errors.New("invalid_request")
-	}
-	var extra any
-	if decoder.Decode(&extra) != io.EOF {
+	if decodeStrictJSON(payload, &request) != nil {
 		return pingEndpointRequest{}, errors.New("invalid_request")
 	}
 	if request.Port < 1 || request.Port > 65535 || request.Timeout < 1 || request.Timeout > 15 {
@@ -51,33 +43,29 @@ func parsePingEndpointRequest(payload json.RawMessage) (pingEndpointRequest, err
 // desktopPlatform holds the OS-specific implementations behind the shared Windows/Linux
 // helper dispatch. Optional hooks (such as pingICMP on Linux) remain nil where unsupported.
 type desktopPlatform struct {
-	assetRoot            func() (string, error)
-	catalogRoot          func() (string, error)
-	runVPN               func(json.RawMessage) (any, error)
-	reloadVPN            func(json.RawMessage) (any, error)
-	switchVPN            func(json.RawMessage) (any, error)
-	stopVPN              func(json.RawMessage) (any, error)
-	tunnelUp             func() bool
-	controlVPN           func(string, json.RawMessage) (any, error)
-	otherVPNNames        func() []string
-	otherVPNs            func() []otherVPN
-	staleVPNGuard        func() bool
-	guardOwnerEnds       func() bool
-	clearVPNGuard        func(json.RawMessage) (any, error)
-	vpnServiceStatus     func() any
-	setVPNService        func(json.RawMessage) (any, error)
-	pingEndpoint         func(json.RawMessage) (any, error)
-	pingICMP             func(json.RawMessage) (any, error)
-	validateAssetRequest func(json.RawMessage) error
-	onPingLoaded         func(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool)
-	acquireCatalog       func(root string) error
-	catalogOperation     func(root, method string, payload json.RawMessage) (any, error)
+	assetRoot        func() (string, error)
+	catalogRoot      func() (string, error)
+	runVPN           func(json.RawMessage) (any, error)
+	reloadVPN        func(json.RawMessage) (any, error)
+	switchVPN        func(json.RawMessage) (any, error)
+	stopVPN          func(json.RawMessage) (any, error)
+	tunnelUp         func() bool
+	controlVPN       func(string, json.RawMessage) (any, error)
+	otherVPNNames    func() []string
+	otherVPNs        func() []otherVPN
+	staleVPNGuard    func() bool
+	guardOwnerEnds   func() bool
+	clearVPNGuard    func(json.RawMessage) (any, error)
+	vpnServiceStatus func() any
+	setVPNService    func(json.RawMessage) (any, error)
+	pingEndpoint     func(json.RawMessage) (any, error)
+	pingICMP         func(json.RawMessage) (any, error)
+	onPingLoaded     func(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool)
+	acquireCatalog   func(root string) error
+	catalogOperation func(root, method string, payload json.RawMessage) (any, error)
 }
 
 func (p desktopPlatform) resolveAssetRoot() (string, error) {
-	if p.assetRoot == nil {
-		return "", errors.New("assets_unavailable")
-	}
 	root, err := p.assetRoot()
 	if err != nil || root == "" {
 		return "", errors.New("assets_unavailable")
@@ -86,9 +74,6 @@ func (p desktopPlatform) resolveAssetRoot() (string, error) {
 }
 
 func (p desktopPlatform) resolveCatalogRoot() (string, error) {
-	if p.catalogRoot == nil {
-		return "", errors.New("storage_unavailable")
-	}
 	root, err := p.catalogRoot()
 	if err != nil || root == "" {
 		return "", errors.New("storage_unavailable")
@@ -101,27 +86,15 @@ func (p desktopPlatform) resolveCatalogRoot() (string, error) {
 func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMessage) (any, error, bool) {
 	switch method {
 	case "runVPN":
-		if p.runVPN == nil {
-			return nil, nil, false
-		}
 		data, err := p.runVPN(payload)
 		return data, err, true
 	case "reloadVPN":
-		if p.reloadVPN == nil {
-			return nil, nil, false
-		}
 		data, err := p.reloadVPN(payload)
 		return data, err, true
 	case "switchVPN":
-		if p.switchVPN == nil {
-			return nil, nil, false
-		}
 		data, err := p.switchVPN(payload)
 		return data, err, true
 	case "stopVPN":
-		if p.stopVPN == nil {
-			return nil, nil, false
-		}
 		data, err := p.stopVPN(payload)
 		return data, err, true
 	case "readPolicyGroups", "selectPolicyMember", "checkPolicyGroup",
@@ -132,19 +105,10 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		}
 		return nil, nil, false
 	case "otherVPNNames":
-		if p.otherVPNNames == nil {
-			return nil, nil, false
-		}
 		return map[string]any{"names": p.otherVPNNames()}, nil, true
 	case "otherVPNs":
-		if p.otherVPNs == nil {
-			return nil, nil, false
-		}
 		return map[string]any{"vpns": p.otherVPNs()}, nil, true
 	case "staleVPNGuard":
-		if p.staleVPNGuard == nil {
-			return nil, nil, false
-		}
 		reply := map[string]any{}
 		var options struct {
 			Quit bool `json:"quit"`
@@ -157,20 +121,11 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		reply["stale"] = p.staleVPNGuard()
 		return reply, nil, true
 	case "clearVPNGuard":
-		if p.clearVPNGuard == nil {
-			return nil, nil, false
-		}
 		data, err := p.clearVPNGuard(payload)
 		return data, err, true
 	case "vpnServiceStatus":
-		if p.vpnServiceStatus == nil {
-			return nil, nil, false
-		}
 		return p.vpnServiceStatus(), nil, true
 	case "setVPNService":
-		if p.setVPNService == nil {
-			return nil, nil, false
-		}
 		data, err := p.setVPNService(payload)
 		return data, err, true
 	case "pingICMP":
@@ -180,9 +135,6 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		data, err := p.pingICMP(payload)
 		return data, err, true
 	case "pingEndpoint":
-		if p.pingEndpoint == nil {
-			return nil, nil, false
-		}
 		data, err := p.pingEndpoint(payload)
 		return data, err, true
 	case "retireRoutingAssets":
@@ -213,9 +165,6 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		if json.Unmarshal(payload, &request) != nil {
 			return nil, errors.New("invalid_assets"), true
 		}
-		if p.validateAssetRequest != nil && p.validateAssetRequest(payload) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
 		root, err := p.resolveAssetRoot()
 		if err != nil {
 			return nil, err, true
@@ -233,18 +182,12 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		}
 		return nil, nil, false
 	case "acquireCatalog":
-		if p.acquireCatalog == nil {
-			return nil, nil, false
-		}
 		root, err := p.resolveCatalogRoot()
 		if err != nil {
 			return nil, err, true
 		}
 		return map[string]any{}, p.acquireCatalog(root), true
 	case "loadCatalog", "saveCatalog", "setAsideCatalog":
-		if p.catalogOperation == nil {
-			return nil, nil, false
-		}
 		root, err := p.resolveCatalogRoot()
 		if err != nil {
 			return nil, err, true

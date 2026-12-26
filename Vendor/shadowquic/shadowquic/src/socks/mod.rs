@@ -56,36 +56,18 @@ impl UdpRecv for UdpSocksWrap {
         // type is dropped (RFC 1928 section 7); the association goes on.
         loop {
             let (datagram, dst) = crate::utils::recv_udp_datagram(&self.socket).await?;
-            if let Some(expected_ip) = self.expected_client_ip
-                && dst.ip().to_canonical() != expected_ip
-            {
+            let expected = self
+                .expected_client_ip
+                .is_none_or(|ip| dst.ip().to_canonical() == ip)
+                && self
+                    .expected_client_port
+                    .is_none_or(|port| dst.port() == port)
+                && self.peer.get().is_none_or(|peer| *peer == dst);
+            if !expected {
                 debug!(
                     event = "socks:unauthorized_udp_peer_dropped",
                     %dst,
-                    %expected_ip,
-                    "dropping udp datagram from unexpected client IP"
-                );
-                continue;
-            }
-            if let Some(expected_port) = self.expected_client_port
-                && dst.port() != expected_port
-            {
-                debug!(
-                    event = "socks:unauthorized_udp_peer_dropped",
-                    %dst,
-                    expected_port,
-                    "dropping udp datagram from unexpected client port"
-                );
-                continue;
-            }
-            if let Some(bound_peer) = self.peer.get()
-                && *bound_peer != dst
-            {
-                debug!(
-                    event = "socks:unauthorized_udp_peer_dropped",
-                    %dst,
-                    %bound_peer,
-                    "dropping udp datagram from non-bound peer"
+                    "dropping udp datagram from an unexpected client address"
                 );
                 continue;
             }

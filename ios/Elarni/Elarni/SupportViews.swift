@@ -160,14 +160,18 @@ struct TroubleshootingView: View {
       }
     }.navigationTitle("Troubleshooting").navigationBarTitleDisplayMode(.inline)
     .sheet(item: $diagnostics) { ShareView(item: $0) }
-    .fileExporter(isPresented: $savingRecording, document: recording, contentType: .zip, defaultFilename: "Elarni-recording") { result in
+    .fileExporter(isPresented: $savingRecording, document: recording, contentTypes: [.zip], defaultFilename: "Elarni-recording") { result in
       if case .failure(let error) = result { model.show(error) }
-      if let url = recording.url { try? FileManager.default.removeItem(at: url) }
-      recording = RecordingFile()
-    }
+      removeRecording()
+    } onCancellation: { removeRecording() }
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
       Button("Repair configuration", role: .destructive) { model.launch { try await model.repair() } }
     }
+  }
+
+  private func removeRecording() {
+    if let url = recording.url { try? FileManager.default.removeItem(at: url) }
+    recording = RecordingFile()
   }
 }
 
@@ -178,8 +182,6 @@ struct LogsView: View {
   @State private var loaded = false
   @State private var lines: [LogLine] = []
   @State private var after: Int64 = 0
-  static func pollKey(level: String, connected: Bool) -> String { "\(level)|\(connected)" }
-  static func shouldPoll(level: String) -> Bool { level != "none" }
   private static let names = ["none": String(localized: "Off"), "error": String(localized: "Error"), "warning": String(localized: "Warning"), "info": String(localized: "Info"), "debug": String(localized: "Debug")]
 
   var body: some View {
@@ -214,7 +216,7 @@ struct LogsView: View {
         ShareLink(item: shared) { Label("Share", systemImage: "square.and.arrow.up") }.appToolbarIcon().disabled(lines.isEmpty)
       }
     }
-    .task(id: Self.pollKey(level: level, connected: model.vpn.connected)) {
+    .task(id: "\(level)|\(model.vpn.connected)") {
       if !loaded {
         let saved = model.logLevel
         loaded = true
@@ -224,7 +226,7 @@ struct LogsView: View {
         }
       }
       await refresh()
-      guard Self.shouldPoll(level: level) else { return }
+      guard level != "none" else { return }
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
         guard !Task.isCancelled else { break }

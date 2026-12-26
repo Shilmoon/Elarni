@@ -13,7 +13,6 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
@@ -73,15 +72,6 @@ func ask(t *testing.T, server *core.Instance) {
 	}
 }
 
-func waitUntil(t *testing.T, what string, done func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); !done(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal(what)
-		}
-	}
-}
-
 // The runtime metrics add up the XDNS transport counts of the running core's own handlers: not those of
 // another core of the process, nor of a handler the core no longer has. They hold numbers only, and a core
 // without XDNS reports as before.
@@ -125,7 +115,7 @@ func TestRuntimeMetricsCountOnlyTheRunningCoresXDNSHandlers(t *testing.T) {
 		return metrics.XDNS
 	}
 	ask(t, other)
-	waitUntil(t, "the other core sent no question", func() bool { return otherQuestions.Load() > 0 })
+	waitCondition(t, 10*time.Second, "the other core sent no question", func() bool { return otherQuestions.Load() > 0 })
 	if got := counters(); got != (xdns.Counters{Handlers: 1}) {
 		t.Fatalf("the running core counts %+v while only another core sent questions", got)
 	}
@@ -140,7 +130,7 @@ func TestRuntimeMetricsCountOnlyTheRunningCoresXDNSHandlers(t *testing.T) {
 	}
 	ask(t, running)
 	snapshots.Wait()
-	waitUntil(t, "the running core counted no question sent", func() bool { return counters().Sent > 0 && questions.Load() > 0 })
+	waitCondition(t, 10*time.Second, "the running core counted no question sent", func() bool { return counters().Sent > 0 && questions.Load() > 0 })
 	metrics, _ = GetRuntimeMetrics()
 	encoded, _ = json.Marshal(metrics)
 	var shape struct{ XDNS map[string]any }
@@ -158,7 +148,7 @@ func TestRuntimeMetricsCountOnlyTheRunningCoresXDNSHandlers(t *testing.T) {
 		}
 	}
 
-	manager := running.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := running.Outbound
 	if err := manager.RemoveHandler(context.Background(), "xdns"); err != nil {
 		t.Fatal(err)
 	}

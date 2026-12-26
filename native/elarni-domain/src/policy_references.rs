@@ -23,8 +23,10 @@ use crate::policy::{
 use crate::policy_edit::{self, PolicyEdit};
 use crate::policy_manifest::has_duplicate_folded_keys;
 use crate::profile::{POLICY_GROUP_IMPORT_V1, validate_elarni_groups};
-use crate::routing::{MAX_MANAGED_SOURCES, ManagedDestination, RouteOrder};
-use crate::subscription::MergeMatchQuality;
+use crate::routing::{
+    DnsType, HappRoutingProfile, MAX_MANAGED_SOURCES, ManagedDestination, RouteOrder, validate_dns,
+};
+use crate::subscription::{MergeMatchQuality, valid_fallback_host, valid_refresh_hours};
 
 const MAX_IMPACT_PROFILES: usize = 512;
 const MAX_PER_APP_TARGETS: usize = 4_096;
@@ -61,10 +63,6 @@ fn validate_app_id(app_id: &str) -> Result<(), PolicyError> {
         && !app_id.chars().any(char::is_control);
     ok.then_some(()).ok_or(PolicyError::InvalidField("appId"))
 }
-
-// ---------------------------------------------------------------------------
-// Cross-source dependency impact analysis (routingPolicyImpact)
-// ---------------------------------------------------------------------------
 
 redacted_debug!(
     CatalogProfileSnapshot,
@@ -537,10 +535,6 @@ fn validate_impact_snapshot(catalog: &CatalogGraphSnapshot) -> Result<(), Policy
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Binding reconciliation & revision-bound confirmation (reconcileRoutingPolicy)
-// ---------------------------------------------------------------------------
 
 redacted_debug!(
     BindingEvidence,
@@ -1016,11 +1010,6 @@ fn validate_and_index_reconcile(
         MAX_RECONCILE_NODES,
     )?;
     ensure_limit("profiles", request.profiles.len(), MAX_IMPACT_PROFILES)?;
-    ensure_limit(
-        "policyGroups",
-        request.policy_groups.len(),
-        MAX_POLICY_GROUPS,
-    )?;
     ensure_limit("bindings", request.bindings.len(), MAX_TRACKED_BINDINGS)?;
     ensure_limit(
         "confirmations",
@@ -1221,52 +1210,32 @@ fn evaluate_pending_binding(
 
     let cand_srv = &prior_pending.candidate_server;
     let same_sub = cand_srv.subscription_id == original_server.subscription_id;
-    let cand_node = index
-        .by_server
-        .get(cand_srv)
-        .copied()
-        .or_else(|| {
-            index
-                .by_prev_id
-                .get(&(cand_srv.subscription_id.as_str(), cand_srv.node_id.as_str()))
-                .copied()
-        })
-        .or_else(|| {
-            pick_source_match(
-                cand_srv.subscription_id.as_str(),
-                prior_pending.candidate_stable_identity_digest.as_str(),
-                prior_pending.candidate_identity_digest.as_str(),
-            )
-        })
-        .or_else(|| {
-            same_sub
-                .then(|| index.by_server.get(original_server).copied())
-                .flatten()
-        })
-        .or_else(|| {
-            same_sub
-                .then(|| {
-                    index
-                        .by_prev_id
-                        .get(&(
-                            original_server.subscription_id.as_str(),
-                            original_server.node_id.as_str(),
-                        ))
-                        .copied()
-                })
-                .flatten()
-        })
-        .or_else(|| {
-            same_sub
-                .then(|| {
-                    pick_source_match(
-                        original_server.subscription_id.as_str(),
-                        existing_b.evidence.stable_identity_digest.as_str(),
-                        existing_b.evidence.identity_digest.as_str(),
-                    )
-                })
-                .flatten()
-        });
+    let find = |server: &ServerRef, stable: &str, exact: &str| {
+        let (sub, id) = (server.subscription_id.as_str(), server.node_id.as_str());
+        index
+            .by_server
+            .get(server)
+            .or_else(|| index.by_prev_id.get(&(sub, id)))
+            .copied()
+            .or_else(|| pick_source_match(sub, stable, exact))
+    };
+    let cand_node = find(
+        cand_srv,
+        &prior_pending.candidate_stable_identity_digest,
+        &prior_pending.candidate_identity_digest,
+    )
+    .or_else(|| {
+        let evidence = &existing_b.evidence;
+        same_sub
+            .then(|| {
+                find(
+                    original_server,
+                    &evidence.stable_identity_digest,
+                    &evidence.identity_digest,
+                )
+            })
+            .flatten()
+    });
 
     let Some(node) = cand_node else {
         return EvalResult::Unavailable {
@@ -1630,40 +1599,27 @@ fn reconcile_group(
         .filter_map(|(_, _, slot, _)| *slot)
         .chain(absent_entries.iter().filter_map(|(_, b)| b.member_index))
         .max()
-        .map(|m| {
-            m.checked_add(1)
-                .ok_or(PolicyError::InvalidField("memberIndex"))
-        })
-        .transpose()?
-        .unwrap_or(0);
-    let mut alloc_slot = || -> Result<usize, PolicyError> {
+        .map_or(0, |m| m + 1);
+    let mut alloc_slot = || {
         let slot = next_slot;
-        next_slot = next_slot
-            .checked_add(1)
-            .ok_or(PolicyError::InvalidField("memberIndex"))?;
-        Ok(slot)
+        next_slot += 1;
+        slot
     };
 
     let active_slots: Vec<usize> = if absent_entries.is_empty() {
         (0..active_entries.len()).collect()
     } else {
-        let mut slots = Vec::with_capacity(active_entries.len());
-        for (_, _, slot, _) in &active_entries {
-            slots.push(match slot {
-                Some(slot) => *slot,
-                None => alloc_slot()?,
-            });
-        }
+        let mut slots: Vec<usize> = active_entries
+            .iter()
+            .map(|(_, _, slot, _)| slot.unwrap_or_else(&mut alloc_slot))
+            .collect();
         slots.sort_unstable();
         slots
     };
 
     let mut absent_with_slots = Vec::with_capacity(absent_entries.len());
     for (loc, b) in absent_entries {
-        let slot = match b.member_index {
-            Some(idx) => idx,
-            None => alloc_slot()?,
-        };
+        let slot = b.member_index.unwrap_or_else(&mut alloc_slot);
         absent_with_slots.push((slot, loc, b));
     }
     absent_with_slots.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1844,7 +1800,6 @@ fn apply_confirmation(
         .get(&confirmation.locator)
         .and_then(|b| b.member_index);
     let mut final_was_selected = false;
-    let mut next_index = None;
     let mut group_to_finalize: Option<(String, Option<String>)> = None;
 
     match &confirmation.locator {
@@ -1857,24 +1812,6 @@ fn apply_confirmation(
             group_id,
             member_id,
         } => {
-            let preserved_slot = match member_index {
-                Some(slot) => slot,
-                None => bindings
-                    .iter()
-                    .filter_map(|(loc, b)| match loc {
-                        BindingLocator::GroupMember { group_id: gid, .. } if gid == group_id => {
-                            b.member_index
-                        }
-                        _ => None,
-                    })
-                    .max()
-                    .map(|m| {
-                        m.checked_add(1)
-                            .ok_or(PolicyError::InvalidField("memberIndex"))
-                    })
-                    .transpose()?
-                    .unwrap_or(0),
-            };
             let group = find_group_mut(groups, group_id)?;
             if group
                 .members
@@ -1901,12 +1838,9 @@ fn apply_confirmation(
                         group.selected_member_id.as_deref() == Some(member_id.as_str());
                 }
                 PolicyGroupStrategy::Fallback | PolicyGroupStrategy::UrlTest => {
-                    if !group.members.is_empty() {
-                        group.blocked_reason = None;
-                    }
+                    group.blocked_reason = None;
                 }
             }
-            next_index = Some(preserved_slot);
             group_to_finalize = Some((group_id.clone(), group.selected_member_id.clone()));
         }
     }
@@ -1918,7 +1852,7 @@ fn apply_confirmation(
             evidence: node.to_evidence(),
             pending: None,
             was_selected: final_was_selected,
-            member_index: next_index,
+            member_index,
         },
     );
     if let Some((group_id, active_selected)) = group_to_finalize {
@@ -1963,11 +1897,6 @@ fn find_group_mut<'a>(
         .find(|g| g.id == group_id)
         .ok_or(PolicyError::ReferenceMissing("groupId"))
 }
-
-// ---------------------------------------------------------------------------
-// Encrypted Backup v2 policy-graph validation, sanitization & remapping
-// (PER_RULE_ROUTING_PLAN §§3.4, 3.7 F7, 4.5 PR 26)
-// ---------------------------------------------------------------------------
 
 redacted_debug!(
     BackupNodeV2,
@@ -2065,7 +1994,7 @@ closed_struct! {
 }
 
 closed_struct! {
-    /// Closed normalized backup v2 catalog graph matching Go `share.CatalogBackupV2`.
+    /// Closed normalized backup v2 catalog graph.
     pub struct BackupCatalogV2 {
         pub version: u32,
         #[serde(default)]
@@ -2164,23 +2093,10 @@ closed_struct! {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupExclusionCounts {
-    pub total_excluded_sources: usize,
-    pub sharing_disabled_sources: usize,
-    pub sharing_refresh_required_sources: usize,
-    pub unconfirmed_sources: usize,
-    pub excluded_nodes: usize,
-    pub excluded_hidden_nodes: usize,
     pub excluded_routes: usize,
-    pub excluded_assignments: usize,
-    pub unavailable_targets: usize,
-    pub removed_group_members: usize,
-    pub blocked_manual_groups: usize,
-    pub retained_empty_groups: usize,
-    pub dropped_empty_groups: usize,
-    pub cleared_selection: bool,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -2258,31 +2174,6 @@ fn check_backup_header(
     ensure_limit("policyGroups", groups, MAX_POLICY_GROUPS)
 }
 
-fn valid_fetch_host(host: &str) -> bool {
-    if host.is_empty()
-        || host.len() > 253
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-    {
-        return false;
-    }
-    // Host-only: reject explicit ports (unless IPv6 literal in brackets).
-    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
-        return false;
-    }
-    let Ok(u) = url::Url::parse(&format!("https://{host}")) else {
-        return false;
-    };
-    u.port().is_none()
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.path() == "/"
-        && u.query().is_none()
-        && u.fragment().is_none()
-        && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
-}
-
 fn valid_fetch_range(value: &str, low: u32, high: u32) -> bool {
     let parts: Vec<&str> = value.split('-').collect();
     if parts.is_empty() || parts.len() > 2 {
@@ -2345,7 +2236,7 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
         sub.fallback_hosts = None;
     }
     if let Some(hosts) = &sub.fallback_hosts
-        && (hosts.len() > 8 || hosts.iter().any(|h| !valid_fetch_host(h)))
+        && (hosts.len() > 8 || hosts.iter().any(|h| !valid_fallback_host(h)))
     {
         return Err(PolicyError::InvalidField("fallbackHosts"));
     }
@@ -2362,24 +2253,20 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
                     }
                 }
                 "connectAddress" => {
-                    if !v.is_empty() && !valid_fetch_host(v) {
+                    if !v.is_empty() && !valid_fallback_host(v) {
                         return Err(PolicyError::InvalidField("fetchOptions"));
                     }
                     connect_addr = v.as_str();
                 }
                 "httpHost" => {
-                    if !v.is_empty() && !valid_fetch_host(v) {
+                    if !v.is_empty() && !valid_fallback_host(v) {
                         return Err(PolicyError::InvalidField("fetchOptions"));
                     }
                     http_host = v.as_str();
                 }
                 "fragmentLength" => frag_len = v.as_str(),
                 "fragmentInterval" => frag_int = v.as_str(),
-                "refreshHours"
-                    if !v.is_empty()
-                        && !v.starts_with('0')
-                        && v.bytes().all(|b| b.is_ascii_digit())
-                        && v.parse::<u16>().is_ok_and(|h| (1..=168).contains(&h)) => {}
+                "refreshHours" if valid_refresh_hours(v) => {}
                 _ => return Err(PolicyError::InvalidField("fetchOptions")),
             }
         }
@@ -2436,13 +2323,7 @@ fn canonical_telegram_proxy_url(text: &str) -> Option<String> {
         return None;
     }
     let u = url::Url::parse(text).ok()?;
-    if u.scheme() != "tg"
-        || u.host_str() != Some("proxy")
-        || !u.path().is_empty()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.fragment().is_some()
-    {
+    if u.fragment().is_some() {
         return None;
     }
     let raw_query = u.query()?;
@@ -2591,16 +2472,11 @@ fn validate_route_entry(
     }
     let (proj_profile, managed) = validate_and_project_happ_profile(profile)?;
     *profile = proj_profile;
-    let profile_order = match profile.as_object().and_then(|o| o.get("RouteOrder")) {
-        None => None,
-        Some(v) => {
-            let s = v.as_str().ok_or(PolicyError::InvalidField("RouteOrder"))?;
-            Some(
-                serde_json::from_value::<RouteOrder>(Value::String(s.to_owned()))
-                    .map_err(|_| PolicyError::InvalidField("RouteOrder"))?,
-            )
-        }
-    };
+    let profile_order = profile
+        .get("RouteOrder")
+        .map(|order| serde_json::from_value::<RouteOrder>(order.clone()))
+        .transpose()
+        .map_err(|_| PolicyError::InvalidField("RouteOrder"))?;
     let Some(policy) = policy else {
         return Ok(BTreeSet::new());
     };
@@ -2617,7 +2493,7 @@ fn validate_route_entry(
         .collect())
 }
 
-/// Validates and normalizes a closed `BackupCatalogV2` graph matching Go's exact contract.
+/// Validates and normalizes a closed `BackupCatalogV2` graph.
 pub fn validate_backup_catalog_v2(
     input: &BackupCatalogV2,
     policy_group_import_version: u32,
@@ -2728,29 +2604,18 @@ pub fn validate_backup_catalog_v2(
     Ok(out)
 }
 
-fn export_source_exclusion(sub: &BackupExportSubscriptionV2) -> Option<BackupSharingStatus> {
-    if sub.hide_url
-        || sub.sharing_status == Some(BackupSharingStatus::SharingDisabled)
+fn excluded_from_export(sub: &BackupExportSubscriptionV2) -> bool {
+    sub.hide_url
         || sub.nodes.iter().any(|n| n.hide_url)
         || sub.hidden_nodes.iter().any(|n| n.hide_url)
-    {
-        return Some(BackupSharingStatus::SharingDisabled);
-    }
-    if sub.sharing_status == Some(BackupSharingStatus::SharingRefreshRequired) {
-        return Some(BackupSharingStatus::SharingRefreshRequired);
-    }
-    if sub.sharing_status == Some(BackupSharingStatus::Unconfirmed)
         || sub.confirmed == Some(false)
-        || (sub.url.as_deref().is_some_and(|u| !u.is_empty())
-            && sub.confirmed.is_none()
-            && sub.sharing_status.is_none())
-    {
-        return Some(BackupSharingStatus::Unconfirmed);
-    }
-    None
+        || match sub.sharing_status {
+            Some(status) => status != BackupSharingStatus::Eligible,
+            None => sub.confirmed.is_none() && sub.url.as_deref().is_some_and(|u| !u.is_empty()),
+        }
 }
 
-/// Sanitizes a typed pre-export backup v2 catalog graph matching Go `SanitizeCatalogBackupV2`.
+/// Sanitizes a typed pre-export backup v2 catalog graph.
 pub fn sanitize_backup_catalog_v2(
     mut input: BackupExportCatalogV2,
     policy_group_import_version: u32,
@@ -2766,7 +2631,6 @@ pub fn sanitize_backup_catalog_v2(
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut all_catalog_nodes, mut selectable_owner, mut excluded_subs) =
         (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
-    let mut counts = BackupExclusionCounts::default();
     for sub in &mut input.subscriptions {
         for node in sub.nodes.iter_mut().chain(&mut sub.hidden_nodes) {
             drop_nulls(&mut node.config);
@@ -2786,19 +2650,8 @@ pub fn sanitize_backup_catalog_v2(
             sub.nodes.len().saturating_add(sub.hidden_nodes.len()),
             MAX_BACKUP_NODES,
         )?;
-        if let Some(reason) = export_source_exclusion(sub) {
+        if excluded_from_export(sub) {
             excluded_subs.insert(sub.id.clone());
-            counts.total_excluded_sources += 1;
-            match reason {
-                BackupSharingStatus::SharingDisabled => counts.sharing_disabled_sources += 1,
-                BackupSharingStatus::SharingRefreshRequired => {
-                    counts.sharing_refresh_required_sources += 1
-                }
-                BackupSharingStatus::Unconfirmed => counts.unconfirmed_sources += 1,
-                BackupSharingStatus::Eligible => {}
-            }
-            counts.excluded_nodes += sub.nodes.len();
-            counts.excluded_hidden_nodes += sub.hidden_nodes.len();
         }
         for (node, hidden) in sub
             .nodes
@@ -2875,7 +2728,6 @@ pub fn sanitize_backup_catalog_v2(
         }
         if is_excluded {
             excluded_routes.insert(route.id.clone());
-            counts.excluded_routes += 1;
         }
     }
     if input
@@ -2885,11 +2737,12 @@ pub fn sanitize_backup_catalog_v2(
     {
         return Err(PolicyError::ReferenceMissing("assignments"));
     }
+    let mut cleared_selection = false;
     if let Some(sel) = &input.selected_node_id {
         let owner = selectable_owner
             .get(sel)
             .ok_or(PolicyError::ReferenceMissing("selectedNodeId"))?;
-        counts.cleared_selection = excluded_subs.contains(owner);
+        cleared_selection = excluded_subs.contains(owner);
     }
 
     let strip_node = |n: BackupExportNodeV2| BackupNodeV2 {
@@ -2939,7 +2792,6 @@ pub fn sanitize_backup_catalog_v2(
                     *target = PolicyTarget::Unavailable {
                         reason: UnavailableReason::Excluded,
                     };
-                    counts.unavailable_targets += 1;
                 }
                 PolicyTarget::Group { group_id } => {
                     referenced_by_retained.insert(group_id.clone());
@@ -2964,7 +2816,6 @@ pub fn sanitize_backup_catalog_v2(
             (Vec::with_capacity(group.members.len()), false, false);
         for member in group.members {
             if excluded_subs.contains(&member.server.subscription_id) {
-                counts.removed_group_members += 1;
                 removed_any = true;
                 selected_removed |= group.strategy == PolicyGroupStrategy::Select
                     && group.selected_member_id.as_deref() == Some(member.id.as_str());
@@ -2979,7 +2830,6 @@ pub fn sanitize_backup_catalog_v2(
         }
         if group.members.is_empty() {
             if !referenced_by_retained.contains(&group.id) {
-                counts.dropped_empty_groups += 1;
                 continue;
             }
             if removed_any {
@@ -2989,19 +2839,13 @@ pub fn sanitize_backup_catalog_v2(
             {
                 group.blocked_reason = Some(UnavailableReason::Missing);
             }
-            counts.retained_empty_groups += 1;
-        }
-        if selected_removed {
-            counts.blocked_manual_groups += 1;
         }
         policy_groups.push(group);
     }
 
     let mut assignments = BTreeMap::new();
     for (sub_id, route_id) in &input.assignments {
-        if excluded_subs.contains(sub_id) || excluded_routes.contains(route_id) {
-            counts.excluded_assignments += 1;
-        } else {
+        if !excluded_subs.contains(sub_id) && !excluded_routes.contains(route_id) {
             assignments.insert(sub_id.clone(), route_id.clone());
         }
     }
@@ -3011,7 +2855,7 @@ pub fn sanitize_backup_catalog_v2(
             subscriptions,
             routes,
             assignments,
-            selected_node_id: (!counts.cleared_selection)
+            selected_node_id: (!cleared_selection)
                 .then(|| input.selected_node_id.clone())
                 .flatten(),
             policy_groups,
@@ -3021,16 +2865,17 @@ pub fn sanitize_backup_catalog_v2(
     Ok(BackupSanitizeReply {
         version: CATALOG_BACKUP_V2_VERSION,
         catalog,
-        excluded: counts,
+        excluded: BackupExclusionCounts {
+            excluded_routes: excluded_routes.len(),
+        },
     })
 }
 
 /// Two-pass restore remapping on a validated [`BackupCatalogV2`]: Pass 1 allocates fresh disjoint IDs;
 /// Pass 2 rewrites all entity IDs and references in place, never recovering lost rules by name.
-pub fn remap_backup_catalog_v2<F: FnMut() -> String>(
+pub fn remap_backup_catalog_v2_fresh(
     input: &BackupCatalogV2,
     policy_group_import_version: u32,
-    mut alloc_id: F,
 ) -> Result<BackupRestoreReply, PolicyError> {
     let mut out = validate_backup_catalog_v2(input, policy_group_import_version)?;
     for route in &mut out.routes {
@@ -3040,56 +2885,20 @@ pub fn remap_backup_catalog_v2<F: FnMut() -> String>(
             crate::policy_edit::write_into_profile(policy, order, &mut route.profile);
         }
     }
-    let mut forbidden = BTreeSet::new();
-    for sub in &out.subscriptions {
-        forbidden.insert(sub.id.clone());
-        forbidden.extend(
-            sub.nodes
-                .iter()
-                .chain(&sub.hidden_nodes)
-                .map(|n| n.id.clone()),
-        );
-    }
-    for r in &out.routes {
-        forbidden.insert(r.id.clone());
-        for rule in r.policy.iter().flat_map(|p| &p.rules) {
-            if let PolicyRule::Custom { id, .. } = rule {
-                forbidden.insert(id.clone());
-            }
-        }
-    }
-    for g in &out.policy_groups {
-        forbidden.insert(g.id.clone());
-        forbidden.extend(g.members.iter().map(|m| m.id.clone()));
-    }
-    let mut allocated = BTreeSet::new();
-    let mut next_fresh = || -> Result<String, PolicyError> {
-        for _ in 0..16 {
-            let id = alloc_id();
-            if check_backup_id(&id, "id").is_ok()
-                && !forbidden.contains(&id)
-                && allocated.insert(id.clone())
-            {
-                return Ok(id);
-            }
-        }
-        Err(PolicyError::InvalidField("id"))
-    };
-
     // Pass 1: allocate fresh disjoint IDs.
     let mut remap = BackupIdRemap::default();
     for sub in &out.subscriptions {
-        remap.subscriptions.insert(sub.id.clone(), next_fresh()?);
+        remap.subscriptions.insert(sub.id.clone(), random_id());
         for n in sub.nodes.iter().chain(&sub.hidden_nodes) {
-            remap.nodes.insert(n.id.clone(), next_fresh()?);
+            remap.nodes.insert(n.id.clone(), random_id());
         }
     }
     for r in &out.routes {
-        remap.routes.insert(r.id.clone(), next_fresh()?);
+        remap.routes.insert(r.id.clone(), random_id());
         let mut rm = BTreeMap::new();
         for rule in r.policy.iter().flat_map(|p| &p.rules) {
             if let PolicyRule::Custom { id, .. } = rule {
-                rm.insert(id.clone(), next_fresh()?);
+                rm.insert(id.clone(), random_id());
             }
         }
         if !rm.is_empty() {
@@ -3097,10 +2906,10 @@ pub fn remap_backup_catalog_v2<F: FnMut() -> String>(
         }
     }
     for g in &out.policy_groups {
-        remap.policy_groups.insert(g.id.clone(), next_fresh()?);
+        remap.policy_groups.insert(g.id.clone(), random_id());
         let mut mm = BTreeMap::new();
         for m in &g.members {
-            mm.insert(m.id.clone(), next_fresh()?);
+            mm.insert(m.id.clone(), random_id());
         }
         remap.group_members.insert(g.id.clone(), mm);
     }
@@ -3174,45 +2983,29 @@ pub fn remap_backup_catalog_v2<F: FnMut() -> String>(
     })
 }
 
-/// Convenience wrapper for [`remap_backup_catalog_v2`] allocating random UUID-shaped disjoint IDs.
-pub fn remap_backup_catalog_v2_fresh(
-    input: &BackupCatalogV2,
-    policy_group_import_version: u32,
-) -> Result<BackupRestoreReply, PolicyError> {
-    let mut seq = 0u64;
-    remap_backup_catalog_v2(input, policy_group_import_version, || {
-        seq = seq.wrapping_add(1);
-        let (mut h1, mut h2) = (
-            RandomState::new().build_hasher(),
-            RandomState::new().build_hasher(),
-        );
-        h1.write_u64(seq);
-        h2.write_u64(seq ^ 0x9e37_79b9_7f4a_7c15);
-        let v = (h1.finish() & 0xffff_ffff_ffff_0fff) | 0x0000_0000_0000_4000;
-        let w = (h2.finish() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
-        format!(
-            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-            (v >> 32) as u32,
-            ((v >> 16) & 0xffff) as u16,
-            (v & 0xffff) as u16,
-            (w >> 48) as u16,
-            w & 0xffff_ffff_ffff
-        )
-    })
+/// A random version 4 UUID: every [`RandomState`] has keys of its own.
+fn random_id() -> String {
+    let random = || RandomState::new().build_hasher().finish();
+    let v = (random() & 0xffff_ffff_ffff_0fff) | 0x0000_0000_0000_4000;
+    let w = (random() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (v >> 32) as u32,
+        ((v >> 16) & 0xffff) as u16,
+        (v & 0xffff) as u16,
+        (w >> 48) as u16,
+        w & 0xffff_ffff_ffff
+    )
 }
 
-// ---------------------------------------------------------------------------
-// Closed Happ routing profile & Xray node config validation / projection
-// ---------------------------------------------------------------------------
-
-fn valid_happ_url(raw: &str, https_only: bool) -> bool {
+fn valid_happ_url(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 8_192 || raw.chars().any(char::is_control) {
         return false;
     }
     let Ok(u) = url::Url::parse(raw) else {
         return false;
     };
-    (u.scheme() == "https" || (!https_only && u.scheme() == "http"))
+    matches!(u.scheme(), "http" | "https")
         && u.host_str().is_some()
         && u.username().is_empty()
         && u.password().is_none()
@@ -3328,7 +3121,7 @@ fn validate_and_project_happ_profile(
                     };
                     validate_managed_source_id(id)?;
                     if !seen.insert(id)
-                        || !valid_happ_url(u, false)
+                        || !valid_happ_url(u)
                         || !matches!(mode, "exact" | "subdomains")
                     {
                         return Err(err());
@@ -3367,15 +3160,9 @@ fn validate_and_project_happ_profile(
                 matches!(s, "AsIs" | "IPIfNonMatch" | "IPOnDemand")
             })?,
             "RemoteDNSType" | "DomesticDNSType" => check_str(val, &|s| matches!(s, "DoH" | "DoU"))?,
-            "RemoteDNSDomain" | "DomesticDNSDomain" => {
-                check_str(val, &|s| s.is_empty() || valid_happ_url(s, true))?
-            }
-            "RemoteDNSIP" | "DomesticDNSIP" | "RemoteDns" | "DomesticDns" => {
-                check_str(val, &|s| s.is_empty() || s.parse::<IpAddr>().is_ok())?
-            }
-            "Geoipurl" | "Geositeurl" => {
-                check_str(val, &|s| s.is_empty() || valid_happ_url(s, false))?
-            }
+            "RemoteDNSDomain" | "DomesticDNSDomain" | "RemoteDNSIP" | "DomesticDNSIP"
+            | "RemoteDns" | "DomesticDns" => check_str(val, &|_| true)?,
+            "Geoipurl" | "Geositeurl" => check_str(val, &|s| s.is_empty() || valid_happ_url(s))?,
             "LastUpdated" => match val {
                 Value::Null => continue,
                 Value::String(s) if s.len() <= 128 && !s.chars().any(char::is_control) => {
@@ -3428,6 +3215,21 @@ fn validate_and_project_happ_profile(
         out.insert(key.to_owned(), projected_val);
     }
 
+    // The Remote and Domestic fields, checked as an import checks them.
+    let dns: Map<String, Value> = out
+        .iter()
+        .filter(|(key, _)| {
+            has_word(
+                "RemoteDNSType RemoteDNSDomain RemoteDNSIP RemoteDns DomesticDNSType DomesticDNSDomain DomesticDNSIP DomesticDns",
+                key,
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut dns: HappRoutingProfile = serde_json::from_value(dns.into()).map_err(|_| err())?;
+    dns.fill_happ_defaults();
+    dns.validate().map_err(|_| err())?;
+
     if let Some(raw_lookups) = out.get("DnsLookups").cloned() {
         let lm = raw_lookups
             .as_object()
@@ -3457,13 +3259,12 @@ fn validate_and_project_happ_profile(
                 None => "",
                 Some(v) => v.as_str().ok_or_else(err)?,
             };
-            match kind {
-                "DoH"
-                    if valid_happ_url(url_s, true)
-                        && (ip_s.is_empty() || ip_s.parse::<IpAddr>().is_ok()) => {}
-                "DoU" if ip_s.parse::<IpAddr>().is_ok() && url_s.is_empty() => {}
+            let dns_type = match kind {
+                "DoH" => DnsType::DoH,
+                "DoU" => DnsType::DoU,
                 _ => return Err(err()),
-            }
+            };
+            validate_dns(dns_type, url_s, ip_s, "DnsLookups").map_err(|_| err())?;
             let mut pr = Map::from_iter([("Type".to_owned(), Value::String(kind.to_owned()))]);
             if !url_s.is_empty() {
                 pr.insert("Url".to_owned(), Value::String(url_s.to_owned()));
@@ -3537,7 +3338,7 @@ fn validate_and_project_happ_profile(
     Ok((Value::Object(out), managed))
 }
 
-// Closed Xray client node config schema (byte-identical table shared with Go xraySchemaTable).
+// Closed Xray client node config schema.
 // Every field carries an explicit value type tag; there is no untyped fallback.
 const XRAY_SCHEMA_TABLE: &str = "\
 top|remarks:s name:s log:O:log outbounds:X inbounds:A64:inbound dns:O:dns routing:O:routing observatory:O:obs burstObservatory:O:bobs policy:O:policy stats:E fakeDns:F:fakeDns fakedns:F:fakeDns elarniGroups:X
@@ -3573,7 +3374,7 @@ xdrive|concurrency:n eagerWindowMs:n flushIntervalMs:n holeTimeoutMs:n maxPollIn
 s3|endpoint:s region:s bucket:s pathStyle:b
 finalmask|tcp:A:maskItem udp:A:maskItem quicParams:O:quic
 maskItem|type:s settings:O:maskSet
-maskSet|blockedSourceIPs:sa allowedSourceIPs:sa delay:ns rand:ns randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s clients:AA:fmItem servers:AA:fmItem errors:AA:fmItem packets:s length:ns lengths:nsa delays:nsa maxSplit:ns reset:ns noise:A:fmNoise script:s mode:s client:A:fmItem server:A:fmItem header:s value:s password:s packetSize:ns ascii:s customTable:s custom_table:s customTables:sa custom_tables:sa paddingMin:n padding_min:n paddingMax:n padding_max:n domains:A:fmDom resolvers:A:fmRes extraPoll:n queriesPerSecond:n hostname:s profiles:A:fmProf dgram:b ips:sa url:s stunServers:sa tlsConfig:O:tls ipMode:s interval:ns remoteIPs:sa remotePorts:ns
+maskSet|blockedSourceIPs:sa allowedSourceIPs:sa delay:ns rand:ns randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s clients:AA:fmItem servers:AA:fmItem errors:AA:fmItem packets:s length:ns lengths:nsa delays:nsa maxSplit:ns reset:ns noise:A:fmNoise script:s mode:s client:A:fmItem server:A:fmItem header:s value:s password:s packetSize:ns ascii:s customTable:s custom_table:s customTables:sa custom_tables:sa paddingMin:n padding_min:n paddingMax:n padding_max:n domains:A:fmDom resolvers:A:fmRes extraPoll:n queriesPerSecond:n hostname:s profiles:A:fmProf noPadding:b paddings:A:fmPad dataChannel:s paddingChannel:s protocolVersion:n dgram:b ips:sa url:s stunServers:sa tlsConfig:O:tls ipMode:s interval:ns remoteIPs:sa remotePorts:ns
 fmItem|delay:ns rand:n randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s
 fmXform|op:s args:A:fmArg
 fmArg|type:s bytes:s u64:n reuse:s metadata:s transform:O:fmXform
@@ -3581,6 +3382,7 @@ fmNoise|delay:ns rand:ns randRange:ns type:s packet:s
 fmDom|names:sa lenLimit:n labelLimit:n types:na edns0:n
 fmRes|addrs:sa worker:n tlsConfig:O:tls quicConfig:O:quic
 fmProf|username:s uuid:s texturesValue:s texturesSignature:s
+fmPad|length:s direction:s delay:s
 quic|congestion:s debug:b bbrProfile:s brutalUp:s brutalDown:s brutalDisableLossCompensation:b initStreamReceiveWindow:n maxStreamReceiveWindow:n initConnectionReceiveWindow:n maxConnectionReceiveWindow:n maxIdleTimeout:n keepAlivePeriod:n disablePathMTUDiscovery:b disableChromeParrot:b disableGSO:b maxIncomingStreams:n disableStatelessReset:b
 routing|domainStrategy:s domainMatcher:s rules:A:rule balancers:A:balancer
 rule|type:s domain:ss domains:ss ip:ss port:ns sourcePort:ns localPort:ns network:ss source:ss sourceIP:ss localIP:ss user:ss vlessRoute:ns inboundTag:ss protocol:ss attrs:Ms outboundTag:s balancerTag:s ruleTag:s process:ss localOS:ss fallback:b
@@ -3603,16 +3405,16 @@ account|user:s pass:s
 sniff|enabled:b destOverride:sa domainsExcluded:sa ipsExcluded:sa metadataOnly:b routeOnly:b
 alloc|strategy:s refresh:n concurrency:n
 users|id:s encryption:s flow:s level:n email:s seed:s testpre:n testseed:na security:s experiments:s alterId:n user:s pass:s
-p_freedom|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_finalRules
-p_direct|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_finalRules
+p_freedom|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_firewall firewall:A:n_firewall
+p_direct|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_firewall firewall:A:n_firewall
 p_blackhole|response:O:n_response
 p_block|response:O:n_response
 p_loopback|inboundTag:s
 p_dns|network:s address:s port:n userLevel:n nonIPQuery:s blockTypes:na
 p_socks|servers:A:n_servers address:s port:n level:n email:s user:s pass:s
 p_http|servers:A:n_servers address:s port:n level:n email:s user:s pass:s headers:M
-p_vless|vnext:A:n_vnext address:s port:n level:n email:s id:s flow:s seed:s encryption:s testpre:n testseed:na
-p_vmess|vnext:A:n_vnext address:s port:n level:n email:s id:s security:s experiments:s
+p_vless|vnext:A:n_vnext address:s port:n level:n email:s id:s flow:s seed:s encryption:s testpre:n testseed:na multiplex:O:n_multiplex
+p_vmess|vnext:A:n_vnext address:s port:n level:n email:s id:s security:s experiments:s multiplex:O:n_multiplex
 p_trojan|servers:A:n_servers address:s port:n level:n email:s password:s flow:s
 p_shadowsocks|servers:A:n_servers address:s port:n level:n email:s method:s password:s network:s
 p_wireguard|secretKey:s address:ss peers:A:n_peers mtu:n reserved:na domainStrategy:s noKernelTun:b keepAlive:n keepAliveRange:nsa
@@ -3626,7 +3428,8 @@ n_peers|publicKey:s preSharedKey:s endpoint:s keepAlive:n keepAliveRange:nsa all
 n_response|type:s customResponseData:s
 n_fragment|packets:s length:ns interval:ns maxSplit:ns
 n_noise|type:s packet:s delay:ns applyTo:s
-n_finalRules|action:s network:ss port:ns ip:ss delay:ns logLevel:s blockDelay:ns
+n_firewall|action:s network:ss port:ns ip:ss delay:ns logLevel:s reply:O:n_response blockDelay:ns
+n_multiplex|maxInnerConns:n maxReuseTimes:n xudpMaxInnerConns:n xudpMaxReuseTimes:n xudpProxyUDP443:s concurrency:n xudpConcurrency:n
 n_amnezia|jc:n jmin:n jmax:n s1:n s2:n s3:n s4:n h1:ns h2:ns h3:ns h4:ns i1:s i2:s i3:s i4:s i5:s";
 
 fn has_word(words: &str, needle: &str) -> bool {

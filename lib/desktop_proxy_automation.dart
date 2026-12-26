@@ -350,13 +350,13 @@ extension _ProxyAutomation on DesktopProxy {
       await Future.wait([
         for (final path in paths)
           () async {
-            final endpoint = repair.endpointMeta[path];
+            final endpoint = repair.seed.endpointMeta[path];
             if (endpoint == null) return;
             try {
               final addrs = await _endpointAddresses(
                 endpoint,
                 DesktopProxy._preferring(catalog.settings, 'automatic'),
-                mapping: repair.endpointMappings[path],
+                mapping: repair.seed.endpointMappings[path],
                 optional: true,
               );
               if (addrs.isNotEmpty) newlyResolved[path] = addrs.first.address;
@@ -367,12 +367,7 @@ extension _ProxyAutomation on DesktopProxy {
       ]);
       if (isObsolete()) return;
       if (newlyResolved.isEmpty) {
-        repair.failures++;
-        final baseSec = _policyRepairBaseBackoff.inMilliseconds / 1000;
-        final maxSec = max(baseSec, 300.0);
-        final shift = min(repair.failures, 4);
-        final delay = min(maxSec, baseSec * (1 << shift));
-        repair.nextRetryAt = _now + delay;
+        repair.backOff(_now, _policyRepairBaseBackoff);
         return;
       }
       // Rebuild prepared config + manifest from the immutable compiled raw
@@ -385,33 +380,29 @@ extension _ProxyAutomation on DesktopProxy {
         newlyResolved.keys.toSet(),
       );
       final stillUnavailable = <String>[
-        ...repair.nonPolicyUnavailable,
-        ...repair.staticUnavailable,
+        ...repair.seed.nonPolicyUnavailable,
+        ...repair.seed.staticUnavailable,
         ...remainingUnresolved,
       ];
       final manifestInput = _manifestWithCurrentManualSelections(
         repair.rawManifest,
         catalog,
-        repair.slotMap,
+        repair.seed.slotMap,
       );
       final prepared = await _domainOffCall('prepareConfig', {
-        'configUtf8': repair.rawConfig,
+        'configUtf8': repair.seed.rawConfig,
         'policyManifest': manifestInput,
-        if (repair.failoverCompiled != null)
-          'failover': repair.failoverCompiled,
+        if (repair.seed.failoverCompiled != null)
+          'failover': repair.seed.failoverCompiled,
         'allowRecoveryFallback': false,
-        if (repair.preserveFailover) 'preserveFailoverMembers': true,
+        if (repair.seed.preserveFailover) 'preserveFailoverMembers': true,
         if (catalog.settings.xrayTunEnabled) 'desktopTunnel': true,
         'resolved': nextResolved,
         'unavailable': stillUnavailable,
         'pin': catalog.settings.resolveServer,
-        'pinHosts': repair.endpointMappings.keys.toList(),
+        'pinHosts': repair.seed.endpointMappings.keys.toList(),
       });
       if (isObsolete()) return;
-      if (prepared['readiness'] case final Map readiness
-          when readiness['defaultReady'] == false) {
-        return;
-      }
       final nextDigest = prepared['preparationDigest'] as String? ?? '';
       if (nextDigest.isNotEmpty && nextDigest == repair.preparedDigest) {
         repair.resolvedEndpoints
@@ -515,13 +506,13 @@ extension _ProxyAutomation on DesktopProxy {
               ? null
               : DesktopAutomation.corePlan(
                   prepared: nextConfigMap,
-                  compiled: repair.failoverCompiled,
+                  compiled: repair.seed.failoverCompiled,
                   selected: repair.server,
                   backups: repair.backups,
                   targets: catalogList(group['targets']),
                   transfers: _transferTargets,
                   reserve: reserve,
-                  whole: repair.whole,
+                  whole: repair.seed.whole,
                   group: [
                     for (final id in members)
                       if (id != repair.server) id,
@@ -530,7 +521,7 @@ extension _ProxyAutomation on DesktopProxy {
           policyManifest: nextManifest,
           policyFallback: policySpecs.fallback,
           policyLatency: policySpecs.latency,
-          policySlotMap: repair.slotMap,
+          policySlotMap: repair.seed.slotMap,
           primaryTag: _corePrimaryOutboundTag,
           neutralTag: _coreNeutralOutboundTag,
           repairSeed: null,
@@ -579,10 +570,7 @@ extension _ProxyAutomation on DesktopProxy {
           applied = true;
         } on PlatformException catch (error) {
           if (error.code != 'vpn_reload_restart') {
-            repair.failures++;
-            final baseSec = _policyRepairBaseBackoff.inMilliseconds / 1000;
-            final delay = min(max(baseSec, 300.0), baseSec * (1 << min(repair.failures, 4)));
-            repair.nextRetryAt = _now + delay;
+            repair.backOff(_now, _policyRepairBaseBackoff);
             return;
           }
         }
@@ -609,18 +597,10 @@ extension _ProxyAutomation on DesktopProxy {
                 generation: generation,
                 server: repair.server,
                 backups: repair.backups,
-                rawConfig: repair.rawConfig,
+                seed: repair.seed,
                 rawManifest: manifestInput,
-                failoverCompiled: repair.failoverCompiled,
                 resolvedEndpoints: nextResolved,
                 unresolvedPaths: remainingUnresolved,
-                staticUnavailable: repair.staticUnavailable,
-                nonPolicyUnavailable: repair.nonPolicyUnavailable,
-                preserveFailover: repair.preserveFailover,
-                whole: repair.whole,
-                endpointMeta: repair.endpointMeta,
-                endpointMappings: repair.endpointMappings,
-                slotMap: repair.slotMap,
                 preparedDigest: nextDigest,
                 nextRetryAt:
                     _now + _policyRepairBaseBackoff.inMilliseconds / 1000,
@@ -649,7 +629,7 @@ extension _ProxyAutomation on DesktopProxy {
           // Trigger ordinary eligibility check on recovered automatic groups.
           final recoveredGroups = <int>{};
           for (final path in newlyResolved.keys) {
-            final meta = repair.endpointMeta[path];
+            final meta = repair.seed.endpointMeta[path];
             if (meta?['memberSlots'] case final List slots) {
               for (final item in slots) {
                 if (item is Map && item['group'] is num) {
@@ -677,13 +657,7 @@ extension _ProxyAutomation on DesktopProxy {
       }
     } on Object {
       if (_policyRepair == repair) {
-        repair.failures++;
-        final baseSec = _policyRepairBaseBackoff.inMilliseconds / 1000;
-        final delay = min(
-          max(baseSec, 300.0),
-          baseSec * (1 << min(repair.failures, 4)),
-        );
-        repair.nextRetryAt = _now + delay;
+        repair.backOff(_now, _policyRepairBaseBackoff);
       }
     } finally {
       _policyRepairBusy = false;
@@ -1076,7 +1050,7 @@ extension _ProxyAutomation on DesktopProxy {
   }
 
   // The 120 s budget and exhaustion end failover, not retrying the selected server.
-  void _checkAutomation(int epoch, {bool failover = true, int switchCountInEvent = 0}) {
+  void _checkAutomation(int epoch, {bool failover = true}) {
     if (failover &&
         !_disposed &&
         _automation.intent &&
@@ -1093,12 +1067,7 @@ extension _ProxyAutomation on DesktopProxy {
         failover && _automation.exhausted) {
       throw desktopError('cancelled');
     }
-    final verdict = _automation.acceptCompletion(
-      epoch,
-      _now,
-      switchCountInEvent: switchCountInEvent,
-    );
-    if (!verdict.accepted || (switchCountInEvent > 0 && !verdict.allowSwitch)) {
+    if (!_automation.acceptCompletion(epoch, _now).accepted) {
       throw desktopError('cancelled');
     }
   }
@@ -1273,7 +1242,6 @@ extension _ProxyAutomation on DesktopProxy {
       return candidates[index++];
     }
 
-    var switchesInEvent = 0;
     var node = nextCandidate();
     _automation.status = 'replacing';
     // Validate traffic through the managed replacement itself. Never send a
@@ -1282,7 +1250,7 @@ extension _ProxyAutomation on DesktopProxy {
     // next, not by a rollback save and a restart of the server that failed.
     await _mutate(
       (candidate) async {
-        _checkAutomation(epoch, switchCountInEvent: switchesInEvent);
+        _checkAutomation(epoch);
         candidate.data['selectedNodeId'] = node;
         return {};
       },
@@ -1349,11 +1317,10 @@ extension _ProxyAutomation on DesktopProxy {
         return node = nextCandidate();
       },
     );
-    _checkAutomation(epoch, switchCountInEvent: switchesInEvent);
+    _checkAutomation(epoch);
     _candidateFailures.remove(node);
     _automation.lastSwitch = _now;
-    _automation.coreSwitch(_now, switchCountInEvent: switchesInEvent);
-    switchesInEvent++;
+    _automation.coreSwitch(_now);
     _automation.healthy(_now);
     _passed(_catalog!);
     _automation.status = 'selected';
@@ -2004,15 +1971,10 @@ extension _ProxyAutomation on DesktopProxy {
         _stallRestart = server;
       }
       if ((!healthy || switching) && chosen != null) {
-        var switchesInEvent = 0;
         _automation.status = 'replacing';
         await _mutate(
           (candidate) async {
-            _checkAutomation(
-              epoch,
-              failover: switching,
-              switchCountInEvent: switchesInEvent,
-            );
+            _checkAutomation(epoch, failover: switching);
             candidate.data['selectedNodeId'] = chosen;
             return {};
           },
@@ -2020,21 +1982,12 @@ extension _ProxyAutomation on DesktopProxy {
           automationEpoch: epoch,
           verifyRuntime: (candidate) async {
             await _automaticHealth(candidate);
-            _checkAutomation(
-              epoch,
-              failover: switching,
-              switchCountInEvent: switchesInEvent,
-            );
+            _checkAutomation(epoch, failover: switching);
           },
         );
-        _checkAutomation(
-          epoch,
-          failover: switching,
-          switchCountInEvent: switchesInEvent,
-        );
+        _checkAutomation(epoch, failover: switching);
         _automation.lastSwitch = _now;
-        _automation.coreSwitch(_now, switchCountInEvent: switchesInEvent);
-        switchesInEvent++;
+        _automation.coreSwitch(_now);
         _automation.healthy(_now);
         _passed(_catalog!);
         _automation.status = 'selected';

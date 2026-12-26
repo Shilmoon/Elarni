@@ -33,11 +33,6 @@ private func storedEndpointFacts(reply: [String: Any]?) -> (probeKeys: Set<Strin
   return (Set(lanes.filter { !$0.isEmpty }.map(probeFingerprint)), xdns)
 }
 
-/// The outbound of a saved server that is Trojan with Mux on (profileEndpoints `trojanMux`), as its index.
-func trojanMuxOutbound(_ root: [String: Any]) -> Int? {
-  (endpointManifest(outbound: root)?["trojanMux"] as? NSNumber)?.intValue
-}
-
 private func endpointManifest(outbound root: [String: Any]) -> [String: Any]? {
   let config: [String: Any] = root["outbounds"] is [Any] ? root : ["outbounds": [root]]
   return try? RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config])
@@ -54,7 +49,7 @@ enum DirectProbeTarget: Equatable {
 }
 
 func directProbeTarget(outbound root: [String: Any], tcp: Bool) -> DirectProbeTarget {
-  guard let endpoints = profileEndpoints(outbound: root) else { return .invalid }
+  guard let endpoints = endpointManifest(outbound: root)?["endpoints"] as? [[String: Any]] else { return .invalid }
   guard let endpoint = endpoints.first(where: { $0["physical"] as? Bool == true }),
         let host = endpoint["host"] as? String,
         let port = (endpoint["port"] as? NSNumber)?.intValue,
@@ -67,12 +62,7 @@ func directProbeTarget(outbound root: [String: Any], tcp: Bool) -> DirectProbeTa
 
 /// Whether a profile reaches its server through XDNS resolvers (profileEndpoints role "xdnsResolver").
 func carriesXDNS(outbound root: [String: Any]) -> Bool {
-  profileEndpoints(outbound: root)?.contains { $0["role"] as? String == "xdnsResolver" } ?? false
-}
-
-private func profileEndpoints(outbound root: [String: Any]) -> [[String: Any]]? {
-  let config: [String: Any] = root["outbounds"] == nil ? ["outbounds": [root]] : root
-  return (try? RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config]))?["endpoints"] as? [[String: Any]]
+  (endpointManifest(outbound: root)?["endpoints"] as? [[String: Any]])?.contains { $0["role"] as? String == "xdnsResolver" } ?? false
 }
 
 /// A lane as snapshots and stored servers carry it: no server name or address leaves the store in the clear.

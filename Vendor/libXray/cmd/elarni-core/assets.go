@@ -9,10 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"time"
 
+	libxray "github.com/xtls/libxray"
 	"github.com/xtls/libxray/geo"
-	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 )
 
@@ -21,21 +20,15 @@ var assetRevision = regexp.MustCompile(`^[a-f0-9]{64}$`)
 func prepareHelperAssets(root string, payload json.RawMessage) (any, error) {
 	var request struct {
 		geo.PrepareRequest
+		// What the user approved of each geofile's link, by "geoip" and "geosite".
+		ApprovedChains map[string][]string `json:"approvedChains"`
 		// The running VPN's SOCKS listener, which downloads then resolve and travel through.
 		Proxy string `json:"proxy"`
 	}
 	if json.Unmarshal(payload, &request) != nil {
 		return nil, errors.New("invalid_assets")
 	}
-	prepared, err := geo.Prepare(context.Background(), root, request.PrepareRequest, downloadAsset(request.Proxy))
-	var missing geo.MissingError
-	if errors.As(err, &missing) {
-		return map[string]any{"missing": []string(missing)}, missing
-	}
-	if err != nil {
-		return nil, err
-	}
-	return prepared, nil
+	return libxray.PrepareRoutingAssets(context.Background(), root, request.PrepareRequest, request.ApprovedChains, request.Proxy)
 }
 
 func readAssetFile(path string) ([]byte, error) {
@@ -116,23 +109,4 @@ func useAssets(assets map[string][]byte) {
 	}
 	// Parsed-geodata caches key on this; a reused helper serves each route's own files.
 	filesystem.AssetGeneration.Add(1)
-}
-
-func downloadAsset(proxy string) geo.Fetch {
-	return func(ctx context.Context, _, url string, stored geo.Validators, destination string) (bool, geo.Validators, error) {
-		result, err := share.FetchResourceToFile(ctx, share.SubscriptionFetchRequest{URL: url, ETag: stored.ETag, LastModified: stored.LastModified, Proxy: proxy}, geo.MaxSourceBytes, 180*time.Second, destination)
-		if err != nil {
-			return false, geo.Validators{}, err
-		}
-		value := result.(map[string]any)
-		if value["warning"] != nil {
-			return false, geo.Validators{}, errors.New("approval_required")
-		}
-		if value["notModified"] == true {
-			return false, stored, nil
-		}
-		etag, _ := value["etag"].(string)
-		modified, _ := value["lastModified"].(string)
-		return true, geo.Validators{ETag: etag, LastModified: modified}, nil
-	}
 }

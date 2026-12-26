@@ -52,6 +52,7 @@ object UpdateCheck {
     const val CHECK_INTERVAL_MS = 86_400_000L
     const val RETRY_INTERVAL_MS = 3_600_000L
     const val QUIET = "quiet"
+    const val VERSION = "version"
     private const val RECONNECT = "reconnectAfterUpdate"
     private const val CHECKED = "updateChecked"
     private const val FAILED = "failedUpdate"
@@ -179,7 +180,7 @@ object UpdateCheck {
         val last = prefs(app).getLong(CHECKED, 0)
         if (checked == null && !waiting && System.currentTimeMillis() - last in 0..CHECK_INTERVAL_MS) return
         refresh(feed)
-        if (checked?.third == true) prefs(app).edit().putLong(CHECKED, System.currentTimeMillis()).apply()
+        checked?.let { (_, at, read) -> if (read) prefs(app).edit().putLong(CHECKED, at).apply() }
         prepare(app, true)
     }
 
@@ -246,32 +247,20 @@ object UpdateCheck {
                 if (app != null) prefs(app).edit().remove(RECONNECT).apply()
                 staged = null
                 stage.value = "none"
-            } else if (app != null) {
-                failed(app)
-            } else {
-                installable.value = false
-                stage.value = "failed"
-            }
+            } else if (app != null) failed(app)
         }
     }
 
     private fun prefs(context: Context) = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
 
-    /** Android refused the APK, and would again: that release is left to its page. */
-    fun failed(context: Context) {
-        prefs(context).edit().remove(RECONNECT).putString(FAILED, available.value?.first ?: "").apply()
+    /** Android refused the APK of [version], and would again: that release is left to its page. */
+    fun failed(context: Context, version: String = available.value?.first ?: "") {
+        prefs(context).edit().remove(RECONNECT).putString(FAILED, version).apply()
         installable.value = false; stage.value = "failed"
     }
 
     /** Android asked its user, who has not answered or said no: Install stays on Home. */
     fun waiting(context: Context, asked: Boolean) { if (!asked) prefs(context).edit().remove(RECONNECT).apply(); if (stage.value == "installing") stage.value = "ready" }
-
-    /** Whether the build that replaced this one starts the tunnel again: its user tapped Install while connected, within the last ten minutes. */
-    fun reconnects(context: Context): Boolean {
-        val marked = prefs(context).getLong(RECONNECT, 0)
-        prefs(context).edit().remove(RECONNECT).apply()
-        return clock() - marked in 0..600_000
-    }
 
     /** Non-consuming check for a fresh post-update reconnect marker; clears expired markers without dropping live ones. */
     internal fun hasPendingReconnect(context: Context): Boolean {
@@ -325,8 +314,9 @@ object UpdateCheck {
         val id = installer.createSession(params)
         installer.openSession(id).use { session ->
             session.openWrite("elarni.apk", 0, apk.length()).use { output -> apk.inputStream().use { it.copyTo(output) }; session.fsync(output) }
-            // Android adds the outcome to the intent, so it is mutable; it names this app's receiver only.
-            val answer = Intent(context, UpdateReceiver::class.java).putExtra(QUIET, quiet)
+            // Android adds the outcome to the intent, so it is mutable; it names this app's receiver only. The version is in
+            // it because the answer may come to a later process.
+            val answer = Intent(context, UpdateReceiver::class.java).putExtra(QUIET, quiet).putExtra(VERSION, available.value?.first)
             session.commit(PendingIntent.getBroadcast(context, id, answer, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE).intentSender)
         }
     }
@@ -339,33 +329,9 @@ class UpdateReceiver : BroadcastReceiver() {
             // Check without consuming so a durable handoff still sees the marker if goAsync() times out.
             if (!UpdateCheck.hasPendingReconnect(context)) return
             val app = context.applicationContext as ElarniApplication
-            val xrayTunEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
-            val hasSelection = java.util.concurrent.atomic.AtomicBoolean(false)
             // Android lets this broadcast start the VPN/local-proxy foreground service from the background.
-            dispatchAsync(
-                app.repository.scope,
-                handoff = {
-                    handoffConnectWork(
-                        app = app,
-                        action = ACTION_CONNECT,
-                        xrayTunEnabled = xrayTunEnabled.get(),
-                        hasSelection = hasSelection.get(),
-                        jobId = BroadcastWorkJobService.JOB_UPDATE_RECONNECT,
-                        workKind = BroadcastWorkJobService.WORK_UPDATE_RECONNECT
-                    )
-                },
-                prepare = {
-                    app.repository.awaitReady()
-                    if (!UpdateCheck.hasPendingReconnect(app)) {
-                        false
-                    } else {
-                        val catalog = Catalog(app.repository.state.value.catalog)
-                        xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
-                        hasSelection.set(catalog.selected.isNotEmpty())
-                        true
-                    }
-                }
-            ) {
+            dispatchConnect(app, BroadcastWorkJobService.JOB_UPDATE_RECONNECT, BroadcastWorkJobService.WORK_UPDATE_RECONNECT,
+                prepare = { _, _ -> ACTION_CONNECT.takeIf { UpdateCheck.hasPendingReconnect(app) } }) {
                 UpdateCheck.reconnectAfterUpdate(app)
             }
             return
@@ -382,7 +348,7 @@ class UpdateReceiver : BroadcastReceiver() {
                 UpdateCheck.waiting(context, asked)
             }
             PackageInstaller.STATUS_FAILURE_ABORTED -> UpdateCheck.waiting(context, false)
-            else -> UpdateCheck.failed(context)
+            else -> UpdateCheck.failed(context, intent.getStringExtra(UpdateCheck.VERSION).orEmpty())
         }
     }
 }

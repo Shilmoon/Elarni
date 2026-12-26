@@ -234,8 +234,7 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
           return result(FlutterError(code: "invalid_request", message: "Invalid desktop status.", details: nil))
         }
         self.showStatusLook(look)
-        let stateText = Self.validLocalizedText(arguments["stateLabel"], maxBytes: 128)
-          ?? String(localized: String.LocalizationValue(state))
+        let stateText = Self.validLocalizedText(arguments["stateLabel"], maxBytes: 128) ?? state
         self.statusLabel.title = "Elarni — \(stateText)"
         self.statusItem?.button?.toolTip = self.statusLabel.title
         self.connectItem.isEnabled = arguments["canConnect"] as? Bool == true
@@ -275,10 +274,8 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
           return result(FlutterError(code: "invalid_request", message: "Invalid reminder.", details: nil))
         }
         let content = UNMutableNotificationContent()
-        content.title = Self.validLocalizedText(arguments["title"], maxBytes: 128)
-          ?? String(localized: "Subscription expires soon")
-        content.body = Self.validLocalizedText(arguments["body"], maxBytes: 512)
-          ?? String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.")
+        content.title = Self.validLocalizedText(arguments["title"], maxBytes: 128) ?? "Elarni"
+        content.body = Self.validLocalizedText(arguments["body"], maxBytes: 512) ?? ""
         self.postNotification(UNNotificationRequest(identifier: "subscription-expiry", content: content, trigger: nil)) { error in
           DispatchQueue.main.async {
             result(error == nil ? nil : FlutterError(code: "notifications_failed", message: "Notification unavailable.", details: nil))

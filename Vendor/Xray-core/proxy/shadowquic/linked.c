@@ -49,21 +49,7 @@ bool elarni_shadowquic_load(const char *library) {
     dlclose(handle);
     return false;
   }
-  pthread_mutex_lock(&lock);
-  bool first = linked_start == NULL;
-  if (first) {
-    linked_start = start;
-    linked_stop = stop;
-    linked_running = running;
-  }
-  pthread_mutex_unlock(&lock);
-  if (!first) {
-    dlclose(handle);
-    return true;
-  }
-  if (set_log != NULL) {
-    set_log(forward_log);
-  }
+  elarni_shadowquic_link(start, stop, running, set_log);
   return true;
 }
 

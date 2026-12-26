@@ -18,7 +18,7 @@ final class TunnelMethodChannel {
   /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
   /// preferences reads during idle polls until configuration changes or a local mutation runs.
   var managerMissing = false
-  private var managerCacheGeneration: UInt64 = 0
+  private(set) var managerCacheGeneration: UInt64 = 0
   private var maintenancePendingCatalog = false
   var subscriptions: SubscriptionStore?
   let settingsStore: TunnelSettingsStore
@@ -54,8 +54,6 @@ final class TunnelMethodChannel {
   var automationConfiguration = AutomationConfiguration()
   /// Shared pacing ledger across active health checks, recovery/optimization rounds, and manual probes.
   let probeStarts = ProbeStartSpacing()
-  /// Test hook for standalone CLI checks without a bundled elarni-core executable.
-  var validatePlanOverride: ((Data) async throws -> Void)?
   /// Test hook overriding the link confirmation sheet when running without NSApp.
   var confirmLinkAction: ((_ message: String, _ action: String) async -> Bool)?
   /// Test hook overriding `checkUpdate` core fetch; production routes through `SubscriptionFeedFetcher.checkUpdate`.
@@ -177,7 +175,6 @@ final class TunnelMethodChannel {
   private var negotiatedExtensionGroupImportVersion: Int = 0
   private var negotiatedExtensionCapabilityEpoch: UInt64 = 0
 
-  @MainActor
   func invalidateNegotiatedExtensionCapabilities() {
     negotiatedExtensionCapabilityEpoch &+= 1
     negotiatedExtensionGroupImportVersion = 0
@@ -193,11 +190,12 @@ final class TunnelMethodChannel {
     "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID", "composeServer",
     "policyGroups", "readPolicyGroups", "policyGroupStatus", "policyRepairState", "policyCapabilities",
     "routingPolicy", "validateRoutingPolicy", "routingPolicyImpact", "exportRoutingProfile",
+    "resetRoutingProfilePreview",
   ]
   /// What the user changes, for the window's "Waiting…" while it waits for its turn.
   private static let changeMethods: Set<String> = [
     "importClientProfiles", "addSubscription", "refreshSubscription",
-    "selectNode", "selectProfileGroup", "setNodeIPPreference", "updateNodeConfig", "turnTrojanMuxOff",
+    "selectNode", "selectProfileGroup", "setNodeIPPreference", "updateNodeConfig",
     "setNodeFavorite", "renameNode", "deleteNode", "deleteNodes", "showNode",
     "renameSubscription", "deleteSubscription", "resetSubscriptionDeviceID", "updateSubscriptionFetchOptions", "hideSubscriptionMove",
     "updateTunnelSettings", "hideResetSettings", "updateInboundCredentials", "configureAutomation", "setLaunchAtLogin",
@@ -297,8 +295,7 @@ final class TunnelMethodChannel {
             }
             let headless = arguments["headless"] as? Bool == true
             let hasCatalogID = ["routingOverview", "routingCheck"].contains(call.method) &&
-              ((arguments["id"] != nil && !(arguments["id"] is NSNull)) ||
-               (arguments["profileId"] != nil && !(arguments["profileId"] is NSNull)))
+              arguments["id"] != nil && !(arguments["id"] is NSNull)
             if headless || hasCatalogID {
               if Self.containsForbiddenHeadlessPaths(arguments, method: call.method) {
                 return result(Self.flutterError("policy_invalid"))
@@ -306,7 +303,7 @@ final class TunnelMethodChannel {
               arguments.removeValue(forKey: "headless")
             }
             if ["routingOverview", "routingCheck"].contains(call.method),
-               let profileID = (arguments["id"] as? String) ?? (arguments["profileId"] as? String) {
+               let profileID = arguments["id"] as? String {
               guard !profileID.isEmpty else {
                 return result(Self.flutterError("policy_invalid"))
               }
@@ -392,6 +389,7 @@ final class TunnelMethodChannel {
           }
           // Refused before it takes Stop's intent, which would stop a running tunnel.
           if call.method == "resetStorage", !self.storageResettable() { throw RunnerTunnelError.busy }
+          if call.method == "restoreCatalogBackup", !(try await self.backupRestorable()) { throw RunnerTunnelError.busy }
           // Stop, and the reset of a catalog that does not open, must remain available.
           let stopping = ["disconnect", "repairTunnel", "resetStorage"].contains(call.method)
           let explicitStop = stopping || call.method == "restoreCatalogBackup"
@@ -406,6 +404,8 @@ final class TunnelMethodChannel {
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
+          // The wait above may have been for a tunnel that is connected again.
+          if call.method == "restoreCatalogBackup", !(try await self.backupRestorable()) { throw RunnerTunnelError.busy }
           if call.method == "connect" { try self.requireProtectionAllowsSelected() }
           else { self.automationCommandReceived(call.method) }
           if call.method == "setNodeIPPreference" {
@@ -439,12 +439,6 @@ final class TunnelMethodChannel {
             result(try await Self.$publishingEdit.withValue(true) {
               try await store.replaceNodeConfig(nodeID: nodeID, content: content)
             })
-            return
-          }
-          if call.method == "turnTrojanMuxOff" {
-            guard let nodeID = try Self.arguments(call)["nodeId"] as? String else { throw SubscriptionError.invalidFeed }
-            let store = try self.subscriptionStore()
-            result(try await Self.$publishingEdit.withValue(true) { try await store.turnTrojanMuxOff(nodeID: nodeID) })
             return
           }
           if call.method == "importClientProfiles" {
@@ -494,6 +488,11 @@ final class TunnelMethodChannel {
               result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
+              // What the user approved after the last refresh asked, which stays approved when this one fails.
+              if let approved = arguments["approved"] as? [String: Any], let url = approved["url"] as? String,
+                 let chain = approved["chain"] as? [String] {
+                try await self.commands.perform { try store.routing.approveResource(id: id, url: url, chain: chain) }
+              }
               if call.method == "refreshSubscription" {
                 result(self.refreshMap(try await store.refresh(id: id, challenge: arguments["challenge"] as? String,
                                                                format: arguments["format"] as? String), id: id))
@@ -505,7 +504,7 @@ final class TunnelMethodChannel {
                 for source in sources {
                   do { try await store.routing.refreshManaged(id: id, sourceID: source) }
                   catch is CancellationError { throw CancellationError() }
-                  catch { failure = failure ?? error }
+                  catch { failure = RoutingApprovalRequirement.reported(failure, error) }
                 }
                 try await self.commands.perform { await self.reclaimRoutingFiles() }
                 if let failure { throw failure }
@@ -623,33 +622,27 @@ final class TunnelMethodChannel {
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String, let name = arguments["name"] as? String else { throw SubscriptionError.invalidState }
               result(try self.subscriptionStore().renameNode(id: id, name: name))
-            case "deleteNode":
-              let arguments = try Self.arguments(call)
-              guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
+            case "deleteNode", "deleteNodes":
+              let arguments = try Self.arguments(call), single = call.method == "deleteNode"
+              guard let ids = single ? (arguments["nodeId"] as? String).map({ [$0] }) : arguments["nodeIds"] as? [String] else {
+                throw SubscriptionError.invalidState
+              }
               let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
               let policyResolution = try Self.policyResolution(arguments)
               let approvedImpact = arguments["approvedImpact"] as? Bool ?? (policyResolution != nil)
               do {
-                result(try await self.deleteNodesAndCleanup(ids: [id], expectedRevision: expectedRev, approvedImpact: approvedImpact,
+                result(try await self.deleteNodesAndCleanup(ids: ids, expectedRevision: expectedRev, approvedImpact: approvedImpact,
                                                               policyResolution: policyResolution))
-              } catch RoutingStoreError.policy(let policyError) where policyError.reason == "impactApprovalRequired" {
+              } catch RoutingStoreError.policy(let policyError) where single && policyError.reason == "impactApprovalRequired" {
                 let store = try self.subscriptionStore()
-                let impact = (try? store.subscriptionID(nodeID: id)).flatMap { subID in
+                let impact = (try? store.subscriptionID(nodeID: ids[0])).flatMap { subID in
                   try? store.policyImpact(
-                    mutations: [.deleteServer(PolicyServerRef(subscriptionId: subID, nodeId: id))],
+                    mutations: [.deleteServer(PolicyServerRef(subscriptionId: subID, nodeId: ids[0]))],
                     perAppTargets: self.settingsStore.current.perAppTargets
                   )
                 }
                 result(FlutterError(code: policyError.code, message: policyError.reason ?? "Impact approval required.", details: impact ?? policyError.details))
               }
-            case "deleteNodes":
-              let arguments = try Self.arguments(call)
-              guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
-              let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
-              let policyResolution = try Self.policyResolution(arguments)
-              let approvedImpact = arguments["approvedImpact"] as? Bool ?? (policyResolution != nil)
-              result(try await self.deleteNodesAndCleanup(ids: ids, expectedRevision: expectedRev, approvedImpact: approvedImpact,
-                                                            policyResolution: policyResolution))
             case "showNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
@@ -667,8 +660,7 @@ final class TunnelMethodChannel {
             case "routingProfiles":
               let snap = try self.subscriptionStore().routingSnapshot()
               let args = (call.arguments as? [String: Any]) ?? [:]
-              let rawID = args["id"] ?? args["profileId"]
-              if let rawID, !(rawID is NSNull) {
+              if let rawID = args["id"], !(rawID is NSNull) {
                 guard let id = rawID as? String, !id.isEmpty else {
                   throw RoutingStoreError.invalidImport
                 }
@@ -694,9 +686,8 @@ final class TunnelMethodChannel {
             case "policyGroups":
               let store = try self.subscriptionStore()
               let args = (call.arguments as? [String: Any]) ?? [:]
-              let rawID = args["id"] ?? args["groupId"]
               let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(store.routing.policyGroupsSnapshot())
-              if let rawID, !(rawID is NSNull) {
+              if let rawID = args["id"], !(rawID is NSNull) {
                 guard let id = rawID as? String, !id.isEmpty else {
                   throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
                 }
@@ -756,8 +747,7 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
               }
               let arguments = try Self.arguments(call)
-              let rawID = arguments["id"] ?? arguments["groupId"]
-              guard let id = rawID as? String, !id.isEmpty else {
+              guard let id = arguments["id"] as? String, !id.isEmpty else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
               let expected = try Self.strictRequiredRevision(arguments["expectedRevision"])
@@ -783,8 +773,7 @@ final class TunnelMethodChannel {
               }
             case "routingPolicy":
               let arguments = try Self.arguments(call)
-              guard let id = (arguments["id"] as? String) ?? (arguments["profileId"] as? String),
-                    !id.isEmpty else { throw RoutingStoreError.notFound }
+              guard let id = arguments["id"] as? String, !id.isEmpty else { throw RoutingStoreError.notFound }
               let store = try self.subscriptionStore()
               _ = try store.routing.profileWorkingJSON(id: id)
               var response: [String: Any] = [
@@ -800,16 +789,14 @@ final class TunnelMethodChannel {
               result(response)
             case "validateRoutingPolicy":
               let arguments = try Self.arguments(call)
-              guard let id = (arguments["id"] as? String) ?? (arguments["profileId"] as? String),
-                    !id.isEmpty else {
+              guard let id = arguments["id"] as? String, !id.isEmpty else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
               let store = try self.subscriptionStore()
               result(try Self.validateRoutingPolicyResponse(store: store, profileID: id, rawPolicy: arguments["policy"]))
             case "updateRoutingPolicy":
               let arguments = try Self.arguments(call)
-              guard let id = (arguments["id"] as? String) ?? (arguments["profileId"] as? String),
-                    !id.isEmpty else {
+              guard let id = arguments["id"] as? String, !id.isEmpty else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
               let expected = try Self.strictRequiredRevision(arguments["expectedRevision"])
@@ -831,38 +818,24 @@ final class TunnelMethodChannel {
               let store = try self.subscriptionStore()
               let confirmations = try Self.decodePolicyConfirmations(arguments)
               let reply = try store.confirmRoutingTargets(confirmations)
-              let repairs = store.routing.policyRepairSummary()
-              self.policyRepairStatus.pendingIdentityChanges = repairs.pendingIdentityChanges
-              self.policyRepairStatus.unavailableRules = repairs.unavailableRules
-              self.policyRepairStatus.blockedGroups = repairs.blockedGroups
-              self.policyRepairStatus.emptyGroups = repairs.emptyGroups
-              self.policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
+              self.policyRepairStatus.take(store.routing.policyRepairSummary(), catalogRevision: store.coordinatedRevision)
               self.channel.invokeMethod("subscriptionsChanged", arguments: nil)
               result(reply)
             case "exportRoutingProfile":
               let arguments = try Self.arguments(call)
-              guard let id = (arguments["id"] as? String) ?? (arguments["profileId"] as? String),
-                    !id.isEmpty else { throw RoutingStoreError.notFound }
+              guard let id = arguments["id"] as? String, !id.isEmpty else { throw RoutingStoreError.notFound }
               let mode = arguments["mode"] ?? "export"
               let format = arguments["format"] ?? "json"
               guard let modeStr = mode as? String, ["preview", "export"].contains(modeStr),
                     let formatStr = format as? String, ["json", "base64"].contains(formatStr) else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
-              let acceptLoss: Bool
-              if let raw = arguments["acceptLoss"], !(raw is NSNull) {
-                guard let flag = raw as? Bool else {
-                  throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-                }
-                acceptLoss = flag
-              } else { acceptLoss = false }
-              let allowManaged: Bool
-              if let raw = arguments["allowManagedSnapshot"], !(raw is NSNull) {
-                guard let flag = raw as? Bool else {
-                  throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-                }
-                allowManaged = flag
-              } else { allowManaged = false }
+              func flag(_ key: String) throws -> Bool {
+                guard let raw = arguments[key], !(raw is NSNull) else { return false }
+                guard let flag = raw as? Bool else { throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid")) }
+                return flag
+              }
+              let acceptLoss = try flag("acceptLoss"), allowManaged = try flag("allowManagedSnapshot")
               result(try self.subscriptionStore().exportRoutingProfile(
                 profileID: id,
                 mode: modeStr,
@@ -891,6 +864,18 @@ final class TunnelMethodChannel {
               result(try await self.performRoutingMutation(store) {
                 try store.routing.reset(id: id)
               })
+            case "resetRoutingProfilePreview":
+              let arguments = try Self.arguments(call)
+              guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
+              let store = try self.subscriptionStore()
+              let preview = try store.routing.resetPreview(id: id)
+              result([
+                "id": id,
+                "hasPolicy": preview["hasPolicy"] as? Bool ?? false,
+                "removedCustomRuleCount": preview["removedCustomRules"] as? Int ?? 0,
+                "removedManagedBindingCount": preview["removedManagedBindings"] as? Int ?? 0,
+                "referencedGroupIds": (store.routing.profilePolicy(id: id)?.referencedGroupIDs ?? []).sorted(),
+              ] as [String: Any])
             case "setRoutingProfileEnabled":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String,
@@ -932,7 +917,6 @@ final class TunnelMethodChannel {
                 payload: ["catalog": backup.document, "password": password], timeout: 60)
               guard let text = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
               var out: [String: Any] = ["excluded": backup.excluded]
-              if let counts = backup.counts { out["excludedCounts"] = counts }
               if arguments["headless"] as? Bool == true { out["text"] = text } else { try CatalogBackupFile.save(text) }
               result(out)
             case "restoreCatalogBackup":
@@ -948,8 +932,6 @@ final class TunnelMethodChannel {
               let opened = try await Self.invokeCore(method: "openCatalogBackup",
                 payload: ["text": text, "password": password], timeout: 60)
               guard let payload = opened["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
-              let disabled = AutomationConfiguration()
-              let disabledData = try JSONEncoder().encode(disabled)
               let store = try self.subscriptionStore()
               let perAppServerIDs = Set(self.settingsStore.current.perAppTargets.values.compactMap {
                 $0.hasPrefix("node:") ? String($0.dropFirst(5)) : nil
@@ -965,13 +947,7 @@ final class TunnelMethodChannel {
               }
               // Per-app server targets name servers by ID, which the restore renumbered.
               try? self.settingsStore.save(self.settingsStore.current.remappingPerAppServers(store.restoredNodeIDs))
-              self.invalidateAutomation(configuration: true)
-              self.automationConfiguration = disabled
-              self.automationDefaults.set(disabledData, forKey: Self.automationKey)
-              self.automationUnreadable = false
-              self.automationPaused = false
-              self.automationStatus = "disabled"
-              self.saveEpisode()
+              try self.turnRecoveryOff()
               self.scheduleMaintenance()
               await self.reclaimRoutingFiles()
               result(store.snapshot())
@@ -1219,12 +1195,10 @@ final class TunnelMethodChannel {
               if state == "connected", self.coreFailover?["reserveGroup"] as? Bool == true,
                  self.coreFailover?["exhausted"] as? Bool == true { liveness = "exhausted" }
               let repairSummary = self.subscriptions?.routing.policyRepairSummary()
-              let trojanMux = liveness == "noTraffic" ? self.trojanMux() : nil
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull(),
                       "serverUse": (state == "connected" ? metrics?["serverUse"] : nil) ?? NSNull(),
-                      "trojanMux": trojanMux.map { ["nodeId": $0.nodeID, "hidden": $0.hidden] as Any } ?? NSNull(),
                       "usingPreviousConfig": self.policyRepairStatus.usingPreviousConfig,
                       "runningSnapshotDiverged": self.policyRepairStatus.runningSnapshotDiverged,
                       "policyRepairCount": repairSummary?.affectedCount ?? self.policyRepairStatus.affectedCount])
@@ -1255,30 +1229,6 @@ final class TunnelMethodChannel {
             self.automationPaused = false
             self.saveEpisode()
           }
-        } catch is CancellationError {
-          result(Self.flutterError("operation_cancelled"))
-        } catch DiagnosticLog.Failure.empty {
-          result(Self.flutterError("recording_empty"))
-        } catch TunnelCommandCoordinator.Failure.unreadableIntent {
-          result(Self.flutterError("connection_intent_unreadable"))
-        } catch RunnerTunnelError.onDemandSuspensionFailed {
-          result(Self.flutterError("on_demand_suspension_failed"))
-        } catch RunnerTunnelError.disconnectTimedOut {
-          result(Self.flutterError("disconnect_timed_out"))
-        } catch RunnerTunnelError.connectionIntentRequired {
-          result(Self.flutterError("connection_intent_required"))
-        } catch RunnerTunnelError.busy {
-          result(Self.flutterError("busy"))
-        } catch RunnerTunnelError.settingsBusyConnecting {
-          result(Self.flutterError("settings_busy_connecting"))
-        } catch RunnerTunnelError.nodeSwitchFailedRestored {
-          result(Self.flutterError("node_switch_failed_restored"))
-        } catch RunnerTunnelError.nodeSwitchRestoreFailed {
-          result(Self.flutterError("node_switch_restore_failed"))
-        } catch RunnerTunnelError.icmpFailedRestored {
-          result(Self.flutterError("icmp_failed_restored"))
-        } catch RunnerTunnelError.icmpRestoreFailed {
-          result(Self.flutterError("icmp_restore_failed"))
         } catch RunnerTunnelError.disconnectToTest {
           result(FlutterError(code: "disconnect_to_test", message: "While connected, this test can't reach the server. Disconnect to test it.", details: nil))
         } catch RunnerTunnelError.unsupportedPingMethod {
@@ -1291,8 +1241,6 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "per_app_target_chained", message: "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.", details: rules))
         } catch RunnerTunnelError.perAppProxyOwnPort(let rules) {
           result(FlutterError(code: "per_app_proxy_own_port", message: "An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app's target first.", details: rules))
-        } catch RunnerTunnelError.unsupportedProtection {
-          result(Self.flutterError("unsupported_protection"))
         } catch RunnerTunnelError.invalidRouteEnforcement {
           result(FlutterError(code: "invalid_route_enforcement", message: "Route enforcement requires specific included routes and Include all networks off. For a full tunnel, turn enforcement off and use Include all networks.", details: nil))
         } catch let failure as RunnerProbeFailure {
@@ -1307,18 +1255,17 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "input_too_large", message: RoutingStore.geofileTooLargeMessage, details: nil))
         } catch RoutingStoreError.missingGeodata(let missing) {
           result(FlutterError(code: "missing_geodata", message: "Proxy rules and servers need codes the geofiles lack: \(missing.joined(separator: ", ")). Fix the profile or its geofile links.", details: nil))
+        } catch let approval as RoutingApprovalRequirement {
+          result(FlutterError(code: "approval_required", message: RoutingStore.approvalMessage, details: [
+            "url": approval.url, "chain": approval.need.candidateChain, "riskCodes": approval.need.riskCodes.map(\.rawValue),
+            "destinations": approval.need.origins,
+          ]))
         } catch RoutingStoreError.policy(let policyError) {
           result(FlutterError(code: policyError.code, message: policyError.reason ?? "Policy validation failed.", details: policyError.details))
         } catch let liveError as PolicyLiveControlError {
           result(Self.flutterError(liveError.errorCode))
-        } catch RoutingStoreError.unsupportedSchemaVersion, SubscriptionError.unsupportedSchemaVersion {
-          result(Self.flutterError(StorageFailure.unsupportedVersion))
         } catch let refusal as NodeConfigRefusal {
           result(Self.flutterError(refusal.rawValue))
-        } catch FileSaveFailure.invalidRequest {
-          result(Self.flutterError("invalid_request"))
-        } catch FileSaveFailure.saveFailed {
-          result(Self.flutterError("save_failed"))
         } catch SubscriptionError.incompatibleProfile(let message) {
           result(FlutterError(code: "unsupported_profile", message: message, details: nil))
         } catch SubscriptionError.noSupportedNodes {
@@ -1327,33 +1274,12 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "unencrypted_server", message: "This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.", details: nil))
         } catch SubscriptionError.invalidFeed {
           result(FlutterError(code: "invalid_profile", message: "The input is not a valid client profile or subscription.", details: nil))
-        } catch SubscriptionError.hwidRequired {
-          result(Self.flutterError("hwid_required"))
-        } catch SubscriptionError.hwidLimit {
-          result(Self.flutterError("hwid_limit"))
-        } catch SubscriptionError.feedTooLarge {
-          result(Self.flutterError("input_too_large"))
-        } catch SubscriptionError.invalidURL {
-          result(Self.flutterError("invalid_url"))
-        } catch SubscriptionError.notSubscriptionURL {
-          result(Self.flutterError("not_subscription_url"))
-        } catch RunnerTunnelError.invalidState, RunnerTunnelError.bridgeLost, RunnerTunnelError.protectedRestartForbidden {
-          result(Self.flutterError("connection_failed"))
-        } catch RunnerTunnelError.notPrepared {
-          result(Self.flutterError("native_unavailable"))
-        } catch SubscriptionError.keychainFailure {
-          result(Self.flutterError("missing_credentials"))
         } catch SubscriptionError.fetchClass(let code) {
           result(Self.flutterError(code))
-        } catch SubscriptionError.fetchFailed {
-          result(Self.flutterError("fetch_failed"))
-        } catch RunnerTunnelError.invalidSettings {
-          result(Self.flutterError("invalid_settings"))
         } catch let failure as StorageFailure {
           result(Self.flutterError(failure.code))
         } catch {
-          let failure = error as NSError
-          result(Self.flutterError(failure.domain == NEVPNErrorDomain ? "vpn_configuration_failed" : "operation_failed"))
+          result(Self.flutterError(Self.fixedErrorCode(error)))
         }
       }
     }
@@ -1408,7 +1334,6 @@ final class TunnelMethodChannel {
     }
   }
 
-  @MainActor
   func processDeepLinks(_ values: [String]) async {
     var failure: String?
     var notice: String?
@@ -1448,7 +1373,6 @@ final class TunnelMethodChannel {
   /// Runs a connection link's action ("connect", "disconnect", "toggle" or "status", as
   /// `RoutingDomainDecoder.classifyLinkAction` names them) and the Shortcuts actions. A link
   /// confirms connect/disconnect state changes first; an authenticated Shortcuts action does not.
-  @MainActor
   func performConnectionAction(_ action: String, confirm: Bool) async throws {
     // Capture Toggle before recovery changes intent; a requested Stop must
     // not turn into Connect after the interrupted publication is reconciled.
@@ -1493,7 +1417,6 @@ final class TunnelMethodChannel {
   }
 
   // Links come from web pages and other apps; imports and state changes wait for the user.
-  @MainActor
   private func confirmLink(_ message: String, title: String = String(localized: "Open Elarni link?"), action: String) async -> Bool {
     if let confirmLinkAction { return await confirmLinkAction(message, action) }
     guard let app = NSApp else { return false }
@@ -1513,7 +1436,6 @@ final class TunnelMethodChannel {
     }
   }
 
-  @MainActor
   private func exportEvidence(issueCodes: [String], headless: Bool = false) async throws -> [String: Any] {
     let state: String
     do { state = stateName(try await loadManager().connection.status) }
@@ -1540,7 +1462,6 @@ final class TunnelMethodChannel {
     try? Data(level.utf8).write(to: directory.appendingPathComponent("level"), options: [.atomic])
   }
 
-  @MainActor
   func readLogs(after: Int64) async throws -> [String: Any] {
     var value: [String: Any] = [:]
     if let selected = try? await loadManager(), let session = selected.connection as? NETunnelProviderSession,
@@ -1573,7 +1494,6 @@ final class TunnelMethodChannel {
       try await sendToTunnel(["operation": "connections", "epoch": epoch, "after": max(after, 0)], timeout: 15))
   }
 
-  @MainActor
   func clearLivePolicySessionState() {
     invalidateNegotiatedExtensionCapabilities()
     livePolicy.clear()
@@ -1584,7 +1504,6 @@ final class TunnelMethodChannel {
     policyRepairStatus.divergenceReason = nil
   }
 
-  @MainActor
   func providerMatchesPlan(_ reportedDigest: String?, plan: Data) -> Bool {
     guard let reportedDigest, !reportedDigest.isEmpty else { return false }
     if reportedDigest == Self.planDigest(plan) { return true }
@@ -1602,7 +1521,6 @@ final class TunnelMethodChannel {
     return false
   }
 
-  @MainActor
   func readPolicyCapabilities() async throws -> [String: Any] {
     let store = self.subscriptions
     let checkpoint = store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
@@ -1620,30 +1538,19 @@ final class TunnelMethodChannel {
       }
     }
     let stillConnected = tunnelConnected
-    let extClashCap: Int
-    if extConnected, stillConnected, capEpoch == negotiatedExtensionCapabilityEpoch,
-       let extCaps, (extCaps["manifest"] as? Int) == 1 {
-      extClashCap = max(0, min(1, (extCaps["clashGroupImport"] as? Int) ?? 0))
-    } else {
-      extClashCap = 0
-    }
+    let extClashCap = extConnected && stillConnected && capEpoch == negotiatedExtensionCapabilityEpoch
+      ? ApplePolicyCapabilities.groupImportVersion(in: extCaps) : 0
     if capEpoch == negotiatedExtensionCapabilityEpoch {
       negotiatedExtensionGroupImportVersion = stillConnected ? extClashCap : 0
     } else if !stillConnected {
       negotiatedExtensionGroupImportVersion = 0
     }
     let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities()
-    let coreClashCap: Int
-    if let coreCaps, (coreCaps["manifest"] as? Int) == 1 {
-      coreClashCap = max(0, min(1, (coreCaps["clashGroupImport"] as? Int) ?? 0))
-    } else {
-      coreClashCap = 0
-    }
     let intersectedClashCap = ApplePolicyCapabilities.intersect(
       checkpoint: checkpoint,
       host: checkpoint.policyGroupImportVersion,
       domain: 1,
-      core: coreClashCap,
+      core: ApplePolicyCapabilities.groupImportVersion(in: coreCaps),
       helper: extClashCap
     )
     let rawManifest = (extCaps?["manifest"] as? Int) ?? (coreCaps?["manifest"] as? Int) ?? (fixedEnabled ? 1 : 0)
@@ -1662,7 +1569,6 @@ final class TunnelMethodChannel {
     ]
   }
 
-  @MainActor
   private func savedPlanPolicyRevision(from manager: NETunnelProviderManager?) -> UInt64? {
     let payload = runningPolicyPlanData ?? (manager?.protocolConfiguration as? NETunnelProviderProtocol)?
       .providerConfiguration?["planPayload"] as? Data
@@ -1673,14 +1579,12 @@ final class TunnelMethodChannel {
     return PolicyLiveSnapshot.strictUInt64(policy["revision"])
   }
 
-  @MainActor
   func readPolicyGroupsStatus() async throws -> [String: Any] {
     do { _ = try await loadManager() } catch RunnerTunnelError.notPrepared {}
     if tunnelConnected { await readLivePolicy() }
     return livePolicyStatus()
   }
 
-  @MainActor
   private func livePolicyStatus() -> [String: Any] {
     let connected = tunnelConnected
     var status = (connected ? livePolicyMap : nil) ?? ["groups": [Any]()]
@@ -1694,7 +1598,6 @@ final class TunnelMethodChannel {
     return status
   }
 
-  @MainActor
   func selectPolicyMember(_ arguments: [String: Any]) async throws -> [String: Any] {
     let store = try subscriptionStore()
     guard store.trustedPolicyGroupsEnabled else {
@@ -1703,22 +1606,13 @@ final class TunnelMethodChannel {
     let selected = try? await loadManager()
     let activePolicyPlan = tunnelConnected && (savedPlanPolicyRevision(from: selected) != nil || livePolicy.snapshot != nil)
     var normalizedArgs = arguments
-    let isHeadlessSelect = normalizedArgs.removeValue(forKey: "headless") as? Bool == true
-    if isHeadlessSelect {
-      let requiredCatRev = try Self.strictRequiredRevision(normalizedArgs["expectedRevision"])
-      if let rawAlias = normalizedArgs["revision"], !(rawAlias is NSNull) {
-        guard let aliasRev = Self.strictUInt64(rawAlias), aliasRev == requiredCatRev else {
-          throw PolicyLiveControlError.code("policy_invalid")
-        }
-      }
-    }
     var separateCatalogRevision: UInt64? = nil
     if let rawLiveRev = normalizedArgs.removeValue(forKey: "expectedLiveRevision"), !(rawLiveRev is NSNull) {
-      guard let liveRev = Self.strictUInt64(rawLiveRev) else {
+      guard let liveRev = PolicyLiveSnapshot.strictUInt64(rawLiveRev) else {
         throw PolicyLiveControlError.code("policy_invalid")
       }
       if let rawCatRev = normalizedArgs["expectedRevision"], !(rawCatRev is NSNull) {
-        guard let catRev = Self.strictUInt64(rawCatRev) else {
+        guard let catRev = PolicyLiveSnapshot.strictUInt64(rawCatRev) else {
           throw PolicyLiveControlError.code("policy_invalid")
         }
         separateCatalogRevision = catRev
@@ -1729,7 +1623,7 @@ final class TunnelMethodChannel {
       (normalizedArgs["session"] != nil && !(normalizedArgs["session"] is NSNull)) ||
       (normalizedArgs["expectedGroupGeneration"] != nil && !(normalizedArgs["expectedGroupGeneration"] is NSNull)) ||
       (normalizedArgs["requestId"] != nil && !(normalizedArgs["requestId"] is NSNull))
-    let targetGroupID = (normalizedArgs["id"] as? String) ?? (normalizedArgs["groupId"] as? String)
+    let targetGroupID = normalizedArgs["id"] as? String
     let installedMapping = (livePolicy.snapshot?.revision ?? savedPlanPolicyRevision(from: selected))
       .flatMap { policyRevisionHistory.mapping(for: $0) }
     let groupInstalledLive = activePolicyPlan && (
@@ -1766,7 +1660,6 @@ final class TunnelMethodChannel {
     return reply
   }
 
-  @MainActor
   func checkPolicyGroup(_ arguments: [String: Any]) async throws -> [String: Any] {
     // Rejects caller-supplied `url`, `target`, or any extra keys strictly.
     let parsed = try LivePolicyGuardValidator.parseCheck(arguments)
@@ -1775,20 +1668,14 @@ final class TunnelMethodChannel {
     return livePolicyStatus()
   }
 
-  @MainActor
   func policyRepairStateSnapshot() throws -> [String: Any] {
     let store = try subscriptionStore()
     let summary = store.routing.policyRepairSummary()
-    policyRepairStatus.pendingIdentityChanges = summary.pendingIdentityChanges
-    policyRepairStatus.unavailableRules = summary.unavailableRules
-    policyRepairStatus.blockedGroups = summary.blockedGroups
-    policyRepairStatus.emptyGroups = summary.emptyGroups
-    policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
+    policyRepairStatus.take(summary, catalogRevision: store.coordinatedRevision)
     return policyRepairStatus.channelMap(pendingIdentityChangeDetails: summary.pendingIdentityChangeDetails)
   }
 
   /// Saves share text, a QR image or routing JSON where the user chooses; a cancelled panel saves nothing.
-  @MainActor
   func saveFile(_ arguments: [String: Any]) throws -> [String: Any] {
     let files: [String: (name: String, title: String)] = [
       "text": ("elarni-share.txt", String(localized: "Save shared text")),
@@ -1806,7 +1693,6 @@ final class TunnelMethodChannel {
     return ["saved": true]
   }
 
-  @MainActor
   func saveLogs(_ content: String?) throws {
     guard let content, !content.isEmpty, content.utf8.count <= 4 * 1024 * 1024 else {
       throw RunnerTunnelError.invalidSettings
@@ -1818,7 +1704,6 @@ final class TunnelMethodChannel {
     try Data(content.utf8).write(to: url, options: [.atomic])
   }
 
-  @MainActor
   func runtimeMetrics() async throws -> [String: Any] {
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
@@ -1906,20 +1791,6 @@ final class TunnelMethodChannel {
     return object
   }
 
-  nonisolated static func planDigest(_ plan: Data) -> String {
-    Data(SHA256.hash(data: plan)).base64EncodedString()
-  }
-
-  func noteRolledBackPlan(_ candidate: Data, restored previous: Data?) {
-    let candidateDigest = Self.planDigest(candidate)
-    if let previous {
-      let previousDigest = Self.planDigest(previous)
-      rolledBackPlanDigests.remove(previousDigest)
-      guard candidateDigest != previousDigest else { return }
-    }
-    rolledBackPlanDigests.insert(candidateDigest)
-  }
-
   /// The pubspec version, in the version+build form the desktop builds report.
   nonisolated static var bundleVersion: String? {
     guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
@@ -1929,7 +1800,6 @@ final class TunnelMethodChannel {
   }
 
   /// A profile's save, with its rules when the editor has them: refused, neither is stored.
-  @MainActor
   private func saveRoutingProfile(_ arguments: [String: Any], creates: Bool) async throws -> [String: Any] {
     guard let content = arguments["content"] as? String,
           let id = creates ? "" : arguments["id"] as? String else { throw RoutingStoreError.invalidImport }
@@ -1938,11 +1808,12 @@ final class TunnelMethodChannel {
     guard expected == store.coordinatedRevision else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
-    let discardRemoved = arguments["discardRemovedPolicyRules"] as? Bool ?? false
     let policy = try Self.routingPolicy(arguments)
+    // The user agreed to lose the local rules the new JSON conflicts with: all of them go, as on Windows and Linux.
+    let discards = arguments["discardPolicy"] as? Bool == true
     let staged = try await store.stageProfileSave(
-      profileID: creates ? nil : id, content: content, policy: policy, applyPolicyUpdate: policy != nil, jsonChanged: true,
-      expectedRevision: expected, discardRemovedPolicyRules: discardRemoved
+      profileID: creates ? nil : id, content: content, policy: policy, applyPolicyUpdate: policy != nil || discards, jsonChanged: true,
+      expectedRevision: expected
     )
     var snapshot = try await performRoutingMutation(store, checkpoint: store.routing.checkpoint(), expectedRevision: expected) {
       try store.routing.restore(staged.stagedRouting)
@@ -1952,7 +1823,6 @@ final class TunnelMethodChannel {
     return snapshot
   }
 
-  @MainActor
   private func importRoutingContent(_ content: String) async throws -> [String: Any] {
     let store = try subscriptionStore()
     return try await performRoutingMutation(store) {
@@ -1964,7 +1834,6 @@ final class TunnelMethodChannel {
     }
   }
 
-  @MainActor
   private func performRoutingMutation(
     _ store: SubscriptionStore,
     checkpoint savedCheckpoint: Data? = nil,
@@ -2053,7 +1922,6 @@ final class TunnelMethodChannel {
             Set([plan["assetRevision"] as? String].compactMap { $0 }))
   }
 
-  @MainActor
   func reclaimRoutingFiles() async {
     guard let store = subscriptions, !store.publicationInProgress, !store.publicationRecoveryRequired else { return }
     do {
@@ -2117,15 +1985,25 @@ final class TunnelMethodChannel {
   }
 
   /// Whether the catalog fails to open now as `storage_corrupt`, the only failure a reset sets aside.
-  @MainActor
   func storageResettable() -> Bool {
     (try? subscriptionStore()) == nil && storageFailure?.resettable == true
+  }
+
+  /// Whether the tunnel is disconnected, not set up or failed, as the window asks before it offers a restore.
+  @MainActor
+  private func backupRestorable() async throws -> Bool {
+    let selected: NETunnelProviderManager
+    do { selected = try await loadManager() } catch RunnerTunnelError.notPrepared { return true }
+    switch selected.connection.status {
+    case .disconnected, .invalid: return true
+    case .reasserting: return (try? await runtimeMetrics()).map(CoreRestartBudget.coreFailed) == true
+    default: return false
+    }
   }
 
   /// The desktop core's resetStorage: sets aside what cannot be read again (CatalogStorage.reset) and
   /// starts empty. As a restore, it stops the tunnel for the catalog change, removes the saved plan and
   /// turns recovery off, whose servers are gone; Keychain items and settings stay.
-  @MainActor
   private func resetStorage() async throws -> [String: Any] {
     guard storageResettable() else { throw RunnerTunnelError.busy }
     let storage: CatalogStorage
@@ -2141,7 +2019,6 @@ final class TunnelMethodChannel {
   }
 
   /// For a catalog that starts empty: the servers that recovery could use are gone.
-  @MainActor
   private func turnRecoveryOff() throws {
     let disabled = AutomationConfiguration()
     let disabledData = try JSONEncoder().encode(disabled)
@@ -2154,7 +2031,6 @@ final class TunnelMethodChannel {
     saveEpisode()
   }
 
-  @MainActor
   func subscriptionStore() throws -> SubscriptionStore {
     if let subscriptions {
       guard !subscriptions.publicationRecoveryRequired else { throw SubscriptionError.invalidState }
@@ -2170,33 +2046,9 @@ final class TunnelMethodChannel {
     storageFailure = nil
     if store.explicitReleaseCheckpoint == nil {
       store.policyCapabilitiesProvider = { [weak self, weak store] in
-        let checkpoint = store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
-        let coreCap: Int
-        if checkpoint.policyGroupImportVersion > 0,
-           let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities(),
-           (coreCaps["manifest"] as? Int) == 1 {
-          coreCap = max(0, min(1, (coreCaps["clashGroupImport"] as? Int)
-            ?? (coreCaps["policyGroupImportVersion"] as? Int)
-            ?? 0))
-        } else {
-          coreCap = 0
-        }
         let extActive = self?.manager.map { [.connected, .reasserting].contains($0.connection.status) } ?? false
-        let helperCap = extActive ? (self?.negotiatedExtensionGroupImportVersion ?? 0) : 0
-        let effective = ApplePolicyCapabilities.intersect(
-          checkpoint: checkpoint,
-          host: checkpoint.policyGroupImportVersion,
-          domain: 1,
-          core: coreCap,
-          helper: helperCap
-        )
-        return ApplePolicyCapabilities(
-          policyGroupImportVersion: effective,
-          policyGroupsEnabled: checkpoint.policyGroupsEnabled,
-          fixedTargetsEnabled: checkpoint.fixedTargetsEnabled,
-          corePolicyGroupImportVersion: coreCap,
-          helperPolicyGroupImportVersion: helperCap
-        )
+        return .negotiated(checkpoint: store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint,
+                           helper: extActive ? (self?.negotiatedExtensionGroupImportVersion ?? 0) : 0)
       }
     }
     store.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
@@ -2273,12 +2125,10 @@ final class TunnelMethodChannel {
     return store
   }
 
-  @MainActor
   func beginPublicationRestoration() {
     restoringPublication += 1
   }
 
-  @MainActor
   func endPublicationRestoration() {
     restoringPublication -= 1
     if restoringPublication == 0 {
@@ -2292,7 +2142,6 @@ final class TunnelMethodChannel {
   /// switch, and clears the mark when the plan is back. A call that arrives meanwhile waits for
   /// that here: taking the mark for an interruption stops the tunnel and saves a Stop nobody gave.
   /// The window reads its state every second, also while recovery switches servers.
-  @MainActor
   func publicationRestored(change: Bool = false) async {
     guard restoringPublication > 0 else { return }
     let id = UUID()
@@ -2307,7 +2156,6 @@ final class TunnelMethodChannel {
   /// Waits for any active rollback to finish (unless `stopping`, which cancels it), then reconciles
   /// an interrupted publication if its mark remains. Concurrent callers share one reconciliation
   /// task so a waking read cannot cancel a Stop's in-flight reconciliation.
-  @MainActor
   func reconcileInterruptedIfNeeded(stopping: Bool, allowProtectedTeardown: Bool, change: Bool = false,
                                     admit: (@MainActor () throws -> Void)? = nil) async throws {
     let store = stopping ? try? subscriptionStore() : try subscriptionStore()
@@ -2350,7 +2198,6 @@ final class TunnelMethodChannel {
     }
   }
 
-  @MainActor
   private func reconcileInterruptedPublication(allowProtectedTeardown: Bool = true) async throws {
     let store = try subscriptionStore()
     guard store.runtimeReconciliationRequired else { return }
@@ -2397,7 +2244,6 @@ final class TunnelMethodChannel {
   }
 
   /// Whether a running/transitioning tunnel's plan uses any rewritten per-app target or deleted server secret.
-  @MainActor
   private func runningPlanUsesPerAppTargets(_ affected: [String: String], deletedNodeIDs: Set<String>,
                                             subscriptionID: String? = nil, store: SubscriptionStore) async throws -> Bool {
     guard !affected.isEmpty else { return false }
@@ -2418,7 +2264,6 @@ final class TunnelMethodChannel {
 
   /// Whether the tunnel's saved plan, or the one its provider runs unsaved, has a provider's reserve group that
   /// names one of `deletedNodeIDs`.
-  @MainActor
   private func tunnelGroupHolds(_ deletedNodeIDs: Set<String>, store: SubscriptionStore) async throws -> Bool {
     let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
     guard !refs.isEmpty else { return false }
@@ -2435,7 +2280,6 @@ final class TunnelMethodChannel {
     }
   }
 
-  @MainActor
   private func reconcileDeleteCorePlan(store: SubscriptionStore, requirePerAppTargetSync: Bool) async throws {
     do { try await reconcileCorePlan(requirePerAppTargetSync: requirePerAppTargetSync) }
     catch {
@@ -2445,9 +2289,6 @@ final class TunnelMethodChannel {
     }
   }
 
-  /// Deletes [ids], rewriting per-app server targets naming them to follow routing rules so headless
-  /// callers never leave broken targets. Settings roll back if the store deletion or running sync fails.
-  @MainActor
   private func activePlanSecretRefs() -> Set<String> {
     guard let manager, ![.disconnected, .invalid].contains(manager.connection.status),
           let payload = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
@@ -2480,41 +2321,16 @@ final class TunnelMethodChannel {
     "deletePolicyGroup", "selectPolicyMember", "policyGroupStatus", "readPolicyGroups",
     "checkPolicyGroup", "policyRepairState", "routingPolicy", "updateRoutingPolicy",
     "validateRoutingPolicy", "routingPolicyImpact", "confirmRoutingTarget",
-    "routingOverview", "routingCheck", "exportRoutingProfile",
+    "exportRoutingProfile",
   ]
 
-  private static let pathFreeChannelMethods: Set<String> = [
-    "policyCapabilities", "policyGroups", "createPolicyGroup", "updatePolicyGroup",
-    "deletePolicyGroup", "selectPolicyMember", "policyGroupStatus", "readPolicyGroups",
-    "checkPolicyGroup", "policyRepairState", "routingPolicy", "updateRoutingPolicy",
-    "validateRoutingPolicy", "routingPolicyImpact", "confirmRoutingTarget",
-    "exportRoutingProfile", "routingProfiles", "readConnections",
-  ]
+  private static let pathFreeChannelMethods = policyChannelMethods.union(["routingProfiles", "readConnections"])
 
-  private static func strictRequiredRevision(_ value: Any?, alias: Any? = nil) throws -> UInt64 {
-    let hasPrimary = value != nil && !(value is NSNull)
-    let hasAlias = alias != nil && !(alias is NSNull)
-    if !hasPrimary && !hasAlias {
+  private static func strictRequiredRevision(_ value: Any?) throws -> UInt64 {
+    guard let revision = try optionalStrictUInt64(value) else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
-    var primaryRev: UInt64? = nil
-    if hasPrimary {
-      guard let parsed = Self.strictUInt64(value) else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      primaryRev = parsed
-    }
-    var aliasRev: UInt64? = nil
-    if hasAlias {
-      guard let parsed = Self.strictUInt64(alias) else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      aliasRev = parsed
-    }
-    if let p = primaryRev, let a = aliasRev, p != a {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-    }
-    return primaryRev ?? aliasRev!
+    return revision
   }
 
   private static func containsForbiddenHeadlessPaths(_ value: Any, method: String, depth: Int = 0) -> Bool {
@@ -2545,7 +2361,6 @@ final class TunnelMethodChannel {
     return false
   }
 
-  @MainActor
   private func explainCatalogProfile(
     operation: String,
     profileID: String,
@@ -2618,57 +2433,20 @@ final class TunnelMethodChannel {
       return candidate
     }
 
-    if let rawGroup = arguments["group"] as? [String: Any] {
-      var normalized = rawGroup
-      if !isUpdate {
-        // Never allow caller-supplied group IDs to overwrite an existing group on creation.
-        normalized["id"] = freshGroupID()
-        if let rawMembers = normalized["members"] as? [[String: Any]] {
-          let fixedMembers = normalizePolicyMembers(rawMembers)
-          normalized["members"] = fixedMembers
-          if (normalized["strategy"] as? String ?? "select") == "select",
-             normalized["selectedMemberId"] == nil,
-             let firstID = fixedMembers.first?["id"] as? String {
-            normalized["selectedMemberId"] = firstID
-          }
-        }
-        return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: normalized)
-      }
-      let topID = (arguments["id"] as? String) ?? (arguments["groupId"] as? String)
-      let innerID = normalized["id"] as? String
-      if let topID, let innerID, topID != innerID {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      guard let targetID = topID ?? innerID, !targetID.isEmpty else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      guard let current = existingGroups.first(where: { $0.id == targetID }) else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
-      }
-      var merged = try RoutingDomainDecoder.encodeJSONObject(current)
-      merged["id"] = targetID
-      if let name = normalized["name"] { merged["name"] = name }
-      if let strategy = normalized["strategy"] { merged["strategy"] = strategy }
-      if let rawMembers = normalized["members"] {
-        guard let list = rawMembers as? [[String: Any]] else {
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-        }
-        merged["members"] = normalizePolicyMembers(list)
-      }
-      if arguments["clearSelectedMember"] as? Bool == true || normalized["clearSelectedMember"] as? Bool == true {
-        merged.removeValue(forKey: "selectedMemberId")
-      } else if let selected = normalized["selectedMemberId"] {
-        if selected is NSNull {
-          merged.removeValue(forKey: "selectedMemberId")
-        } else {
-          merged["selectedMemberId"] = selected
+    let nested = arguments["group"] as? [String: Any]
+    if !isUpdate, var normalized = nested {
+      // Never allow caller-supplied group IDs to overwrite an existing group on creation.
+      normalized["id"] = freshGroupID()
+      if let rawMembers = normalized["members"] as? [[String: Any]] {
+        let fixedMembers = normalizePolicyMembers(rawMembers)
+        normalized["members"] = fixedMembers
+        if (normalized["strategy"] as? String ?? "select") == "select",
+           normalized["selectedMemberId"] == nil,
+           let firstID = fixedMembers.first?["id"] as? String {
+          normalized["selectedMemberId"] = firstID
         }
       }
-      if let blocked = normalized["blockedReason"] {
-        if blocked is NSNull { merged.removeValue(forKey: "blockedReason") }
-        else { merged["blockedReason"] = blocked }
-      }
-      return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: merged)
+      return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: normalized)
     }
     if !isUpdate {
       guard let name = arguments["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2691,25 +2469,32 @@ final class TunnelMethodChannel {
       }
       return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: raw)
     }
-    guard let id = (arguments["id"] as? String) ?? (arguments["groupId"] as? String), !id.isEmpty else {
+    let topID = arguments["id"] as? String, innerID = nested?["id"] as? String
+    if let topID, let innerID, topID != innerID {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+    }
+    guard let id = topID ?? innerID, !id.isEmpty else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
     }
     guard let current = existingGroups.first(where: { $0.id == id }) else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
     }
+    // The flat form passes over a blocked reason, a null and any other value that is no text. The nested form refuses a
+    // value of the wrong type, except that a null selection or blocked reason clears it.
+    let edit = nested ?? arguments.filter { $0.key == "members" || ($0.value is String && $0.key != "blockedReason") }
     var merged = try RoutingDomainDecoder.encodeJSONObject(current)
-    if let name = arguments["name"] as? String { merged["name"] = name }
-    if let strategy = arguments["strategy"] as? String { merged["strategy"] = strategy }
-    if let rawMembers = arguments["members"] {
+    for key in ["name", "strategy"] { if let value = edit[key] { merged[key] = value } }
+    if let rawMembers = edit["members"] {
       guard let list = rawMembers as? [[String: Any]] else {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
       }
       merged["members"] = normalizePolicyMembers(list)
     }
-    if arguments["clearSelectedMember"] as? Bool == true {
-      merged.removeValue(forKey: "selectedMemberId")
-    } else if let selected = arguments["selectedMemberId"] as? String {
-      merged["selectedMemberId"] = selected
+    for key in ["selectedMemberId", "blockedReason"] {
+      if let value = edit[key] { merged[key] = value is NSNull ? nil : value }
+    }
+    if arguments["clearSelectedMember"] as? Bool == true || edit["clearSelectedMember"] as? Bool == true {
+      merged["selectedMemberId"] = nil
     }
     return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: merged)
   }
@@ -2730,17 +2515,7 @@ final class TunnelMethodChannel {
 
   private static func decodePolicyConfirmations(_ arguments: [String: Any]) throws -> [PolicyIdentityConfirmation] {
     let topExpected = try optionalStrictUInt64(arguments["expectedRevision"])
-    let rawItems: [Any]
-    if let list = arguments["confirmations"] as? [Any] {
-      guard !list.isEmpty else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      rawItems = list
-    } else if let single = arguments["confirmation"] {
-      rawItems = [single]
-    } else if arguments["locator"] != nil {
-      rawItems = [arguments]
-    } else {
+    guard let rawItems = arguments["confirmations"] as? [Any], !rawItems.isEmpty else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
     }
     var result: [PolicyIdentityConfirmation] = []
@@ -2763,7 +2538,6 @@ final class TunnelMethodChannel {
     return result
   }
 
-  @MainActor
   private static func validateRoutingPolicyResponse(
     store: SubscriptionStore,
     profileID: String,
@@ -2834,7 +2608,6 @@ final class TunnelMethodChannel {
     ]
   }
 
-  @MainActor
   private static func handleRoutingPolicyImpact(
     store: SubscriptionStore,
     arguments: [String: Any],
@@ -2846,7 +2619,7 @@ final class TunnelMethodChannel {
       }
       return try store.policyImpact(rawMutations: mutations, perAppTargets: perAppTargets)
     }
-    if let profileID = (arguments["id"] as? String) ?? (arguments["profileId"] as? String), !profileID.isEmpty {
+    if let profileID = arguments["id"] as? String, !profileID.isEmpty {
       let snap = store.routing.snapshot()
       let profiles = snap["profiles"] as? [[String: Any]] ?? []
       guard let meta = profiles.first(where: { ($0["id"] as? String) == profileID }) else {
@@ -2903,6 +2676,8 @@ final class TunnelMethodChannel {
     throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
   }
 
+  /// Deletes [ids], rewriting per-app server targets naming them to follow routing rules so headless
+  /// callers never leave broken targets. Settings roll back if the store deletion or running sync fails.
   private func deleteNodesAndCleanup(ids: [String], expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
                                      policyResolution: [String: Any]? = nil) async throws -> [String: Any] {
     let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
@@ -2937,14 +2712,12 @@ final class TunnelMethodChannel {
   }
 
   /// A refresh's result for the window, with the notice its publication left.
-  @MainActor
   private func refreshMap(_ result: SubscriptionOperationResult, id: String) -> [String: Any] {
     var map = result.channelMap
     if let notice = refreshNotices.removeValue(forKey: id) { map["notice"] = notice }
     return map
   }
 
-  @MainActor
   private func publishSubscription(_ candidate: RefreshCandidate, store: SubscriptionStore) async throws {
     let selected: NETunnelProviderManager?
     do { selected = try await loadManager() }
@@ -3067,7 +2840,7 @@ final class TunnelMethodChannel {
              active || selected.isOnDemandEnabled {
             throw RunnerTunnelError.protectedRestartForbidden
           }
-          if selected != nil { try await disconnect() }
+          if selected != nil { try await disconnect(forChange: true) }
           stopped = true
           released = true
           automationStatus = "selectedNodeRemoved"
@@ -3131,11 +2904,7 @@ final class TunnelMethodChannel {
           installedPolicyRevision: livePolicy.snapshot?.revision ?? savedPlanPolicyRevision(from: selected)
         )
       } else {
-        policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-        policyRepairStatus.pendingIdentityChanges = repairsAfter.pendingIdentityChanges
-        policyRepairStatus.unavailableRules = repairsAfter.unavailableRules
-        policyRepairStatus.blockedGroups = repairsAfter.blockedGroups
-        policyRepairStatus.emptyGroups = repairsAfter.emptyGroups
+        policyRepairStatus.take(repairsAfter, catalogRevision: store.coordinatedRevision)
       }
       if policyRepairStatus.usingPreviousConfig != previousUsingPrevious
         || policyRepairStatus.runningSnapshotDiverged != previousDiverged
@@ -3261,7 +3030,6 @@ final class TunnelMethodChannel {
     }
   }
 
-  @MainActor
   func applyRefreshPlan(_ plan: Data, previous: Data?, selected: NETunnelProviderManager?,
                         health: AutomationContext?, automatic: Bool = false,
                         onMutated: () -> Void = {}, onRestored: () -> Void = {}) async throws {
@@ -3352,9 +3120,7 @@ final class TunnelMethodChannel {
     }
   }
 
-  @MainActor
   private func validateRefreshPlan(_ plan: Data) async throws {
-    if let validatePlanOverride { try await validatePlanOverride(plan); return }
     guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any],
           let reference = object["secretRef"] as? String,
           let executable = ProbeProcess.executableURL() else {
@@ -3382,7 +3148,6 @@ final class TunnelMethodChannel {
   /// Connect first downloads the lists the selected server's routing profile never downloaded, within the
   /// store's bound; without them their rules are not in the plan. It runs before the command owner, which each
   /// list's publication takes. A failure fails no connection; a Stop meanwhile wins over this Connect.
-  @MainActor
   func downloadMissingLists() async throws {
     let store = try subscriptionStore()
     let subscriptionID = store.selectedNodeID().flatMap { try? store.subscriptionID(nodeID: $0) }
@@ -3395,7 +3160,6 @@ final class TunnelMethodChannel {
     if commands.revision != revision, commands.intent == .disconnected { throw CancellationError() }
   }
 
-  @MainActor
   func suspendMaintenance() {
     maintenanceTimer?.cancel(); maintenanceTimer = nil
     // Publishing may change the observed path itself; Stop still cancels its command owner.
@@ -3406,18 +3170,11 @@ final class TunnelMethodChannel {
     subscriptions?.routing.cancelManagedRefreshes()
   }
 
-  @MainActor
   func invalidateManagerCache() {
     managerMissing = false
     managerCacheGeneration &+= 1
   }
 
-  @MainActor
-  func currentManagerCacheGeneration() -> UInt64 {
-    managerCacheGeneration
-  }
-
-  @MainActor
   func scheduleMaintenance(force: Bool = false) {
     guard observesSystem else { return }
     maintenanceScheduleCount += 1
@@ -3563,20 +3320,10 @@ final class TunnelMethodChannel {
 
   nonisolated private static func optionalStrictUInt64(_ raw: Any?) throws -> UInt64? {
     guard let raw, !(raw is NSNull) else { return nil }
-    guard let parsed = strictUInt64(raw) else {
+    guard let parsed = PolicyLiveSnapshot.strictUInt64(raw) else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
     }
     return parsed
-  }
-
-  nonisolated private static func strictUInt64(_ raw: Any?) -> UInt64? {
-    guard let num = raw as? NSNumber,
-          CFGetTypeID(num) != CFBooleanGetTypeID(),
-          !CFNumberIsFloatType(num),
-          num.doubleValue >= 0,
-          num.doubleValue.isFinite,
-          num.doubleValue == Double(num.uint64Value) else { return nil }
-    return num.uint64Value
   }
 
   nonisolated private static func arguments(_ call: FlutterMethodCall) throws -> [String: Any] {
@@ -3599,6 +3346,40 @@ final class TunnelMethodChannel {
   }
 
   nonisolated static let noSelectionMessage = "Select a server first. This routing link turns its profile on for the selected server’s subscription."
+
+  /// The code of an error that has no message or details of its own.
+  nonisolated private static func fixedErrorCode(_ error: Error) -> String {
+    switch error {
+    case is CancellationError: "operation_cancelled"
+    case DiagnosticLog.Failure.empty: "recording_empty"
+    case TunnelCommandCoordinator.Failure.unreadableIntent: "connection_intent_unreadable"
+    case RunnerTunnelError.onDemandSuspensionFailed: "on_demand_suspension_failed"
+    case RunnerTunnelError.disconnectTimedOut: "disconnect_timed_out"
+    case RunnerTunnelError.connectionIntentRequired: "connection_intent_required"
+    case RunnerTunnelError.busy: "busy"
+    case RunnerTunnelError.settingsBusyConnecting: "settings_busy_connecting"
+    case RunnerTunnelError.nodeSwitchFailedRestored: "node_switch_failed_restored"
+    case RunnerTunnelError.nodeSwitchRestoreFailed: "node_switch_restore_failed"
+    case RunnerTunnelError.icmpFailedRestored: "icmp_failed_restored"
+    case RunnerTunnelError.icmpRestoreFailed: "icmp_restore_failed"
+    case RunnerTunnelError.unsupportedProtection: "unsupported_protection"
+    case RoutingStoreError.unsupportedSchemaVersion, SubscriptionError.unsupportedSchemaVersion: StorageFailure.unsupportedVersion
+    case RoutingStoreError.notFound, SubscriptionError.notFound: "not_found"
+    case FileSaveFailure.invalidRequest: "invalid_request"
+    case FileSaveFailure.saveFailed: "save_failed"
+    case SubscriptionError.hwidRequired: "hwid_required"
+    case SubscriptionError.hwidLimit: "hwid_limit"
+    case SubscriptionError.feedTooLarge: "input_too_large"
+    case SubscriptionError.invalidURL: "invalid_url"
+    case SubscriptionError.notSubscriptionURL: "not_subscription_url"
+    case RunnerTunnelError.invalidState, RunnerTunnelError.bridgeLost, RunnerTunnelError.protectedRestartForbidden: "connection_failed"
+    case RunnerTunnelError.notPrepared: "native_unavailable"
+    case SubscriptionError.keychainFailure: "missing_credentials"
+    case SubscriptionError.fetchFailed: "fetch_failed"
+    case RunnerTunnelError.invalidSettings: "invalid_settings"
+    default: (error as NSError).domain == NEVPNErrorDomain ? "vpn_configuration_failed" : "operation_failed"
+    }
+  }
 
   nonisolated private static func flutterError(_ code: String) -> FlutterError {
     FlutterError(code: code, message: "Elarni operation failed.", details: nil)

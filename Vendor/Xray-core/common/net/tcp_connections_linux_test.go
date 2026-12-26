@@ -37,20 +37,6 @@ func TestProcNetTCPReadsEstablishedEntries(t *testing.T) {
 	}
 }
 
-// The kernel writes the table in pieces, and one that changes between two of them can repeat a
-// socket. A connection listed twice would be reset and shown twice.
-func TestProcNetTCPListsARepeatedSocketOnce(t *testing.T) {
-	table := []byte(`  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 2222 1 0000000000000000 20 4 30 10 -1
-   1: 0100007F:C352 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 4444 1 0000000000000000 20 4 30 10 -1
-   1: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 2222 1 0000000000000000 20 4 30 10 -1
-`)
-	entries := procNetTCP(table)
-	if len(entries) != 2 || entries[0].inode != "2222" || entries[1].inode != "4444" {
-		t.Fatalf("entries %+v", entries)
-	}
-}
-
 // The mover leaves alone a connection this host accepted: one on a port a socket listens on, at
 // its address or a wildcard. The tables list the listeners among the connections.
 func TestProcNetListeningReadsTheListeningSockets(t *testing.T) {

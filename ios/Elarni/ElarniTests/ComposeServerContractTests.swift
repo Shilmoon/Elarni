@@ -25,8 +25,8 @@ final class ComposeServerContractTests: XCTestCase {
     let fixture = try loadFixture()
     XCTAssertEqual(fixture["schemaVersion"] as? Int, 1)
     let protocols = try XCTUnwrap(fixture["protocols"] as? [String])
-    XCTAssertEqual(NewServerSheet.protocols, protocols)
-    XCTAssertEqual(NewServerSheet.transports, try XCTUnwrap(fixture["transports"] as? [String]))
+    XCTAssertEqual(NewServerSheet.protocolOptions.map(\.id), protocols)
+    XCTAssertEqual(NewServerSheet.transportOptions.map(\.id), try XCTUnwrap(fixture["transports"] as? [String]))
     XCTAssertEqual(NewServerSheet.ciphers, try XCTUnwrap(fixture["shadowsocksMethods"] as? [String]))
 
     let securities = try XCTUnwrap(fixture["securities"] as? [String: [String]])

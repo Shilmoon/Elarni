@@ -6,15 +6,15 @@ import (
 	"net"
 	"testing"
 
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
-	"github.com/xtls/xray-core/transport"
 )
 
 // The ShadowQUIC client, a SOCKS5 server on loopback, closes a flow that its server refused with the rest of the
 // upload unread.
 func TestARefusedUploadAndAWholeReply(t *testing.T) {
-	refusaltest.Run(t, func(t *testing.T, given chan struct{}) (xnet.Destination, func(context.Context, *transport.Link) error) {
+	refusaltest.Run(t, func(t *testing.T, given chan struct{}) (xnet.Destination, func(context.Context, *buf.Link) error) {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -34,11 +34,11 @@ func TestARefusedUploadAndAWholeReply(t *testing.T) {
 			conn.Write([]byte(refusaltest.Answer))
 			<-given
 		}()
-		c := &Client{config: &ClientConfig{Address: xnet.NewIPOrDomain(xnet.LocalHostIP), Port: 443, ServerName: "localhost"}, policy: refusaltest.Policy{},
-			current: &upstream{address: listener.Addr().String(), native: &stubNativeClient{running: true}}}
+		c := testClient(443)
+		c.current = &upstream{address: listener.Addr().String(), native: &stubClient{}}
 		t.Cleanup(func() { c.Close() })
-		return xnet.TCPDestination(xnet.LocalHostIP, 80), func(ctx context.Context, link *transport.Link) error {
-			return c.Process(ctx, link, nil)
+		return xnet.TCPDestination(xnet.LocalHostIP, 80), func(ctx context.Context, link *buf.Link) error {
+			return c.Process(ctx, link)
 		}
 	})
 }

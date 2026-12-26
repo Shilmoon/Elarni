@@ -343,12 +343,6 @@ def main():
     runners = read_runners(repository, environment['RUNNERS_TOKEN'], external)
     queue = read_queue(event, repository, int(environment['GITHUB_RUN_ID']), runners)
 
-    mac, pc = standing(runners, 'elarni-mac'), standing(runners, 'elarni-windows-pc')
-    windows, desktop = windows_runners(event, runners, queue)
-    print(f"elarni-mac: {mac if mac in ('idle', 'busy') else 'offline, unregistered or not listed'}")
-    print(f"elarni-windows-pc: {pc or 'unregistered or not listed'}; Windows build: {compact(windows)}, "
-          f'separate Go and desktop: {compact(desktop)}')
-
     outputs = plan(event, environment['GITHUB_REF'], needed, runners, queue, external)
     # A fork's results never stand for main's (read_passed): its plan is not kept.
     keep = event != 'push' and environment['FORK'] != 'true'

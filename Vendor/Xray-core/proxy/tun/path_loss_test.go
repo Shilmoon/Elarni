@@ -8,11 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -20,10 +19,10 @@ import (
 type cutMidReply struct {
 	routing.Dispatcher
 	read chan struct{} // the app read the part
-	end  func(ctx context.Context, link *transport.Link) error
+	end  func(ctx context.Context, link *buf.Link) error
 }
 
-func (d cutMidReply) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+func (d cutMidReply) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("part"))}); err != nil {
 		return err
 	}
@@ -37,7 +36,7 @@ func (d cutMidReply) DispatchLink(ctx context.Context, _ net.Destination, link *
 
 // readAfterCut dials through the TUN, reads the part the outbound sent, lets it end, and returns how the
 // app's connection ended.
-func readAfterCut(t *testing.T, end func(ctx context.Context, link *transport.Link) error) error {
+func readAfterCut(t *testing.T, end func(ctx context.Context, link *buf.Link) error) error {
 	t.Helper()
 	read := make(chan struct{})
 	conn, err := dialThroughTun(t, &Handler{dispatcher: cutMidReply{read: read, end: end}})(40000)
@@ -65,7 +64,7 @@ func isAppReset(err error) bool {
 // A download whose server socket a network change ended must not look finished to the app: a FIN would
 // end a body without a length as if complete. The app must get a reset after what arrived.
 func TestPathLossResetsTheAppConnection(t *testing.T) {
-	err := readAfterCut(t, func(ctx context.Context, _ *transport.Link) error {
+	err := readAfterCut(t, func(ctx context.Context, _ *buf.Link) error {
 		lost := internet.PathLossFromContext(ctx)
 		if lost == nil {
 			return nil
@@ -81,7 +80,7 @@ func TestPathLossResetsTheAppConnection(t *testing.T) {
 // An outbound that fails in the middle (its socket timed out on a dead path, its mux carrier ended) ends
 // the link with an interrupt: the app gets a reset, not the FIN of a finished reply.
 func TestOutboundInterruptResetsTheAppConnection(t *testing.T) {
-	err := readAfterCut(t, func(_ context.Context, link *transport.Link) error {
+	err := readAfterCut(t, func(_ context.Context, link *buf.Link) error {
 		common.Interrupt(link.Writer)
 		return io.ErrUnexpectedEOF
 	})
@@ -93,7 +92,7 @@ func TestOutboundInterruptResetsTheAppConnection(t *testing.T) {
 // A reply that ended keeps its FIN when the outbound fails afterwards (its upload side): a reset could
 // drop the end of the reply the app has not read yet.
 func TestOutboundInterruptAfterTheReplyKeepsItsEnd(t *testing.T) {
-	err := readAfterCut(t, func(_ context.Context, link *transport.Link) error {
+	err := readAfterCut(t, func(_ context.Context, link *buf.Link) error {
 		common.Close(link.Writer)
 		time.Sleep(20 * time.Millisecond) // the FIN reaches the app
 		common.Interrupt(link.Writer)
@@ -112,7 +111,7 @@ type udpRelay struct {
 	payloads chan []byte
 }
 
-func (d udpRelay) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+func (d udpRelay) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	d.sessions <- ctx
 	mb, err := link.Reader.ReadMultiBuffer()
 	if err != nil {

@@ -12,7 +12,6 @@ import (
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -22,7 +21,6 @@ type interConn struct {
 	remote net.Addr
 
 	client  bool
-	user    *protocol.MemoryUser
 	lock    chan struct{}
 	mu      sync.Mutex
 	release func() // a client stream's hold on its connection, ended by Close
@@ -30,10 +28,6 @@ type interConn struct {
 
 func (c *interConn) unlock() {
 	<-c.lock
-}
-
-func (c *interConn) User() *protocol.MemoryUser {
-	return c.user
 }
 
 func (c *interConn) Read(b []byte) (int, error) {
@@ -105,11 +99,6 @@ type InterConn struct {
 
 	write func(p []byte) error
 	close func()
-	user  *protocol.MemoryUser
-}
-
-func (i *InterConn) User() *protocol.MemoryUser {
-	return i.user
 }
 
 func (c *InterConn) Time() time.Time {
@@ -174,6 +163,7 @@ func (c *InterConn) SetWriteDeadline(t time.Time) error {
 type udpSessionManager struct {
 	sync.RWMutex
 
+	ctx    context.Context
 	conn   *quic.Conn
 	m      map[uint32]*InterConn
 	next   uint32
@@ -181,7 +171,6 @@ type udpSessionManager struct {
 
 	addConn        internet.ConnHandler
 	udpIdleTimeout time.Duration
-	user           *protocol.MemoryUser
 }
 
 func (m *udpSessionManager) close(udpConn *InterConn) {
@@ -201,25 +190,17 @@ func (m *udpSessionManager) clean() {
 	ticker := time.NewTicker(idleCleanupInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		m.RLock()
-		if m.closed {
-			m.RUnlock()
+	for {
+		select {
+		case <-m.ctx.Done():
 			return
-		}
-
-		now := time.Now()
-		timeoutConn := make([]*InterConn, 0, len(m.m))
-		for _, udpConn := range m.m {
-			if now.Sub(udpConn.Time()) > m.udpIdleTimeout {
-				timeoutConn = append(timeoutConn, udpConn)
-			}
-		}
-		m.RUnlock()
-
-		for _, udpConn := range timeoutConn {
+		case now := <-ticker.C:
 			m.Lock()
-			m.close(udpConn)
+			for _, udpConn := range m.m {
+				if now.Sub(udpConn.Time()) > m.udpIdleTimeout {
+					m.close(udpConn)
+				}
+			}
 			m.Unlock()
 		}
 	}
@@ -227,7 +208,7 @@ func (m *udpSessionManager) clean() {
 
 func (m *udpSessionManager) run() {
 	for {
-		d, err := m.conn.ReceiveDatagram(context.Background())
+		d, err := m.conn.ReceiveDatagram(m.ctx)
 		if err != nil {
 			break
 		}
@@ -313,9 +294,8 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 			m.close(udpConn)
 			m.Unlock()
 		}
-		udpConn.user = m.user
 		m.m[id] = udpConn
-		m.addConn(udpConn)
+		m.addConn(m.ctx, udpConn)
 	}
 
 	select {

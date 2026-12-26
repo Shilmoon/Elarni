@@ -76,14 +76,12 @@ class CheckChangedSelection(unittest.TestCase):
         (self.root / 'native/elarni-domain/src/lib.rs').unlink()
         self.assertEqual(self.selection()[0], sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'])
 
-    def test_the_wireguard_go_fork_runs_the_go_checks(self):
-        self.write('Vendor/wireguard-go/device/send.go')
-        self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])
-
-    def test_the_quic_go_forks_run_the_go_checks(self):
-        for fork in ('quic-go', 'sagernet-quic-go'):
-            self.write(f'Vendor/{fork}/flow_controller_connection.go')
-            self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])
+    def test_the_quic_go_and_wireguard_go_forks_run_the_go_checks(self):
+        for path in ('Vendor/quic-go/flow_controller_connection.go', 'Vendor/sagernet-quic-go/flow_controller_connection.go',
+                     'Vendor/wireguard-go/device/send.go'):
+            self.write(path)
+            self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'], path)
+            (self.root / path).unlink()
 
     def test_the_core_fixtures_other_suites_read_run_them_too(self):
         for path, others in (('Vendor/libXray/share/testdata/compose_server_cases.json', ['android', 'flutter']),
@@ -190,16 +188,6 @@ class CheckChangedSelection(unittest.TestCase):
         )
         (self.root / path).unlink()
 
-    def test_probe_schedule_fixture_selects_all_replaying_checks(self):
-        path = 'native/elarni-domain/tests/fixtures/probe_schedule.json'
-        self.write(path)
-        self.assertEqual(
-            self.selection()[0],
-            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
-            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
-        )
-        (self.root / path).unlink()
-
     def test_shared_version_folder_header_and_fixture_select_scripts_too(self):
         for path in ('native/shared/version_folder.h', 'native/elarni-domain/tests/fixtures/version_folder_cases.json'):
             self.write(path)
@@ -209,16 +197,6 @@ class CheckChangedSelection(unittest.TestCase):
                 path,
             )
             (self.root / path).unlink()
-
-    def test_update_and_url_checks_fixture_selects_all_consuming_suites(self):
-        path = 'native/elarni-domain/tests/fixtures/update_and_url_checks.json'
-        self.write(path, '{}\n')
-        self.assertEqual(
-            self.selection()[0],
-            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
-            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
-        )
-        (self.root / path).unlink()
 
     def test_the_android_jvm_tests_and_the_sources_of_their_library_run_them(self):
         for path, others in (
@@ -233,19 +211,6 @@ class CheckChangedSelection(unittest.TestCase):
                 self.assertEqual(self.selection(), (['android'] + others, ''))
                 (self.root / path).unlink()
 
-    def test_protection_and_wifi_fixture_selects_all_replaying_checks(self):
-        path = 'native/elarni-domain/tests/fixtures/protection_and_wifi.json'
-        self.write(path)
-        self.assertEqual(
-            self.selection()[0],
-            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
-            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
-        )
-        (self.root / path).unlink()
-        test_path = 'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt'
-        self.write(test_path)
-        self.assertEqual(self.selection(), (['android'], ''))
-
     def test_shared_domain_fixtures_select_flutter_alongside_native_and_apple_checks(self):
         for path in (
             'native/elarni-domain/tests/fixtures/recovery_decisions.json',
@@ -258,6 +223,9 @@ class CheckChangedSelection(unittest.TestCase):
             'native/elarni-domain/tests/fixtures/approval_eligibility.json',
             'native/elarni-domain/tests/fixtures/dns_editor.json',
             'native/elarni-domain/tests/fixtures/routing_changes.json',
+            'native/elarni-domain/tests/fixtures/protection_and_wifi.json',
+            'native/elarni-domain/tests/fixtures/managed_refresh_schedule.json',
+            'native/elarni-domain/tests/fixtures/catalog_mutations.json',
         ):
             self.write(path, '{}\n')
             self.assertEqual(
@@ -273,6 +241,9 @@ class CheckChangedSelection(unittest.TestCase):
             'native/elarni-domain/tests/fixtures/route_plans.json',
             'native/elarni-domain/tests/fixtures/subscription_fetch_options.json',
             'native/elarni-domain/tests/fixtures/catalog_backup.json',
+            'native/elarni-domain/tests/fixtures/probe_schedule.json',
+            'native/elarni-domain/tests/fixtures/update_and_url_checks.json',
+            'Vendor/libXray/share/testdata/import_question_cases.json',
         ):
             self.write(path)
             self.assertEqual(
@@ -299,14 +270,6 @@ class CheckChangedSelection(unittest.TestCase):
                     path,
                 )
                 (self.root / path).unlink()
-
-    def test_the_links_every_platform_is_asked_about_run_every_platform(self):
-        self.write('Vendor/libXray/share/testdata/import_question_cases.json')
-        self.assertEqual(
-            self.selection()[0],
-            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
-            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
-        )
 
     def test_the_policy_lists_built_into_the_domain_run_the_tests_that_load_it_too(self):
         self.write('Vendor/libXray/share/provider_policy_lists.json')
@@ -366,26 +329,6 @@ class CheckChangedSelection(unittest.TestCase):
             commands = re.findall(r"pub get\b(?! skips)|'pub', 'get'|gen-l10n", text)
             self.assertEqual(commands[1::2], ['gen-l10n'] * (len(commands) // 2), path)
             self.assertEqual(len(commands) % 2, 0, path)
-
-    def test_domain_fixture_edits_select_flutter_in_addition_to_native_checks(self):
-        self.write('native/elarni-domain/tests/fixtures/managed_refresh_schedule.json')
-        selected, notes = self.selection()
-        self.assertEqual(
-            selected,
-            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
-            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
-        )
-        self.assertEqual(notes, '')
-
-    def test_catalog_mutations_fixture_selects_all_consuming_host_checks(self):
-        self.write('native/elarni-domain/tests/fixtures/catalog_mutations.json')
-        selected, notes = self.selection()
-        self.assertEqual(
-            selected,
-            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
-            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
-        )
-        self.assertEqual(notes, '')
 
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group SIGTERM cleanup test')
     def test_sigterm_terminates_running_child_process_groups(self):
@@ -640,14 +583,17 @@ class CIChecks(unittest.TestCase):
                  {'linux': 'flutter lint rust scripts windows', 'windows': 'flutter release rust windows', 'macos': 'rust', 'apple': 'ios swift', **releases}),
                 ('native/shared/version_folder.h',
                  {'linux': 'lint rust scripts windows', 'windows': 'release rust windows', 'macos': 'rust', 'apple': 'ios swift', **releases}),
+                # A Flutter test compiles it.
+                ('native/shared/open_url_guard.h',
+                 {'linux': 'flutter lint rust scripts windows', 'windows': 'flutter release rust windows', 'macos': 'rust', 'apple': 'ios swift', **releases}),
                 # The first is compiled into the Rust library, which the Flutter tests load; the Go tests start the ShadowQUIC
                 # client built with the others.
                 *((path, {**core, **releases, 'linux': 'flutter go lint race rust scripts windows', 'windows': 'flutter go release rust windows',
                           'macos': 'go rust'})
                   for path in ('Vendor/libXray/share/provider_policy_lists.json', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')),
-                # The release jobs build and run the native tests that read it.
+                # The Linux release job builds and runs the native tests that read it.
                 ('native/elarni-domain/tests/fixtures/version_folder_cases.json',
-                 {'linux': 'lint rust scripts windows', 'linux-release': 'release', 'windows': 'release rust windows', 'macos': 'rust', 'apple': 'ios swift'}),
+                 {'linux': 'lint rust scripts windows', 'linux-release': 'release', 'windows': 'rust windows', 'macos': 'rust', 'apple': 'ios swift'}),
                 # A test is in no app: no release builds.
                 ('test/app_test.dart', {'linux': 'flutter scripts', 'windows': 'flutter'}),
                 ('Vendor/libXray/share/links_test.go', {'linux': 'go lint race scripts windows', 'windows': 'go windows', **core}),

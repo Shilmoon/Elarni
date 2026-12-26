@@ -9,10 +9,5 @@ __pycache__/
 # Headers that build-rust-macos.sh is still generating
 /include/.elarni_*
 
-# Local JavaScript tooling and browser test output
-/node_modules/
-/test-results/
-/playwright-report/
-
 # Written from lib/l10n/*.arb by flutter pub get, flutter gen-l10n and flutter build
 /lib/l10n/app_localizations*.dart

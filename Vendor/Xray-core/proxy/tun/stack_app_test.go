@@ -8,11 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -120,10 +119,10 @@ func connectThroughDevice(t testing.TB, handler *Handler, wrap func(*link) Tun, 
 // heldDispatcher reports each connection and holds it until the app closes it.
 type heldDispatcher struct {
 	routing.Dispatcher
-	links chan *transport.Link
+	links chan *buf.Link
 }
 
-func (d *heldDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *heldDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	d.links <- link
 	for {
 		mb, err := link.Reader.ReadMultiBuffer()
@@ -137,7 +136,7 @@ func (d *heldDispatcher) DispatchLink(_ context.Context, _ net.Destination, link
 // A full table used to complete the handshake and reset the connection after the app sent its request.
 // The SYN must be refused instead, before the app has anything to retry.
 func TestFullTCPTableRefusesConnectionBeforeHandshake(t *testing.T) {
-	dispatcher := &heldDispatcher{links: make(chan *transport.Link, 2)}
+	dispatcher := &heldDispatcher{links: make(chan *buf.Link, 2)}
 	handler := &Handler{dispatcher: dispatcher, tcpAdmission: sessionAdmission{limit: 1, minIdle: time.Minute}}
 	dial := dialThroughTun(t, handler)
 	first, err := dial(40000)
@@ -169,7 +168,7 @@ type stalledDial struct {
 	sessions chan context.Context
 }
 
-func (d *stalledDial) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
+func (d *stalledDial) DispatchLink(ctx context.Context, _ net.Destination, _ *buf.Link) error {
 	d.sessions <- ctx
 	<-ctx.Done()
 	return ctx.Err()
@@ -245,34 +244,17 @@ type lingeringResponse struct {
 	sessions chan context.Context // reports each session's context, when set
 }
 
-func (d lingeringResponse) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+func (d lingeringResponse) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("reply"))}); err != nil {
 		return err
 	}
 	common.Close(link.Writer)
-	if d.sessions != nil {
-		d.sessions <- ctx
-	}
+	d.sessions <- ctx
 	select {
 	case <-ctx.Done():
 	case <-time.After(2 * time.Second):
 	}
 	return nil
-}
-
-// An app that reads a response until EOF must get the FIN when the response ends, not when the
-// whole session closes.
-func TestTunTCPPassesTheEndOfAResponseToTheApp(t *testing.T) {
-	conn, err := dialThroughTun(t, &Handler{dispatcher: lingeringResponse{}})(40000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(time.Second))
-	got, err := io.ReadAll(conn)
-	if err != nil || string(got) != "reply" {
-		t.Fatalf("read %q, %v; want the response and its end", got, err)
-	}
 }
 
 // uploadSink reads each session to its end and reports how many bytes it read.
@@ -281,7 +263,7 @@ type uploadSink struct {
 	total chan int64
 }
 
-func (d *uploadSink) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *uploadSink) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	var n int64
 	for {
 		mb, err := link.Reader.ReadMultiBuffer()

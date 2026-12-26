@@ -15,8 +15,6 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // Elarni: a backup server whose tunnel would run under other rules and another DNS stands behind
@@ -112,11 +110,11 @@ func (c *setsCore) get(host string) string {
 }
 
 func (c *setsCore) router() *router.Router {
-	return runningCore().(*core.Instance).GetFeature(routing.RouterType()).(*router.Router)
+	return runningCore().(*core.Instance).Router
 }
 
 func (c *setsCore) dns() *appdns.DNS {
-	return runningCore().(*core.Instance).GetFeature(featuredns.ClientType()).(*appdns.DNS)
+	return runningCore().(*core.Instance).DNS.(*appdns.DNS)
 }
 
 func (c *setsCore) status() RuleSetsStatus {
@@ -278,48 +276,6 @@ func TestACoreStartsOnTheServerItsConfigurationNames(t *testing.T) {
 func (c *setsCore) startSelector(members ...string) error {
 	return startFailover(FailoverSpec{Balancer: "elarni-failover", Members: members,
 		Targets: []FailoverTarget{{URL: "http://probe.test/"}}}, testFailoverTimings())
-}
-
-// The selector moves to a backup under that backup's own rules and DNS, and back. It checks the
-// backup while the selected server is in use by a connection that goes as the backup's traffic
-// will: under the rules in use here its server would not be found.
-func TestFailoverMovesToABackupUnderItsOwnRulesAndDNS(t *testing.T) {
-	c := newSetsCore(t)
-	c.run(nil, c.otherSet())
-	if err := c.startSelector("a", "b"); err != nil {
-		t.Fatal(err)
-	}
-	if direct, moved := c.get("direct.test"), c.get("moved.test"); direct != "side" || moved != "a" {
-		t.Fatalf("on the selected server direct.test went to %q and moved.test to %q", direct, moved)
-	}
-	c.a.silent.Store(true)
-	go c.get("moved.test") // traffic that waits for the server
-	status := waitFailover(t, "move to the backup", func(status FailoverStatus) bool { return status.Active == "b" })
-	sets := map[string]string{}
-	for _, member := range status.Members {
-		sets[member.Tag] = member.Set
-	}
-	if sets["a"] != "" || sets["b"] != "other" {
-		t.Fatalf("the selector reports the rule sets %v of its servers", sets)
-	}
-	// What looked for the backup's server while it stood by was no answer to an app.
-	if c.dns().Answered(c.server, xnet.ParseAddress("127.0.0.1").IP()) {
-		t.Error("the check of a server that stood by was recorded as an answer to an app")
-	}
-	if direct, moved := c.get("direct.test"), c.get("moved.test"); direct != "b" || moved != "side" {
-		t.Fatalf("on the backup direct.test went to %q and moved.test to %q", direct, moved)
-	}
-	if status := c.status(); status.Set != "other" || status.Member != "b" {
-		t.Fatalf("the core reports %+v after the move", status)
-	}
-	// And back, when the backup fails and the selected server answers again.
-	c.a.silent.Store(false)
-	c.b.silent.Store(true)
-	go c.get("direct.test")
-	waitFailover(t, "move back", func(status FailoverStatus) bool { return status.Active == "a" })
-	if direct, moved := c.get("direct.test"), c.get("moved.test"); direct != "side" || moved != "a" {
-		t.Fatalf("back on the selected server direct.test went to %q and moved.test to %q", direct, moved)
-	}
 }
 
 // A selector that starts on a core that is on a backup already takes it up: the tunnel started

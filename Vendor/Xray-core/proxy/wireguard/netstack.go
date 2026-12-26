@@ -403,10 +403,6 @@ var (
 	errTimeout                      = errors.New("i/o timeout")
 )
 
-func (net *Net) LookupHost(host string) (addrs []string, err error) {
-	return net.LookupContextHost(context.Background(), host)
-}
-
 func isDomainName(s string) bool {
 	l := len(s)
 	if l == 0 || l > 254 || l == 254 && s[l-1] != '.' {
@@ -590,6 +586,7 @@ func (tnet *Net) exchange(ctx context.Context, server netip.Addr, q dnsmessage.Q
 				return dnsmessage.Parser{}, dnsmessage.Header{}, err
 			}
 		}
+		stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Now()) })
 		var p dnsmessage.Parser
 		var h dnsmessage.Header
 		if useUDP {
@@ -597,6 +594,7 @@ func (tnet *Net) exchange(ctx context.Context, server netip.Addr, q dnsmessage.Q
 		} else {
 			p, h, err = dnsStreamRoundTrip(c, id, q, tcpReq)
 		}
+		stop()
 		c.Close()
 		if err != nil {
 			if err == context.Canceled {
@@ -670,6 +668,9 @@ func (tnet *Net) tryOneName(ctx context.Context, name string, qtype dnsmessage.T
 
 	for i := 0; i < 2; i++ {
 		for _, server := range tnet.dnsServers {
+			if err := ctx.Err(); err != nil {
+				return dnsmessage.Parser{}, "", err
+			}
 			p, h, err := tnet.exchange(ctx, server, q, time.Second*5)
 			if err != nil {
 				dnsErr := &net.DNSError{
@@ -847,7 +848,7 @@ func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, 
 	for _, ip := range addrs {
 		saddrs = append(saddrs, ip.String())
 	}
-	if len(saddrs) > 0 {
+	if len(saddrs) > 0 && ctx.Err() == nil { // a lookup cut short may have the addresses of one family only
 		tnet.cache.Cache(host, saddrs, ttl)
 	}
 	return saddrs, nil

@@ -162,7 +162,7 @@ pub fn normalize_client_input(input: &str) -> Result<ClientInput, ClientInputErr
 
         let unwrapped = if payload.starts_with(b"?data=") {
             single_data_query(&payload[1..]).ok_or(ClientInputError)?
-        } else if !contains(payload, b"://")
+        } else if find(payload, b"://").is_none()
             && !payload.starts_with(b"{")
             && !payload.starts_with(b"[")
         {
@@ -200,12 +200,6 @@ fn go_string(bytes: &[u8]) -> String {
 
 fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 /// Go's strings.TrimSpace: Unicode white space at either end; an invalid byte stops it.
@@ -381,7 +375,7 @@ fn parse_url(input: &[u8]) -> Option<Url> {
         Some(index) => authority_and_path.split_at(index),
         None => (authority_and_path, b"".as_slice()),
     };
-    let (has_user, host) = parse_authority(&scheme, authority)?;
+    let (has_user, host) = parse_authority(authority)?;
     let path = unescape(raw_path, Mode::Path)?;
     let raw_path = if escape(&path, Mode::Path) == raw_path {
         Vec::new()
@@ -418,12 +412,9 @@ fn scheme(raw: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     None
 }
 
-fn parse_authority(scheme: &[u8], authority: &[u8]) -> Option<(bool, Vec<u8>)> {
+fn parse_authority(authority: &[u8]) -> Option<(bool, Vec<u8>)> {
     let at = authority.iter().rposition(|&b| b == b'@');
-    let host = parse_host(
-        scheme,
-        at.map_or(authority, |index| &authority[index + 1..]),
-    )?;
+    let host = parse_host(at.map_or(authority, |index| &authority[index + 1..]))?;
     let Some(at) = at else {
         return Some((false, host));
     };
@@ -462,7 +453,7 @@ fn parse_authority(scheme: &[u8], authority: &[u8]) -> Option<(bool, Vec<u8>)> {
 
 /// parseHost of Go 1.27: an IP literal must be an IPv6 address, and an http(s) host has
 /// at most one colon.
-fn parse_host(scheme: &[u8], host: &[u8]) -> Option<Vec<u8>> {
+fn parse_host(host: &[u8]) -> Option<Vec<u8>> {
     match host.iter().rposition(|&b| b == b'[') {
         Some(0) => {
             let close = host.iter().rposition(|&b| b == b']')?;
@@ -492,17 +483,11 @@ fn parse_host(scheme: &[u8], host: &[u8]) -> Option<Vec<u8>> {
         }
         Some(_) => None,
         None => {
-            if let Some(first) = host.iter().position(|&b| b == b':') {
-                let last = host.iter().rposition(|&b| b == b':').unwrap_or(first);
-                // Go keeps urlstrictcolons on for http and https.
-                let colon = if scheme == b"http" || scheme == b"https" {
-                    first
-                } else {
-                    last
-                };
-                if !valid_optional_port(&host[colon..]) {
-                    return None;
-                }
+            // Go keeps urlstrictcolons on for http and https.
+            if let Some(colon) = host.iter().position(|&b| b == b':')
+                && !valid_optional_port(&host[colon..])
+            {
+                return None;
             }
             unescape(host, Mode::Host)
         }

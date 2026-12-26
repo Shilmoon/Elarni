@@ -6,18 +6,18 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/transport"
 )
 
 type taggedHandler struct{ tag string }
 
-func (h taggedHandler) Start() error                              { return nil }
-func (h taggedHandler) Close() error                              { return nil }
-func (h taggedHandler) Tag() string                               { return h.tag }
-func (h taggedHandler) Dispatch(context.Context, *transport.Link) {}
-func (h taggedHandler) SenderSettings() *serial.TypedMessage      { return nil }
-func (h taggedHandler) ProxySettings() *serial.TypedMessage       { return nil }
+func (h taggedHandler) Start() error                         { return nil }
+func (h taggedHandler) Close() error                         { return nil }
+func (h taggedHandler) Tag() string                          { return h.tag }
+func (h taggedHandler) Dispatch(context.Context, *buf.Link)  {}
+func (h taggedHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (h taggedHandler) ProxySettings() *serial.TypedMessage  { return nil }
 
 // Every connection that a balancer routes asks Select for its outbounds, and a reload of the
 // routing adds and removes outbounds meanwhile (Elarni: with failover in the core every profile

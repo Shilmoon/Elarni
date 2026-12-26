@@ -98,7 +98,7 @@ func (proxy vmessQrCode) outbound() (*conf.OutboundDetourConfig, error) {
 	outbound.Protocol = "vmess"
 	setOutboundName(outbound, proxy.Ps)
 
-	settings := conf.VMessOutboundConfig{}
+	settings := &conf.VMessOutboundConfig{}
 	settings.Address = parseAddress(proxy.Add)
 	portStr := fmt.Sprintf("%v", proxy.Port)
 	port, err := strconv.ParseUint(portStr, 10, 16)

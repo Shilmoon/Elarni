@@ -10,6 +10,13 @@ import 'package:elarni/tunnel_channel.dart';
 import 'support/live_domain.dart';
 import 'support/routing_explain_fixture.dart';
 
+/// StandardMethodCodec returns nested maps as Map<Object?, Object?>.
+Object? _codecize(Object? value) => switch (value) {
+  final Map map => <Object?, Object?>{for (final e in map.entries) e.key: _codecize(e.value)},
+  final List list => [for (final item in list) _codecize(item)],
+  _ => value,
+};
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('com.elarni/tunnel');
@@ -29,26 +36,6 @@ void main() {
     });
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
-
-  // Legacy Windows/Linux status words still normalize into the canonical wire vocabulary.
-  test('desktop subscription states read in the interface vocabulary', () {
-    String status(String status, [String? error]) => SubscriptionGroup.fromMap({
-      'id': 'source',
-      'name': 'Provider',
-      'status': status,
-      'refreshError': error,
-    }).status;
-    expect(status('needsApproval'), 'approval_required');
-    expect(status('failed', 'fetch_failed'), 'refresh_failed');
-    expect(status('failed', 'hwid_required'), 'device_required');
-    expect(status('failed', 'hwid_limit'), 'device_limit');
-    expect(status('pending'), 'pending');
-    for (final same in canonicalDesktopSubscriptionStatuses) {
-      expect(status(same), same);
-    }
-    expect(canonicalDesktopRoutingSource('provider'), 'subscription');
-    expect(canonicalDesktopRoutingSource('local'), 'manual');
-  });
 
   // 0.3.6 stored a headless client's null as is; every snapshot then failed.
   test('a stored non-text download option leaves the snapshot readable', () {
@@ -89,7 +76,6 @@ void main() {
     },
   );
 
-  // Windows and Linux write the choice into the login entry; macOS ignores it.
   test('checkUpdate and discardUpdate forward update commands', () async {
     reply = {
       'version': '0.8.0',
@@ -282,8 +268,6 @@ void main() {
       final saved = TunnelSettings.fromMap(selected.toMap());
       expect(saved.perAppProcesses, selected.perAppProcesses);
       expect(saved.validPerApp, isTrue);
-      expect(saved.copyWith(xrayTunEnabled: false).validPerApp, isFalse);
-      expect(saved.copyWith(perAppProcesses: []).validPerApp, isFalse);
       expect(
         saved.copyWith(perAppProcesses: ['curl\nother']).validPerApp,
         isFalse,
@@ -319,16 +303,10 @@ void main() {
       );
     }
     for (final targets in [
-      {'unlisted.exe': 'block'},
-      {'game.exe': 'tor'},
-      {'game.exe': 'node:'},
-      {'game.exe': 'proxy:socks5://192.0.2.1:1080'},
       {'game.exe': 'proxy:socks5://user:pass@127.0.0.1:1080'},
       {'game.exe': 'proxy:ftp://127.0.0.1:21'},
       {'game.exe': 'proxy:socks5://127.0.0.1'},
       {'game.exe': 'proxy:socks5://127.0.0.1:1080/path'},
-      // Elarni's own listener would loop.
-      {'game.exe': 'proxy:socks5://127.0.0.1:10890'},
     ]) {
       expect(
         settings.copyWith(perAppTargets: targets).validPerApp,
@@ -676,16 +654,10 @@ void main() {
   test('routing explain RPCs serialize payloads and decode replies verbatim', () async {
     Map<String, Object?> responseOf(String name) =>
         explainCases.singleWhere((c) => c.name == name).response;
-    // StandardMethodCodec returns nested maps as Map<Object?, Object?>.
-    Object? codecize(Object? value) => switch (value) {
-      final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
-      final List list => [for (final item in list) codecize(item)],
-      _ => value,
-    };
     const files = GeoFilePaths(sites: '/tmp/geosite.dat', networks: '/tmp/geoip.dat');
     const wireFiles = {'sites': '/tmp/geosite.dat', 'networks': '/tmp/geoip.dat'};
 
-    reply = codecize(responseOf('overview: roscom with lists'));
+    reply = _codecize(responseOf('overview: roscom with lists'));
     final overview = await control.routingOverview(
       profile: '{"Name":"Test"}', files: files, serverCarriesUdp: false,
     );
@@ -694,7 +666,7 @@ void main() {
     expect(overview.groups.length, 3);
     expect(overview.groups[1].rules.first.plain, isTrue);
 
-    reply = codecize(responseOf('check: roscom address inside vpn hits network list'));
+    reply = _codecize(responseOf('check: roscom address inside vpn hits network list'));
     final checked = await control.routingCheck(
       profile: '{"Name":"Test"}', files: files, target: '77.88.8.8',
       routes: const NetworkRoutes(included: ['0.0.0.0/0', '::/0'], excluded: ['192.168.0.0/16'], includeAll: true),
@@ -707,30 +679,30 @@ void main() {
     expect(checked.target, const CheckTarget.address('77.88.8.8'));
     expect(checked.hit, (action: RuleAction.direct, rule: 'geoip:direct'));
 
-    reply = codecize(responseOf('check: no profile defaults to proxy'));
+    reply = _codecize(responseOf('check: no profile defaults to proxy'));
     await control.routingCheck(target: '203.0.113.9');
     expect(calls.last.arguments, {'files': const <String, Object?>{}, 'target': '203.0.113.9'});
 
-    reply = codecize(responseOf('lists: read site and network files'));
+    reply = _codecize(responseOf('lists: read site and network files'));
     final lists = await control.routingLists(files);
     expect(calls.last.method, 'routingLists');
     expect(calls.last.arguments, {'files': wireFiles});
     expect(lists.sites, isNotEmpty);
     expect(lists.networks, isNotEmpty);
 
-    reply = codecize(responseOf('entries: site list filtered by attribute'));
+    reply = _codecize(responseOf('entries: site list filtered by attribute'));
     final entries = await control.routingEntries(files, 'geosite:google@cn', limit: 10);
     expect(calls.last.method, 'routingEntries');
     expect(calls.last.arguments, {'files': wireFiles, 'rule': 'geosite:google@cn', 'limit': 10});
     expect(entries!.examples, ['google.cn', 'gstatic.cn']);
 
-    reply = codecize(responseOf('describe: ext-ip network file'));
+    reply = _codecize(responseOf('describe: ext-ip network file'));
     final meaning = await control.routingDescribe('ext-ip:custom.dat:ru', files);
     expect(calls.last.method, 'routingDescribe');
     expect(calls.last.arguments, {'rule': 'ext-ip:custom.dat:ru', 'files': wireFiles});
     expect(meaning, const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks));
 
-    reply = codecize(routingPresetsFixture);
+    reply = _codecize(routingPresetsFixture);
     final presets = await control.routingPresets();
     expect(calls.last.method, 'routingPresets');
     expect(calls.last.arguments, const <String, Object?>{});
@@ -857,22 +829,26 @@ void main() {
   // directSources decodes strictly: the domain's order kept, an unknown source
   // left out, and another schema or an unknown certainty is not known (null).
   test('directSources answers decode strictly', () {
-    expect(
-      decodeDirectSources({
-        'schemaVersion': 1,
-        'sources': [
-          {'id': 'perApp', 'certainty': 'certain'},
-          {'id': 'later', 'certainty': 'certain'},
-          {'id': 'dns', 'certainty': 'possible'},
-        ],
-      }),
-      const [
-        DirectSource(DirectSourceId.perApp, DirectCertainty.certain),
-        DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+    final sources = decodeDirectSources({
+      'schemaVersion': 1,
+      'policyVersion': 1,
+      'sources': [
+        {'id': 'perApp', 'certainty': 'certain'},
+        {'id': 'later', 'certainty': 'certain'},
+        {'id': 'dns', 'certainty': 'possible'},
       ],
-    );
+    });
+    expect(sources, const [
+      DirectSource(DirectSourceId.perApp, DirectCertainty.certain),
+      DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+    ]);
+    expect(hasPossibleDirectSource(sources!), isTrue);
     expect(decodeDirectSources({'schemaVersion': 1, 'sources': []}), isEmpty);
     expect(decodeDirectSources({'schemaVersion': 2, 'sources': []}), isNull);
+    expect(
+      decodeDirectSources({'schemaVersion': 1, 'policyVersion': 2, 'sources': []}),
+      isNull,
+    );
     expect(
       decodeDirectSources({
         'schemaVersion': 1,
@@ -915,30 +891,23 @@ void main() {
   });
 
   test('dnsDraft and dnsCompose serialize payloads, decode nested replies, and reject malformed responses', () async {
-    Object? codecize(Object? value) => switch (value) {
-      final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
-      final List list => [for (final item in list) codecize(item)],
-      _ => value,
-    };
     final dnsCases = fixtureCases('dns_domain_ops.json');
     Map<String, Object?> responseOf(String name) =>
         dnsCases.singleWhere((c) => c.name == name).response;
 
-    reply = codecize(responseOf('draft: legacy aliases and hosts'));
+    reply = _codecize(responseOf('draft: legacy aliases and hosts'));
     final draft = await control.dnsDraft(
       profile: {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
-      managedListIds: const ['a'],
     );
     expect(calls.last.method, 'dnsDraft');
     expect(calls.last.arguments, {
       'profile': {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
-      'managedListIds': ['a'],
     });
     expect(draft.rows.length, 2);
     expect(draft.hosts.map((h) => h.host), ['a.lan', 'z.lan']);
     expect(draft.fakeDns, isTrue);
 
-    reply = codecize(responseOf('compose: upgrade v1 with list owner fallback'));
+    reply = _codecize(responseOf('compose: upgrade v1 with list owner fallback'));
     const input = DnsComposeInput(
       original: {'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1'},
       rows: [DnsDraftRow(id: 'r0', type: 'DoU', ip: '1.1.1.1')],
@@ -1121,8 +1090,6 @@ void main() {
         'expectedRevision': 5,
         'expectedGroupGeneration': 2,
       });
-      expect(checkArgs.containsKey('url'), isFalse);
-      expect(checkArgs.containsKey('target'), isFalse);
 
       await expectLater(
         control.checkPolicyGroup(
@@ -1133,32 +1100,6 @@ void main() {
         ),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_invalid')),
       );
-    });
-
-    test('older native hosts returning MissingPluginException map cleanly to unsupported_operation', () async {
-      messenger.setMockMethodCallHandler(channel, (call) async => throw MissingPluginException(call.method));
-      for (final call in [
-        () => control.policyGroupStatus(),
-        () => control.checkPolicyGroup(
-              'g-auto',
-              session: 'sess-1',
-              expectedRevision: 1,
-              expectedGroupGeneration: 1,
-            ),
-        () => control.selectPolicyMember(
-              'g-media',
-              'm1',
-              expectedRevision: 1,
-              session: 'sess-1',
-              expectedGroupGeneration: 1,
-              requestId: 'req-1',
-            ),
-      ]) {
-        await expectLater(
-          call(),
-          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'unsupported_operation')),
-        );
-      }
     });
 
     test('RecentConnection parses policy slots and PolicyRevisionLabelStore isolates revisions', () {

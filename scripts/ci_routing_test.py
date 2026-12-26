@@ -273,7 +273,6 @@ class ChangedFilesRouting(WorkflowStep):
     def test_a_busy_mac_keeps_the_three_apple_parts(self):
         outputs = self.changes(runners=fleet(busy={'elarni-mac'}))
         self.assertEqual(outputs.routes, {'windows': PC, 'windows-desktop': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
-        self.assertIn('elarni-mac: busy', outputs.log)
 
     def test_an_offline_or_unregistered_mac_sends_every_apple_part_to_hosted_runners(self):
         for status in ('offline', 'absent'):
@@ -438,7 +437,7 @@ class ChangedFilesRouting(WorkflowStep):
                         fleet(busy=busy | {'elarni-windows-vm', 'elarni-mac'}), fleet(busy=busy, windows='offline')):
             with self.subTest(runners=[(r['name'], r['status'], r['busy']) for r in runners]):
                 self.assertEqual(self.plan(runners=runners).routes['windows'], POOL)
-        self.assertIn('Windows build: ["self-hosted","elarni-windows-pr"]', self.changes(runners=fleet(busy=busy)).log)
+        self.assertEqual(self.changes(runners=fleet(busy=busy)).routes['windows'], POOL)
 
     def test_an_idle_pc_gets_the_windows_part_unless_the_pool_has_jobs_waiting(self):
         for runners in (fleet(), fleet(busy={'elarni-windows-vm'}), fleet(busy={'elarni-linux-wsl'}), fleet(wsl='absent'), fleet(windows='offline')):

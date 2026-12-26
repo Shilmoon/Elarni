@@ -4,12 +4,12 @@ import (
 	"context"
 	"slices"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // Elarni: an app's UDP socket in the TUN is one flow, routed once, by its first datagram. With
@@ -26,9 +26,9 @@ type reentering interface {
 // noteFlowRoute keeps a routing decision for the inbound that asked for it: what the first
 // decision read, the outbound the connection ends at, and its pinned logical ownership, which a
 // decision for a loopback outbound is not.
-func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, handler outbound.Handler, ownership routing.FlowOwnership) {
+func noteFlowRoute(flow *routing.FlowRoute, decision routing.Context, handler outbound.Handler, ownership routing.FlowOwnership) {
 	if link, ok := decision.(*routing_session.Context); ok {
-		flow.Read(func() *routing_session.Context {
+		flow.Read(func() routing.Context {
 			kept := firstDecision(link)
 			if link.Content != nil && kept.Content != nil {
 				kept.Content.SniffingRequest = link.Content.SniffingRequest
@@ -37,40 +37,36 @@ func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, ha
 			return kept
 		})
 	}
-	if again, ok := handler.(reentering); ok {
-		if _, routed := again.NextInbound(); routed {
-			return
-		}
+	if isLoopbackHandler(handler) {
+		return
 	}
 	flow.SettleWithOwnership(handler.Tag(), ownership)
 }
 
-// Moves is the number of the tunnel's last move (routing.Pinner), 0 with a router that makes none.
+// Moves is the number of the tunnel's last move (routing.Pinner), 0 in a core without routing.
 func (d *DefaultDispatcher) Moves() uint64 {
-	if pinner, ok := d.router.(routing.Pinner); ok {
-		return pinner.Moves()
+	if d.router.Enabled() {
+		return d.router.Moves()
 	}
 	return 0
 }
 
-// RouteGeneration is the router's F5 routeGeneration (routing.PolicyPinner), falling back to Moves
-// when the router does not expose policy snapshots.
+// RouteGeneration is the router's F5 routeGeneration (routing.PolicyPinner), 0 in a core without routing.
 func (d *DefaultDispatcher) RouteGeneration() uint64 {
-	if pinner, ok := d.router.(routing.PolicyPinner); ok {
-		return pinner.RouteGeneration()
+	if d.router.Enabled() {
+		return d.router.RouteGeneration()
 	}
-	return d.Moves()
+	return 0
 }
 
 // InUse returns ctx with what a flow that entered now would be routed by, the server in use, its
 // rules and its DNS, and the number of the move that made them so: for one decision about a flow
 // that began before, as the one about a new peer of a UDP socket is.
 func (d *DefaultDispatcher) InUse(ctx context.Context) (context.Context, uint64) {
-	pinner, ok := d.router.(routing.Pinner)
-	if !ok {
+	if !d.router.Enabled() {
 		return ctx, 0
 	}
-	ctx = pinner.Repin(ctx)
+	ctx = d.router.Repin(ctx)
 	if state, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && state != nil {
 		return ctx, state.Move()
 	}
@@ -80,15 +76,11 @@ func (d *DefaultDispatcher) InUse(ctx context.Context) (context.Context, uint64)
 // InUseRoute returns ctx repinned to the router's current snapshot along with its F5
 // routeGeneration (falling back to Moves when policy snapshots are absent).
 func (d *DefaultDispatcher) InUseRoute(ctx context.Context) (context.Context, uint64) {
-	pinner, ok := d.router.(routing.Pinner)
-	if !ok {
+	if !d.router.Enabled() {
 		return ctx, 0
 	}
-	var genBefore uint64
-	if pp, ok := d.router.(routing.PolicyPinner); ok {
-		genBefore = pp.RouteGeneration()
-	}
-	ctx = pinner.Repin(ctx)
+	genBefore := d.router.RouteGeneration()
+	ctx = d.router.Repin(ctx)
 	if state := routing.PolicyPinnedFromContext(ctx); state != nil {
 		return ctx, state.RouteGeneration()
 	}
@@ -110,27 +102,21 @@ func fakeDNSSniffingEnabled(content *session.Content) bool {
 	return false
 }
 
-func (d *DefaultDispatcher) fakeDNSDomain(content *session.Content, address net.Address) string {
+func (d *DefaultDispatcher) fakeDNSDomain(content *session.Content, address net.Address) (string, bool) {
 	if d.fdns == nil || address == nil || !address.Family().IsIP() || !fakeDNSSniffingEnabled(content) {
-		return ""
-	}
-	if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(address) {
-		return fkr0.GetDomainFromFakeDNS(address)
-	}
-	return ""
-}
-
-// FakeDNSDomain reports whether address belongs to the instance's FakeDNS pool when FakeDNS
-// sniffing is enabled on ctx, returning its mapped domain name (empty if unmapped) and whether
-// it is in the pool.
-func (d *DefaultDispatcher) FakeDNSDomain(ctx context.Context, address net.Address) (string, bool) {
-	if d.fdns == nil || address == nil || !address.Family().IsIP() || !fakeDNSSniffingEnabled(session.ContentFromContext(ctx)) {
 		return "", false
 	}
 	if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(address) {
 		return fkr0.GetDomainFromFakeDNS(address), true
 	}
 	return "", false
+}
+
+// FakeDNSDomain reports whether address belongs to the instance's FakeDNS pool when FakeDNS
+// sniffing is enabled on ctx, returning its mapped domain name (empty if unmapped) and whether
+// it is in the pool.
+func (d *DefaultDispatcher) FakeDNSDomain(ctx context.Context, address net.Address) (string, bool) {
+	return d.fakeDNSDomain(session.ContentFromContext(ctx), address)
 }
 
 // EvaluateFlowDecision resolves the terminal outbound and logical ownership that the rules ctx is
@@ -141,7 +127,7 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 		return routing.FlowOwnership{}, false
 	}
 	if original == target {
-		if domain := d.fakeDNSDomain(link.Content, target.Address); domain != "" {
+		if domain, _ := d.fakeDNSDomain(link.Content, target.Address); domain != "" {
 			target = net.UDPDestination(net.DomainAddress(domain), target.Port)
 		}
 	}
@@ -196,17 +182,21 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 // that connection is routed, and is false when it ended before. Like a check after a change of
 // the rules it routes nothing: no rule's webhook is told, and the process rules see the program
 // the first decision looked up.
-func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
-	link, ended, settledOwner, hasOwner, ok := flow.WaitOwnership()
+func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing.FlowRoute, original, target net.Destination) bool {
+	first, ended, settledOwner, ok := flow.WaitOwnership()
 	if !ok {
+		return false
+	}
+	link, _ := first.(*routing_session.Context)
+	if link == nil {
 		return false
 	}
 	// A caller that did not translate a FakeDNS IP (original == target) cannot safely share a
 	// link for a different FakeDNS destination because secondary datagrams would reach the
 	// outbound as raw fake IPs without translation. Translating callers (proxy/tun and
-	// transport/internet/udp) pass target as the mapped FakeDNS domain (original != target).
-	if original == target && d.fakeDNSDomain(link.Content, original.Address) != "" {
-		if link.Outbound == nil || link.Outbound.OriginalTarget != original {
+	// routing.UDPDispatcher) pass target as the mapped FakeDNS domain (original != target).
+	if original == target && (link.Outbound == nil || link.Outbound.OriginalTarget != original) {
+		if domain, _ := d.fakeDNSDomain(link.Content, original.Address); domain != "" {
 			return false
 		}
 	}
@@ -214,32 +204,14 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 	if !ok || candidate.SelectedTag != ended {
 		return false
 	}
-	if hasOwner {
-		return candidate.SameOwner(settledOwner)
-	}
-	return true
-}
-
-// pinnedRouteMatcher is a router that evaluates a flow's pinned snapshot coherently (both pinned
-// rules and pinned selections from the same atomic snapshot) without firing rule webhooks.
-type pinnedRouteMatcher interface {
-	MatchPinnedRoute(routing.Context) (routing.Route, error)
+	return candidate.SameOwner(settledOwner)
 }
 
 // routeHandlerOf is the route and outbound routedDispatch gives a decision from link's pinned
 // snapshot: the default one when no rule takes it, none when the rule's outbound does not exist.
 func (d *DefaultDispatcher) routeHandlerOf(link *routing_session.Context) (routing.Route, outbound.Handler) {
-	if d.router != nil {
-		var route routing.Route
-		var err error
-		if matcher, can := d.router.(pinnedRouteMatcher); can {
-			route, err = matcher.MatchPinnedRoute(link)
-		} else if matcher, can := d.router.(routeMatcher); can {
-			route, err = matcher.MatchRoute(link)
-		} else {
-			route, err = d.router.PickRoute(link)
-		}
-		if err == nil {
+	if d.router.Enabled() {
+		if route, err := d.router.MatchPinnedRoute(link); err == nil {
 			return route, d.ohm.GetHandler(route.GetOutboundTag())
 		}
 	}

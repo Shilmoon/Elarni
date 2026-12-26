@@ -7,9 +7,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::model::{PolicyGroupRuntime, RouteModelV2};
 use crate::policy::{
-    ManagedListState, MissingManagedListBehavior, PolicyCatalogContext, PolicyError, PolicyGroup,
-    PolicySlotMap, ROUTING_POLICY_VERSION, ResolvedRouteModelV2, RouteModelV2Options,
-    RoutingPolicy, ServerRef, ValidationMode, resolve_effective_route_model_v2,
+    ManagedListState, PolicyCatalogContext, PolicyError, PolicyGroup, PolicySlotMap,
+    ROUTING_POLICY_VERSION, ResolvedRouteModelV2, RouteModelV2Options, RoutingPolicy, ServerRef,
+    ValidationMode, resolve_effective_route_model_v2,
 };
 use crate::routing::HappRoutingProfile;
 
@@ -60,7 +60,6 @@ impl PlanRoute {
         let options = RouteModelV2Options {
             validation_mode: ValidationMode::TrustedRepair,
             catalog: Some(catalog),
-            missing_managed_lists: MissingManagedListBehavior::Record,
             after: Some(slots),
         };
         resolve_effective_route_model_v2(profile, self.policy.as_ref(), &self.lists, &options)

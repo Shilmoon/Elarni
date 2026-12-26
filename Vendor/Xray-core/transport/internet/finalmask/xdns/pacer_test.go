@@ -2,6 +2,7 @@ package xdns
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +14,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -114,10 +115,7 @@ var heldClients = map[string]func(t *testing.T, a *account) (clients []*xdnsClie
 			}, func() { close(gate) }
 	},
 	"by a UDP redial": func(t *testing.T, a *account) ([]*xdnsClient, func() [3][]time.Time, func() bool, func()) {
-		domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		domain := testDomain(t)
 		dest := &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}
 		held := make(chan struct{})
 		release := sync.OnceFunc(func() { close(held) })
@@ -134,13 +132,13 @@ var heldClients = map[string]func(t *testing.T, a *account) (clients []*xdnsClie
 		for range 2 {
 			first := newNotedPacketConn()
 			var dials atomic.Int32
-			resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+			resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
 				if dials.Add(1) == 1 {
-					return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+					return first, dest, nil
 				}
 				redials.Add(1)
 				<-held
-				return &net.PacketConnWrapper{PacketConn: &stampedPacketConn{inertPacketConn{done: make(chan struct{})}, stamp}, Dest: dest}, nil
+				return &stampedPacketConn{inertPacketConn{done: make(chan struct{})}, stamp}, dest, nil
 			}})
 			if err != nil {
 				t.Fatal(err)
@@ -327,7 +325,7 @@ func TestRefusedWriteSendsNothingAndCloseReturnsEveryCredit(t *testing.T) {
 		if err == nil {
 			continue
 		}
-		if n != 0 || !errors.Is(err, finalmask.ErrBackpressure) {
+		if n != 0 || !errors.Is(err, internet.ErrBackpressure) {
 			t.Fatalf("the write without credit returned %d, %v", n, err)
 		}
 		break
@@ -359,7 +357,7 @@ func TestWriteReservesAllItsQuestionsOrNone(t *testing.T) {
 	a, clock := testAccount(l)
 	h := newHarnessOn(t, a, clock, 2, 1, TypeTXT)
 	six := bytes.Repeat([]byte{'x'}, 6*(h.domain.cap-15))
-	if n, err := h.c.WriteTo(six, nil); n != 0 || !errors.Is(err, finalmask.ErrBackpressure) {
+	if n, err := h.c.WriteTo(six, nil); n != 0 || !errors.Is(err, internet.ErrBackpressure) {
 		t.Fatalf("a packet of six fragments with credit for five returned %d, %v", n, err)
 	}
 	if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.refused != 6 {
@@ -531,10 +529,7 @@ func TestStalledWriteSendsNoCatchUpBurst(t *testing.T) {
 			l.EndpointRate = 100
 			clock := &testClock{t: time.Now()}
 			a := newAccount(l, clock.now)
-			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+			domain := testDomain(t)
 			s := &stall{now: a.now, entered: make(chan struct{}), release: make(chan struct{})}
 			release := sync.OnceFunc(func() { close(s.release) })
 			t.Cleanup(release)
@@ -544,8 +539,8 @@ func TestStalledWriteSendsNoCatchUpBurst(t *testing.T) {
 				var resolvers []Resolver
 				for i := range 2 {
 					conn := &stallingPacketConn{inertPacketConn{done: make(chan struct{})}, s, i}
-					resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-						return &net.PacketConnWrapper{PacketConn: conn, Dest: dest}, nil
+					resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: dest.String()}, &internet.MaskDialer{DialUDP: func(_ context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
+						return conn, dest, nil
 					}})
 					if err != nil {
 						t.Fatal(err)

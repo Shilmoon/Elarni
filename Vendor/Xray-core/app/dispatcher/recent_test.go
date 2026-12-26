@@ -8,15 +8,15 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type recentHandler struct {
@@ -24,12 +24,17 @@ type recentHandler struct {
 	config *serial.TypedMessage
 }
 
-func (h recentHandler) Start() error                              { return nil }
-func (h recentHandler) Close() error                              { return nil }
-func (h recentHandler) Tag() string                               { return h.tag }
-func (h recentHandler) Dispatch(context.Context, *transport.Link) {}
-func (h recentHandler) SenderSettings() *serial.TypedMessage      { return nil }
-func (h recentHandler) ProxySettings() *serial.TypedMessage       { return h.config }
+func (h recentHandler) Start() error                         { return nil }
+func (h recentHandler) Close() error                         { return nil }
+func (h recentHandler) Tag() string                          { return h.tag }
+func (h recentHandler) Dispatch(context.Context, *buf.Link)  {}
+func (h recentHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (h recentHandler) ProxySettings() *serial.TypedMessage  { return h.config }
+
+// blockingHandler has the firewall of a blackhole outbound (app/proxyman/outbound).
+type blockingHandler struct{ recentHandler }
+
+func (blockingHandler) Blocks() bool { return true }
 
 func appContext(port net.Port, find func() (int, string, string, error)) *routing_session.Context {
 	link := &routing_session.Context{
@@ -46,25 +51,24 @@ func appContext(port net.Port, find func() (int, string, string, error)) *routin
 // and routes it again; the list shows it once, with the app the first decision found and the
 // outbound the last one chose.
 func TestRecentConnectionsJoinARoutedAgainConnection(t *testing.T) {
-	var recent recentConnections
+	dispatcher := &DefaultDispatcher{}
+	recent := &dispatcher.recent
 	recent.reset()
 	reentry := recentHandler{"elarni-apps-0", &serial.TypedMessage{Type: "xray.proxy.loopback.Config"}}
 	direct := recentHandler{"elarni-direct", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}
-	block := recentHandler{"elarni-block", &serial.TypedMessage{Type: "xray.proxy.blackhole.Config"}}
+	block := blockingHandler{recentHandler{"elarni-block", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}}
 	proxy := recentHandler{"elarni-proxy", nil}
 	destination := net.TCPDestination(net.ParseAddress("192.0.2.1"), 443)
 
 	found := appContext(50000, func() (int, string, string, error) { return 42, "claude", "/opt/claude/claude", nil })
 	found.NoteProcessAncestor("/opt/claude/launcher")
-	recent.record(7, found, destination, reentry, "elarni-per-app-listed")
-	recent.record(7, appContext(50000, nil), destination, proxy, "")
-	recent.record(8, appContext(50001, func() (int, string, string, error) { return 0, "", "", errors.New("not found") }), destination, block, "elarni-per-app-other")
-	recent.record(9, appContext(50002, nil), destination, direct, "")
+	recent.recordOwned(7, found, destination, reentry, "elarni-per-app-listed", routing.FlowOwnership{})
+	recent.recordOwned(7, appContext(50000, nil), destination, proxy, "", routing.FlowOwnership{})
+	recent.recordOwned(8, appContext(50001, func() (int, string, string, error) { return 0, "", "", errors.New("not found") }), destination, block, "elarni-per-app-other", routing.FlowOwnership{})
+	recent.recordOwned(9, appContext(50002, nil), destination, direct, "", routing.FlowOwnership{})
 	// The core's own traffic has no source.
-	recent.record(10, &routing_session.Context{Inbound: &session.Inbound{Tag: "elarni-dns-client"}}, destination, direct, "")
+	recent.recordOwned(10, &routing_session.Context{Inbound: &session.Inbound{Tag: "elarni-dns-client"}}, destination, direct, "", routing.FlowOwnership{})
 
-	dispatcher := &DefaultDispatcher{}
-	dispatcher.recent.epoch, dispatcher.recent.seq, dispatcher.recent.entries = recent.epoch, recent.seq, recent.entries
 	epoch, seq, entries := dispatcher.RecentConnections(0)
 	if epoch == 0 || seq != 4 || len(entries) != 3 {
 		t.Fatalf("epoch %d seq %d entries %+v", epoch, seq, entries)
@@ -95,7 +99,7 @@ func TestRecentConnectionsListABareAddress(t *testing.T) {
 	direct := recentHandler{"elarni-direct", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}
 	for id, address := range []string{"2001:db8::1", "192.0.2.1"} {
 		link := &routing_session.Context{Inbound: &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, net.Port(50000+id))}}
-		recent.record(uint32(id+1), link, net.TCPDestination(net.ParseAddress(address), 443), direct, "")
+		recent.recordOwned(uint32(id+1), link, net.TCPDestination(net.ParseAddress(address), 443), direct, "", routing.FlowOwnership{})
 		if host := recent.entries[id].Host; host != address {
 			t.Fatalf("%s is listed as %s", address, host)
 		}
@@ -105,29 +109,24 @@ func TestRecentConnectionsListABareAddress(t *testing.T) {
 // The list keeps the newest connections; a connection routed again after older ones were
 // dropped still finds its entry, and dropped ones stop waiting.
 func TestRecentConnectionsKeepTheNewest(t *testing.T) {
-	var recent recentConnections
+	dispatcher := &DefaultDispatcher{}
+	recent := &dispatcher.recent
 	recent.reset()
 	reentry := recentHandler{"elarni-apps-0", &serial.TypedMessage{Type: "xray.proxy.loopback.Config"}}
 	direct := recentHandler{"elarni-direct", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}
 	destination := net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)
 	const total = recentCapacity*2 + 17
 	for id := uint32(1); id <= total; id++ {
-		recent.record(id, appContext(net.Port(id), nil), destination, reentry, "")
+		recent.recordOwned(id, appContext(net.Port(id), nil), destination, reentry, "", routing.FlowOwnership{})
 	}
 	if len(recent.entries) != recentCapacity || len(recent.reentered) != recentCapacity {
 		t.Fatalf("%d entries, %d wait to be routed again", len(recent.entries), len(recent.reentered))
 	}
-	dispatcher := &DefaultDispatcher{}
-	read := func() []RecentConnection {
-		dispatcher.recent.entries, dispatcher.recent.seq = recent.entries, recent.seq
-		_, _, entries := dispatcher.RecentConnections(0)
-		return entries
-	}
 	// The oldest kept connection and the newest, routed again.
 	oldest := uint32(total - recentCapacity + 1)
-	recent.record(oldest, appContext(net.Port(oldest), nil), destination, direct, "")
-	recent.record(total, appContext(net.Port(total), nil), destination, direct, "")
-	entries := read()
+	recent.recordOwned(oldest, appContext(net.Port(oldest), nil), destination, direct, "", routing.FlowOwnership{})
+	recent.recordOwned(total, appContext(net.Port(total), nil), destination, direct, "", routing.FlowOwnership{})
+	_, _, entries := dispatcher.RecentConnections(0)
 	if len(entries) != recentCapacity {
 		t.Fatalf("%d entries", len(entries))
 	}
@@ -137,8 +136,8 @@ func TestRecentConnectionsKeepTheNewest(t *testing.T) {
 		}
 	}
 	// A dropped connection starts a new entry, which drops the oldest.
-	recent.record(1, appContext(1, nil), destination, direct, "")
-	entries = read()
+	recent.recordOwned(1, appContext(1, nil), destination, direct, "", routing.FlowOwnership{})
+	_, _, entries = dispatcher.RecentConnections(0)
 	if newest := entries[len(entries)-1]; len(entries) != recentCapacity || newest.Key != total+1 || newest.Kind != "direct" {
 		t.Fatalf("%d entries, newest %+v", len(entries), newest)
 	}
@@ -160,7 +159,7 @@ func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
 	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
 	f.handlers.handlers["elarni-policy-client-a"] = recentHandler{"elarni-policy-client-a", nil}
 	f.handlers.handlers["elarni-policy-client-b"] = recentHandler{"elarni-policy-client-b", nil}
-	f.handlers.handlers["elarni-policy-block"] = recentHandler{"elarni-policy-block", &serial.TypedMessage{Type: "xray.proxy.blackhole.Config"}}
+	f.handlers.handlers["elarni-policy-block"] = blockingHandler{recentHandler{"elarni-policy-block", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}}
 	cfg := &router.Config{
 		BalancingRule: []*router.BalancingRule{
 			{Tag: "elarni-policy-g1-secret", OutboundSelector: []string{"none"}},
@@ -192,13 +191,13 @@ func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
 		dR, dW := pipe.New(pipe.WithoutSizeLimit())
 		common.Interrupt(uW)
 		common.Interrupt(dR)
-		common.Must(f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: uR, Writer: dW}))
+		common.Must(f.d.DispatchLink(ctx, openTarget, &buf.Link{Reader: uR, Writer: dW}))
 	}
 
 	// Flow 1: loopback re-entry into G1 (gen 1 -> client-a), then switch G1 -> client-b (gen 2),
 	// then Flow 2 (G1 gen 2), Flow 3 (blocked G2), and a probe (must be excluded).
 	dispatchOne(52001, false)
-	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1-secret", "elarni-policy-client-b"))
+	common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1-secret", Member: "elarni-policy-client-b"}}))
 	dispatchOne(52001, false)
 	dispatchOne(52002, false)
 	dispatchOne(52001, true) // probe: excluded!
@@ -210,7 +209,7 @@ func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
 	first, second, blocked := entries[0], entries[1], entries[2]
 	if first.Outbound != "elarni-policy-client-a" || first.PolicyGroup != "elarni-policy-g1-secret" ||
 		first.PolicyGroupGeneration != 1 || first.PolicyRevision != 42 || first.PolicyRuleTag != "r-g1-reentry" ||
-		first.FlowRole != routing.FlowOwnerPolicyGroup || len(first.Rules) != 2 ||
+		len(first.Rules) != 2 ||
 		first.Rules[0] != "elarni-per-app-listed-0" || first.Rules[1] != "r-g1-reentry" {
 		t.Fatalf("first entry lost immutable dispatch ownership: %+v", first)
 	}

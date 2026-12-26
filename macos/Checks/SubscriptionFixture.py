@@ -34,16 +34,10 @@ class Handler(BaseHTTPRequestHandler):
             with Handler._lock:
                 count = Handler.info_requests
             body = str(count).encode()
-        elif target.path == "/binary-resource":
-            body = bytes([0, 255, 128, 7]) * 1024
-        elif target.path == "/redirect" or target.path.startswith(("/long/", "/longpage/")):
+        elif target.path == "/redirect" or target.path.startswith("/longpage/"):
             # /longpage/ ends at a 3x-ui account page, whose feed is one more target to approve.
             raw_prefix, _, tail = target.path.rpartition("/")
-            if raw_prefix == "/long":
-                prefix = "/long"
-                end = "/feed"
-                step = int(tail)
-            elif raw_prefix == "/longpage":
+            if raw_prefix == "/longpage":
                 prefix = "/longpage"
                 end = "/feed?format=info"
                 step = int(tail)

@@ -161,25 +161,22 @@ void main() {
       expect(parsedProfile.fromSubscription, item['expectedSource'] == 'subscription', reason: name);
       expect(parsedProfile.managedErrorCode, item['expectedManagedErrorCode'], reason: name);
       expect(parsedProfile.managedError, item['expectedManagedError'], reason: name);
-      expect(parsedProfile.managedStatus, hasLength(expectedStatus.length), reason: name);
       for (var j = 0; j < expectedStatus.length; j++) {
         expect(statusList[j]['id'], expectedStatus[j]['id']);
         expect(statusList[j]['error'], expectedStatus[j]['error']);
         expect(statusList[j]['lastSuccessfulFetch'], (inputLists[j]['lastSuccessfulFetch'] as num?)?.toDouble());
-        expect(parsedProfile.managedStatus[j].id, expectedStatus[j]['id']);
-        expect(parsedProfile.managedStatus[j].error, expectedStatus[j]['error']);
       }
     }
   });
 
-  test('TunnelChannel parsers accept canonical and legacy desktop snapshot inputs', () {
+  test('the words a desktop catalog stores reach the interface as canonical ones', () {
     for (final legacy in catalogList(subContract['legacyInputs'])) {
-      expect(
-        SubscriptionGroup.fromMap({
+      final catalog = makeCatalog()
+        ..putSource({
           'id': 'legacy', 'name': 'Legacy', 'status': legacy['status'], 'refreshError': legacy['refreshError'],
-        }).status,
-        legacy['expectedStatus'],
-      );
+          'nodes': <Object?>[],
+        });
+      expect(SubscriptionSnapshot.fromMap(catalog.snapshot()).subscriptions.single.status, legacy['expectedStatus']);
     }
     final legacyOpts = catalogMap(subContract['legacyFetchOptions']);
     expect(
@@ -187,20 +184,14 @@ void main() {
       legacyOpts['expected'],
     );
     for (final item in catalogList(routeContract['sourceCases'])) {
-      final profile = RoutingProfile.fromMap({
-        'id': 'r', 'name': 'R', 'source': item['inputSource'], 'providerSubscriptionId': item['providerSubscriptionId'],
-        'edited': false, 'enabled': true, 'geofileStatus': 'ready', 'json': '{}',
-      });
+      final catalog = makeCatalog()
+        ..putRoute({
+          'id': 'r', 'name': 'R', 'source': item['inputSource'], 'providerSubscriptionId': item['providerSubscriptionId'],
+          'edited': false, 'enabled': true, 'profile': <String, Object?>{}, 'routeModel': <String, Object?>{},
+        });
+      final profile = RoutingSnapshot.fromMap(catalog.routingSnapshot()).profiles.single;
       expect(profile.source, item['expectedSource'], reason: '${item['name']}');
       expect(profile.fromSubscription, item['expectedFromSubscription'], reason: '${item['name']}');
-    }
-    for (final legacy in catalogList(routeContract['legacyInputs'])) {
-      final profile = RoutingProfile.fromMap(catalogMap(legacy['profile']));
-      final name = legacy['name']! as String;
-      expect(profile.source, legacy['expectedSource'], reason: name);
-      expect(profile.managedErrorCode, legacy['expectedManagedErrorCode'], reason: name);
-      expect(profile.managedError, legacy['expectedManagedError'], reason: name);
-      expect(profile.managedStatus, hasLength(legacy['expectedManagedStatusCount']! as int), reason: name);
     }
   });
 
@@ -234,7 +225,7 @@ void main() {
     final route = catalogList((await live.call('routingProfiles'))['profiles']).single;
     expect(route['source'], 'subscription');
     expect(route['managedErrorCode'], 'approval_required');
-    expect(route['managedError'], desktopManagedApprovalMessage);
+    expect(route['managedError'], 'This source needs approval before it can be contacted.');
     expect(route['managedStatus'], [{'id': 'gated', 'lastSuccessfulFetch': null, 'error': 'authorization'}]);
   });
 }

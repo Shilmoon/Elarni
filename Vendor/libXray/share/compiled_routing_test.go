@@ -16,14 +16,14 @@ import (
 	"time"
 
 	dnsapp "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/app/dns/types"
 	appRouter "github.com/xtls/xray-core/app/router"
+	routingsession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/infra/conf"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -50,11 +50,11 @@ func compiledRoutingFixture(t *testing.T, name string) map[string]any {
 	return config
 }
 
-func pickCompiledRoute(t *testing.T, router routing.Router, inbound string, target xnet.Address) string {
+func pickCompiledRoute(t *testing.T, router *appRouter.Router, inbound string, target xnet.Destination) string {
 	t.Helper()
 	route, err := router.PickRoute(&routingsession.Context{
 		Inbound:  &session.Inbound{Tag: inbound},
-		Outbound: &session.Outbound{Target: xnet.TCPDestination(target, 443)},
+		Outbound: &session.Outbound{Target: target},
 		Content:  &session.Content{},
 	})
 	if err != nil {
@@ -63,10 +63,18 @@ func pickCompiledRoute(t *testing.T, router routing.Router, inbound string, targ
 	return route.GetOutboundTag()
 }
 
+func tcp(address string, port uint32) xnet.Destination {
+	return xnet.TCPDestination(xnet.ParseAddress(address), xnet.Port(port))
+}
+
+func udp(address string, port uint32) xnet.Destination {
+	return xnet.UDPDestination(xnet.ParseAddress(address), xnet.Port(port))
+}
+
 func TestCompiledRoutingMatchesIPRulesForHostnames(t *testing.T) {
 	instance, stop := startTrafficCore(t, compiledRoutingFixture(t, "outbound"))
 	defer stop()
-	router := instance.GetFeature(routing.RouterType()).(routing.Router)
+	router := instance.Router
 	for _, fixture := range []struct {
 		target xnet.Address
 		want   string
@@ -80,7 +88,7 @@ func TestCompiledRoutingMatchesIPRulesForHostnames(t *testing.T) {
 		{xnet.DomainAddress("outside.test"), "elarni-proxy"},
 		{xnet.ParseAddress("203.0.113.10"), "elarni-proxy"},
 	} {
-		if got := pickCompiledRoute(t, router, "elarni-socks", fixture.target); got != fixture.want {
+		if got := pickCompiledRoute(t, router, "elarni-socks", xnet.TCPDestination(fixture.target, 443)); got != fixture.want {
 			t.Errorf("%s: got %s, want %s", fixture.target, got, fixture.want)
 		}
 	}
@@ -160,19 +168,19 @@ func TestCompiledFakeDNSLeavesListedNamesToTheResolver(t *testing.T) {
 
 	instance, stop := startTrafficCore(t, config)
 	defer stop()
-	client := instance.GetFeature(dns.ClientType()).(dns.Client)
+	client := instance.DNS
 	option := dns.IPOption{IPv4Enable: true, FakeEnable: true}
 	_, pool, _ := net.ParseCIDR("198.18.0.0/15")
 
-	if ips, _, err := client.LookupIP("site.test", option); err != nil || len(ips) != 1 || !pool.Contains(ips[0]) {
+	if ips, _, err := client.LookupIP(context.Background(), "site.test", option); err != nil || len(ips) != 1 || !pool.Contains(ips[0]) {
 		t.Errorf("site.test: %v, %v; want a FakeDNS address", ips, err)
 	}
-	if ips, _, err := client.LookupIP("dns.msftncsi.com", option); err != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(131, 107, 255, 255)) {
+	if ips, _, err := client.LookupIP(context.Background(), "dns.msftncsi.com", option); err != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(131, 107, 255, 255)) {
 		t.Errorf("dns.msftncsi.com: %v, %v; want the resolver's 131.107.255.255", ips, err)
 	}
 	// A name the resolver does not know is not found; FakeDNS must not answer for it.
 	for _, name := range []string{"printer.lan", "nas", "router.home.arpa"} {
-		if ips, _, err := client.LookupIP(name, option); err == nil {
+		if ips, _, err := client.LookupIP(context.Background(), name, option); err == nil {
 			t.Errorf("%s: %v, want no answer", name, ips)
 		}
 	}
@@ -181,7 +189,7 @@ func TestCompiledFakeDNSLeavesListedNamesToTheResolver(t *testing.T) {
 func TestCompiledProviderReentryMatchesIPRulesForHostnames(t *testing.T) {
 	instance, stop := startTrafficCore(t, compiledRoutingFixture(t, "profile"))
 	defer stop()
-	router := instance.GetFeature(routing.RouterType()).(routing.Router)
+	router := instance.Router
 	for _, fixture := range []struct {
 		inbound string
 		target  xnet.Address
@@ -193,7 +201,7 @@ func TestCompiledProviderReentryMatchesIPRulesForHostnames(t *testing.T) {
 		{"elarni-provider", xnet.DomainAddress("named-loopback.test"), "proxy"},
 		{"elarni-provider", xnet.ParseAddress("192.0.2.10"), "proxy"},
 	} {
-		if got := pickCompiledRoute(t, router, fixture.inbound, fixture.target); got != fixture.want {
+		if got := pickCompiledRoute(t, router, fixture.inbound, xnet.TCPDestination(fixture.target, 443)); got != fixture.want {
 			t.Errorf("%s %s: got %s, want %s", fixture.inbound, fixture.target, got, fixture.want)
 		}
 	}
@@ -263,7 +271,7 @@ func TestCompiledAndroidPerAppRulesBlockFlowsWithoutAnOwner(t *testing.T) {
 		},
 	} {
 		instance, stop := startTrafficCore(t, compiledRoutingFixture(t, name))
-		router := instance.GetFeature(routing.RouterType()).(routing.Router)
+		router := instance.Router
 		for _, c := range wants {
 			route, err := router.PickRoute(&routingsession.Context{Inbound: owned(c.uid, c.destination),
 				Outbound: &session.Outbound{Target: c.destination}, Content: &session.Content{}})
@@ -480,7 +488,7 @@ func TestCompiledTunBlocksItsOwnSubnets(t *testing.T) {
 	if err := json.Unmarshal(compiledRoutingJSON, &fixtures); err != nil {
 		t.Fatal(err)
 	}
-	desktop, err := WindowsTunnelConfig(fixtures["tun"], "Elarni")
+	desktop, err := WindowsTunnelConfig(fixtures["tun"], "Elarni", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,12 +497,6 @@ func TestCompiledTunBlocksItsOwnSubnets(t *testing.T) {
 		t.Fatal(err)
 	}
 	desktopConfig["inbounds"] = []any{}
-	tcp := func(address string, port uint32) xnet.Destination {
-		return xnet.TCPDestination(xnet.ParseAddress(address), xnet.Port(port))
-	}
-	udp := func(address string, port uint32) xnet.Destination {
-		return xnet.UDPDestination(xnet.ParseAddress(address), xnet.Port(port))
-	}
 	for _, fixture := range []struct {
 		name          string
 		config        map[string]any
@@ -511,7 +513,7 @@ func TestCompiledTunBlocksItsOwnSubnets(t *testing.T) {
 		t.Run(fixture.name, func(t *testing.T) {
 			instance, stop := startTrafficCore(t, fixture.config)
 			defer stop()
-			router := instance.GetFeature(routing.RouterType()).(routing.Router)
+			router := instance.Router
 			for _, route := range []struct {
 				inbound string
 				target  xnet.Destination
@@ -530,15 +532,7 @@ func TestCompiledTunBlocksItsOwnSubnets(t *testing.T) {
 				{"elarni-tun", tcp("198.51.100.20", 443), fixture.rangeOutbound},
 				{"elarni-tun", tcp("fdfe:dcba:9876::10", 443), fixture.otherOutbound},
 			} {
-				picked, err := router.PickRoute(&routingsession.Context{
-					Inbound:  &session.Inbound{Tag: route.inbound},
-					Outbound: &session.Outbound{Target: route.target},
-					Content:  &session.Content{},
-				})
-				if err != nil {
-					t.Fatalf("%s: %v", route.target, err)
-				}
-				if got := picked.GetOutboundTag(); got != route.want {
+				if got := pickCompiledRoute(t, router, route.inbound, route.target); got != route.want {
 					t.Errorf("%s: got %s, want %s", route.target, got, route.want)
 				}
 			}
@@ -551,12 +545,6 @@ func TestCompiledTunBlocksItsOwnSubnets(t *testing.T) {
 // 192.0.2.3 arrives there and must end at once too, while DNS on 53 and the addresses next to
 // the subnet keep their routes. With the TUN backend the SOCKS inbound serves local apps only.
 func TestCompiledNativeBackendBlocksTheAppleTunnelSubnets(t *testing.T) {
-	tcp := func(address string, port uint32) xnet.Destination {
-		return xnet.TCPDestination(xnet.ParseAddress(address), xnet.Port(port))
-	}
-	udp := func(address string, port uint32) xnet.Destination {
-		return xnet.UDPDestination(xnet.ParseAddress(address), xnet.Port(port))
-	}
 	for _, fixture := range []struct {
 		name   string
 		blocks bool
@@ -564,33 +552,22 @@ func TestCompiledNativeBackendBlocksTheAppleTunnelSubnets(t *testing.T) {
 		t.Run(fixture.name, func(t *testing.T) {
 			instance, stop := startTrafficCore(t, compiledRoutingFixture(t, fixture.name))
 			defer stop()
-			router := instance.GetFeature(routing.RouterType()).(routing.Router)
-			pick := func(target xnet.Destination) string {
-				picked, err := router.PickRoute(&routingsession.Context{
-					Inbound:  &session.Inbound{Tag: "elarni-socks"},
-					Outbound: &session.Outbound{Target: target},
-					Content:  &session.Content{},
-				})
-				if err != nil {
-					t.Fatalf("%s: %v", target, err)
-				}
-				return picked.GetOutboundTag()
-			}
+			router := instance.Router
 			for _, target := range []xnet.Destination{
 				tcp("192.0.2.1", 853), udp("192.0.2.3", 137), tcp("192.0.2.2", 443),
 				tcp("2001:db8::1", 853), udp("2001:db8::3", 5353),
 			} {
-				if got := pick(target); (got == "elarni-block") != fixture.blocks {
+				if got := pickCompiledRoute(t, router, "elarni-socks", target); (got == "elarni-block") != fixture.blocks {
 					t.Errorf("%s: got %s, blocked %t", target, got, fixture.blocks)
 				}
 			}
 			for _, target := range []xnet.Destination{udp("192.0.2.1", 53), tcp("2001:db8::1", 53)} {
-				if got := pick(target); got != "elarni-dns" {
+				if got := pickCompiledRoute(t, router, "elarni-socks", target); got != "elarni-dns" {
 					t.Errorf("%s: got %s, want elarni-dns", target, got)
 				}
 			}
 			for _, target := range []xnet.Destination{tcp("192.0.2.4", 443), tcp("2001:db8::4", 443)} {
-				if got := pick(target); got == "elarni-block" {
+				if got := pickCompiledRoute(t, router, "elarni-socks", target); got == "elarni-block" {
 					t.Errorf("%s, outside the tunnel's subnets, is blocked", target)
 				}
 			}
@@ -666,7 +643,7 @@ func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
 	instance, stop := startTrafficCore(t, cfg)
 	defer stop()
 
-	r := instance.GetFeature(routing.RouterType()).(*appRouter.Router)
+	r := instance.Router
 	if _, err := r.InstallPolicyGroups(appRouter.PolicyConfig{
 		Revision: manifest.Revision,
 		BlockTag: manifest.BlockTag,
@@ -678,8 +655,8 @@ func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	dnsClient := instance.GetFeature(dns.ClientType()).(dns.ContextClient)
-	fakeEngine := instance.GetFeature((*dns.FakeDNSEngine)(nil)).(dns.FakeDNSEngine)
+	dnsClient := instance.DNS
+	fakeEngine := instance.FakeDNS
 
 	pickAndLookup := func(wantMember string) (net.IP, net.IP, uint64) {
 		t.Helper()
@@ -703,11 +680,11 @@ func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
 			Member:          wantMember,
 			OwnerGeneration: gen,
 		})
-		ips4, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", dns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
+		ips4, _, err := dnsClient.LookupIP(ctx, "app.policy.test", dns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
 		if err != nil || len(ips4) != 1 || ips4[0].To4() == nil {
 			t.Fatalf("compiled FakeDNS v4 lookup under %s = (%v, %v)", wantMember, ips4, err)
 		}
-		ips6, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", dns.IPOption{IPv4Enable: false, IPv6Enable: true, FakeEnable: true})
+		ips6, _, err := dnsClient.LookupIP(ctx, "app.policy.test", dns.IPOption{IPv4Enable: false, IPv6Enable: true, FakeEnable: true})
 		if err != nil || len(ips6) != 1 || ips6[0].To4() != nil {
 			t.Fatalf("compiled FakeDNS v6 lookup under %s = (%v, %v)", wantMember, ips6, err)
 		}
@@ -715,7 +692,7 @@ func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
 	}
 
 	v4A, v6A, genA := pickAndLookup(memberA)
-	if _, err := r.SelectPolicyGroup(group.BalancerTag, memberB); err != nil {
+	if _, err := r.UpdatePolicySelections([]appRouter.PolicySelectionUpdate{{Balancer: group.BalancerTag, Member: memberB}}); err != nil {
 		t.Fatal(err)
 	}
 	v4B, v6B, genB := pickAndLookup(memberB)
@@ -768,16 +745,8 @@ func TestCompiledPolicyInheritedDNSPinVariants(t *testing.T) {
 			cfg["inbounds"] = []any{}
 			instance, stop := startTrafficCore(t, cfg)
 			defer stop()
-			r := instance.GetFeature(routing.RouterType()).(routing.Router)
-			route, err := r.PickRoute(&routingsession.Context{
-				Inbound:  &session.Inbound{Tag: tc.inboundTag},
-				Outbound: &session.Outbound{Target: xnet.UDPDestination(xnet.ParseAddress(tc.resolverIP), tc.port)},
-				Content:  &session.Content{},
-			})
-			if err != nil {
-				t.Fatalf("PickRoute(%s -> %s:%d/udp): %v", tc.inboundTag, tc.resolverIP, tc.port, err)
-			}
-			if got := route.GetOutboundTag(); got != "proxy" {
+			r := instance.Router
+			if got := pickCompiledRoute(t, r, tc.inboundTag, xnet.UDPDestination(xnet.ParseAddress(tc.resolverIP), tc.port)); got != "proxy" {
 				t.Fatalf("%s: UDP resolver route = %q, want %q (must never escape to direct)", tc.name, got, "proxy")
 			}
 		})
@@ -814,28 +783,22 @@ func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
 			} `json:"manifest"`
 			MediaBalancer   string `json:"mediaBalancer"`
 			WorkBalancer    string `json:"workBalancer"`
-			BlockedBalancer string `json:"blockedBalancer"`
 			MediaMemberATag string `json:"mediaMemberATag"`
 			SharedMemberTag string `json:"sharedMemberTag"`
 			Cases           []struct {
-				Name             string `json:"name"`
-				XrayTarget       string `json:"xrayTarget"`
-				IsIP             bool   `json:"isIp"`
-				WantTag          string `json:"wantTag"`
-				RuleID           string `json:"ruleId"`
-				Blocked          bool   `json:"blocked"`
-				AlsoMatchCount   int    `json:"alsoMatchCount"`
-				FirstAlsoKind    string `json:"firstAlsoKind"`
-				GroupID          string `json:"groupId"`
-				DefaultProxyKind string `json:"defaultProxyKind"`
+				Name       string `json:"name"`
+				XrayTarget string `json:"xrayTarget"`
+				IsIP       bool   `json:"isIp"`
+				WantTag    string `json:"wantTag"`
+				RuleID     string `json:"ruleId"`
+				Blocked    bool   `json:"blocked"`
+				GroupID    string `json:"groupId"`
 			} `json:"cases"`
 		} `json:"main"`
 		MissingGeoConfig map[string]any `json:"missingGeoConfig"`
 		OnDemand         struct {
-			Config        map[string]any `json:"config"`
-			FixedTag      string         `json:"fixedTag"`
-			RustNote      string         `json:"rustNote"`
-			RustUncertain bool           `json:"rustUncertain"`
+			Config   map[string]any `json:"config"`
+			FixedTag string         `json:"fixedTag"`
 		} `json:"onDemand"`
 	}
 	if err := json.Unmarshal(rawBundle, &bundle); err != nil {
@@ -874,19 +837,16 @@ func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
 	instance, stop := startTrafficCore(t, cfg)
 	defer stop()
 
-	r := instance.GetFeature(routing.RouterType()).(*appRouter.Router)
+	r := instance.Router
 	var groupConfigs []appRouter.PolicyGroupConfig
 	for _, g := range bundle.Main.Manifest.Groups {
 		members := make([]string, len(g.Members))
 		for i, m := range g.Members {
 			members[i] = m.Tag
 		}
-		initial := ""
-		switch g.Balancer {
-		case bundle.Main.MediaBalancer, bundle.Main.WorkBalancer:
+		initial := "" // blocked / no available servers -> fail closed to BlockTag
+		if g.Balancer == bundle.Main.MediaBalancer || g.Balancer == bundle.Main.WorkBalancer {
 			initial = bundle.Main.SharedMemberTag
-		case bundle.Main.BlockedBalancer:
-			initial = "" // blocked / no available servers -> fail closed to BlockTag
 		}
 		groupConfigs = append(groupConfigs, appRouter.PolicyGroupConfig{
 			Balancer: g.Balancer,
@@ -940,7 +900,7 @@ func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
 	}
 
 	// Verify live group switch on g-media updates youtube.com while leaving g-work on SharedMemberTag.
-	if _, err := r.SelectPolicyGroup(bundle.Main.MediaBalancer, bundle.Main.MediaMemberATag); err != nil {
+	if _, err := r.UpdatePolicySelections([]appRouter.PolicySelectionUpdate{{Balancer: bundle.Main.MediaBalancer, Member: bundle.Main.MediaMemberATag}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pick("elarni-tun", "www.youtube.com", false); got != bundle.Main.MediaMemberATag {
@@ -975,19 +935,15 @@ func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
 	// 3. IPOnDemand uncertainty parity: earlier Direct IP rule supersedes later fixed domain rule
 	// when the name resolves into 198.51.100.0/24, matching Rust note=addressFirst & uncertain=true.
 	t.Run("ip-on-demand-uncertainty", func(t *testing.T) {
-		if bundle.OnDemand.RustNote != "addressFirst" || !bundle.OnDemand.RustUncertain {
-			t.Fatalf("unexpected Rust IPOnDemand verdict: note=%q uncertain=%v",
-				bundle.OnDemand.RustNote, bundle.OnDemand.RustUncertain)
-		}
 		odCfg := bundle.OnDemand.Config
 		odCfg["inbounds"] = []any{}
 		odInst, odStop := startTrafficCore(t, odCfg)
 		defer odStop()
-		odRouter := odInst.GetFeature(routing.RouterType()).(routing.Router)
-		if got := pickCompiledRoute(t, odRouter, "elarni-tun", xnet.DomainAddress("ondemand-hit-ip.test")); got != "elarni-direct" {
+		odRouter := odInst.Router
+		if got := pickCompiledRoute(t, odRouter, "elarni-tun", xnet.TCPDestination(xnet.DomainAddress("ondemand-hit-ip.test"), 443)); got != "elarni-direct" {
 			t.Fatalf("ondemand-hit-ip.test = %q, want elarni-direct (earlier IP rule wins under IPOnDemand)", got)
 		}
-		if got := pickCompiledRoute(t, odRouter, "elarni-tun", xnet.DomainAddress("ondemand-miss-ip.test")); got != bundle.OnDemand.FixedTag {
+		if got := pickCompiledRoute(t, odRouter, "elarni-tun", xnet.TCPDestination(xnet.DomainAddress("ondemand-miss-ip.test"), 443)); got != bundle.OnDemand.FixedTag {
 			t.Fatalf("ondemand-miss-ip.test = %q, want %q", got, bundle.OnDemand.FixedTag)
 		}
 	})

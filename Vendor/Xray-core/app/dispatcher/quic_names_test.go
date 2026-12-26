@@ -10,13 +10,9 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // quicInitial returns the first datagram a QUIC client sends for the server name.
@@ -42,8 +38,6 @@ func quicInitial(t *testing.T, name string) []byte {
 // Elarni: a QUIC connection whose UDP flow idled out goes on with a short-header packet. The new
 // flow was routed by address alone, so a connection proxied by its name resumed on another outbound.
 func TestAResumedQUICFlowKeepsItsName(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	listed, err := geodata.ParseDomainRules([]string{"full:video.test"}, geodata.Domain_Substr)
 	common.Must(err)
 	var picked string
@@ -78,17 +72,7 @@ func TestAResumedQUICFlowKeepsItsName(t *testing.T) {
 		{"QUIC names not asked for", app, site, short, []string{"http", "tls"}, "direct"},
 	} {
 		picked = ""
-		outbound := &session.Outbound{}
-		ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun", Source: c.source})
-		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{outbound})
-		ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
-			Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: c.sniff,
-		}})
-		reader, writer := pipe.New(pipe.WithoutSizeLimit())
-		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, c.payload)))
-		_, downlink := pipe.New(pipe.WithoutSizeLimit())
-		common.Must(d.DispatchLink(ctx, c.dest, &transport.Link{Reader: reader, Writer: downlink}))
+		outbound := enterSniffed(d, session.Inbound{Tag: "tun", Source: c.source}, c.dest, c.sniff, c.payload)
 		if picked != c.want || outbound.Target != c.dest {
 			t.Errorf("%s: routed to %q with target %v, want %q with %v", c.name, picked, outbound.Target, c.want, c.dest)
 		}

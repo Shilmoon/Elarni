@@ -2,24 +2,12 @@
 
 use serde_json::{Value, json};
 
-use crate::ffi::{
-    ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
 use crate::model::RouteAction;
 use crate::routing::{HappRoutingProfile, ManagedDestination, merge_managed_routing};
+use crate::test_support::ffi;
 
 pub(crate) fn request(operation: &str, payload: Value) -> Result<Value, Value> {
-    let raw = json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-    let handle = elarni_handle_new();
-    let mut out = ElarniBuffer::default();
-    // SAFETY: the handle and the request live through the call; the reply is copied, then freed.
-    let (status, reply) = unsafe {
-        let status = elarni_request(handle, raw.as_ptr(), raw.len(), &mut out);
-        let reply = std::slice::from_raw_parts(out.data, out.len).to_vec();
-        elarni_buffer_free(out);
-        elarni_handle_free(handle);
-        (status, serde_json::from_slice(&reply).unwrap())
-    };
+    let (status, reply) = ffi(operation, payload);
     if status == 0 { Ok(reply) } else { Err(reply) }
 }
 

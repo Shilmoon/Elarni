@@ -4,10 +4,6 @@ use hickory_proto::{
 };
 use std::net::IpAddr;
 
-pub fn remove_ipv6_entries(message: &mut Message) {
-    message.answers.retain(|answer| !matches!(&answer.data, RData::AAAA(_)));
-}
-
 pub fn extract_ipaddr_from_dns_message(message: &Message) -> Result<IpAddr, String> {
     if message.metadata.response_code != ResponseCode::NoError {
         return Err(format!("{:?}", message.metadata.response_code));

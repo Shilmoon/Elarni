@@ -10,9 +10,8 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Elarni: a UDP request of VLESS or VMess has one address, in its header. The packets after it carry none, and the
@@ -21,8 +20,8 @@ import (
 // and to the people in the call. Those peers' datagrams went to the first one.
 
 // OnePeerRequest reports whether a UDP request to target is a plain one, which CarryPeers has to run.
-func OnePeerRequest(target net.Destination, cone bool) bool {
-	return target.Network == net.Network_UDP && (!cone || target.Port == 53 || target.Port == 443)
+func OnePeerRequest(target net.Destination) bool {
+	return target.Network == net.Network_UDP && (target.Port == 53 || target.Port == 443)
 }
 
 // othersLimit bounds what waits for the connection of the other peers, in bytes. More is dropped.
@@ -34,10 +33,10 @@ const othersLimit = 256 * 1024
 //
 // The two end on their own. Without the first, the second carries the first peer as well; the second is opened again
 // for the next datagram that needs it. The flow is over when both have ended.
-func CarryPeers(ctx context.Context, link *transport.Link, connect func(ctx context.Context, link *transport.Link, everyPeer bool) error) error {
+func CarryPeers(ctx context.Context, link *buf.Link, connect func(ctx context.Context, link *buf.Link, everyPeer bool) error) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	f := &peerFlow{ctx: ctx, link: link, connect: connect, outbounds: outbounds, target: outbounds[len(outbounds)-1].Target, reading: make(chan struct{}, 1), over: make(chan struct{})}
-	first := &transport.Link{Reader: targetReader{f}, Writer: targetWriter{f}}
+	first := &buf.Link{Reader: targetReader{f}, Writer: targetWriter{f}}
 	if timeout, ok := link.Reader.(buf.TimeoutReader); ok {
 		first.Reader = targetTimeoutReader{targetReader{f}, timeout}
 	}
@@ -58,8 +57,8 @@ func CarryPeers(ctx context.Context, link *transport.Link, connect func(ctx cont
 
 type peerFlow struct {
 	ctx       context.Context
-	link      *transport.Link
-	connect   func(ctx context.Context, link *transport.Link, everyPeer bool) error
+	link      *buf.Link
+	connect   func(ctx context.Context, link *buf.Link, everyPeer bool) error
 	outbounds []*session.Outbound
 	target    net.Destination
 
@@ -119,7 +118,7 @@ func (f *peerFlow) openOthers(peer net.Destination) {
 	outbound.OriginalTarget, outbound.Target, outbound.RouteTarget = peer, peer, net.Destination{}
 	ctx := session.ContextWithOutbounds(f.ctx, append(f.outbounds[:last:last], &outbound))
 	go func() {
-		err := f.connect(ctx, &transport.Link{Reader: uplink, Writer: othersWriter{f, peer, uplink, others}}, true)
+		err := f.connect(ctx, &buf.Link{Reader: uplink, Writer: othersWriter{f, peer, uplink, others}}, true)
 		if err != nil {
 			errors.LogInfoInner(ctx, err, "the connection of a socket's other peers ended")
 		}

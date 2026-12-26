@@ -863,17 +863,6 @@ final class LinuxSystemProxy implements SystemProxy {
     return failure ?? const OSError('system proxy restore incomplete');
   }
 
-  /// Restores GNOME and (on Plasma) KDE independently: each backend is only
-  /// overwritten if it still points at [port].
-  Future<void> restoreIfPointingAt(int port, ProxySettings previous) async {
-    final failure = await restoreWithProgress(
-      port,
-      previous,
-      persist: (_) async {},
-    );
-    if (failure != null) throw failure;
-  }
-
   @override
   bool pointsAt(ProxySettings settings, int port) =>
       _gnomePointsAt(settings['gnome'], port) ||

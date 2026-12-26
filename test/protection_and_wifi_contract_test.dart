@@ -7,27 +7,12 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Map<String, Object?> _loadFixture() {
-  var dir = Directory.current.absolute;
-  for (var i = 0; i < 8; i++) {
-    final file = File(
-      '${dir.path}/native/elarni-domain/tests/fixtures/protection_and_wifi.json',
-    );
-    if (file.existsSync()) {
-      final decoded = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
-      if (decoded['schemaVersion'] != 1) {
-        throw StateError(
-          'unexpected protection_and_wifi.json schemaVersion: ${decoded['schemaVersion']}',
-        );
-      }
-      return decoded;
-    }
-    final parent = dir.parent;
-    if (parent.path == dir.path) break;
-    dir = parent;
-  }
-  throw StateError(
-    'native/elarni-domain/tests/fixtures/protection_and_wifi.json not found',
+  final file = File(
+    'native/elarni-domain/tests/fixtures/protection_and_wifi.json',
   );
+  final decoded = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
+  expect(decoded['schemaVersion'], 1);
+  return decoded;
 }
 
 KillSwitchLevel _parseLevel(String value) => switch (value) {
@@ -42,7 +27,6 @@ void main() {
 
   test('TunnelSettings replays shared protection_and_wifi.json killSwitchCases', () {
     final fixture = _loadFixture();
-    expect(fixture['schemaVersion'], 1);
     final cases = (fixture['killSwitchCases']! as List)
         .cast<Map<String, Object?>>();
     expect(cases, isNotEmpty);
@@ -154,7 +138,6 @@ void main() {
 
   test('DesktopProxy replays shared protection_and_wifi.json wifiTrustCases', () async {
     final fixture = _loadFixture();
-    expect(fixture['schemaVersion'], 1);
     final cases = (fixture['wifiTrustCases']! as List)
         .cast<Map<String, Object?>>();
     expect(cases.length, greaterThanOrEqualTo(10));

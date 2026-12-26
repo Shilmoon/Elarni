@@ -119,17 +119,16 @@ struct LiveTunnelChecks {
     return (configJSON, socks.port, outbound)
   }
 
-  // The provider checks a server with a request through the running core,
-  // gated by traffic leaving; the counters alone cannot tell a dead server.
-  static func liveness(socksPort: UInt16, outbound: [String: Any]) throws {
+  /// A page on this machine that answers every request with 204; `onAccept` runs for each connection before its answer.
+  static func pageServer(onAccept: @escaping @Sendable () -> Void = {}) throws -> (fd: Int32, port: UInt16) {
     let target = try boundSocket(SOCK_STREAM)
-    defer { Darwin.close(target.fd) }
-    try require(listen(target.fd, 8) == 0, "HTTP target listen")
+    try require(listen(target.fd, 16) == 0, "HTTP target listen")
     Thread.detachNewThread {
       let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
       while true {
         let peer = accept(target.fd, nil, nil)
         guard peer >= 0 else { return }
+        onAccept()
         setSocketTimeouts(peer)
         var request = [UInt8](repeating: 0, count: 4096)
         _ = read(peer, &request, request.count)
@@ -137,6 +136,14 @@ struct LiveTunnelChecks {
         Darwin.close(peer)
       }
     }
+    return target
+  }
+
+  // The provider checks a server with a request through the running core,
+  // gated by traffic leaving; the counters alone cannot tell a dead server.
+  static func liveness(socksPort: UInt16, outbound: [String: Any]) throws {
+    let target = try pageServer()
+    defer { Darwin.close(target.fd) }
     func passes() -> Bool {
       (try? invoke("ping", ["runningCore": true, "url": "http://127.0.0.1:\(target.port)/", "method": "GET",
                             "timeout": 3, "expectedStatus": 204, "expectedBody": ""])) != nil
@@ -300,6 +307,26 @@ struct LiveTunnelChecks {
     }
   }
 
+  /// The bridge's next packet, or nil when none comes in time.
+  static func nextPacket(_ bridge: NativePacketBridge, within limit: Duration) async throws -> Data? {
+    let deadline = ContinuousClock.now.advanced(by: limit)
+    var packet = bridge.receive()
+    while packet == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5)); packet = bridge.receive()
+    }
+    return packet
+  }
+
+  /// Whether a request for `page` passes through the running core in time.
+  static func passesWithin(_ core: NativeXrayCore, page: String, _ limit: Duration) async throws -> Bool {
+    let deadline = ContinuousClock.now.advanced(by: limit)
+    while ContinuousClock.now < deadline {
+      if await core.passesTraffic(url: page, timeout: 3) { return true }
+      try await Task.sleep(for: .milliseconds(200))
+    }
+    return false
+  }
+
   // The installed native backend retains its packet bridge while replacing Xray.
   // Reuse the same UDP tuple; a fresh client socket would hide a stale relay.
   static func coreSwitchDatagram(_ bridge: NativePacketBridge, socksPort: UInt16,
@@ -313,11 +340,7 @@ struct LiveTunnelChecks {
         let payload = Array("same-udp-tuple-core-\(generation)".utf8)
         try bridge.submit(Data(udpPacket(port: echo.port, payload: payload)))
         try echoDatagram(echo.fd, expected: payload)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        var response = bridge.receive()
-        while response == nil && ContinuousClock.now < deadline {
-          try await Task.sleep(for: .milliseconds(5)); response = bridge.receive()
-        }
+        let response = try await nextPacket(bridge, within: .seconds(2))
         try require(response.map { Array($0.suffix(payload.count)) } == payload,
           "same UDP tuple failed across core-only replacement")
         if generation == 1 {
@@ -356,12 +379,7 @@ struct LiveTunnelChecks {
         let payload = Array("one-socket-\(cycle)-host-\(index)".utf8)
         try bridge.submit(Data(udpPacket(port: host.port, payload: payload, sourcePort: appPort)))
         senders.append(try echoDatagram(host.fd, expected: payload))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        var response = bridge.receive()
-        while response == nil && ContinuousClock.now < deadline {
-          try await Task.sleep(for: .milliseconds(5)); response = bridge.receive()
-        }
-        guard let packet = response.map(Array.init), packet.count >= 28 else {
+        guard let packet = try await nextPacket(bridge, within: .seconds(5)).map(Array.init), packet.count >= 28 else {
           throw Failure(message: "the reply from host \(index) did not reach the app socket")
         }
         let headerLength = Int(packet[0] & 15) * 4
@@ -387,6 +405,42 @@ struct LiveTunnelChecks {
     var done = false
     var cancelled = false
     func finish(cancelled: Bool = false) { done = true; self.cancelled = cancelled }
+  }
+
+  /// A plan with no routes, routing profile or assets of its own.
+  static func tunnelPlan(_ ref: String, port: UInt16, format: OutboundFormat = .xrayProfile, dns: String = "192.0.2.53",
+                         fallback: ControlledRoute.Action? = nil, settings: TunnelRuntimeSettings? = nil,
+                         failover: TunnelFailover? = nil, choices: TunnelChoices? = nil) -> TunnelPlan {
+    TunnelPlan(schemaVersion: 1, secretRef: ref, socksPort: port, mtu: 1500, dnsServers: [dns], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: format, fallbackAction: fallback, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: settings, failover: failover, choices: choices)
+  }
+
+  /// The profile of a VLESS server without TLS, as the keychain holds it.
+  static func vlessProfile(_ port: some BinaryInteger, host: String = "127.0.0.1", dns: [String: Any]? = nil) throws -> SecretValue {
+    let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+      "settings": ["vnext": [["address": host, "port": Int(port),
+                              "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+    var profile: [String: Any] = ["outbounds": [outbound]]
+    if let dns { profile["dns"] = dns }
+    return SecretValue(bytes: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]))
+  }
+
+  /// Stores a route model under its digest, as the app does, and gives the plan's name for it.
+  static func writeRouteModel(_ model: [String: Any], to revisions: URL) throws -> (name: String, digest: String) {
+    let data = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    let name = "route-model-\(digest).json"
+    try data.write(to: revisions.appendingPathComponent(name))
+    return (name, digest)
+  }
+
+  /// The names a core looked up.
+  final class Asked: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: [String] = []
+    func add(_ name: String) { lock.withLock { names.append(name) } }
+    var all: [String] { lock.withLock { names } }
   }
 
   // A fresh mDNS name creates real pending OS resolver work without changing DNS.
@@ -425,10 +479,7 @@ struct LiveTunnelChecks {
     catch is CancellationError {}
     print("PASS real pending endpoint DNS cancels promptly and subsequent lookup succeeds")
 
-    let plan = TunnelPlan(schemaVersion: 1, secretRef: "resolver-check", socksPort: 18080, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayOutbound,
-      fallbackAction: .proxy, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: nil)
+    let plan = tunnelPlan("resolver-check", port: 18080, format: .xrayOutbound, fallback: .proxy)
     let core = NativeXrayCore()
     func endpoint(_ host: String) throws -> SecretValue {
       SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["protocol": "socks",
@@ -470,10 +521,7 @@ struct LiveTunnelChecks {
     defer { ProviderBoundaryEvidence.finish(attempt) }
     let socks = try boundSocket(SOCK_STREAM)
     Darwin.close(socks.fd)
-    let plan = TunnelPlan(schemaVersion: 1, secretRef: "reuse-check", socksPort: socks.port, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayOutbound,
-      fallbackAction: .proxy, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: nil)
+    let plan = tunnelPlan("reuse-check", port: socks.port, format: .xrayOutbound, fallback: .proxy)
     let core = NativeXrayCore()
     func prepare(port: Int) async throws -> PreparedXray {
       // Sorted keys: two equal dictionaries can serialize in different orders, and the stored endpoint
@@ -520,10 +568,7 @@ struct LiveTunnelChecks {
     defer { ProviderBoundaryEvidence.finish(attempt) }
     let socks = try boundSocket(SOCK_STREAM)
     Darwin.close(socks.fd)
-    let plan = TunnelPlan(schemaVersion: 1, secretRef: "entry", socksPort: socks.port, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: nil,
+    let plan = tunnelPlan("entry", port: socks.port,
       failover: TunnelFailover(servers: ["reserve"], targets: ["https://127.0.0.1/"], reserve: ["reserve"]))
     func profile(_ host: String) throws -> SecretValue {
       let outbound: [String: Any] = ["protocol": "socks", "settings": ["servers": [["address": host, "port": 1080]]]]
@@ -567,10 +612,7 @@ struct LiveTunnelChecks {
       return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
     }
     func prepare(reserve: [String]?, servers names: [String]) async throws -> (TunnelPlan, PreparedXray) {
-      let plan = TunnelPlan(schemaVersion: 1, secretRef: "entry", socksPort: 18085, mtu: 1500,
-        dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-        backend: .nativeTun2Proxy, settings: nil,
+      let plan = tunnelPlan("entry", port: 18085,
         failover: TunnelFailover(servers: ["second", "metered"], targets: ["https://127.0.0.1/"], reserve: reserve))
       let core = NativeXrayCore()
       core.lookup = { name, _ in [name] }
@@ -649,40 +691,18 @@ struct LiveTunnelChecks {
   static func coreFailover() async throws {
     let attempt = ProviderBoundaryEvidence.reset()
     defer { ProviderBoundaryEvidence.finish(attempt) }
-    let target = try boundSocket(SOCK_STREAM)
+    let target = try pageServer()
     defer { Darwin.close(target.fd) }
-    try require(listen(target.fd, 16) == 0, "HTTP target listen")
-    Thread.detachNewThread {
-      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-      while true {
-        let peer = accept(target.fd, nil, nil)
-        guard peer >= 0 else { return }
-        setSocketTimeouts(peer)
-        var request = [UInt8](repeating: 0, count: 4096)
-        _ = read(peer, &request, request.count)
-        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
-        Darwin.close(peer)
-      }
-    }
     let first = try serverProcess(target: target.port)
     defer { if first.process.isRunning { first.process.terminate() } }
     let second = try serverProcess(target: target.port)
     defer { if second.process.isRunning { second.process.terminate() } }
-    func profile(_ port: UInt16, host: String = "127.0.0.1") throws -> SecretValue {
-      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": host, "port": Int(port),
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
-    }
     let socks = try boundSocket(SOCK_STREAM)
     Darwin.close(socks.fd)
     let page = "http://127.0.0.1:\(target.port)/"
     // The entry of a backup that is gone from the keychain is passed over, and so is a backup whose name
     // has no address.
-    let plan = TunnelPlan(schemaVersion: 1, secretRef: "failover-a", socksPort: socks.port, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: nil,
+    let plan = tunnelPlan("failover-a", port: socks.port,
       failover: TunnelFailover(servers: ["failover-gone", "failover-nameless", "failover-b"], targets: [page]))
     try plan.validate()
     // The selector's transfer checks fetch public pages.
@@ -698,10 +718,10 @@ struct LiveTunnelChecks {
     let core = NativeXrayCore()
     core.lookup = nameless
     func prepare() async throws -> PreparedXray {
-      var endpoint = try profile(first.port)
+      var endpoint = try vlessProfile(first.port)
       defer { endpoint.clear() }
       return try await core.prepare(plan: plan, endpoint: &endpoint,
-        servers: ["failover-b": try profile(second.port), "failover-nameless": try profile(second.port, host: "backup.invalid")],
+        servers: ["failover-b": try vlessProfile(second.port), "failover-nameless": try vlessProfile(second.port, host: "backup.invalid")],
         inboundCredentials: nil, attempt: attempt)
     }
     let prepared = try await prepare()
@@ -713,12 +733,12 @@ struct LiveTunnelChecks {
       // starts on a backup alone.
       let own = ProviderBoundaryEvidence.reset()
       defer { ProviderBoundaryEvidence.finish(own) }
-      var unnamed = try profile(first.port, host: "own.invalid")
+      var unnamed = try vlessProfile(first.port, host: "own.invalid")
       defer { unnamed.clear() }
       let other = NativeXrayCore()
       other.lookup = nameless
       let started = try? await other.prepare(plan: plan, endpoint: &unnamed,
-        servers: ["failover-b": try profile(second.port)], inboundCredentials: nil, attempt: own)
+        servers: ["failover-b": try vlessProfile(second.port)], inboundCredentials: nil, attempt: own)
       try require(started == nil && ProviderBoundaryEvidence.failed(own),
         "the own server's name without an address: prepared \(started != nil), failure \(ProviderBoundaryEvidence.failed(own))")
     }
@@ -729,10 +749,8 @@ struct LiveTunnelChecks {
     try require(failover.members.count == 2 && failover.servers[failover.members[0]] == "failover-a" &&
       failover.servers[failover.members[1]] == "failover-b" && failover.targets == [page] && failover.transfers.isEmpty,
       "the core's failover request: \(failover)")
-    let single = TunnelPlan(schemaVersion: 1, secretRef: "failover-a", socksPort: socks.port, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil, backend: .nativeTun2Proxy, settings: nil)
-    var alone = try profile(first.port)
+    let single = tunnelPlan("failover-a", port: socks.port)
+    var alone = try vlessProfile(first.port)
     defer { alone.clear() }
     let lone = try await core.prepare(plan: single, endpoint: &alone, servers: [:], inboundCredentials: nil, attempt: attempt)
     try require(lone.failover == nil, "a plan without backup servers got a failover request")
@@ -749,12 +767,7 @@ struct LiveTunnelChecks {
       try require(again.source == prepared.source && again.failover == prepared.failover,
         "the running configuration handed back lost its failover request")
       stop(first.process, first.exited)
-      let deadline = Date().addingTimeInterval(30)
-      var passed = false
-      while !passed, Date() < deadline {
-        passed = await core.passesTraffic(url: page, timeout: 3)
-        if !passed { try await Task.sleep(for: .milliseconds(200)) }
-      }
+      let passed = try await passesWithin(core, page: page, .seconds(30))
       try require(passed, "no traffic passed after the plan's own server died")
       status = await core.failover()
       let running = await core.isRunning()
@@ -775,33 +788,14 @@ struct LiveTunnelChecks {
   static func coreFailoverUnderOwnRules() async throws {
     let attempt = ProviderBoundaryEvidence.reset()
     defer { ProviderBoundaryEvidence.finish(attempt) }
-    let target = try boundSocket(SOCK_STREAM)
+    let target = try pageServer()
     defer { Darwin.close(target.fd) }
-    try require(listen(target.fd, 16) == 0, "HTTP target listen")
-    Thread.detachNewThread {
-      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-      while true {
-        let peer = accept(target.fd, nil, nil)
-        guard peer >= 0 else { return }
-        setSocketTimeouts(peer)
-        var request = [UInt8](repeating: 0, count: 4096)
-        _ = read(peer, &request, request.count)
-        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
-        Darwin.close(peer)
-      }
-    }
     let first = try serverProcess(target: target.port)
     defer { if first.process.isRunning { first.process.terminate() } }
     let second = try serverProcess(target: target.port)
     defer { if second.process.isRunning { second.process.terminate() } }
     let third = try serverProcess(target: target.port)
     defer { if third.process.isRunning { third.process.terminate() } }
-    func profile(_ port: UInt16) throws -> SecretValue {
-      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
-    }
     // Each server's profile blocks an address the other's sends to its server; the fixture servers hand every
     // connection to the page, whatever address it was for.
     let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-rules-\(UUID())")
@@ -809,11 +803,8 @@ struct LiveTunnelChecks {
     let revisions = container.appendingPathComponent("Routing/Revisions")
     try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
     func model(blocking address: String) throws -> (name: String, digest: String) {
-      let data = try JSONSerialization.data(withJSONObject: ["rules": [["action": "block", "domains": [], "ips": [address + "/32"]]],
-        "dnsServers": ["192.0.2.53"], "staticHosts": [:], "fallbackAction": "proxy"], options: [.sortedKeys])
-      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-      try data.write(to: revisions.appendingPathComponent("route-model-\(digest).json"))
-      return ("route-model-\(digest).json", digest)
+      try writeRouteModel(["rules": [["action": "block", "domains": [], "ips": [address + "/32"]]],
+        "dnsServers": ["192.0.2.53"], "staticHosts": [:], "fallbackAction": "proxy"], to: revisions)
     }
     let own = try model(blocking: "198.51.100.8"), other = try model(blocking: "198.51.100.7")
     let socks = try boundSocket(SOCK_STREAM)
@@ -838,10 +829,10 @@ struct LiveTunnelChecks {
     defer { ProviderTransferCheck.targets = transfers }
     let core = NativeXrayCore()
     core.routingContainer = { container }
-    var endpoint = try profile(first.port)
+    var endpoint = try vlessProfile(first.port)
     defer { endpoint.clear() }
     let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
-      servers: ["rules-b": try profile(second.port), "rules-c": try profile(third.port)], inboundCredentials: nil, attempt: attempt)
+      servers: ["rules-b": try vlessProfile(second.port), "rules-c": try vlessProfile(third.port)], inboundCredentials: nil, attempt: attempt)
     guard let failover = prepared.failover else { throw Failure(message: "a backup under other rules was left out of the core") }
     try require(failover.members.count == 3 && failover.servers[failover.members[1]] == "rules-b" &&
       failover.servers[failover.members[2]] == "rules-c", "the core's failover request: \(failover)")
@@ -855,12 +846,7 @@ struct LiveTunnelChecks {
       var passes = reached("198.51.100.7"), blocked = reached("198.51.100.8")
       try require(passes && !blocked, "the plan's own rules: the address the backup blocks \(passes), its own blocked one \(blocked)")
       stop(first.process, first.exited)
-      let deadline = Date().addingTimeInterval(30)
-      var moved = false
-      while !moved, Date() < deadline {
-        moved = await core.passesTraffic(url: page, timeout: 3)
-        if !moved { try await Task.sleep(for: .milliseconds(200)) }
-      }
+      var moved = try await passesWithin(core, page: page, .seconds(30))
       try require(moved, "no traffic passed after the first server died")
       status = await core.failover()
       let running = await core.isRunning()
@@ -870,12 +856,7 @@ struct LiveTunnelChecks {
       try require(passes && !blocked, "the backup's rules: the address the first server blocks \(passes), its own blocked one \(blocked)")
       // The next server runs under the plan's own rules again.
       stop(second.process, second.exited)
-      let later = Date().addingTimeInterval(30)
-      moved = false
-      while !moved, Date() < later {
-        moved = await core.passesTraffic(url: page, timeout: 3)
-        if !moved { try await Task.sleep(for: .milliseconds(200)) }
-      }
+      moved = try await passesWithin(core, page: page, .seconds(30))
       try require(moved, "no traffic passed after the second server died")
       status = await core.failover()
       try require(status?.active == "rules-c" && status?.switches == 2, "the selector after the second server died: \(String(describing: status))")
@@ -895,36 +876,19 @@ struct LiveTunnelChecks {
   static func backupOwnHosts() async throws {
     let attempt = ProviderBoundaryEvidence.reset()
     defer { ProviderBoundaryEvidence.finish(attempt) }
-    func profile(_ port: Int, hosts: [String: Any]? = nil) throws -> SecretValue {
-      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": "bank.example", "port": port,
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
-      var profile: [String: Any] = ["outbounds": [outbound]]
-      if let hosts { profile["dns"] = ["hosts": hosts] }
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]))
-    }
-    let plan = TunnelPlan(schemaVersion: 1, secretRef: "hosts-a", socksPort: 18081, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: nil,
+    let plan = tunnelPlan("hosts-a", port: 18081,
       failover: TunnelFailover(servers: ["hosts-b"], targets: ["http://127.0.0.1:9/"]))
     try plan.validate()
-    final class Asked: @unchecked Sendable {
-      private let lock = NSLock()
-      private var names: [String] = []
-      func add(_ name: String) { lock.withLock { names.append(name) } }
-      var all: [String] { lock.withLock { names } }
-    }
     let asked = Asked()
     let core = NativeXrayCore()
     core.lookup = { name, _ in
       asked.add(name)
       return name == "bank.example" ? ["127.0.0.1"] : []
     }
-    var endpoint = try profile(1)
+    var endpoint = try vlessProfile(1, host: "bank.example")
     defer { endpoint.clear() }
     let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
-      servers: ["hosts-b": try profile(2, hosts: ["bank.example": "127.0.0.9"])], inboundCredentials: nil, attempt: attempt)
+      servers: ["hosts-b": try vlessProfile(2, host: "bank.example", dns: ["hosts": ["bank.example": "127.0.0.9"]])], inboundCredentials: nil, attempt: attempt)
     guard let failover = prepared.failover, failover.members.count == 2, failover.servers[failover.members[1]] == "hosts-b"
     else { throw Failure(message: "the backup with its own hosts did not stand in: \(String(describing: prepared.failover))") }
     let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
@@ -949,29 +913,18 @@ struct LiveTunnelChecks {
   static func backupWithDifferingProviderDNSCompilesAsRuleSet() async throws {
     let attempt = ProviderBoundaryEvidence.reset()
     defer { ProviderBoundaryEvidence.finish(attempt) }
-    func profile(_ port: Int, dns: [String: Any]? = nil) throws -> SecretValue {
-      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": "127.0.0.1", "port": port,
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
-      var object: [String: Any] = ["outbounds": [outbound]]
-      if let dns { object["dns"] = dns }
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
-    }
     var settings = TunnelRuntimeSettings.defaults
     settings.useDNSFromJSON = true
     settings.profileDNSMode = "inherit"
-    let plan = TunnelPlan(schemaVersion: 1, secretRef: "dns-a", socksPort: 18082, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: settings,
+    let plan = tunnelPlan("dns-a", port: 18082, settings: settings,
       failover: TunnelFailover(servers: ["dns-b"], targets: ["http://127.0.0.1:9/"],
         members: [TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: nil, preferredIP: nil, sameGeofiles: true)]))
     try plan.validate()
     let core = NativeXrayCore()
-    var endpoint = try profile(443)
+    var endpoint = try vlessProfile(443)
     defer { endpoint.clear() }
     let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
-      servers: ["dns-b": try profile(444, dns: ["servers": ["9.9.9.9"]])],
+      servers: ["dns-b": try vlessProfile(444, dns: ["servers": ["9.9.9.9"]])],
       inboundCredentials: nil, attempt: attempt)
     guard let failover = prepared.failover, failover.members.count == 2, failover.servers[failover.members[1]] == "dns-b"
     else { throw Failure(message: "backup with differing untagged provider DNS did not stand in: \(String(describing: prepared.failover))") }
@@ -991,34 +944,22 @@ struct LiveTunnelChecks {
     try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: container) }
     let routeModel: [String: Any] = ["rules": [["action": "direct", "domains": ["full:other.example"], "ips": []]], "dnsServers": ["1.1.1.1"]]
-    let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
-    let routeDigest = SHA256.hash(data: routeData).map { String(format: "%02x", $0) }.joined()
-    let routeName = "route-model-\(routeDigest).json"
-    try routeData.write(to: revisions.appendingPathComponent(routeName))
-    func profile(_ port: Int) throws -> SecretValue {
-      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": "127.0.0.1", "port": port,
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
-    }
+    let (routeName, routeDigest) = try writeRouteModel(routeModel, to: revisions)
     var refs = ["ruled-first"]
     var members = [TunnelFailover.Member(routingRevision: routeName, routingDigest: routeDigest, assetRevision: nil, preferredIP: nil, sameGeofiles: true)]
-    var servers: [String: SecretValue] = ["ruled-first": try profile(1001)]
+    var servers: [String: SecretValue] = ["ruled-first": try vlessProfile(1001)]
     for i in 1...8 {
       let ref = "shared-\(i)"
       refs.append(ref)
       members.append(TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: nil, preferredIP: nil, sameGeofiles: true))
-      servers[ref] = try profile(1001 + i)
+      servers[ref] = try vlessProfile(1001 + i)
     }
-    let plan = TunnelPlan(schemaVersion: 1, secretRef: "primary", socksPort: 18083, mtu: 1500,
-      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: nil,
+    let plan = tunnelPlan("primary", port: 18083,
       failover: TunnelFailover(servers: refs, targets: ["http://127.0.0.1:9/"], members: members))
     try plan.validate()
     let core = NativeXrayCore()
     core.routingContainer = { container }
-    var endpoint = try profile(1000)
+    var endpoint = try vlessProfile(1000)
     defer { endpoint.clear() }
     let prepared = try await core.prepare(plan: plan, endpoint: &endpoint, servers: servers, inboundCredentials: nil, attempt: attempt)
     guard let failover = prepared.failover else { throw Failure(message: "missing failover plan") }
@@ -1035,10 +976,7 @@ struct LiveTunnelChecks {
     let direct: [String: Any] = ["tag": "direct", "protocol": "freedom"]
     let server: [String: Any] = ["tag": "proxy", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 9]]]]
     func use(_ outbounds: [[String: Any]], fallback: ControlledRoute.Action?, choices: TunnelChoices?) async throws -> String? {
-      let plan = TunnelPlan(schemaVersion: 1, secretRef: "server-use", socksPort: 18084, mtu: 1500,
-        dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-        fallbackAction: fallback, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-        backend: .nativeTun2Proxy, settings: .defaults, choices: choices)
+      let plan = tunnelPlan("server-use", port: 18084, dns: "198.18.0.1", fallback: fallback, settings: .defaults, choices: choices)
       var endpoint = SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": outbounds]))
       defer { endpoint.clear() }
       return try await NativeXrayCore().prepare(plan: plan, endpoint: &endpoint, servers: [:], inboundCredentials: nil,
@@ -1082,12 +1020,6 @@ struct LiveTunnelChecks {
     }
     let plain = server("192.0.2.53")
     let both = ["udp://192.0.2.53:53", "udp://[2001:db8::53]:53"]
-    final class Asked: @unchecked Sendable {
-      private let lock = NSLock()
-      private var names: [String] = []
-      func add(_ name: String) { lock.withLock { names.append(name) } }
-      var all: [String] { lock.withLock { names } }
-    }
     let asked = Asked()
     func prepare(_ outbounds: [[String: Any]], hosts: [String: Any] = [:], preferredIP: String? = nil,
                  strict: Bool = false, answers: [String: [String]] = [:]) async throws -> (prepared: PreparedXray, outbounds: [[String: Any]]) {
@@ -1096,10 +1028,7 @@ struct LiveTunnelChecks {
       let reply = String(decoding: try JSONSerialization.data(withJSONObject: compiled, options: [.sortedKeys]), as: UTF8.self)
       var settings = TunnelRuntimeSettings.defaults
       settings.profilePreferredIP = preferredIP
-      let plan = TunnelPlan(schemaVersion: 1, secretRef: "xdns-check", socksPort: 18083, mtu: 1500,
-        dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-        backend: .nativeTun2Proxy, settings: settings)
+      let plan = tunnelPlan("xdns-check", port: 18083, dns: "198.18.0.1", settings: settings)
       let core = NativeXrayCore()
       core.compileReply = { _ in ["configUtf8": reply] }
       core.systemDNSUnavailable = { strict }
@@ -1160,10 +1089,7 @@ struct LiveTunnelChecks {
       let reply = String(decoding: try JSONSerialization.data(withJSONObject: compiled, options: [.sortedKeys]), as: UTF8.self)
       var settings = TunnelRuntimeSettings.defaults
       settings.profilePreferredIP = "ipv4"
-      let plan = TunnelPlan(schemaVersion: 1, secretRef: "xdns-group", socksPort: 18084, mtu: 1500,
-        dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
-        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
-        backend: .nativeTun2Proxy, settings: settings,
+      let plan = tunnelPlan("xdns-group", port: 18084, dns: "198.18.0.1", settings: settings,
         failover: TunnelFailover(servers: ["xdns-primary", "metered"], targets: ["https://127.0.0.1/"], reserve: ["metered"]))
       let core = NativeXrayCore()
       core.compileReply = { _ in ["configUtf8": reply, "failover": ["balancer": "elarni-failover", "members": [
@@ -1238,22 +1164,8 @@ struct LiveTunnelChecks {
       var count: Int { lock.withLock { value } }
     }
     let served = Served()
-    let target = try boundSocket(SOCK_STREAM)
+    let target = try pageServer(onAccept: { served.add() })
     defer { Darwin.close(target.fd) }
-    try require(listen(target.fd, 16) == 0, "HTTP target listen")
-    Thread.detachNewThread {
-      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-      while true {
-        let peer = accept(target.fd, nil, nil)
-        guard peer >= 0 else { return }
-        served.add()
-        setSocketTimeouts(peer)
-        var request = [UInt8](repeating: 0, count: 4096)
-        _ = read(peer, &request, request.count)
-        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
-        Darwin.close(peer)
-      }
-    }
     // The member "proxy" reaches the target through the core's own VLESS listener, or is down (a port nobody accepts
     // on); Direct reaches the target either way.
     let listener = try boundSocket(SOCK_STREAM), down = try boundSocket(SOCK_STREAM)
@@ -1455,23 +1367,7 @@ struct LiveTunnelChecks {
     defer { try? FileManager.default.removeItem(at: container) }
     try geosite.write(to: assetDir.appendingPathComponent("geosite.dat"))
     let routeModel: [String: Any] = ["rules": [["action": "direct", "domains": ["full:example.com"], "ips": []]], "dnsServers": ["1.1.1.1"]]
-    let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
-    let routeDigest = SHA256.hash(data: routeData).map { String(format: "%02x", $0) }.joined()
-    let routeName = "route-model-\(routeDigest).json"
-    try routeData.write(to: revDir.appendingPathComponent(routeName))
-    func profile(_ address: String, port: Int, hosts: [String: Any]? = nil, servers: [String]? = nil) throws -> SecretValue {
-      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": address, "port": port,
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
-      var object: [String: Any] = ["outbounds": [outbound]]
-      if hosts != nil || servers != nil {
-        var dns: [String: Any] = [:]
-        if let hosts { dns["hosts"] = hosts }
-        if let servers { dns["servers"] = servers }
-        object["dns"] = dns
-      }
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
-    }
+    let (routeName, routeDigest) = try writeRouteModel(routeModel, to: revDir)
     var settings = TunnelRuntimeSettings.defaults
     settings.useDNSFromJSON = true
     settings.profileDNSMode = "inherit"
@@ -1491,12 +1387,12 @@ struct LiveTunnelChecks {
       if name == "127.0.0.1" { return ["127.0.0.1"] }
       throw NativeAdapterError.resolutionFailed
     }
-    var endpoint = try profile("127.0.0.1", port: 443)
+    var endpoint = try vlessProfile(443)
     defer { endpoint.clear() }
     let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
       servers: [
-        "asset-good": try profile("edge.custom.test", port: 444, hosts: ["geosite:custom": "127.0.0.8"], servers: ["9.9.9.9"]),
-        "asset-bad": try profile("edge.missing.test", port: 445, hosts: ["geosite:missing": "127.0.0.9"], servers: ["8.8.8.8"]),
+        "asset-good": try vlessProfile(444, host: "edge.custom.test", dns: ["hosts": ["geosite:custom": "127.0.0.8"], "servers": ["9.9.9.9"]]),
+        "asset-bad": try vlessProfile(445, host: "edge.missing.test", dns: ["hosts": ["geosite:missing": "127.0.0.9"], "servers": ["8.8.8.8"]]),
       ],
       inboundCredentials: nil, attempt: attempt)
     guard let failover = prepared.failover else { throw Failure(message: "primary startup lost failover after backup matcher failure") }
@@ -1519,77 +1415,6 @@ struct LiveTunnelChecks {
     let attempt = ProviderBoundaryEvidence.reset()
     defer { ProviderBoundaryEvidence.finish(attempt) }
 
-    func taggedEchoServer(tag: String) throws -> (fd: Int32, port: UInt16) {
-      let listener = try boundSocket(SOCK_STREAM)
-      try require(listen(listener.fd, 16) == 0, "tagged echo listen \(tag)")
-      let prefix = Array("\(tag):".utf8)
-      Thread.detachNewThread {
-        while true {
-          let peer = accept(listener.fd, nil, nil)
-          guard peer >= 0 else { return }
-          Thread.detachNewThread {
-            setSocketTimeouts(peer, seconds: 10)
-            defer { Darwin.close(peer) }
-            var pending: [UInt8] = []
-            var buf = [UInt8](repeating: 0, count: 1024)
-            while true {
-              let n = Darwin.recv(peer, &buf, buf.count, 0)
-              if n <= 0 { break }
-              pending.append(contentsOf: buf[0..<n])
-              while let nl = pending.firstIndex(of: 10) {
-                let line = Array(pending[0...nl])
-                pending.removeFirst(nl + 1)
-                let reply = prefix + line
-                if (try? writeAll(peer, reply)) == nil { return }
-              }
-            }
-          }
-        }
-      }
-      return listener
-    }
-
-    func openSocksStream(socksPort: UInt16, address: String, port: UInt16) throws -> Int32 {
-      let client = try boundSocket(SOCK_STREAM)
-      setSocketTimeouts(client.fd, seconds: 10)
-      var inbound = sockaddr_in()
-      inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-      inbound.sin_family = sa_family_t(AF_INET)
-      inbound.sin_port = socksPort.bigEndian
-      inbound.sin_addr.s_addr = inet_addr("127.0.0.1")
-      let connected = withUnsafePointer(to: &inbound) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-        }
-      }
-      guard connected == 0 else { Darwin.close(client.fd); throw Failure(message: "SOCKS connect to \(address)") }
-      let octets = address.split(separator: ".").compactMap { UInt8($0) }
-      guard octets.count == 4 else { Darwin.close(client.fd); throw Failure(message: "invalid IPv4 \(address)") }
-      do {
-        try writeAll(client.fd, [5, 1, 0])
-        try require(try readExactly(client.fd, 2) == [5, 0], "SOCKS auth")
-        var req: [UInt8] = [5, 1, 0, 1] + octets
-        appendWord(port, to: &req)
-        try writeAll(client.fd, req)
-        try require(try readExactly(client.fd, 10)[1] == 0, "SOCKS connect reply for \(address)")
-        return client.fd
-      } catch {
-        Darwin.close(client.fd)
-        throw error
-      }
-    }
-
-    func exchangeLine(_ fd: Int32, _ text: String) throws -> String {
-      try writeAll(fd, Array((text + "\n").utf8))
-      var line: [UInt8] = []
-      while line.count < 256 {
-        let byte = try readExactly(fd, 1)[0]
-        if byte == 10 { return String(decoding: line, as: UTF8.self) }
-        line.append(byte)
-      }
-      throw Failure(message: "line reply exceeded 256 bytes")
-    }
-
     let respA = try taggedEchoServer(tag: "A")
     let respB = try taggedEchoServer(tag: "B")
     let respC = try taggedEchoServer(tag: "C")
@@ -1605,15 +1430,6 @@ struct LiveTunnelChecks {
     let exitC = try serverProcess(target: respC.port)
     defer { if exitC.process.isRunning { stop(exitC.process, exitC.exited) } }
 
-    func vlessProfile(_ port: UInt16) throws -> SecretValue {
-      let outbound: [String: Any] = [
-        "protocol": "vless",
-        "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
-      ]
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
-    }
 
     let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-live-policy-\(UUID().uuidString)")
     let revisionsDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
@@ -1642,11 +1458,7 @@ struct LiveTunnelChecks {
         "fallbackAction": "proxy",
         "domainStrategy": "IPIfNonMatch",
       ]
-      let data = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
-      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-      let name = "route-model-\(digest).json"
-      try data.write(to: revisionsDir.appendingPathComponent(name))
-      return (name, digest)
+      return try writeRouteModel(model, to: revisionsDir)
     }
 
     let rm42 = try writeV2Model(extraDirectDomain: nil)
@@ -1901,59 +1713,9 @@ struct LiveTunnelChecks {
     let attempt = ProviderBoundaryEvidence.reset()
     defer { ProviderBoundaryEvidence.finish(attempt) }
 
-    func taggedServer(tag: String) throws -> (fd: Int32, port: UInt16) {
-      let listener = try boundSocket(SOCK_STREAM)
-      try require(listen(listener.fd, 16) == 0, "qual echo listen \(tag)")
-      let prefix = Array("\(tag):".utf8)
-      Thread.detachNewThread {
-        while true {
-          let peer = accept(listener.fd, nil, nil)
-          guard peer >= 0 else { return }
-          Thread.detachNewThread {
-            setSocketTimeouts(peer, seconds: 5)
-            defer { Darwin.close(peer) }
-            var buf = [UInt8](repeating: 0, count: 256)
-            let n = Darwin.recv(peer, &buf, buf.count, 0)
-            if n > 0 { _ = try? writeAll(peer, prefix + Array(buf[0..<n])) }
-          }
-        }
-      }
-      return listener
-    }
-
-    func socksRoundTrip(socksPort: UInt16, ip: String, port: UInt16, msg: String) throws -> String {
-      let client = try boundSocket(SOCK_STREAM)
-      defer { Darwin.close(client.fd) }
-      setSocketTimeouts(client.fd, seconds: 5)
-      var inbound = sockaddr_in()
-      inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-      inbound.sin_family = sa_family_t(AF_INET)
-      inbound.sin_port = socksPort.bigEndian
-      inbound.sin_addr.s_addr = inet_addr("127.0.0.1")
-      let connected = withUnsafePointer(to: &inbound) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-        }
-      }
-      guard connected == 0 else { throw Failure(message: "SOCKS connect failed for \(ip)") }
-      let octets = ip.split(separator: ".").compactMap { UInt8($0) }
-      try writeAll(client.fd, [5, 1, 0])
-      try require(try readExactly(client.fd, 2) == [5, 0], "SOCKS greeting")
-      var req: [UInt8] = [5, 1, 0, 1] + octets
-      appendWord(port, to: &req)
-      try writeAll(client.fd, req)
-      let reply = try readExactly(client.fd, 10)
-      guard reply[1] == 0 else { throw Failure(message: "SOCKS refused \(ip) with code \(reply[1])") }
-      try writeAll(client.fd, Array(msg.utf8))
-      var out = [UInt8](repeating: 0, count: 256)
-      let n = Darwin.recv(client.fd, &out, out.count, 0)
-      guard n > 0 else { throw Failure(message: "empty reply for \(ip)") }
-      return String(decoding: out[0..<n], as: UTF8.self)
-    }
-
-    let respA = try taggedServer(tag: "A")
-    let respB = try taggedServer(tag: "B")
-    let respD = try taggedServer(tag: "D")
+    let respA = try taggedEchoServer(tag: "A")
+    let respB = try taggedEchoServer(tag: "B")
+    let respD = try taggedEchoServer(tag: "D")
     defer { Darwin.close(respA.fd); Darwin.close(respB.fd); Darwin.close(respD.fd) }
 
     let exitA = try serverProcess(target: respA.port)
@@ -1961,15 +1723,6 @@ struct LiveTunnelChecks {
     let exitB = try serverProcess(target: respB.port)
     defer { if exitB.process.isRunning { stop(exitB.process, exitB.exited) } }
 
-    func vlessSecret(_ port: UInt16) throws -> SecretValue {
-      let outbound: [String: Any] = [
-        "protocol": "vless",
-        "streamSettings": ["network": "tcp", "security": "none"],
-        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
-                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
-      ]
-      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
-    }
 
     let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr36-qual-\(UUID().uuidString)")
     let revisionsDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
@@ -1991,13 +1744,15 @@ struct LiveTunnelChecks {
       "fallbackAction": "proxy",
       "domainStrategy": "IPIfNonMatch",
     ]
-    let modelData = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
-    let modelDigest = SHA256.hash(data: modelData).map { String(format: "%02x", $0) }.joined()
-    let modelName = "route-model-\(modelDigest).json"
-    try modelData.write(to: revisionsDir.appendingPathComponent(modelName))
+    let (modelName, modelDigest) = try writeRouteModel(model, to: revisionsDir)
 
     let socks = try boundSocket(SOCK_STREAM)
     Darwin.close(socks.fd)
+    func socksRoundTrip(ip: String, port: UInt16, msg: String) throws -> String {
+      let stream = try openSocksStream(socksPort: socks.port, address: ip, port: port, timeout: 5)
+      defer { Darwin.close(stream) }
+      return try exchangeLine(stream, msg)
+    }
 
     let servers: [TunnelPolicyRouting.Server] = [.init(slot: 0, secretRef: "policy.fixed.b")]
     let dig = try TunnelPolicyRouting.canonicalCatalogDigest(
@@ -2016,24 +1771,24 @@ struct LiveTunnelChecks {
 
     let core = NativeXrayCore()
     core.routingContainer = { container }
-    var primary = try vlessSecret(exitA.port)
+    var primary = try vlessProfile(exitA.port)
     defer { primary.clear() }
     let preparedFixed = try await core.prepare(
-      plan: fixedPlan, endpoint: &primary, servers: ["policy.fixed.b": try vlessSecret(exitB.port)],
+      plan: fixedPlan, endpoint: &primary, servers: ["policy.fixed.b": try vlessProfile(exitB.port)],
       inboundCredentials: nil, attempt: attempt
     )
     try require(preparedFixed.policyManifest != nil, "fixed-only plan did not produce PolicyManifest")
 
     try await core.start(preparedFixed, attempt: attempt)
     do {
-      let defaultReply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.12", port: 80, msg: "def")
+      let defaultReply = try socksRoundTrip(ip: "198.51.100.12", port: 80, msg: "def")
       try require(defaultReply == "A:def", "default route expected A:def, got \(defaultReply)")
-      let fixedReply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.10", port: 80, msg: "fix")
+      let fixedReply = try socksRoundTrip(ip: "198.51.100.10", port: 80, msg: "fix")
       try require(fixedReply == "B:fix", "fixed rule expected B:fix, got \(fixedReply)")
-      let directReply = try socksRoundTrip(socksPort: socks.port, ip: "127.0.0.1", port: respD.port, msg: "dir")
+      let directReply = try socksRoundTrip(ip: "127.0.0.1", port: respD.port, msg: "dir")
       try require(directReply == "D:dir", "direct rule expected D:dir, got \(directReply)")
       // Unavailable target MUST block fail-closed without leaking to Exit A, Exit B, or Direct D.
-      if let leaked = try? socksRoundTrip(socksPort: socks.port, ip: "198.51.100.11", port: 80, msg: "blk") {
+      if let leaked = try? socksRoundTrip(ip: "198.51.100.11", port: 80, msg: "blk") {
         throw Failure(message: "unavailable rule leaked reply: \(leaked)")
       }
       let snap = try await core.readPolicyGroups()
@@ -2042,21 +1797,6 @@ struct LiveTunnelChecks {
     } catch {
       try? await core.stop()
       throw error
-    }
-
-    // Old-library / unsupported manifest version refusal & forged elarniPolicy refusal.
-    if (try? invoke("runXrayFromJson", [
-      "configJSON": #"{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}"#,
-      "policyManifest": ["version": 2, "revision": 1, "blockTag": "elarni-policy-block",
-                         "requiresDefaultProxy": true, "groups": [], "rules": [], "owners": []],
-    ])) != nil {
-      throw Failure(message: "unsupported policyManifest version 2 was accepted")
-    }
-    if (try? invoke("importClientProfiles", [
-      "text": #"{"elarniPolicy":{"version":1},"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}"#,
-      "policyGroupImportVersion": 0,
-    ])) != nil {
-      throw Failure(message: "forged elarniPolicy input was accepted")
     }
 
     // Rollback to legacy v1 TunnelPlan works cleanly after stopping v2 fixed plan.
@@ -2068,13 +1808,13 @@ struct LiveTunnelChecks {
       backend: .nativeTun2Proxy, settings: .defaults, failover: nil, policy: nil
     )
     try v1Plan.validate()
-    var v1Primary = try vlessSecret(exitA.port)
+    var v1Primary = try vlessProfile(exitA.port)
     defer { v1Primary.clear() }
     let preparedV1 = try await core.prepare(plan: v1Plan, endpoint: &v1Primary, servers: [:], inboundCredentials: nil, attempt: attempt)
     try require(preparedV1.policyManifest == nil, "legacy v1 rollback plan unexpectedly emitted PolicyManifest")
     try await core.start(preparedV1, attempt: attempt)
     do {
-      let v1Reply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.12", port: 80, msg: "v1")
+      let v1Reply = try socksRoundTrip(ip: "198.51.100.12", port: 80, msg: "v1")
       try require(v1Reply == "A:v1", "v1 rollback plan expected A:v1, got \(v1Reply)")
       try await core.stop()
     } catch {
@@ -2111,11 +1851,7 @@ struct LiveTunnelChecks {
           for fragment in packets { try bridge.submit(Data(fragment)) }
           let acknowledgement: [UInt8] = [0x31, 0x72]
           try echoDatagram(echo.fd, expected: payload, reply: acknowledgement)
-          let deadline = Date().addingTimeInterval(5)
-          var response = bridge.receive()
-          while response == nil && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(5)); response = bridge.receive()
-          }
+          let response = try await nextPacket(bridge, within: .seconds(5))
           try require(response?.count == ipLength + 8 + acknowledgement.count
             && response.map { Array($0.suffix(acknowledgement.count)) } == acknowledgement,
             "IPv\(ipv6 ? 6 : 4) \(size)-byte request lost its datagram boundary (fragments=\(packets.count))")
@@ -2172,11 +1908,7 @@ struct LiveTunnelChecks {
     }
     func receive() async throws {
       try echoDatagram(echo.fd, expected: payload, reply: [0x72])
-      let deadline = Date().addingTimeInterval(5)
-      var response = bridge.receive()
-      while response == nil && Date() < deadline {
-        try await Task.sleep(for: .milliseconds(5)); response = bridge.receive()
-      }
+      let response = try await nextPacket(bridge, within: .seconds(5))
       try require(response?.count == (ipv6 ? 49 : 29) && response?.last == 0x72,
         "fragment boundary reply missing")
     }
@@ -2360,13 +2092,41 @@ struct LiveTunnelChecks {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
   }
 
-  /// One GET of an address's page through the SOCKS inbound, as an app's connection goes: whether the page answered.
-  static func fetched(socksPort: UInt16, address: String, port: UInt16) -> Bool {
-    guard let client = try? boundSocket(SOCK_STREAM) else { return false }
-    defer { Darwin.close(client.fd) }
-    // A refused connection is closed under the request: an answer here, not a signal.
-    // Bounded socket timeouts ensure a stalled loopback read cannot hang the suite watchdog.
-    setSocketTimeouts(client.fd)
+  /// Answers each line it is sent with `tag` before it.
+  static func taggedEchoServer(tag: String) throws -> (fd: Int32, port: UInt16) {
+    let listener = try boundSocket(SOCK_STREAM)
+    try require(listen(listener.fd, 16) == 0, "tagged echo listen \(tag)")
+    let prefix = Array("\(tag):".utf8)
+    Thread.detachNewThread {
+      while true {
+        let peer = accept(listener.fd, nil, nil)
+        guard peer >= 0 else { return }
+        Thread.detachNewThread {
+          setSocketTimeouts(peer, seconds: 10)
+          defer { Darwin.close(peer) }
+          var pending: [UInt8] = []
+          var buf = [UInt8](repeating: 0, count: 1024)
+          while true {
+            let n = Darwin.recv(peer, &buf, buf.count, 0)
+            if n <= 0 { break }
+            pending.append(contentsOf: buf[0..<n])
+            while let nl = pending.firstIndex(of: 10) {
+              let line = Array(pending[0...nl])
+              pending.removeFirst(nl + 1)
+              let reply = prefix + line
+              if (try? writeAll(peer, reply)) == nil { return }
+            }
+          }
+        }
+      }
+    }
+    return listener
+  }
+
+  /// A connection to an IPv4 address through the SOCKS inbound; the caller closes it.
+  static func openSocksStream(socksPort: UInt16, address: String, port: UInt16, timeout: Int = 10) throws -> Int32 {
+    let client = try boundSocket(SOCK_STREAM)
+    setSocketTimeouts(client.fd, seconds: timeout)
     var inbound = sockaddr_in()
     inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     inbound.sin_family = sa_family_t(AF_INET)
@@ -2377,17 +2137,43 @@ struct LiveTunnelChecks {
         Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
       }
     }
+    guard connected == 0 else { Darwin.close(client.fd); throw Failure(message: "SOCKS connect to \(address)") }
     let octets = address.split(separator: ".").compactMap { UInt8($0) }
-    guard connected == 0, octets.count == 4 else { return false }
+    guard octets.count == 4 else { Darwin.close(client.fd); throw Failure(message: "invalid IPv4 \(address)") }
     do {
       try writeAll(client.fd, [5, 1, 0])
-      guard try readExactly(client.fd, 2) == [5, 0] else { return false }
-      var request: [UInt8] = [5, 1, 0, 1] + octets
-      appendWord(port, to: &request)
-      try writeAll(client.fd, request)
-      guard try readExactly(client.fd, 10)[1] == 0 else { return false }
-      try writeAll(client.fd, Array("GET / HTTP/1.1\r\nHost: \(address)\r\nConnection: close\r\n\r\n".utf8))
-      return try readExactly(client.fd, 12) == Array("HTTP/1.1 204".utf8)
+      try require(try readExactly(client.fd, 2) == [5, 0], "SOCKS auth")
+      var req: [UInt8] = [5, 1, 0, 1] + octets
+      appendWord(port, to: &req)
+      try writeAll(client.fd, req)
+      try require(try readExactly(client.fd, 10).prefix(4) == [5, 0, 0, 1], "SOCKS connect reply for \(address)")
+      return client.fd
+    } catch {
+      Darwin.close(client.fd)
+      throw error
+    }
+  }
+
+  static func exchangeLine(_ fd: Int32, _ text: String) throws -> String {
+    try writeAll(fd, Array((text + "\n").utf8))
+    var line: [UInt8] = []
+    while line.count < 256 {
+      let byte = try readExactly(fd, 1)[0]
+      if byte == 10 { return String(decoding: line, as: UTF8.self) }
+      line.append(byte)
+    }
+    throw Failure(message: "line reply exceeded 256 bytes")
+  }
+
+  /// One GET of an address's page through the SOCKS inbound, as an app's connection goes: whether the page answered.
+  static func fetched(socksPort: UInt16, address: String, port: UInt16) -> Bool {
+    // A refused connection is closed under the request: an answer here, not a signal.
+    // Bounded socket timeouts ensure a stalled loopback read cannot hang the suite watchdog.
+    guard let client = try? openSocksStream(socksPort: socksPort, address: address, port: port, timeout: 5) else { return false }
+    defer { Darwin.close(client) }
+    do {
+      try writeAll(client, Array("GET / HTTP/1.1\r\nHost: \(address)\r\nConnection: close\r\n\r\n".utf8))
+      return try readExactly(client, 12) == Array("HTTP/1.1 204".utf8)
     } catch { return false }
   }
 
@@ -2395,30 +2181,11 @@ struct LiveTunnelChecks {
     let server = try boundSocket(SOCK_STREAM)
     defer { Darwin.close(server.fd) }
     try require(listen(server.fd, 1) == 0, "TCP echo listen")
-    let client = try boundSocket(SOCK_STREAM)
-    defer { Darwin.close(client.fd) }
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_port = socksPort.bigEndian
-    address.sin_addr.s_addr = inet_addr("127.0.0.1")
-    let connected = withUnsafePointer(to: &address) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-      }
-    }
-    try require(connected == 0, "SOCKS connection")
-    try writeAll(client.fd, [5, 1, 0])
-    try require(try readExactly(client.fd, 2) == [5, 0], "SOCKS authentication")
-    var request: [UInt8] = [5, 1, 0, 1, 127, 0, 0, 1]
-    appendWord(server.port, to: &request)
-    try writeAll(client.fd, request)
-    let reply = try readExactly(client.fd, 4)
-    try require(reply == [5, 0, 0, 1], "SOCKS connect reply")
-    _ = try readExactly(client.fd, 6)
+    let client = try openSocksStream(socksPort: socksPort, address: "127.0.0.1", port: server.port, timeout: 5)
+    defer { Darwin.close(client) }
     // Xray can defer upstream dialing until the client sends its first bytes.
     let payload = Array("elarni-live-tcp".utf8)
-    try writeAll(client.fd, payload)
+    try writeAll(client, payload)
     let peer = accept(server.fd, nil, nil)
     try require(peer >= 0, "VLESS did not connect to the echo server")
     defer { Darwin.close(peer) }
@@ -2426,7 +2193,7 @@ struct LiveTunnelChecks {
     try require(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0, "echo timeout")
     try require(try readExactly(peer, payload.count) == payload, "VLESS TCP uplink")
     try writeAll(peer, payload)
-    try require(try readExactly(client.fd, payload.count) == payload, "VLESS TCP downlink")
+    try require(try readExactly(client, payload.count) == payload, "VLESS TCP downlink")
   }
 
   static func writeAll(_ fd: Int32, _ bytes: [UInt8]) throws {

@@ -4,7 +4,7 @@
 //! Credentials, `inboundCredentialRef`, OS-only fields, fresh-install On Demand
 //! defaults, CIDR route algebra, and per-app validation stay in each platform host.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 
 use crate::compiler::{valid_fragment_range, validate_custom_dns};
@@ -21,10 +21,6 @@ const DEFAULT_INCLUDED_ROUTES: &[&str] = &["0.0.0.0/0", "::/0"];
 
 const LOG_LEVELS: &[&str] = &["none", "error", "warning", "info", "debug"];
 const PROBE_MODES: &[&str] = &["proxy", "tcp", "icmp"];
-
-/// Credential keys that must never cross into `settingsPlan`.
-const FORBIDDEN_CREDENTIAL_KEYS: &[&str] =
-    &["inboundCredentialRef", "inboundCredentials", "inboundAuth"];
 
 /// Exhaustive allowlist of portable settings keys accepted by `settingsPlan`.
 /// OS-only settings (per-app rules, kill-switch/On Demand flags, bootstrap DNS,
@@ -118,45 +114,6 @@ pub struct RuntimeRequest {
     pub node_ip_preference: Option<String>,
 }
 
-fn preferred_ip_str(value: PreferredIp) -> &'static str {
-    match value {
-        PreferredIp::Ipv4 => "ipv4",
-        PreferredIp::Ipv6 => "ipv6",
-        PreferredIp::Automatic => "automatic",
-    }
-}
-
-fn parse_preferred_ip(value: &str) -> Option<PreferredIp> {
-    serde_json::from_value(Value::String(value.to_owned())).ok()
-}
-
-fn profile_dns_mode_str(value: ProfileDnsMode) -> &'static str {
-    match value {
-        ProfileDnsMode::Inherit => "inherit",
-        ProfileDnsMode::Routing => "routing",
-        ProfileDnsMode::Default => "default",
-        ProfileDnsMode::Custom => "custom",
-    }
-}
-
-fn parse_profile_dns_mode(value: &str) -> Option<ProfileDnsMode> {
-    serde_json::from_value(Value::String(value.to_owned())).ok()
-}
-
-fn tls_fingerprint_str(value: TlsFingerprint) -> &'static str {
-    value.xray_name().unwrap_or("server")
-}
-
-fn parse_tls_fingerprint(value: &str) -> Option<TlsFingerprint> {
-    serde_json::from_value(Value::String(value.to_owned())).ok()
-}
-
-fn has_forbidden_credential_key(settings: &Map<String, Value>) -> bool {
-    FORBIDDEN_CREDENTIAL_KEYS
-        .iter()
-        .any(|key| settings.contains_key(*key))
-}
-
 fn has_non_portable_key(settings: &Map<String, Value>) -> bool {
     settings
         .keys()
@@ -191,14 +148,13 @@ fn opt_str<'a>(
     }
 }
 
-fn opt_nullable_str<'a>(
-    map: &'a Map<String, Value>,
-    key: &str,
-    default: &'a str,
-) -> Result<(&'a str, bool), &'static str> {
-    match map.get(key) {
-        None | Some(Value::Null) => Ok((default, false)),
-        Some(Value::String(text)) => Ok((text.as_str(), true)),
+/// An enum by its name; none when [value] is.
+fn opt_enum<T: DeserializeOwned>(value: Option<&Value>) -> Result<Option<T>, &'static str> {
+    match value {
+        None => Ok(None),
+        Some(name @ Value::String(_)) => T::deserialize(name)
+            .map(Some)
+            .map_err(|_| "invalid_settings"),
         Some(_) => Err("invalid_settings"),
     }
 }
@@ -242,9 +198,9 @@ pub fn defaults() -> Value {
         "allowLAN": runtime.allow_lan,
         "inboundAuthEnabled": false,
         "subscriptionAutoUpdateHours": DEFAULT_SUBSCRIPTION_AUTO_UPDATE_HOURS,
-        "preferredIP": preferred_ip_str(runtime.preferred_ip),
+        "preferredIP": runtime.preferred_ip,
         "profilePreferredIP": "inherit",
-        "profileDNSMode": profile_dns_mode_str(runtime.profile_dns_mode),
+        "profileDNSMode": runtime.profile_dns_mode,
         "useDNSFromJSON": runtime.use_dns_from_json,
         "sniffingEnabled": runtime.sniffing_enabled,
         "fragmentationEnabled": runtime.fragmentation_enabled,
@@ -252,7 +208,7 @@ pub fn defaults() -> Value {
         "fragmentLength": runtime.fragment_length,
         "fragmentInterval": runtime.fragment_interval,
         "muxEnabled": runtime.mux_enabled,
-        "tlsFingerprint": tls_fingerprint_str(runtime.tls_fingerprint),
+        "tlsFingerprint": runtime.tls_fingerprint,
         "memoryLimitMB": DEFAULT_MEMORY_LIMIT_MB,
         "idleTimeoutSeconds": runtime.connection_idle_seconds,
         "tcpMaxConnections": DEFAULT_TCP_MAX_CONNECTIONS,
@@ -264,13 +220,100 @@ pub fn defaults() -> Value {
     })
 }
 
+/// The settings that both operations read, before the ranges that only a save checks.
+struct PortableSettings<'a> {
+    socks_port: u16,
+    http_port: u16,
+    http_inbound_enabled: bool,
+    allow_lan: bool,
+    inbound_auth_enabled: bool,
+    preferred_ip: PreferredIp,
+    profile_preferred_ip: Option<PreferredIp>,
+    profile_dns_mode: ProfileDnsMode,
+    custom_dns: Option<&'a Value>,
+    tls_fingerprint: Option<TlsFingerprint>,
+    sniffing_enabled: bool,
+    fragmentation_enabled: bool,
+    fragment_packets: &'a str,
+    fragment_length: &'a str,
+    fragment_interval: &'a str,
+    mux_enabled: bool,
+    memory_limit_mb: i64,
+    idle_timeout_seconds: i64,
+    tcp_max_connections: i64,
+    udp_max_connections: i64,
+}
+
+impl<'a> PortableSettings<'a> {
+    fn read(s: &'a Map<String, Value>, defaults: &'a RuntimeOptions) -> Result<Self, &'static str> {
+        if opt_i64(s, "schemaVersion", 1)? != 1 {
+            return Err("invalid_settings");
+        }
+        let port = |key, default: u16| match u16::try_from(opt_i64(s, key, default.into())?) {
+            Ok(port) if port != 0 => Ok(port),
+            _ => Err("invalid_settings"),
+        };
+        let given = |key| s.get(key).filter(|value| !value.is_null());
+        let use_dns_from_json = opt_bool(s, "useDNSFromJSON", defaults.use_dns_from_json)?;
+        let without_mode = if use_dns_from_json {
+            ProfileDnsMode::Inherit
+        } else {
+            ProfileDnsMode::Default
+        };
+        Ok(Self {
+            socks_port: port("socksPort", DEFAULT_SOCKS_PORT)?,
+            http_port: port("httpPort", DEFAULT_HTTP_PORT)?,
+            http_inbound_enabled: opt_bool(s, "httpInboundEnabled", defaults.http_inbound_enabled)?,
+            allow_lan: opt_bool(s, "allowLAN", defaults.allow_lan)?,
+            inbound_auth_enabled: opt_bool(s, "inboundAuthEnabled", false)?,
+            preferred_ip: opt_enum(s.get("preferredIP"))?.unwrap_or(defaults.preferred_ip),
+            profile_preferred_ip: opt_enum(
+                given("profilePreferredIP").filter(|value| *value != "inherit"),
+            )?,
+            profile_dns_mode: opt_enum(given("profileDNSMode"))?.unwrap_or(without_mode),
+            custom_dns: match given("customDNS") {
+                Some(custom) if !custom.is_object() => return Err("invalid_settings"),
+                custom => custom,
+            },
+            tls_fingerprint: opt_enum(given("tlsFingerprint"))?,
+            sniffing_enabled: opt_bool(s, "sniffingEnabled", defaults.sniffing_enabled)?,
+            fragmentation_enabled: opt_bool(
+                s,
+                "fragmentationEnabled",
+                defaults.fragmentation_enabled,
+            )?,
+            fragment_packets: opt_str(s, "fragmentPackets", &defaults.fragment_packets)?,
+            fragment_length: opt_str(s, "fragmentLength", &defaults.fragment_length)?,
+            fragment_interval: opt_str(s, "fragmentInterval", &defaults.fragment_interval)?,
+            mux_enabled: opt_bool(s, "muxEnabled", defaults.mux_enabled)?,
+            memory_limit_mb: opt_i64(s, "memoryLimitMB", DEFAULT_MEMORY_LIMIT_MB.into())?,
+            idle_timeout_seconds: opt_i64(
+                s,
+                "idleTimeoutSeconds",
+                defaults.connection_idle_seconds.into(),
+            )?,
+            tcp_max_connections: opt_i64(
+                s,
+                "tcpMaxConnections",
+                DEFAULT_TCP_MAX_CONNECTIONS.into(),
+            )?,
+            udp_max_connections: opt_i64(
+                s,
+                "udpMaxConnections",
+                DEFAULT_UDP_MAX_CONNECTIONS.into(),
+            )?,
+        })
+    }
+
+    fn use_dns_from_json(&self) -> bool {
+        self.profile_dns_mode != ProfileDnsMode::Default
+    }
+}
+
 /// Validates and normalizes portable settings (`op: "validate"`).
 /// Returns `Err` only for protocol/security violations (mapped to `ELARNI_STATUS_INVALID_ARGUMENT`);
 /// user validation errors return `Ok({"schemaVersion": 1, "ok": false, "error": <code>})`.
 pub fn validate(req: &ValidateRequest) -> Result<Value, &'static str> {
-    if has_forbidden_credential_key(&req.settings) {
-        return Err("settings must not contain credentials");
-    }
     if has_non_portable_key(&req.settings) {
         return Err("settings must contain portable keys only");
     }
@@ -287,23 +330,10 @@ pub fn validate(req: &ValidateRequest) -> Result<Value, &'static str> {
 fn validate_inner(req: &ValidateRequest) -> Result<Value, &'static str> {
     let defaults = RuntimeOptions::default();
     let s = &req.settings;
-
-    if opt_i64(s, "schemaVersion", 1)? != 1 {
-        return Err("invalid_settings");
-    }
-
-    let socks_port = opt_i64(s, "socksPort", i64::from(DEFAULT_SOCKS_PORT))?;
-    let http_port = opt_i64(s, "httpPort", i64::from(DEFAULT_HTTP_PORT))?;
-    if !(1..=65_535).contains(&socks_port) || !(1..=65_535).contains(&http_port) {
-        return Err("invalid_settings");
-    }
-    let socks_port = socks_port as u16;
-    let http_port = http_port as u16;
-
-    let http_inbound_enabled = opt_bool(s, "httpInboundEnabled", defaults.http_inbound_enabled)?;
-    let allow_lan = opt_bool(s, "allowLAN", defaults.allow_lan)?;
-    let inbound_auth_enabled = opt_bool(s, "inboundAuthEnabled", false)?;
-    if socks_port == http_port && req.platform.rejects_equal_ports(http_inbound_enabled) {
+    let read = PortableSettings::read(s, &defaults)?;
+    if read.socks_port == read.http_port
+        && req.platform.rejects_equal_ports(read.http_inbound_enabled)
+    {
         return Err("invalid_settings");
     }
 
@@ -316,34 +346,14 @@ fn validate_inner(req: &ValidateRequest) -> Result<Value, &'static str> {
         return Err("invalid_settings");
     }
 
-    let idle_timeout_seconds = opt_i64(
-        s,
-        "idleTimeoutSeconds",
-        i64::from(defaults.connection_idle_seconds),
-    )?;
-    if !(30..=3_600).contains(&idle_timeout_seconds) {
+    if !(30..=3_600).contains(&read.idle_timeout_seconds)
+        || !(1..=4_096).contains(&read.tcp_max_connections)
+        || !(1..=4_096).contains(&read.udp_max_connections)
+        || !(0..=4_096).contains(&read.memory_limit_mb)
+    {
         return Err("invalid_settings");
     }
-
-    let tcp_max_connections = opt_i64(
-        s,
-        "tcpMaxConnections",
-        i64::from(DEFAULT_TCP_MAX_CONNECTIONS),
-    )?;
-    let udp_max_connections = opt_i64(
-        s,
-        "udpMaxConnections",
-        i64::from(DEFAULT_UDP_MAX_CONNECTIONS),
-    )?;
-    if !(1..=4_096).contains(&tcp_max_connections) || !(1..=4_096).contains(&udp_max_connections) {
-        return Err("invalid_settings");
-    }
-
-    let raw_memory = opt_i64(s, "memoryLimitMB", i64::from(DEFAULT_MEMORY_LIMIT_MB))?;
-    if !(0..=4_096).contains(&raw_memory) {
-        return Err("invalid_settings");
-    }
-    let mut memory_limit_mb = raw_memory as u32;
+    let mut memory_limit_mb = read.memory_limit_mb as u32;
     let mut migrated_memory_limit = false;
     if req.platform == SettingsPlatform::Macos
         && req.initial_load
@@ -357,42 +367,6 @@ fn validate_inner(req: &ValidateRequest) -> Result<Value, &'static str> {
         return Err("invalid_settings");
     }
 
-    let preferred_ip = parse_preferred_ip(opt_str(
-        s,
-        "preferredIP",
-        preferred_ip_str(defaults.preferred_ip),
-    )?)
-    .ok_or("invalid_settings")?;
-
-    let (profile_ip_raw, _) = opt_nullable_str(s, "profilePreferredIP", "inherit")?;
-    let profile_preferred_ip = if profile_ip_raw == "inherit" {
-        None
-    } else {
-        Some(parse_preferred_ip(profile_ip_raw).ok_or("invalid_settings")?)
-    };
-
-    let raw_use_dns = opt_bool(s, "useDNSFromJSON", defaults.use_dns_from_json)?;
-    let (dns_mode_raw, dns_mode_explicit) = opt_nullable_str(
-        s,
-        "profileDNSMode",
-        profile_dns_mode_str(defaults.profile_dns_mode),
-    )?;
-    let profile_dns_mode = if dns_mode_explicit {
-        parse_profile_dns_mode(dns_mode_raw).ok_or("invalid_settings")?
-    } else if !raw_use_dns {
-        ProfileDnsMode::Default
-    } else {
-        ProfileDnsMode::Inherit
-    };
-    let use_dns_from_json = profile_dns_mode != ProfileDnsMode::Default;
-
-    let (tls_fp_raw, _) = opt_nullable_str(
-        s,
-        "tlsFingerprint",
-        tls_fingerprint_str(defaults.tls_fingerprint),
-    )?;
-    let tls_fingerprint = parse_tls_fingerprint(tls_fp_raw).ok_or("invalid_settings")?;
-
     let log_level = opt_str(s, "logLevel", DEFAULT_LOG_LEVEL)?;
     if !LOG_LEVELS.contains(&log_level) {
         return Err("invalid_settings");
@@ -405,32 +379,22 @@ fn validate_inner(req: &ValidateRequest) -> Result<Value, &'static str> {
         Some(_) => return Err("invalid_settings"),
     };
 
-    let sniffing_enabled = opt_bool(s, "sniffingEnabled", defaults.sniffing_enabled)?;
-    let fragmentation_enabled =
-        opt_bool(s, "fragmentationEnabled", defaults.fragmentation_enabled)?;
-    let mux_enabled = opt_bool(s, "muxEnabled", defaults.mux_enabled)?;
-
-    let fragment_packets = opt_str(s, "fragmentPackets", &defaults.fragment_packets)?;
-    let fragment_length = opt_str(s, "fragmentLength", &defaults.fragment_length)?;
-    let fragment_interval = opt_str(s, "fragmentInterval", &defaults.fragment_interval)?;
-    if (fragment_packets != "tlshello" && !valid_fragment_range(fragment_packets, 1, 65_535))
-        || !valid_fragment_range(fragment_length, 1, 65_535)
-        || !valid_fragment_range(fragment_interval, 0, 1_000)
+    if (read.fragment_packets != "tlshello"
+        && !valid_fragment_range(read.fragment_packets, 1, 65_535))
+        || !valid_fragment_range(read.fragment_length, 1, 65_535)
+        || !valid_fragment_range(read.fragment_interval, 0, 1_000)
     {
         return Err("invalid_settings");
     }
 
     // Inactive Custom DNS drafts are still validated on save so a refused draft never persists.
-    let custom_dns = match s.get("customDNS") {
-        None | Some(Value::Null) => None,
-        Some(custom @ Value::Object(_)) => {
-            validate_custom_dns(custom).map_err(|_| "invalid_settings")?;
-            Some(custom.clone())
-        }
-        Some(_) => return Err("invalid_settings"),
-    };
+    if let Some(custom) = read.custom_dns {
+        validate_custom_dns(custom).map_err(|_| "invalid_settings")?;
+    }
 
-    if (allow_lan && !inbound_auth_enabled) || (inbound_auth_enabled && !req.has_credentials) {
+    if (read.allow_lan && !read.inbound_auth_enabled)
+        || (read.inbound_auth_enabled && !req.has_credentials)
+    {
         return Err("inbound_credentials_required");
     }
 
@@ -450,162 +414,71 @@ fn validate_inner(req: &ValidateRequest) -> Result<Value, &'static str> {
         return Err("invalid_settings");
     }
 
-    let mut normalized = Map::new();
-    normalized.insert("schemaVersion".into(), json!(1));
-    normalized.insert("socksPort".into(), json!(socks_port));
-    normalized.insert("httpPort".into(), json!(http_port));
-    normalized.insert("httpInboundEnabled".into(), json!(http_inbound_enabled));
-    normalized.insert("allowLAN".into(), json!(allow_lan));
-    normalized.insert("inboundAuthEnabled".into(), json!(inbound_auth_enabled));
-    normalized.insert(
-        "subscriptionAutoUpdateHours".into(),
-        json!(auto_update_hours),
-    );
-    normalized.insert("preferredIP".into(), json!(preferred_ip_str(preferred_ip)));
-    match profile_preferred_ip {
-        Some(ip) => {
-            normalized.insert("profilePreferredIP".into(), json!(preferred_ip_str(ip)));
-        }
-        None if req.platform != SettingsPlatform::Macos => {
-            normalized.insert("profilePreferredIP".into(), json!("inherit"));
-        }
-        None => {}
+    let mut normalized = json!({
+        "schemaVersion": 1,
+        "socksPort": read.socks_port,
+        "httpPort": read.http_port,
+        "httpInboundEnabled": read.http_inbound_enabled,
+        "allowLAN": read.allow_lan,
+        "inboundAuthEnabled": read.inbound_auth_enabled,
+        "subscriptionAutoUpdateHours": auto_update_hours,
+        "preferredIP": read.preferred_ip,
+        "profileDNSMode": read.profile_dns_mode,
+        "useDNSFromJSON": read.use_dns_from_json(),
+        "sniffingEnabled": read.sniffing_enabled,
+        "fragmentationEnabled": read.fragmentation_enabled,
+        "fragmentPackets": read.fragment_packets,
+        "fragmentLength": read.fragment_length,
+        "fragmentInterval": read.fragment_interval,
+        "muxEnabled": read.mux_enabled,
+        "tlsFingerprint": read.tls_fingerprint.unwrap_or(defaults.tls_fingerprint),
+        "memoryLimitMB": memory_limit_mb,
+        "idleTimeoutSeconds": read.idle_timeout_seconds,
+        "tcpMaxConnections": read.tcp_max_connections,
+        "udpMaxConnections": read.udp_max_connections,
+        "logLevel": log_level,
+        "includedRoutes": included_routes,
+        "excludedRoutes": excluded_routes,
+        "trustedWiFiNetworks": trusted_wifi,
+    });
+    if let Some(ip) = read.profile_preferred_ip {
+        normalized["profilePreferredIP"] = json!(ip);
+    } else if req.platform != SettingsPlatform::Macos {
+        normalized["profilePreferredIP"] = json!("inherit");
     }
-    normalized.insert(
-        "profileDNSMode".into(),
-        json!(profile_dns_mode_str(profile_dns_mode)),
-    );
-    normalized.insert("useDNSFromJSON".into(), json!(use_dns_from_json));
-    if let Some(custom) = custom_dns {
-        normalized.insert("customDNS".into(), custom);
+    if let Some(custom) = read.custom_dns {
+        normalized["customDNS"] = custom.clone();
     }
     if let Some(mode) = probe_mode {
-        normalized.insert("probeMode".into(), json!(mode));
+        normalized["probeMode"] = json!(mode);
     }
-    normalized.insert("sniffingEnabled".into(), json!(sniffing_enabled));
-    normalized.insert("fragmentationEnabled".into(), json!(fragmentation_enabled));
-    normalized.insert("fragmentPackets".into(), json!(fragment_packets));
-    normalized.insert("fragmentLength".into(), json!(fragment_length));
-    normalized.insert("fragmentInterval".into(), json!(fragment_interval));
-    normalized.insert("muxEnabled".into(), json!(mux_enabled));
-    normalized.insert(
-        "tlsFingerprint".into(),
-        json!(tls_fingerprint_str(tls_fingerprint)),
-    );
-    normalized.insert("memoryLimitMB".into(), json!(memory_limit_mb));
-    normalized.insert("idleTimeoutSeconds".into(), json!(idle_timeout_seconds));
-    normalized.insert("tcpMaxConnections".into(), json!(tcp_max_connections));
-    normalized.insert("udpMaxConnections".into(), json!(udp_max_connections));
-    normalized.insert("logLevel".into(), json!(log_level));
-    normalized.insert("includedRoutes".into(), json!(included_routes));
-    normalized.insert("excludedRoutes".into(), json!(excluded_routes));
-    normalized.insert("trustedWiFiNetworks".into(), json!(trusted_wifi));
 
     Ok(json!({
         "schemaVersion": 1,
         "ok": true,
         "migratedMemoryLimit": migrated_memory_limit,
-        "normalized": Value::Object(normalized),
+        "normalized": normalized,
     }))
 }
 
-/// Projects validated settings into `effectivePreferredIp`, `profilePreferredIp`,
+/// Projects validated settings into `profilePreferredIp`,
 /// `runtimeSettings` (with UI/preference/probe keys and inactive Custom DNS stripped),
 /// and `compilerRuntime` ready for `compileProfile` (`op: "runtime"`).
 pub fn runtime(req: &RuntimeRequest) -> Result<Value, &'static str> {
-    if has_forbidden_credential_key(&req.settings) {
-        return Err("settings must not contain credentials");
-    }
     if has_non_portable_key(&req.settings) {
         return Err("settings must contain portable keys only");
     }
     let defaults = RuntimeOptions::default();
     let s = &req.settings;
-
-    if opt_i64(s, "schemaVersion", 1)? != 1 {
-        return Err("invalid schemaVersion");
-    }
-    let socks_port = opt_i64(s, "socksPort", i64::from(DEFAULT_SOCKS_PORT))?;
-    let http_port = opt_i64(s, "httpPort", i64::from(DEFAULT_HTTP_PORT))?;
-    if !(1..=65_535).contains(&socks_port) || !(1..=65_535).contains(&http_port) {
-        return Err("invalid port");
-    }
-    let socks_port = socks_port as u16;
-    let http_port = http_port as u16;
-
-    let http_inbound_enabled = opt_bool(s, "httpInboundEnabled", defaults.http_inbound_enabled)?;
-    let allow_lan = opt_bool(s, "allowLAN", defaults.allow_lan)?;
-    let inbound_auth_enabled = opt_bool(s, "inboundAuthEnabled", false)?;
-
-    let preferred_ip = parse_preferred_ip(opt_str(
-        s,
-        "preferredIP",
-        preferred_ip_str(defaults.preferred_ip),
-    )?)
-    .ok_or("invalid preferredIP")?;
-
-    let (profile_ip_raw, _) = opt_nullable_str(s, "profilePreferredIP", "inherit")?;
-    let profile_preferred_ip = if profile_ip_raw == "inherit" {
-        None
-    } else {
-        Some(parse_preferred_ip(profile_ip_raw).ok_or("invalid profilePreferredIP")?)
-    };
-
+    let read = PortableSettings::read(s, &defaults)?;
     let node_ip = match req.node_ip_preference.as_deref() {
-        None | Some("") | Some("inherit") => None,
-        Some(value) => Some(parse_preferred_ip(value).ok_or("invalid nodeIpPreference")?),
+        None | Some("" | "inherit") => None,
+        Some(name) => opt_enum(Some(&json!(name)))?,
     };
-
-    let raw_use_dns = opt_bool(s, "useDNSFromJSON", defaults.use_dns_from_json)?;
-    let (dns_mode_raw, dns_mode_explicit) = opt_nullable_str(
-        s,
-        "profileDNSMode",
-        profile_dns_mode_str(defaults.profile_dns_mode),
-    )?;
-    let profile_dns_mode = if dns_mode_explicit {
-        parse_profile_dns_mode(dns_mode_raw).ok_or("invalid profileDNSMode")?
-    } else if !raw_use_dns {
-        ProfileDnsMode::Default
-    } else {
-        ProfileDnsMode::Inherit
-    };
-    let use_dns_from_json = profile_dns_mode != ProfileDnsMode::Default;
-
-    let sniffing_enabled = opt_bool(s, "sniffingEnabled", defaults.sniffing_enabled)?;
-    let fragmentation_enabled =
-        opt_bool(s, "fragmentationEnabled", defaults.fragmentation_enabled)?;
-    let fragment_packets = opt_str(s, "fragmentPackets", &defaults.fragment_packets)?;
-    let fragment_length = opt_str(s, "fragmentLength", &defaults.fragment_length)?;
-    let fragment_interval = opt_str(s, "fragmentInterval", &defaults.fragment_interval)?;
-    let mux_enabled = opt_bool(s, "muxEnabled", defaults.mux_enabled)?;
-
-    let (tls_fp_raw, tls_fp_explicit) = opt_nullable_str(
-        s,
-        "tlsFingerprint",
-        tls_fingerprint_str(defaults.tls_fingerprint),
-    )?;
-    let tls_fingerprint = parse_tls_fingerprint(tls_fp_raw).ok_or("invalid tlsFingerprint")?;
-
-    let memory_limit_mb = opt_i64(s, "memoryLimitMB", i64::from(DEFAULT_MEMORY_LIMIT_MB))?;
-    let idle_timeout_seconds = opt_i64(
-        s,
-        "idleTimeoutSeconds",
-        i64::from(defaults.connection_idle_seconds),
-    )?;
-    let tcp_max_connections = opt_i64(
-        s,
-        "tcpMaxConnections",
-        i64::from(DEFAULT_TCP_MAX_CONNECTIONS),
-    )?;
-    let udp_max_connections = opt_i64(
-        s,
-        "udpMaxConnections",
-        i64::from(DEFAULT_UDP_MAX_CONNECTIONS),
-    )?;
-    if memory_limit_mb < 0
-        || idle_timeout_seconds < 0
-        || tcp_max_connections < 0
-        || udp_max_connections < 0
+    if read.memory_limit_mb < 0
+        || read.idle_timeout_seconds < 0
+        || read.tcp_max_connections < 0
+        || read.udp_max_connections < 0
     {
         return Err("invalid runtime limits");
     }
@@ -618,111 +491,75 @@ pub fn runtime(req: &RuntimeRequest) -> Result<Value, &'static str> {
     )?;
     let excluded_routes = opt_string_vec(s, "excludedRoutes", &[], "invalid routes")?;
 
-    let custom_dns = match s.get("customDNS") {
-        None | Some(Value::Null) => None,
-        Some(custom @ Value::Object(_)) => Some(custom.clone()),
-        Some(_) => return Err("invalid customDNS"),
-    };
-
     // Full-profile override (`profilePreferredIP`) stays scoped to full profiles; a per-server
     // `nodeIpPreference` overrides both ordinary outbounds and full profiles.
-    let outbound_preferred_ip = node_ip.unwrap_or(preferred_ip);
-    let profile_preferred_ip_override = node_ip.or(profile_preferred_ip);
-    let effective_preferred_ip = profile_preferred_ip_override.unwrap_or(preferred_ip);
+    let outbound_preferred_ip = node_ip.unwrap_or(read.preferred_ip);
+    let profile_preferred_ip = node_ip.or(read.profile_preferred_ip);
+    let tls_fingerprint = read.tls_fingerprint.unwrap_or(defaults.tls_fingerprint);
+    let custom_dns = read
+        .custom_dns
+        .filter(|_| read.profile_dns_mode == ProfileDnsMode::Custom);
 
-    let mut runtime_settings = Map::new();
-    runtime_settings.insert("schemaVersion".into(), json!(1));
-    runtime_settings.insert("socksPort".into(), json!(socks_port));
-    runtime_settings.insert("httpPort".into(), json!(http_port));
-    runtime_settings.insert("httpInboundEnabled".into(), json!(http_inbound_enabled));
-    runtime_settings.insert("allowLAN".into(), json!(allow_lan));
-    runtime_settings.insert("inboundAuthEnabled".into(), json!(inbound_auth_enabled));
-    runtime_settings.insert(
-        "preferredIP".into(),
-        json!(preferred_ip_str(outbound_preferred_ip)),
-    );
-    match profile_preferred_ip_override {
-        Some(ip) => {
-            runtime_settings.insert("profilePreferredIP".into(), json!(preferred_ip_str(ip)));
-        }
-        None if req.platform.is_apple() => {
-            runtime_settings.remove("profilePreferredIP");
-        }
-        None => {
-            runtime_settings.insert("profilePreferredIP".into(), json!("inherit"));
-        }
+    let mut runtime_settings = json!({
+        "schemaVersion": 1,
+        "socksPort": read.socks_port,
+        "httpPort": read.http_port,
+        "httpInboundEnabled": read.http_inbound_enabled,
+        "allowLAN": read.allow_lan,
+        "inboundAuthEnabled": read.inbound_auth_enabled,
+        "preferredIP": outbound_preferred_ip,
+        "profileDNSMode": read.profile_dns_mode,
+        "useDNSFromJSON": read.use_dns_from_json(),
+        "sniffingEnabled": read.sniffing_enabled,
+        "fragmentationEnabled": read.fragmentation_enabled,
+        "fragmentPackets": read.fragment_packets,
+        "fragmentLength": read.fragment_length,
+        "fragmentInterval": read.fragment_interval,
+        "muxEnabled": read.mux_enabled,
+        "memoryLimitMB": read.memory_limit_mb,
+        "idleTimeoutSeconds": read.idle_timeout_seconds,
+        "tcpMaxConnections": read.tcp_max_connections,
+        "udpMaxConnections": read.udp_max_connections,
+        "includedRoutes": included_routes,
+        "excludedRoutes": excluded_routes,
+    });
+    if let Some(ip) = profile_preferred_ip {
+        runtime_settings["profilePreferredIP"] = json!(ip);
+    } else if !req.platform.is_apple() {
+        runtime_settings["profilePreferredIP"] = json!("inherit");
     }
-    runtime_settings.insert(
-        "profileDNSMode".into(),
-        json!(profile_dns_mode_str(profile_dns_mode)),
-    );
-    runtime_settings.insert("useDNSFromJSON".into(), json!(use_dns_from_json));
-    if profile_dns_mode == ProfileDnsMode::Custom
-        && let Some(custom) = &custom_dns
-    {
-        runtime_settings.insert("customDNS".into(), custom.clone());
-    }
-    runtime_settings.insert("sniffingEnabled".into(), json!(sniffing_enabled));
-    runtime_settings.insert("fragmentationEnabled".into(), json!(fragmentation_enabled));
-    runtime_settings.insert("fragmentPackets".into(), json!(fragment_packets));
-    runtime_settings.insert("fragmentLength".into(), json!(fragment_length));
-    runtime_settings.insert("fragmentInterval".into(), json!(fragment_interval));
-    runtime_settings.insert("muxEnabled".into(), json!(mux_enabled));
-    if req.platform.is_apple() && !tls_fp_explicit {
-        runtime_settings.remove("tlsFingerprint");
-    } else {
-        runtime_settings.insert(
-            "tlsFingerprint".into(),
-            json!(tls_fingerprint_str(tls_fingerprint)),
-        );
-    }
-    runtime_settings.insert("memoryLimitMB".into(), json!(memory_limit_mb));
-    runtime_settings.insert("idleTimeoutSeconds".into(), json!(idle_timeout_seconds));
-    runtime_settings.insert("tcpMaxConnections".into(), json!(tcp_max_connections));
-    runtime_settings.insert("udpMaxConnections".into(), json!(udp_max_connections));
-    runtime_settings.insert("includedRoutes".into(), json!(included_routes));
-    runtime_settings.insert("excludedRoutes".into(), json!(excluded_routes));
-
-    let mut compiler_runtime = Map::new();
-    compiler_runtime.insert("fragmentationEnabled".into(), json!(fragmentation_enabled));
-    compiler_runtime.insert("fragmentPackets".into(), json!(fragment_packets));
-    compiler_runtime.insert("fragmentLength".into(), json!(fragment_length));
-    compiler_runtime.insert("fragmentInterval".into(), json!(fragment_interval));
-    compiler_runtime.insert("muxEnabled".into(), json!(mux_enabled));
-    compiler_runtime.insert(
-        "tlsFingerprint".into(),
-        json!(tls_fingerprint_str(tls_fingerprint)),
-    );
-    compiler_runtime.insert(
-        "preferredIp".into(),
-        json!(preferred_ip_str(outbound_preferred_ip)),
-    );
-    compiler_runtime.insert("connectionIdleSeconds".into(), json!(idle_timeout_seconds));
-    compiler_runtime.insert("sniffingEnabled".into(), json!(sniffing_enabled));
-    compiler_runtime.insert("httpInboundEnabled".into(), json!(http_inbound_enabled));
-    compiler_runtime.insert("httpPort".into(), json!(http_port));
-    compiler_runtime.insert("allowLan".into(), json!(allow_lan));
-    compiler_runtime.insert("useDnsFromJson".into(), json!(use_dns_from_json));
-    compiler_runtime.insert(
-        "profileDnsMode".into(),
-        json!(profile_dns_mode_str(profile_dns_mode)),
-    );
-    if profile_dns_mode == ProfileDnsMode::Custom
-        && let Some(custom) = custom_dns
-    {
-        compiler_runtime.insert("customDns".into(), custom);
+    if !req.platform.is_apple() || read.tls_fingerprint.is_some() {
+        runtime_settings["tlsFingerprint"] = json!(tls_fingerprint);
     }
 
-    let mut reply = Map::new();
-    reply.insert("schemaVersion".into(), json!(1));
-    reply.insert(
-        "effectivePreferredIp".into(),
-        json!(preferred_ip_str(effective_preferred_ip)),
-    );
-    if let Some(ip) = profile_preferred_ip_override {
-        reply.insert("profilePreferredIp".into(), json!(preferred_ip_str(ip)));
+    let mut compiler_runtime = json!({
+        "fragmentationEnabled": read.fragmentation_enabled,
+        "fragmentPackets": read.fragment_packets,
+        "fragmentLength": read.fragment_length,
+        "fragmentInterval": read.fragment_interval,
+        "muxEnabled": read.mux_enabled,
+        "tlsFingerprint": tls_fingerprint,
+        "preferredIp": outbound_preferred_ip,
+        "connectionIdleSeconds": read.idle_timeout_seconds,
+        "sniffingEnabled": read.sniffing_enabled,
+        "httpInboundEnabled": read.http_inbound_enabled,
+        "httpPort": read.http_port,
+        "allowLan": read.allow_lan,
+        "useDnsFromJson": read.use_dns_from_json(),
+        "profileDnsMode": read.profile_dns_mode,
+    });
+    if let Some(custom) = custom_dns {
+        runtime_settings["customDNS"] = custom.clone();
+        compiler_runtime["customDns"] = custom.clone();
     }
-    reply.insert("runtimeSettings".into(), Value::Object(runtime_settings));
-    reply.insert("compilerRuntime".into(), Value::Object(compiler_runtime));
-    Ok(Value::Object(reply))
+
+    let mut reply = json!({
+        "schemaVersion": 1,
+        "runtimeSettings": runtime_settings,
+        "compilerRuntime": compiler_runtime,
+    });
+    if let Some(ip) = profile_preferred_ip {
+        reply["profilePreferredIp"] = json!(ip);
+    }
+    Ok(reply)
 }

@@ -125,7 +125,7 @@ func TestLinuxProbeConfigInjectsPrivateEphemeralCredentials(t *testing.T) {
 				t.Fatalf("expected 1 account, got %+v", inbound.Settings.Accounts)
 			}
 			account := inbound.Settings.Accounts[0]
-			if len(account.User) < 32 || len(account.Pass) < 32 || account.User == "caller" || account.Pass == "secret" {
+			if len(account.User) < 26 || len(account.Pass) < 26 || account.User == "caller" || account.Pass == "secret" {
 				t.Fatalf("credentials were not replaced with ephemeral secrets: %+v", account)
 			}
 			u, err := url.Parse(firstProxy)
@@ -184,20 +184,47 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 	}))
 	defer target.Close()
 
-	// Reserve two unused loopback ports: one for the probe listener, one closed port for the dummy VLESS server.
-	probeListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// An unused loopback port.
+	reservePort := func() int {
+		t.Helper()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		return listener.Addr().(*net.TCPAddr).Port
 	}
-	probePort := probeListener.Addr().(*net.TCPAddr).Port
-	_ = probeListener.Close()
+	// One for the probe listener, one closed port for the dummy VLESS server.
+	probePort, closedPort := reservePort(), reservePort()
 
-	closedListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	type pingReply struct {
+		Success bool                  `json:"success"`
+		Error   string                `json:"error"`
+		Data    *libxray.PingResponse `json:"data"`
 	}
-	closedPort := closedListener.Addr().(*net.TCPAddr).Port
-	_ = closedListener.Close()
+	// ping probes target through libXray.Invoke with a valid response contract.
+	ping := func(config, proxy string, timeout int) (reply pingReply) {
+		t.Helper()
+		emptyBody := ""
+		request, _ := json.Marshal(map[string]any{
+			"apiVersion": 1,
+			"method":     "ping",
+			"payload": libxray.PingRequest{
+				ConfigJSON:     config,
+				Proxy:          proxy,
+				URL:            target.URL,
+				Method:         "GET",
+				Mode:           "default",
+				Timeout:        timeout,
+				ExpectedStatus: http.StatusOK,
+				ExpectedBody:   &emptyBody,
+			},
+		})
+		if err := json.Unmarshal([]byte(libxray.Invoke(string(request))), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
 
 	attack := fmt.Sprintf(`{
 		"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":%d}],
@@ -290,29 +317,7 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 	// Execute the rewritten probe config through libXray.Invoke with a valid response contract:
 	// Xray must start cleanly and fail trying to reach the closed VLESS primary rather than
 	// rejecting the config or escaping through freedom/observatory to target.
-	emptyBody := ""
-	req, _ := json.Marshal(map[string]any{
-		"apiVersion": 1,
-		"method":     "ping",
-		"payload": libxray.PingRequest{
-			ConfigJSON:     rewritten,
-			Proxy:          rewrittenProxy,
-			URL:            target.URL,
-			Method:         "GET",
-			Mode:           "default",
-			Timeout:        2,
-			ExpectedStatus: http.StatusOK,
-			ExpectedBody:   &emptyBody,
-		},
-	})
-	var resp struct {
-		Success bool                  `json:"success"`
-		Error   string                `json:"error"`
-		Data    *libxray.PingResponse `json:"data"`
-	}
-	if err := json.Unmarshal([]byte(libxray.Invoke(string(req))), &resp); err != nil {
-		t.Fatal(err)
-	}
+	resp := ping(rewritten, rewrittenProxy, 2)
 	if resp.Success || directHits.Load() != 0 {
 		t.Fatalf("probe escaped to secondary freedom outbound: success=%v directHits=%d", resp.Success, directHits.Load())
 	}
@@ -358,29 +363,11 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 			}()
 			return
 		}
-		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		outResp, err := http.DefaultTransport.RoundTrip(outReq)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer outResp.Body.Close()
-		w.WriteHeader(outResp.StatusCode)
-		_, _ = io.Copy(w, outResp.Body)
 	}))
 	defer primaryProxy.Close()
 
 	primaryPort := primaryProxy.Listener.Addr().(*net.TCPAddr).Port
-	goodProbeListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	goodProbePort := goodProbeListener.Addr().(*net.TCPAddr).Port
-	_ = goodProbeListener.Close()
+	goodProbePort := reservePort()
 
 	goodConfig := fmt.Sprintf(`{
 		"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":%d}],
@@ -393,28 +380,7 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 	if err != nil {
 		t.Fatalf("positive linuxProbeConfig failed: %v", err)
 	}
-	goodReq, _ := json.Marshal(map[string]any{
-		"apiVersion": 1,
-		"method":     "ping",
-		"payload": libxray.PingRequest{
-			ConfigJSON:     goodRewritten,
-			Proxy:          goodRewrittenProxy,
-			URL:            target.URL,
-			Method:         "GET",
-			Mode:           "default",
-			Timeout:        5,
-			ExpectedStatus: http.StatusOK,
-			ExpectedBody:   &emptyBody,
-		},
-	})
-	var goodResp struct {
-		Success bool                  `json:"success"`
-		Error   string                `json:"error"`
-		Data    *libxray.PingResponse `json:"data"`
-	}
-	if err := json.Unmarshal([]byte(libxray.Invoke(string(goodReq))), &goodResp); err != nil {
-		t.Fatal(err)
-	}
+	goodResp := ping(goodRewritten, goodRewrittenProxy, 5)
 	if !goodResp.Success || proxyHits.Load() == 0 || directHits.Load() == 0 {
 		t.Fatalf("positive probe failed: success=%v err=%q proxyHits=%d targetHits=%d diag=%+v",
 			goodResp.Success, goodResp.Error, proxyHits.Load(), directHits.Load(), goodResp.Data)

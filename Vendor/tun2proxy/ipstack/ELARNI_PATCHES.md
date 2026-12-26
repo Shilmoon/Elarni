@@ -39,8 +39,15 @@ Local TCP repairs (`src/stream/tcp.rs`, `src/stream/tcb.rs`, tests in
   While a gap holds the ACK still, those ACKs repeat the last window: without SACK,
   macOS counts an ACK as a duplicate only if its window is unchanged.
 - A timer retransmits the oldest unacknowledged segment (RTO 200 ms, doubling,
-  5 retries, then RST). Retransmission used to run only when the client sent
-  another packet, so a lost last segment hung the transfer.
+  5 retries, each with its full timeout, then RST). Retransmission used to run only
+  when the client sent another packet, so a lost last segment hung the transfer.
+  A write made while nothing was in flight wakes the stream's task to set the timer.
+- While a write waits for a closed window and nothing is in flight, the same timer
+  asks for the window (RFC 9293 3.8.6.1) as Linux does: an ACK without data, one
+  sequence number back, which the client must answer. The first goes out after one
+  RTO, the wait doubles up to 60 s and starts again once the window opens. Without
+  it a lost window update stopped the download until the idle timeout. A waiting
+  write is woken only when there is room, so the answers do not extend that timeout.
 - A client FIN, with or without data, ends the application's read and leaves its
   write open; our FIN follows the application's shutdown once its data is
   acknowledged. A FIN with data used to be ignored, and the session closed

@@ -16,7 +16,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private var adoptionCoordinator: ProviderAdoptionCoordinator!
   private let backendLock = NSLock()
   private var activeBackend: TunnelBackend?
-  private var utunDiagnostic: (state: ProviderLifecycleState, count: Int)?
   private var activeConfiguration: (TunnelPlan, PreparedXray)?
   // Monotonic epoch incremented on every activeConfiguration commit (start, switch, atomic reload, retry, adopt)
   // so stale adoptions or retries never commit across non-stop configuration changes.
@@ -476,8 +475,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if DEBUG
         if let debugGeneration { debugFaults.finish("cancelled", generation: debugGeneration, requestID: id) }
 #endif
-        switchCancellation.finish(id)
         if admission == .bridgeLost || admission == .quarantined {
+          switchCancellation.finish(id)
           completionHandler?(Self.switchResponse("quarantined"))
           return
         }
@@ -487,6 +486,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           guard let restart = pathRestart.yield() else { return nil }
           return (restart, switchCommitted == restart)
         }) {
+          switchCancellation.release(id)
           if !pending.committed { runtime.cancelStartup(pending.restart) }
           Task { [weak self] in
             // A committed restart only has the new core to start; 5 s covers that, the 15 s bound does not.
@@ -495,6 +495,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           }
           return
         }
+        switchCancellation.finish(id)
         completionHandler?(Self.switchResponse("rejected"))
         return
       }
@@ -550,12 +551,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     Task {
       let stops = backendLock.withLock { coreStops }
       let lifecycleState = lifecycle.state
-      let utunCount = backendLock.withLock {
-        if let cached = utunDiagnostic, cached.state == lifecycleState { return cached.count }
-        let count = UtunDescriptorResolver.candidates().count
-        utunDiagnostic = (lifecycleState, count)
-        return count
-      }
       let backend = currentBackend
       let counters = backend == .xrayTun ? await xray.metrics() : bridge.counters
       // What the checks found, read with the plan it is reported for after the last wait (ProviderCheckEvidence.report).
@@ -598,11 +593,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // Ends the hold on restarting a server for its stall (AutomationPolicy.transferRead).
         "transferPassed": shown.transferPassed,
         "perAppTargetUnresolved": core?.perAppTargetUnresolved ?? false,
-        "endpoint": "[REDACTED]",
         "sharedKeychainResolved": runtime.sharedKeychainResolved,
         "backend": backend?.rawValue ?? "none",
-        "utunCandidateCount": utunCount,
-        "utunDescriptorReady": utunCount == 1,
         "extensionMemoryBytes": Self.memoryFootprint(),
         "extensionVersion": Self.version,
       ]
@@ -615,15 +607,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         response["failover"] = status
       }
       if case .running = lifecycleState, let use = core?.serverUse { response["serverUse"] = use }
-      if let core, core.policyManifest != nil {
-        response["hasRetryableOptionalEndpoints"] = core.hasRetryableOptionalEndpoints
-        if case .running = lifecycleState, let policySnap = try? await xray.readPolicyGroups() {
-          response["policySession"] = policySnap.session
-          response["policyRevision"] = policySnap.revision
-          response["policySequence"] = policySnap.policySequence
-          response["policyGroupCount"] = policySnap.groups.count
-        }
-      }
       completionHandler?(try? JSONSerialization.data(withJSONObject: response))
     }
   }
@@ -662,7 +645,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if os(iOS)
     alerts.wake()
     if case .running = lifecycle.state {
-      Task { ConnectionWidgetStatus.heartbeat(state: self.runningWidgetState(groupExhausted: await self.providerGroupExhausted())) }
+      Task { ConnectionWidgetStatus.publish(state: self.runningWidgetState(groupExhausted: await self.providerGroupExhausted()), reload: false) }
     }
 #endif
     DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
@@ -969,7 +952,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
       ProviderBoundaryEvidence.success(.providerLifecycle, attempt: attempt)
       runtime.startupFinished(generation)
-      updateEndpointRetry(generation: generation, plan: plan, prepared: prepared)
+      retryEngine.update(generation: generation, plan: plan, prepared: prepared)
 #if os(iOS)
       ConnectionWidgetStatus.publish(state: runningWidgetState())
       alerts.reportStart(generation) { completionHandler(nil) }
@@ -1085,6 +1068,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // The core keeps its connections only when both network exclusions and per-member preparation
       // state are identical; changed member availability under an identical exclusion union still switches.
       if refreshOnly, told, plan.secretRef == oldPlan.secretRef, !settingsChanged, !preparationChanged, !restoring {
+        rearmEndpointRetry(generation)
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
         return "unchanged"
       }
@@ -1116,6 +1100,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
            }
          ) || (plan.secretRef == oldPlan.secretRef && !settingsChanged && !preparationChanged) {
         try requireActive(generation)
+        rearmEndpointRetry(generation)
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
         return "unchanged"
       }
@@ -1177,7 +1162,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         switch atomicOutcome {
         case .committed:
           guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
-          updateEndpointRetry(generation: generation, plan: plan, prepared: candidate)
+          retryEngine.update(generation: generation, plan: plan, prepared: candidate)
           return "switched"
         case .fallbackToRestart:
           break
@@ -1282,7 +1267,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       _ = runtime.launchMonitor(generation: generation) { [weak self] in
         await self?.runMonitor(generation: generation, attempt: attempt)
       }
-      updateEndpointRetry(generation: generation, plan: plan, prepared: candidate)
+      retryEngine.update(generation: generation, plan: plan, prepared: candidate)
 #if os(macOS)
       // A new core starts a new connections list.
       scheduleMoveOpenedConnections(generation: generation)
@@ -1318,6 +1303,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           return stopConfirmed ? "restore_failed" : "quarantined"
         }
       }
+      let unchanged = !coreStopped && refreshOnly && told && plan.secretRef == oldPlan.secretRef
+      if unchanged { rearmEndpointRetry(generation) }
       guard lifecycle.finishSwitch(generation, restored: true, started: coreStopped) else { return "cancelled" }
       // A switch from a protected failure that failed before stopping the core leaves that failure.
       reasserting = lifecycle.state != .running(generation)
@@ -1330,14 +1317,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         if lifecycle.state == .running(generation) {
           // Rollback incremented `coreStops`; rebind endpoint recovery to the restored session.
-          updateEndpointRetry(generation: generation, plan: oldPlan, prepared: rollbackCore)
+          retryEngine.update(generation: generation, plan: oldPlan, prepared: rollbackCore)
         }
       }
       if case ProviderError.atomicReloadPathMoved = error {
         backendLock.withLock { schedulePathCheck(after: .zero) }
       }
       if !coreStopped {
-        if refreshOnly, told, plan.secretRef == oldPlan.secretRef { return "unchanged" }
+        if unchanged { return "unchanged" }
         if error is KeychainError { return "missing_credentials" }
         if case NativeAdapterError.resolutionFailed = error { return "resolution_failed" }
         return "invalid_configuration"
@@ -1394,10 +1381,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     )
   }
 
-  static func samePolicyManifestIgnoringConfigDigest(_ lhs: Data?, _ rhs: Data?) -> Bool {
-    PreparedXray.samePolicyManifestIgnoringConfigDigest(lhs, rhs)
-  }
-
   static func attemptPathRefreshRestoreMissing(
     oldPlan: TunnelPlan,
     plan: TunnelPlan,
@@ -1414,7 +1397,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   ) async throws -> Bool {
     guard plan.secretRef == oldPlan.secretRef,
           plan.dnsServers == oldPlan.dnsServers,
-          samePolicyManifestIgnoringConfigDigest(oldCore.policyManifest, candidate.policyManifest) else {
+          PreparedXray.samePolicyManifestIgnoringConfigDigest(oldCore.policyManifest, candidate.policyManifest) else {
       return false
     }
     return try await restoreMissing(
@@ -1562,9 +1545,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         lastWidgetHeartbeat = now
         switch lifecycle.state {
         case .running(generation):
-          ConnectionWidgetStatus.heartbeat(state: runningWidgetState(groupExhausted: groupExhausted), nowUptime: now)
+          ConnectionWidgetStatus.publish(state: runningWidgetState(groupExhausted: groupExhausted), nowUptime: now, reload: false)
         case .protectedFailure(generation), .quarantinedFailClosed(generation):
-          ConnectionWidgetStatus.heartbeat(state: .connecting, nowUptime: now)
+          ConnectionWidgetStatus.publish(state: .connecting, nowUptime: now, reload: false)
         default:
           break
         }
@@ -1924,10 +1907,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     )
   }
 
-  /// Arms or cancels F3 stable-network retry backoff whenever the running configuration has
-  /// failed optional policy/backup endpoints.
-  private func updateEndpointRetry(generation: ProviderLifecycleGeneration, plan: TunnelPlan, prepared: PreparedXray) {
-    retryEngine.update(generation: generation, plan: plan, prepared: prepared)
+  /// Starts a retry again that ended during a switch which leaves the running core as it is. Call before finishSwitch:
+  /// afterwards a retry may already be replacing the core, and arming would cancel it half way.
+  private func rearmEndpointRetry(_ generation: ProviderLifecycleGeneration) {
+    guard let (plan, core) = backendLock.withLock({ activeConfiguration }) else { return }
+    retryEngine.update(generation: generation, plan: plan, prepared: core)
   }
 
   /// Whether the core changes servers by itself now: its selector runs and has a server that answers.
@@ -1966,7 +1950,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       switch outcome {
       case .adopted(let generation, let adoptedPlan, let adoptedCore):
         DiagnosticLog.record("core_server_adopted", ["generation": Int64(generation.rawValue)])
-        self.updateEndpointRetry(generation: generation, plan: adoptedPlan, prepared: adoptedCore)
+        self.retryEngine.update(generation: generation, plan: adoptedPlan, prepared: adoptedCore)
         completionHandler?(Self.switchResponse("adopted", digest: digest))
       case .rejected:
         completionHandler?(Self.switchResponse("rejected", digest: digest))
@@ -1994,7 +1978,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     try await withCheckedThrowingContinuation {
       (continuation: CheckedContinuation<Void, Error>) in
       setTunnelNetworkSettings(settings) { error in
-        self.backendLock.withLock { self.utunDiagnostic = nil }
         if let error {
           continuation.resume(throwing: error)
         } else {
@@ -2044,7 +2027,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   private func setActiveBackend(_ backend: TunnelBackend?) {
     backendLock.lock()
-    utunDiagnostic = nil
     activeBackend = backend
     backendLock.unlock()
   }
@@ -2163,21 +2145,33 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     }
   }
 
+  /// The running configuration while `context`'s generation, session and plan are still its own. A switch or path
+  /// refresh in progress may leave them so.
+  private func sameSession(_ generation: ProviderLifecycleGeneration, _ context: EndpointRetryCoordinator.Context) -> Snapshot? {
+    guard lifecycle.isActive(generation), !lifecycle.bridgeLost(generation), let snapshot = hooks.snapshot(),
+          snapshot.digest == context.planDigest, snapshot.session == context.session else { return nil }
+    return snapshot
+  }
+
+  /// Ends an attempt that `context`'s path, a sleeping device or another switch stopped: the retry goes on, on the
+  /// current path.
+  private func postponed(_ generation: ProviderLifecycleGeneration, _ context: EndpointRetryCoordinator.Context) -> EndpointRetryCoordinator.Outcome {
+    guard let snapshot = sameSession(generation, context) else { return .stale }
+    return .stillUnresolved(.init(generation: context.generation, session: context.session, planDigest: context.planDigest,
+                                  pathToken: snapshot.pathToken.version), snapshot.oldCore.retryableOptionalPaths)
+  }
+
   /// One F3 retry attempt for failed optional policy/backup endpoints on a stable network.
   /// Re-prepares the candidate without touching active routes or the running core, discards stale
-  /// completions when generation/session/plan/path moved, and rebinds retry context after rollback.
+  /// completions when generation/session/plan changed, stays armed when only the path moved, and rebinds
+  /// retry context after rollback.
   func runEndpointRetry(expectedContext: EndpointRetryCoordinator.Context) async throws -> EndpointRetryCoordinator.Outcome {
     let generation = ProviderLifecycleGeneration(rawValue: expectedContext.generation)
-    guard lifecycle.state == .running(generation), !lifecycle.bridgeLost(generation) else { return .stale }
-    guard let snapshot = hooks.snapshot(),
-          snapshot.digest == expectedContext.planDigest,
-          snapshot.session == expectedContext.session,
-          snapshot.pathToken.version == expectedContext.pathToken else {
-      return .stale
-    }
+    guard let snapshot = sameSession(generation, expectedContext) else { return .stale }
     guard snapshot.oldCore.hasRetryableOptionalEndpoints else { return .resolved }
-    guard !snapshot.sleeping, snapshot.satisfied else {
-      return .stillUnresolved(expectedContext, snapshot.oldCore.retryableOptionalPaths)
+    guard lifecycle.state == .running(generation), !snapshot.sleeping, snapshot.satisfied,
+          snapshot.pathToken.version == expectedContext.pathToken else {
+      return postponed(generation, expectedContext)
     }
     guard let attempt = runtime.currentAttempt else { return .stale }
     let preparedPath = snapshot.pathToken
@@ -2201,7 +2195,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     // Re-verify generation, session, plan digest, and exact path token before publishing/restarting.
     guard lifecycle.state == .running(generation),
           hooks.isCurrent(generation, expectedContext, preparedPath) else {
-      return .stale
+      return postponed(generation, expectedContext)
     }
     if snapshot.oldCore.preparationMatches(candidate) {
       return .stillUnresolved(expectedContext, candidate.retryableOptionalPaths)
@@ -2218,7 +2212,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     }
     guard hooks.isCurrent(generation, expectedContext, preparedPath) else {
       lifecycle.finishSwitch(generation, restored: true)
-      return .stale
+      return postponed(generation, expectedContext)
     }
     let code = await applyPreparedRetryCandidate(
       plan: snapshot.plan,

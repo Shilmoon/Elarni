@@ -6,12 +6,11 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/transport"
 )
 
 // numberedSocket is an app socket whose flows stay open until the test ends them, as their outbound would.
@@ -29,7 +28,7 @@ type numberedFlow struct {
 	to     net.Destination
 	end    context.CancelFunc
 	over   chan struct{}
-	link   *transport.Link
+	link   *buf.Link
 }
 
 func openNumbered(t *testing.T) *numberedSocket {
@@ -38,7 +37,7 @@ func openNumbered(t *testing.T) *numberedSocket {
 		started: make(chan *numberedFlow, 16), answers: make(chan net.Destination, 16),
 	}
 	s.SocketFlow = s.flows.Open(context.Background(), net.UDPDestination(net.LocalHostIP, 40000),
-		func(ctx context.Context, destination net.Destination, link *transport.Link) {
+		func(ctx context.Context, destination net.Destination, link *buf.Link) {
 			ended, end := context.WithCancel(context.Background())
 			id := session.UDPFlowFromContext(ctx)
 			flow := &numberedFlow{id.Number, id, destination, end, make(chan struct{}), link}
@@ -170,7 +169,7 @@ func TestAPeerComesBackToItsLastFlow(t *testing.T) {
 	routed := func(alike bool) {
 		s.udp.Lock()
 		defer s.udp.Unlock()
-		s.udp.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return alike }
+		s.udp.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return alike }
 	}
 	one, two := peerOn("192.0.2.1", 1000), peerOn("192.0.2.2", 1000)
 	both := s.flowTo(one)
@@ -217,7 +216,7 @@ func TestLiveFlowsNeverShareANumber(t *testing.T) {
 	s.join(two)
 	s.lose(first)
 	s.udp.Lock()
-	s.udp.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return false }
+	s.udp.alike = func(context.Context, *routing.FlowRoute, net.Destination) bool { return false }
 	s.udp.Unlock()
 	if back := s.flowTo(two); back.number != 0 {
 		t.Errorf("the flow's peer came back as %d", back.number)

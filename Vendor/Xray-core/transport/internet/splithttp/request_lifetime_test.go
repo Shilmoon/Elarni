@@ -14,12 +14,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/infra/conf"
@@ -98,7 +98,7 @@ func TestXHTTPSilentHandshakeReturnsErrorAndReleasesSocket(t *testing.T) {
 				defer cancel()
 			}
 			started := time.Now()
-			conn, err := splithttp.Dial(ctx, xhttpFixtureDest(listener), xhttpFixtureConfig(t, value))
+			conn, err := splithttp.OpenDialer(t, xhttpFixtureConfig(t, value)).Dial(ctx, xhttpFixtureDest(listener))
 			if conn != nil {
 				conn.Close()
 				t.Fatal("failed setup returned a connection")
@@ -172,14 +172,14 @@ func TestXHTTPStalledSetupDoesNotBlockOtherFlows(t *testing.T) {
 		}
 	}()
 	digest := sha256.Sum256(server.Certificate().Raw)
-	settings := xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": "packet-up", "path": "/fixture", "xmux": map[string]any{"maxConnections": 1}}})
+	client := splithttp.OpenDialer(t, xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": "packet-up", "path": "/fixture", "xmux": map[string]any{"maxConnections": 1}}}))
 	// End the first flow before returning: its client reads the setup timeout that later tests change.
 	firstCtx, cancelFirst := context.WithCancel(context.Background())
 	firstDone := make(chan struct{})
 	defer func() { cancelFirst(); <-firstDone }()
 	go func() {
 		defer close(firstDone)
-		if conn, err := splithttp.Dial(firstCtx, xhttpFixtureDest(relay), settings); err == nil {
+		if conn, err := client.Dial(firstCtx, xhttpFixtureDest(relay)); err == nil {
 			conn.Close()
 		}
 	}()
@@ -191,7 +191,7 @@ func TestXHTTPStalledSetupDoesNotBlockOtherFlows(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	started := time.Now()
-	conn, err := splithttp.Dial(ctx, xhttpFixtureDest(relay), settings)
+	conn, err := client.Dial(ctx, xhttpFixtureDest(relay))
 	if err != nil {
 		t.Fatalf("second flow waited behind the stalled handshake for %v: %v", time.Since(started), err)
 	}
@@ -272,10 +272,10 @@ func TestXHTTPResponseLifetime(t *testing.T) {
 			if scenario == "stream_up_no_headers" {
 				mode = "stream-up"
 			}
-			settings := xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": mode, "path": "/fixture"}})
+			client := splithttp.OpenDialer(t, xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": mode, "path": "/fixture"}}))
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			conn, err := splithttp.Dial(ctx, xhttpFixtureDest(server.Listener), settings)
+			conn, err := client.Dial(ctx, xhttpFixtureDest(server.Listener))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -347,11 +347,11 @@ func TestXHTTPCallerCancelKeepsSharedConnection(t *testing.T) {
 			server.StartTLS()
 			defer server.Close()
 			digest := sha256.Sum256(server.Certificate().Raw)
-			settings := xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": "stream-one", "path": "/fixture", "xmux": map[string]any{"maxConnections": 1}}})
+			client := splithttp.OpenDialer(t, xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": map[string]any{"serverName": "example.com", "alpn": []string{"h2"}, "pinnedPeerCertSha256": hex.EncodeToString(digest[:])}, "xhttpSettings": map[string]any{"mode": "stream-one", "path": "/fixture", "xmux": map[string]any{"maxConnections": 1}}}))
 			dest := xhttpFixtureDest(server.Listener)
 			open := func(ctx context.Context) net.Conn {
 				t.Helper()
-				conn, err := splithttp.Dial(ctx, dest, settings)
+				conn, err := client.Dial(ctx, dest)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -380,7 +380,7 @@ func TestXHTTPCallerCancelKeepsSharedConnection(t *testing.T) {
 				defer cancel()
 				// The caller gives up while the transport hands this request a connection.
 				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GetConn: func(string) { cancel() }})
-				if conn, err := splithttp.Dial(ctx, dest, settings); !errors.Is(err, context.Canceled) {
+				if conn, err := client.Dial(ctx, dest); !errors.Is(err, context.Canceled) {
 					if conn != nil {
 						conn.Close()
 					}
@@ -390,7 +390,7 @@ func TestXHTTPCallerCancelKeepsSharedConnection(t *testing.T) {
 				open(ctx).Close()
 			}
 			recorder.CloseTransport(context.Background())
-			if splithttp.XmuxConnClosed(dest, settings) {
+			if splithttp.XmuxConnClosed(client, dest) {
 				t.Fatal("a stream its caller gave up on closed the shared connection")
 			}
 			second := open(context.Background())
@@ -427,9 +427,9 @@ func TestXHTTPDroppedUploadConnectionsClose(t *testing.T) {
 	}
 	server.Start()
 	defer server.Close()
-	settings := xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "xhttpSettings": map[string]any{"mode": "packet-up", "path": "/fixture"}})
-	defer internet.ReleaseTransport(settings)
-	conn, err := splithttp.Dial(context.Background(), xhttpFixtureDest(server.Listener), settings)
+	client := splithttp.OpenDialer(t, xhttpFixtureConfig(t, map[string]any{"network": "xhttp", "xhttpSettings": map[string]any{"mode": "packet-up", "path": "/fixture"}}))
+	defer common.Close(client)
+	conn, err := client.Dial(context.Background(), xhttpFixtureDest(server.Listener))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,13 +443,11 @@ func TestXHTTPDroppedUploadConnectionsClose(t *testing.T) {
 				t.Fatal("upload not delivered")
 			}
 		}
-		runtime.GC() // drops the pooled upload socket
 	}
 	// The download GET stays open, and at most one upload socket is still pooled.
 	for deadline := time.Now().Add(5 * time.Second); open.Load() > 2; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d sockets still open after the pool dropped them", open.Load())
 		}
-		runtime.GC()
 	}
 }

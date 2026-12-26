@@ -4,13 +4,12 @@ import (
 	"context"
 	goerrors "errors"
 	gonet "net"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 func TestCheckAddressPortStrategyGuardsInvalidSRVEmptyAndContextCancel(t *testing.T) {
@@ -94,35 +93,24 @@ func TestCheckAddressPortStrategyGuardsInvalidSRVEmptyAndContextCancel(t *testin
 }
 
 func TestDialSystemPropagatesAddressPortStrategyFailureInsteadOfFallback(t *testing.T) {
-	origSRV := addressPortLookupSRV
-	t.Cleanup(func() { addressPortLookupSRV = origSRV })
-
-	ln, err := gonet.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	var accepted atomic.Bool
-	go func() {
-		if c, err := ln.Accept(); err == nil {
-			accepted.Store(true)
-			_ = c.Close()
-		}
-	}()
+	origSRV, origDialer := addressPortLookupSRV, effectiveSystemDialer
+	dialer := &recordingSystemDialer{}
+	effectiveSystemDialer = dialer
+	t.Cleanup(func() { addressPortLookupSRV, effectiveSystemDialer = origSRV, origDialer })
 
 	addressPortLookupSRV = func(ctx context.Context, service, proto, name string, _ *SocketConfig) (string, []*gonet.SRV, error) {
 		return "", nil, goerrors.New("srv lookup failed")
 	}
 
-	dest := net.TCPDestination(net.DomainAddress("_https._tcp.127.0.0.1"), net.Port(ln.Addr().(*gonet.TCPAddr).Port))
+	dest := net.TCPDestination(net.DomainAddress("_https._tcp.example.test"), 443)
 	if conn, err := DialSystem(context.Background(), dest, &SocketConfig{
 		AddressPortStrategy: AddressPortStrategy_SrvPortAndAddress,
 	}); err == nil {
 		_ = conn.Close()
-		t.Fatal("DialSystem fell back to original destination after AddressPortStrategy error")
+		t.Fatal("DialSystem succeeded after AddressPortStrategy error")
 	}
-	if accepted.Load() {
-		t.Fatal("DialSystem contacted original destination after AddressPortStrategy error")
+	if dials := dialer.dials.Load(); dials != 0 {
+		t.Fatalf("DialSystem dialed %d times after AddressPortStrategy error", dials)
 	}
 }
 
@@ -130,10 +118,7 @@ type stubServerLookupDNS struct {
 	server net.Destination
 }
 
-func (stubServerLookupDNS) Type() any    { return dns.ClientType() }
-func (stubServerLookupDNS) Start() error { return nil }
-func (stubServerLookupDNS) Close() error { return nil }
-func (stubServerLookupDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (stubServerLookupDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return nil, 0, dns.ErrEmptyResponse
 }
 func (s stubServerLookupDNS) ServerFor(string) (net.Destination, bool) {

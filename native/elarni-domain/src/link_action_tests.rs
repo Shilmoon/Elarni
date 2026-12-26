@@ -124,33 +124,6 @@ fn link_action_fixture_matches_the_library() {
 }
 
 #[test]
-fn all_scheme_and_host_combinations_classify() {
-    for scheme in ["elarni", "incy", "happ"] {
-        for (host, action) in [
-            ("connect", "connect"),
-            ("open", "connect"),
-            ("disconnect", "disconnect"),
-            ("close", "disconnect"),
-            ("toggle", "toggle"),
-            ("status", "status"),
-        ] {
-            for suffix in ["", "/"] {
-                let link = format!("{scheme}://{host}{suffix}");
-                let (status, response) = call(json!({"link": link}));
-                assert_eq!(
-                    (status, response),
-                    (
-                        ELARNI_STATUS_OK,
-                        json!({"schemaVersion": 1, "kind": "action", "action": action})
-                    ),
-                    "{link}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn invalid_classify_link_action_payloads_are_rejected() {
     for payload in [
         json!({}),

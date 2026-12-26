@@ -16,6 +16,42 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// startHelperCopy runs a copy of this test binary at path, which waits in the test that started it
+// (ELARNI_HELPER_TEST) until killed or the test ends, and returns a handle to wait on.
+func startHelperCopy(t *testing.T, self, path string) windows.Handle {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyHelperFile(self, path); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(path, "-test.run=^"+t.Name()+"$")
+	command.Env = append(os.Environ(), "ELARNI_HELPER_TEST=running")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(command.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		input.Close()
+		_ = command.Wait()
+		windows.CloseHandle(process)
+	})
+	return process
+}
+
+func processRunning(process windows.Handle) bool {
+	state, err := windows.WaitForSingleObject(process, 0)
+	return err == nil && state == uint32(windows.WAIT_TIMEOUT)
+}
+
 // Uninstall must end the helper copies still running from the protected root
 // before it clears their DNS guard and deletes the root, and must spare every
 // program outside it, even one whose path shares the root's name.
@@ -38,46 +74,14 @@ func TestHelperUninstallStopsRunningCopiesThenRemovesTheRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := filepath.Join(base, "Elarni VPN Helper")
-	start := func(directory string) windows.Handle {
-		if err := os.MkdirAll(directory, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(directory, "elarni-core.exe")
-		if _, err := copyHelperFile(self, path); err != nil {
-			t.Fatal(err)
-		}
-		command := exec.Command(path, "-test.run=^TestHelperUninstallStopsRunningCopiesThenRemovesTheRoot$")
-		command.Env = append(os.Environ(), "ELARNI_HELPER_TEST=running")
-		input, err := command.StdinPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := command.Start(); err != nil {
-			t.Fatal(err)
-		}
-		process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(command.Process.Pid))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			input.Close()
-			_ = command.Wait()
-			windows.CloseHandle(process)
-		})
-		return process
-	}
-	running := func(process windows.Handle) bool {
-		state, err := windows.WaitForSingleObject(process, 0)
-		return err == nil && state == uint32(windows.WAIT_TIMEOUT)
-	}
-	helper := start(helperDirectory(root, digest))
-	other := start(root + " Tools")
+	helper := startHelperCopy(t, self, filepath.Join(helperDirectory(root, digest), "elarni-core.exe"))
+	other := startHelperCopy(t, self, filepath.Join(root+" Tools", "elarni-core.exe"))
 	if err := os.WriteFile(filepath.Join(root, ".dns-guard"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	guardCleared, helperStopped := false, false
 	err = uninstallHelper(root, func() error {
-		guardCleared, helperStopped = true, !running(helper)
+		guardCleared, helperStopped = true, !processRunning(helper)
 		return nil
 	})
 	if err != nil {
@@ -89,7 +93,7 @@ func TestHelperUninstallStopsRunningCopiesThenRemovesTheRoot(t *testing.T) {
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal("the helper root was kept:", err)
 	}
-	if !running(other) {
+	if !processRunning(other) {
 		t.Fatal("a program outside the helper root was stopped")
 	}
 }
@@ -113,47 +117,19 @@ func TestUninstallStopsTheAppInTheInstallFolder(t *testing.T) {
 	}
 	install := filepath.Join(base, "Elarni Install Folder")
 	start := func(directory, name string) windows.Handle {
-		if err := os.MkdirAll(directory, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(directory, name)
-		if _, err := copyHelperFile(self, path); err != nil {
-			t.Fatal(err)
-		}
-		command := exec.Command(path, "-test.run=^TestUninstallStopsTheAppInTheInstallFolder$")
-		command.Env = append(os.Environ(), "ELARNI_HELPER_TEST=running")
-		input, err := command.StdinPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := command.Start(); err != nil {
-			t.Fatal(err)
-		}
-		process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(command.Process.Pid))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			input.Close()
-			_ = command.Wait()
-			windows.CloseHandle(process)
-		})
-		return process
-	}
-	running := func(process windows.Handle) bool {
-		state, err := windows.WaitForSingleObject(process, 0)
-		return err == nil && state == uint32(windows.WAIT_TIMEOUT)
+		t.Helper()
+		return startHelperCopy(t, self, filepath.Join(directory, name))
 	}
 	app, core := start(install, "elarni.exe"), start(install, "Elarni-Core.exe")
 	// Windows reports a program under the path that started it, here the folder's short one.
 	cli := start(shortPath(t, install), "elarni-cli.exe")
 	other, nested := start(install, "other.exe"), start(filepath.Join(install, "tools"), "elarni.exe")
 	stopApp(install)
-	if running(app) || running(core) || running(cli) {
-		t.Fatalf("still running: app %v, core %v, command line tool %v", running(app), running(core), running(cli))
+	if processRunning(app) || processRunning(core) || processRunning(cli) {
+		t.Fatalf("still running: app %v, core %v, command line tool %v", processRunning(app), processRunning(core), processRunning(cli))
 	}
-	if !running(other) || !running(nested) {
-		t.Fatalf("stopped a program that is not the app: other %v, nested %v", !running(other), !running(nested))
+	if !processRunning(other) || !processRunning(nested) {
+		t.Fatalf("stopped a program that is not the app: other %v, nested %v", !processRunning(other), !processRunning(nested))
 	}
 }
 

@@ -387,7 +387,7 @@ func TestShadowQUICElevatedTunnelKeepsTheOutbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owned, err := WindowsTunnelConfig(input, "elarni-fixture")
+	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -120,7 +120,8 @@ jobs:
         env:
           CHECKS: ${{ needs.changes.outputs.linux_checks }}
         run: python3 scripts/check-linux-container -- python scripts/check-changed --only "$CHECKS"
-      - name: Name the flaky tests
+      - &flaky
+        name: Name the flaky tests
         # A test that failed and then passed on its rerun does not fail its check. The run's summary lists it, and
         # scripts/flaky-report ranks such tests over the last runs.
         if: always()
@@ -258,13 +259,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-      - name: Name the flaky tests
-        # Surface FLAKY lines from retried checks (such as splithttp) or isolated diagnostic reruns (check-android).
-        # scripts/flaky-report ranks these over recent runs.
-        if: always()
-        run: |
-          grep -hE '^[[:space:]]*FLAKY ' .build/check-results/*/output.log 2>/dev/null | sed -E 's/^[[:space:]]*//' | sort -u |
-            sed 's/^/::warning title=Flaky test::/' || true
+      - *flaky
       - name: Retain synthetic check results
         if: always()
         continue-on-error: true
@@ -565,13 +560,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-      - name: Name the flaky tests
-        # Surface FLAKY lines from retried checks (such as splithttp) or isolated diagnostic reruns (check-android).
-        # scripts/flaky-report ranks these over recent runs.
-        if: always()
-        run: |
-          grep -hE '^[[:space:]]*FLAKY ' .build/check-results/*/output.log 2>/dev/null | sed -E 's/^[[:space:]]*//' | sort -u |
-            sed 's/^/::warning title=Flaky test::/' || true
+      - *flaky
       - name: Retain synthetic check results
         if: always()
         continue-on-error: true

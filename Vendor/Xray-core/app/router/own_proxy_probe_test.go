@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // serveConnections accepts and drains connections until the listener closes, as a local proxy

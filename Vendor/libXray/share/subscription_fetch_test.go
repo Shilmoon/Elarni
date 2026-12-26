@@ -3,10 +3,7 @@ package share
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -16,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -100,23 +96,14 @@ func socksFixture(t *testing.T, targets chan<- string, upstream ...string) strin
 // certificate names 127.0.0.1 and 1.1.1.1, so it can stand in for tunnelDNS.
 func dotFixture(t *testing.T, answer netip.Addr) (string, *x509.CertPool) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(1, 1, 1, 1)},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certificate, err := x509.ParseCertificate(der)
+	generated, _ := cert.MustGenerate(nil, func(c *x509.Certificate) { c.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(1, 1, 1, 1)} })
+	pair, err := tls.X509KeyPair(generated.ToPEM())
 	if err != nil {
 		t.Fatal(err)
 	}
 	roots := x509.NewCertPool()
-	roots.AddCert(certificate)
-	dnsServer, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+	roots.AddCert(pair.Leaf)
+	dnsServer, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{pair}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +318,9 @@ func TestFetchThroughLocalSocksDialsOnlyEvaluatedAddresses(t *testing.T) {
 	targets := make(chan string, 4)
 	// The feed is on a public address, which only the tunnel reaches: here, the test server.
 	proxy := "socks5://user:pass@" + socksFixture(t, targets, server.Listener.Addr().String())
+	lookups := 0
 	resolve := func(_ context.Context, _ string, host string) ([]netip.Addr, error) {
+		lookups++
 		address, err := netip.ParseAddr(host)
 		return []netip.Addr{address}, err
 	}
@@ -344,11 +333,12 @@ func TestFetchThroughLocalSocksDialsOnlyEvaluatedAddresses(t *testing.T) {
 	if target := <-targets; target != "8.8.8.8:"+port {
 		t.Fatalf("proxy dialed %s, not the evaluated address", target)
 	}
-	// Only the running core's loopback SOCKS inbound is accepted.
-	for _, invalid := range []string{"socks5://192.0.2.1:1080", "http://127.0.0.1:1080", "socks5://localhost:1080", "socks5://127.0.0.1"} {
+	// Only the running core's loopback SOCKS inbound is accepted, and a refused one causes no name lookup.
+	lookups = 0
+	for _, invalid := range []string{"socks5://192.0.2.1:1080", "socks5://10.0.0.1:1080", "http://127.0.0.1:1080", "socks5://localhost:1080", "socks5://127.0.0.1"} {
 		request.Proxy = invalid
-		if _, err := fetchFeedUsing(request, resolve, func() *http.Transport { return &http.Transport{} }); err == nil || err.Error() != "invalid_fetch_options" {
-			t.Fatalf("%s accepted: %v", invalid, err)
+		if _, err := fetchFeedUsing(request, resolve, func() *http.Transport { return &http.Transport{} }); err == nil || err.Error() != "invalid_fetch_options" || lookups != 0 {
+			t.Fatalf("%s accepted: %v, %d lookups", invalid, err, lookups)
 		}
 	}
 	// A stopped core fails the fetch instead of falling back to a direct connection.
@@ -737,6 +727,23 @@ func TestSubscriptionFallbackKeepsTokenAndRequiresOrderedApproval(t *testing.T) 
 	}
 }
 
+// loopbackFetch fetches a subscription from an approved loopback server that answers with headers and body.
+func loopbackFetch(t *testing.T, headers map[string]string, body string) map[string]any {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for name, value := range headers {
+			w.Header().Set(name, value)
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{URL: server.URL, ApprovedChain: loopbackApprovals(server.URL)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value.(map[string]any)
+}
+
 func TestSubscriptionMetadataFallsBackToBodyComments(t *testing.T) {
 	for _, encoded := range []bool{false, true} {
 		t.Run(strconv.FormatBool(encoded), func(t *testing.T) {
@@ -747,19 +754,7 @@ func TestSubscriptionMetadataFallsBackToBodyComments(t *testing.T) {
 			if encoded {
 				body = base64.StdEncoding.EncodeToString([]byte(body))
 			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Announce", "Header announcement")
-				w.Header().Set("Support-Url", "")
-				_, _ = io.WriteString(w, body)
-			}))
-			defer server.Close()
-			value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
-				URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			response := value.(map[string]any)
+			response := loopbackFetch(t, map[string]string{"Announce": "Header announcement", "Support-Url": ""}, body)
 			headers, ok := response["headers"].(map[string]string)
 			if !ok || response["body"] != body {
 				t.Fatalf("unexpected response: %v", response)
@@ -773,11 +768,6 @@ func TestSubscriptionMetadataFallsBackToBodyComments(t *testing.T) {
 					t.Errorf("%s = %q, want %q", key, got, want)
 				}
 			}
-			// Apple asks a provider that sent metadata headers for its account info; a static
-			// file's own lines must not start that request, so the reply names them.
-			if got, want := response["bodyMetadata"], []string{"profile-title", "profile-update-interval", "subscription-userinfo"}; !reflect.DeepEqual(got, want) {
-				t.Errorf("bodyMetadata = %v, want %v", got, want)
-			}
 		})
 	}
 }
@@ -786,40 +776,9 @@ func TestSubscriptionBodyMetadataReadsOnlyFeedLevelComments(t *testing.T) {
 	// A Clash server named by a block scalar whose text looks like a feed comment.
 	body := "proxies:\n  - name: |-\n      #profile-title: Server A\n    type: ss\n" +
 		"#announce: News\n"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, body)
-	}))
-	defer server.Close()
-	value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
-		URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := value.(map[string]any)
-	headers := response["headers"].(map[string]string)
+	headers := loopbackFetch(t, nil, body)["headers"].(map[string]string)
 	if _, present := headers["profile-title"]; present || headers["announce"] != "News" {
 		t.Fatalf("headers = %v, want only the unindented announce", headers)
-	}
-	if got := response["bodyMetadata"]; !reflect.DeepEqual(got, []string{"announce"}) {
-		t.Fatalf("bodyMetadata = %v", got)
-	}
-}
-
-func TestSubscriptionWithoutBodyMetadataNamesNone(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Announce", "Header announcement")
-		_, _ = io.WriteString(w, "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?security=none#A\n")
-	}))
-	defer server.Close()
-	value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
-		URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, present := value.(map[string]any)["bodyMetadata"]; present {
-		t.Fatalf("bodyMetadata = %v, want none", got)
 	}
 }
 
@@ -830,8 +789,8 @@ func TestSubscriptionBodyMetadataRequiresColonSeparator(t *testing.T) {
 		"#profile-update-interval\t12\n" +
 		"#announce new servers: next week\n" +
 		"# profile-title: Indented after hash\n"
-	if filled := applySubscriptionBodyMetadata(headers, http.Header{}, body, true); len(filled) != 0 || len(headers) != 0 {
-		t.Fatalf("filled = %v, headers = %v, want empty", filled, headers)
+	if applySubscriptionBodyMetadata(headers, http.Header{}, body, true); len(headers) != 0 {
+		t.Fatalf("headers = %v, want empty", headers)
 	}
 }
 
@@ -847,8 +806,8 @@ func TestSubscriptionBodyMetadataSkipsNonBase64Decode(t *testing.T) {
 			headers := map[string]string{}
 			response := http.Header{}
 			allocs := testing.AllocsPerRun(5, func() {
-				if filled := applySubscriptionBodyMetadata(headers, response, body, true); len(filled) != 0 {
-					t.Fatalf("filled = %v, want empty", filled)
+				if applySubscriptionBodyMetadata(headers, response, body, true); len(headers) != 0 {
+					t.Fatalf("headers = %v, want empty", headers)
 				}
 			})
 			if allocs != 0 {
@@ -1087,30 +1046,15 @@ func TestFetchDropsTheFragmentOfARedirect(t *testing.T) {
 }
 
 func TestFetchPinsDNSAndVerifiesOriginalTLSHostname(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"elarni.invalid"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS.ServerName != "elarni.invalid" || !strings.HasPrefix(r.Host, "elarni.invalid:") {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.ServerName != "example.com" || !strings.HasPrefix(r.Host, "example.com:") {
 			t.Error("original hostname lost")
 		}
 		_, _ = w.Write([]byte("pinned TLS"))
 	}))
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
-	server.StartTLS()
 	defer server.Close()
-	certificate, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
 	roots := x509.NewCertPool()
-	roots.AddCert(certificate)
+	roots.AddCert(server.Certificate())
 	newTransport := func() *http.Transport { return &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}} }
 	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
 	resolutions := 0
@@ -1121,7 +1065,7 @@ func TestFetchPinsDNSAndVerifiesOriginalTLSHostname(t *testing.T) {
 		}
 		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
 	}
-	request := SubscriptionFetchRequest{URL: "https://elarni.invalid:" + port + "/feed"}
+	request := SubscriptionFetchRequest{URL: "https://example.com:" + port + "/feed"}
 	value, err := fetchFeedUsing(request, resolve, newTransport)
 	if err != nil {
 		t.Fatal(err)

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -72,7 +72,7 @@ func TestSystemDNSAsksTheListedNamesOnlyAndFixedAddressesFirst(t *testing.T) {
 	} {
 		before := len(network.questions())
 		askedTypes(asked) // drained
-		ips, _, err := d.LookupIP(c.name, ipv4Only)
+		ips, _, err := d.LookupIP(context.Background(), c.name, ipv4Only)
 		if err != nil || !slices.Equal(addresses(ips), []string{c.want}) {
 			t.Fatalf("%s: got %v, %v; want %s", c.name, addresses(ips), err, c.want)
 		}
@@ -85,7 +85,7 @@ func TestSystemDNSAsksTheListedNamesOnlyAndFixedAddressesFirst(t *testing.T) {
 	d.hosts = mustHosts(t, map[string]string{"*.internal.lan": "10.0.0.1", "*.dev.internal.lan": "10.0.0.2", "db.dev.internal.lan": "10.0.0.3"})
 	before := len(network.questions())
 	for name, want := range map[string]string{"git.internal.lan": "10.0.0.1", "a.dev.internal.lan": "10.0.0.2", "db.dev.internal.lan": "10.0.0.3"} {
-		if ips, _, err := d.LookupIP(name, ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{want}) {
+		if ips, _, err := d.LookupIP(context.Background(), name, ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{want}) {
 			t.Fatalf("%s: got %v, %v; want the fixed %s", name, addresses(ips), err, want)
 		}
 	}
@@ -111,20 +111,20 @@ func TestSystemDNSAsksEachFamilyApart(t *testing.T) {
 	d, asked := systemDNS(t, []string{"*.internal.lan"}, func(query []byte) []byte {
 		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7", "2001:db8::7")
 	})
-	if ips, _, err := d.LookupIP("git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.1.0.1", "10.1.0.2"}) {
+	if ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.1.0.1", "10.1.0.2"}) {
 		t.Fatalf("IPv4: got %v, %v", addresses(ips), err)
 	}
 	if got := askedTypes(asked); len(got) != 0 {
 		t.Fatalf("IPv4 asked the name servers %v", got)
 	}
-	if ips, _, err := d.LookupIP("git.internal.lan", ipv6Only); err != nil || !slices.Equal(addresses(ips), []string{"2001:db8::7"}) {
+	if ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv6Only); err != nil || !slices.Equal(addresses(ips), []string{"2001:db8::7"}) {
 		t.Fatalf("IPv6: got %v, %v", addresses(ips), err)
 	}
 	if got := askedTypes(asked); !slices.Equal(got, []dnsmessage.Type{dnsmessage.TypeAAAA}) {
 		t.Fatalf("IPv6 asked the name servers %v", got)
 	}
 	// Both at once: the network answered one family, so no name server learns the name.
-	if ips, _, err := d.LookupIP("git.internal.lan", dns.IPOption{IPv4Enable: true, IPv6Enable: true}); err != nil || !slices.Equal(addresses(ips), []string{"10.1.0.1", "10.1.0.2"}) {
+	if ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", dns.IPOption{IPv4Enable: true, IPv6Enable: true}); err != nil || !slices.Equal(addresses(ips), []string{"10.1.0.1", "10.1.0.2"}) {
 		t.Fatalf("both: got %v, %v", addresses(ips), err)
 	}
 	if got := askedTypes(asked); len(got) != 0 {
@@ -340,7 +340,7 @@ func TestAnAnswerOfAReplacedResolverIsDropped(t *testing.T) {
 	}
 	done := make(chan result, 2)
 	go func() {
-		ips, _, _ := d.LookupIP("git.internal.lan", ipv4Only)
+		ips, _, _ := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only)
 		done <- result{ips: addresses(ips)}
 	}()
 	go func() {
@@ -377,7 +377,7 @@ func TestAnAnswerOfAReplacedResolverIsDropped(t *testing.T) {
 	if !slices.Equal(ips, []string{"10.2.0.1"}) || text != "now" {
 		t.Fatalf("got %v and %q; want the answers of the resolver now", ips, text)
 	}
-	if ips, _, err := d.LookupIP("git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.2.0.1"}) {
+	if ips, _, err := d.LookupIP(context.Background(), "git.internal.lan", ipv4Only); err != nil || !slices.Equal(addresses(ips), []string{"10.2.0.1"}) {
 		t.Fatalf("a later lookup got %v, %v", addresses(ips), err)
 	}
 	if len(old.questions()) != 2 || len(now.questions()) != 3 {
@@ -385,5 +385,51 @@ func TestAnAnswerOfAReplacedResolverIsDropped(t *testing.T) {
 	}
 	if got := askedTypes(servers); len(got) != 0 {
 		t.Fatalf("the name servers were asked %v", got)
+	}
+}
+
+// As TestSystemExchangeOfACancelledCallerDoesNotFailTheOthers, for an address lookup: the one still
+// alive asks the network itself, and no name server learns the name.
+func TestSystemAddressLookupOfACancelledCallerDoesNotFailTheOthers(t *testing.T) {
+	var calls atomic.Int32
+	network := onNetwork(t, func(ctx context.Context, query []byte) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return reply(query, dnsmessage.RCodeSuccess, "10.1.0.1"), nil
+	})
+	d, asked := systemDNS(t, []string{"*.internal.lan"}, func(query []byte) []byte {
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7")
+	})
+	d.system.timeout = 5 * time.Second
+	first, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	firstDone := make(chan error, 1)
+	go func() { // as LookupIP does with the context of a connection
+		_, _, err := d.lookupIPWith(first, d.clients, "git.internal.lan", ipv4Only, true)
+		firstDone <- err
+	}()
+	for len(network.questions()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	type result struct {
+		ips []string
+		err error
+	}
+	secondDone := make(chan result, 1)
+	go func() {
+		ips, _, err := d.lookupIPWith(d.ctx, d.clients, "git.internal.lan", ipv4Only, true)
+		secondDone <- result{addresses(ips), err}
+	}()
+	time.Sleep(50 * time.Millisecond) // the second waits for the first's exchange
+	cancel()
+	if err := <-firstDone; !go_errors.Is(err, context.Canceled) {
+		t.Fatalf("setup: the cancelled lookup ended with %v", err)
+	}
+	r := <-secondDone
+	if servers := askedTypes(asked); r.err != nil || !slices.Equal(r.ips, []string{"10.1.0.1"}) || len(servers) != 0 {
+		t.Fatalf("the live lookup gave %v, %v; the network was asked %d times and the remote name server %v; want the network's 10.1.0.1 and no remote query",
+			r.ips, r.err, len(network.questions()), servers)
 	}
 }

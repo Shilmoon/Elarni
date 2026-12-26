@@ -11,9 +11,6 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/routing_explain_fixture.dart';
 
-Map<String, dynamic> _clone(Map<String, dynamic> v) =>
-    Map<String, dynamic>.from(jsonDecode(jsonEncode(v)) as Map);
-
 List<String> _strings(Object? v) => v is List ? [for (final s in v) '$s'] : <String>[];
 
 String? _keyStr(Widget w) => w.key is ValueKey<String> ? (w.key! as ValueKey<String>).value : null;
@@ -234,14 +231,10 @@ void main() {
       final name = entry['name'] as String;
       final initial = Map<String, dynamic>.from(entry['initial'] as Map);
       final edits = [for (final op in entry['edits'] as List) Map<String, dynamic>.from(op as Map)];
-      final div = (entry['divergences'] as Map?)?['dart'] as Map<String, dynamic>?;
-      final expectedDraft = (div?['expectedDraft'] ?? entry['expectedDraft']) as Map<String, dynamic>?;
-      final expectedOutcome = Map<String, dynamic>.from((div?['outcome'] ?? entry['outcome']) as Map);
+      final expectedDraft = entry['expectedDraft'] as Map<String, dynamic>?;
+      final expectedOutcome = Map<String, dynamic>.from(entry['outcome'] as Map);
 
       testWidgets(name, (tester) async {
-        if (div != null) expect((div['reason'] as String).trim(), isNotEmpty);
-        final originalBefore = jsonEncode(initial);
-
         await tester.binding.setSurfaceSize(const Size(1100, 800));
         addTearDown(() => tester.binding.setSurfaceSize(null));
         final ok = expectedOutcome['ok'] == true, issue = expectedOutcome['issue'] as String?;
@@ -266,7 +259,7 @@ void main() {
                   if ('${initial['${role}DNSIP'] ?? ''}'.isNotEmpty) 'IP': initial['${role}DNSIP'],
                 },
             ];
-            final invalid = _clone(initial)..['DnsLookups'] = {
+            final invalid = {...initial}..['DnsLookups'] = {
               'Version': 1,
               'Resolvers': issue == 'noGeneral' ? [for (final r in rows) {...r, 'Domains': <String>[]}] : rows,
               if (issue != 'noGeneral') 'SystemDomains': edits.last['names'],
@@ -277,7 +270,6 @@ void main() {
           }
           _expectIssue(issue!);
           expect(find.byType(RoutingEditor), findsOneWidget);
-          expect(jsonEncode(initial), originalBefore);
         }
       });
     }

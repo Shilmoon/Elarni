@@ -7,6 +7,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 
 import 'support/connected_proxy.dart';
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 
 void main() {
@@ -101,16 +102,10 @@ void main() {
     await Future.wait([p1, p2]);
 
     failHealthA = true;
-    await proxy.request('configureAutomation', {
-      'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback',
-      'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
-      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-    });
+    await configureHealthCheck(proxy, 'orderedFallback', ['node-a', 'node-b']);
     final p3 = manualPing();
     await failoverManual.future.timeout(const Duration(seconds: 3));
-    for (var i = 0; i < 300 && fixture.stored()['selectedNodeId'] != 'node-b'; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    }
+    await waitUntil(() => fixture.stored()['selectedNodeId'] == 'node-b', tries: 750);
     expect(fixture.stored()['selectedNodeId'], 'node-b');
     await p3;
   });
@@ -371,9 +366,7 @@ void main() {
     // One stall: the ended check added none.
     expect(await proxy.request('state'), {'state': 'connected', 'liveness': 'ok'});
     // Nor did it end the run, or wait 15 min: the next check confirms the stall.
-    for (var i = 0; i < 200 && (await proxy.request('state'))['liveness'] != 'stalled'; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
+    await waitUntil(() async => (await proxy.request('state'))['liveness'] == 'stalled', tries: 250);
     expect((checks, (await proxy.request('state'))['liveness']), (3, 'stalled'));
   });
 
@@ -391,15 +384,9 @@ void main() {
         },
       );
       final proxy = fixture.proxy;
-      Future<CatalogMap> configure(String policy) => proxy.request('configureAutomation', {
-        'schemaVersion': 1, 'enabled': true, 'policy': policy, 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
-        'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-      });
       await proxy.request('connect');
-      await configure('fixed');
-      while ((await proxy.request('automationStatus'))['status'] != 'healthy') {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
+      await configureHealthCheck(proxy, 'fixed', ['node-a']);
+      await waitUntil(() async => (await proxy.request('automationStatus'))['status'] == 'healthy', tries: 1500);
       expect(checks, 1, reason: reason);
       Future<CatalogMap>? other;
       if (reason == 'busy') {
@@ -410,7 +397,7 @@ void main() {
       } else {
         onSave = () async { onSave = null; throw PlatformException(code: reason); };
       }
-      await expectLater(configure('orderedFallback'), failsWith(reason));
+      await expectLater(configureHealthCheck(proxy, 'orderedFallback', ['node-a']), failsWith(reason));
       release.complete();
       await other;
       expect(catalogMap(fixture.stored()['automation'])['policy'], 'fixed', reason: reason);
@@ -443,9 +430,7 @@ void main() {
     expect(fixture.stored()['connectionIntent'], isTrue);
     // The user still wants the connection whose recovery they try to hasten.
     fixture.runtime()!.kill();
-    for (var i = 0; i < 300 && catalogMap(fixture.stored()['automationEpisode'] ?? {})['interrupted'] != true; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await waitUntil(() => catalogMap(fixture.stored()['automationEpisode'] ?? {})['interrupted'] == true, tries: 300);
     full = true;
     await expectLater(proxy.request('connect'), failsWith('storage_unavailable'));
     await proxy.handleSleep(false);
@@ -469,9 +454,7 @@ void main() {
     await hanging.future.timeout(const Duration(seconds: 5));
     // Behind a kill switch, a page through the stopped tunnel hangs.
     fixture.runtime()!.kill();
-    for (var i = 0; i < 100 && (await proxy.request('state'))['state'] != 'failed'; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 10));
-    }
+    await waitUntil(() async => (await proxy.request('state'))['state'] == 'failed', tries: 50);
     expect(await proxy.request('connect'), {'state': 'connected'});
     expect(await killed.future, isTrue);
   });
@@ -496,9 +479,7 @@ void main() {
     await proxy.request('connect');
     await asked.future.timeout(const Duration(seconds: 5));
     fixture.runtime()!.kill();
-    for (var i = 0; i < 100 && (await proxy.request('state'))['state'] != 'failed'; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 10));
-    }
+    await waitUntil(() async => (await proxy.request('state'))['state'] == 'failed', tries: 50);
     stopped.complete();
     // A second page would go out through a core of its own, 50 ms after the first.
     await Future<void>.delayed(const Duration(milliseconds: 300));
@@ -599,10 +580,7 @@ void main() {
     );
     final proxy = fixture.proxy;
     await proxy.request('connect');
-    await proxy.request('configureAutomation', {
-      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
-      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-    });
+    await configureHealthCheck(proxy, 'fixed', ['node-a', 'node-b']);
     await hanging.future.timeout(const Duration(seconds: 10));
     var picked = false;
     final pick = proxy.request('selectNode', {'id': 'node-b'}).then((_) => picked = true);

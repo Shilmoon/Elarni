@@ -11,30 +11,14 @@ pub struct Args {
     /// The SOCKS5 server every session goes to.
     pub proxy: ArgProxy,
 
-    /// IPv6 enabled
-    pub ipv6_enabled: bool,
-
-    /// DNS handling strategy
-    pub dns: ArgDns,
-
     /// DNS resolver address
     pub dns_addr: IpAddr,
 
     /// TCP timeout in seconds
     pub tcp_timeout: u64,
 
-    /// MSS advertised in the SYN-ACK to the kernel side. By default the userspace
-    /// stack sends no MSS option, so the peer OS falls back to its own default
-    /// (e.g. 512 on macOS), fragmenting large first segments such as a TLS
-    /// ClientHello. Set this to the tunnel's (MTU - 40) to let the peer send big
-    /// segments. `None` keeps the previous behaviour (no option advertised).
-    pub tcp_mss: Option<u16>,
-
     /// UDP timeout in seconds
     pub udp_timeout: u64,
-
-    /// Exit immediately when fatal error occurs, useful for running as a service
-    pub exit_on_fatal_error: bool,
 
     /// Maximum concurrent TCP sessions.
     pub tcp_max_sessions: usize,
@@ -49,28 +33,14 @@ impl Default for Args {
     fn default() -> Self {
         Args {
             proxy: ArgProxy::default(),
-            ipv6_enabled: false,
-            dns: ArgDns::default(),
             dns_addr: "8.8.8.8".parse().unwrap(),
             tcp_timeout: 600,
-            tcp_mss: None,
             udp_timeout: 10,
-            exit_on_fatal_error: false,
             tcp_max_sessions: 200,
             udp_max_sessions: 200,
             session_metrics: None,
         }
     }
-}
-
-/// DNS query handling strategy
-/// - OverTcp: Use TCP to send DNS queries to the DNS server
-/// - Direct: Do not handle DNS by relying on DNS server bypassing
-#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
-pub enum ArgDns {
-    OverTcp,
-    #[default]
-    Direct,
 }
 
 /// A SOCKS5 server and what it asks of a client.

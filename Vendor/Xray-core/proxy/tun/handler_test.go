@@ -12,11 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/localdns"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 )
 
 type testCounter struct {
@@ -81,10 +83,6 @@ type testDispatcher struct {
 	readBytes    int32
 }
 
-func (d *testDispatcher) Type() interface{} {
-	return routing.DispatcherType()
-}
-
 func (d *testDispatcher) Start() error {
 	return nil
 }
@@ -93,11 +91,11 @@ func (d *testDispatcher) Close() error {
 	return nil
 }
 
-func (d *testDispatcher) Dispatch(context.Context, xnet.Destination) (*transport.Link, error) {
+func (d *testDispatcher) Dispatch(context.Context, xnet.Destination) (*buf.Link, error) {
 	return nil, nil
 }
 
-func (d *testDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
+func (d *testDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *buf.Link) error {
 	mb, err := link.Reader.ReadMultiBuffer()
 	if err != nil {
 		return err
@@ -106,6 +104,57 @@ func (d *testDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination
 	buf.ReleaseMulti(mb)
 
 	return link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(d.writePayload)})
+}
+
+func TestHandlerFlowAdmission(t *testing.T) {
+	dest := xnet.TCPDestination(xnet.LocalHostIP, 443)
+	run := func(h *Handler, wantDispatched bool) (xnet.Destination, xnet.Destination) {
+		t.Helper()
+		conn := &closableConn{testConn: newTestConn([]byte("hi"))}
+		dispatcher := &testDispatcher{writePayload: []byte("ok")}
+		h.dispatcher = dispatcher
+		h.HandleConnection(conn, dest)
+		if dispatched := atomic.LoadInt32(&dispatcher.readBytes) > 0; dispatched != wantDispatched {
+			t.Fatalf("dispatched=%v, want %v", dispatched, wantDispatched)
+		}
+		if got := atomic.LoadInt32(&conn.closed); got != 1 {
+			t.Fatalf("connection closed %d times, want 1", got)
+		}
+		return xnet.DestinationFromAddr(conn.RemoteAddr()), dest
+	}
+
+	h1 := &Handler{ctx: t.Context(), config: &Config{}}
+	h2 := &Handler{ctx: t.Context(), config: &Config{}}
+
+	run(h1, true)
+
+	var allowed bool
+	var calls int
+	var gotSrc, gotDst xnet.Destination
+	h1.SetFlowAdmission(func(src, dst xnet.Destination) bool {
+		calls++
+		gotSrc, gotDst = src, dst
+		return allowed
+	})
+	for i, allow := range []bool{false, true, false} {
+		allowed = allow
+		wantSrc, wantDst := run(h1, allow)
+		if calls != i+1 {
+			t.Fatalf("callback calls=%d, want %d", calls, i+1)
+		}
+		if gotSrc != wantSrc || gotDst != wantDst {
+			t.Fatalf("admit got (%v, %v), want (%v, %v)", gotSrc, gotDst, wantSrc, wantDst)
+		}
+	}
+
+	// Hook on h1 must not affect another TUN handler instance.
+	run(h2, true)
+	if calls != 3 {
+		t.Fatalf("h1 callback invoked for h2: calls=%d, want 3", calls)
+	}
+
+	h1.SetFlowAdmission(nil)
+	run(h1, true)
 }
 
 // closableConn is a connection that is its own writer, as the ones of the stack are
@@ -131,7 +180,7 @@ type closingDispatcher struct {
 	closed int32
 }
 
-func (d *closingDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+func (d *closingDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *buf.Link) error {
 	common.Close(link.Writer)
 	d.closed = atomic.LoadInt32(&d.conn.closed)
 	return nil
@@ -190,7 +239,7 @@ type blockingDispatcher struct {
 	entered chan struct{}
 }
 
-func (d *blockingDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
+func (d *blockingDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *buf.Link) error {
 	close(d.entered)
 	<-ctx.Done()
 	return ctx.Err()
@@ -338,13 +387,7 @@ func TestTCPWriterAsyncInterruptUnblocksProducerAndResets(t *testing.T) {
 	}
 
 	// Reach threshold synchronously while writer is unblocked (pipe not started yet).
-	for range tcpAsyncThreshold / 8192 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size)
 	dst.mu.Lock()
 	dst.block = block
 	dst.entered = entered
@@ -381,6 +424,16 @@ func TestTCPWriterAsyncInterruptUnblocksProducerAndResets(t *testing.T) {
 	w.finish()
 }
 
+// writeFull writes n full buffers to w, one by one.
+func writeFull(t *testing.T, w *TCPWriter, n int) {
+	t.Helper()
+	for range n {
+		if err := w.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, buf.Size))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Draining holds only while the async pipe holds or writes data the app has not taken, so a Mux carrier
 // ends every other session on its reader as before.
 func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
@@ -388,16 +441,8 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 	dst := &recordingWriter{}
 	w := &TCPWriter{Writer: dst, Async: true}
 	defer w.finish()
-	write := func() {
-		t.Helper()
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for range tcpAsyncThreshold / 8192 {
-		write()
+	for range tcpAsyncThreshold / buf.Size {
+		writeFull(t, w, 1)
 		if w.Draining() {
 			t.Fatal("a synchronous write reported draining")
 		}
@@ -405,7 +450,7 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 	dst.mu.Lock()
 	dst.block, dst.entered = block, entered
 	dst.mu.Unlock()
-	write()
+	writeFull(t, w, 1)
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
@@ -414,7 +459,7 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 	if !w.Draining() {
 		t.Fatal("a write the app holds is not draining")
 	}
-	write()
+	writeFull(t, w, 1)
 	dst.mu.Lock()
 	dst.block, dst.entered = nil, nil
 	dst.mu.Unlock()
@@ -440,13 +485,7 @@ func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
 func TestTCPWriterFinishCleansUpUnclosedAsyncPipe(t *testing.T) {
 	dst := &recordingWriter{}
 	w := &TCPWriter{Writer: dst, Async: true}
-	for range (tcpAsyncThreshold / 8192) + 4 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size+4)
 	p := w.pipe.Load()
 	if p == nil {
 		t.Fatal("expected async pipe to be active")
@@ -470,22 +509,12 @@ func TestTCPWriterAsyncCloseResetsOnDrainError(t *testing.T) {
 		CloseWrite: func() error { closeWrites.Add(1); return nil },
 	}
 	// Reach threshold synchronously before failing the async drain.
-	for range tcpAsyncThreshold / 8192 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size)
 	dst.mu.Lock()
 	dst.err = wantErr
 	dst.mu.Unlock()
 
-	b := buf.New()
-	_, _ = b.Write(make([]byte, 8192))
-	if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-		t.Fatalf("enqueuing first async chunk failed: %v", err)
-	}
+	writeFull(t, w, 1) // the first async chunk
 	err := w.Close()
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("Close error = %v, want %v", err, wantErr)
@@ -507,13 +536,7 @@ func TestTCPWriterInterruptAfterCloseKeepsFIN(t *testing.T) {
 		Reset:      func() { resets.Add(1) },
 		CloseWrite: func() error { closeWrites.Add(1); return nil },
 	}
-	for range (tcpAsyncThreshold / 8192) + 2 {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, 8192))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size+2)
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -530,13 +553,7 @@ func TestTCPWriterAsyncBackpressureCountsBufferCapacityAndSplitsBatches(t *testi
 	block, entered := make(chan struct{}), make(chan struct{}, 1)
 	dst, counter := &recordingWriter{}, new(testCounter)
 	w := &TCPWriter{Writer: dst, Counter: counter, Async: true}
-	for range tcpAsyncThreshold / buf.Size {
-		b := buf.New()
-		_, _ = b.Write(make([]byte, buf.Size))
-		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFull(t, w, tcpAsyncThreshold/buf.Size)
 	dst.mu.Lock()
 	dst.block, dst.entered = block, entered
 	dst.mu.Unlock()
@@ -597,10 +614,10 @@ func TestTCPWriterAsyncBackpressureCountsBufferCapacityAndSplitsBatches(t *testi
 
 type zeroWindowCancelDispatcher struct {
 	testDispatcher
-	onWrite func(link *transport.Link)
+	onWrite func(link *buf.Link)
 }
 
-func (d *zeroWindowCancelDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+func (d *zeroWindowCancelDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *buf.Link) error {
 	d.onWrite(link)
 	return nil
 }
@@ -621,28 +638,14 @@ func TestHandlerZeroWindowCancellationReleasesAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := rawStack.(*stack)
-			src, dst := netip.MustParseAddrPort("198.51.100.2:41000"), netip.MustParseAddrPort("44.31.250.1:5201")
-			makeSeg := func(seq, ack uint32, flags byte, win uint16, opts []byte) []byte {
-				var b [ipv4HeaderSize + tcpHeaderSize + 12]byte
-				n := putIPHeader(b[:], protoTCP, src.Addr(), dst.Addr())
-				tcHdr := b[n : n+tcpHeaderSize+len(opts)]
-				binary.BigEndian.PutUint16(tcHdr, src.Port())
-				binary.BigEndian.PutUint16(tcHdr[2:], dst.Port())
-				binary.BigEndian.PutUint32(tcHdr[4:], seq)
-				binary.BigEndian.PutUint32(tcHdr[8:], ack)
-				tcHdr[12], tcHdr[13] = byte(len(tcHdr)/4)<<4, flags
-				binary.BigEndian.PutUint16(tcHdr[14:], win)
-				copy(tcHdr[tcpHeaderSize:], opts)
-				setIPLength(b[:n], n+len(tcHdr))
-				binary.BigEndian.PutUint16(tcHdr[16:], transportChecksum(b[:n], protoTCP, tcHdr, nil))
-				return append([]byte(nil), b[:n+len(tcHdr)]...)
-			}
-			s.Input(makeSeg(100, 0, tcpSyn, 0xffff, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}))
+			app := &peer{src: netip.MustParseAddrPort("198.51.100.2:41000"), dst: netip.MustParseAddrPort("44.31.250.1:5201"), window: 0xffff}
+			s.Input(app.bytes(100, tcpSyn, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}, nil))
 			dev.mu.Lock()
 			serverSeq := binary.BigEndian.Uint32(dev.packets[0][ipv4HeaderSize+4:])
 			dev.packets = nil
 			dev.mu.Unlock()
-			s.Input(makeSeg(101, serverSeq+1, tcpAck, 0xffff, nil))
+			app.ack = serverSeq + 1
+			s.Input(app.bytes(101, tcpAck, nil, nil))
 			conn := (<-conns).(*tcpConn)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -650,7 +653,7 @@ func TestHandlerZeroWindowCancellationReleasesAdmission(t *testing.T) {
 			handler := &Handler{
 				ctx: ctx, cancel: cancel, config: &Config{}, tun: dev,
 				tcpAdmission: sessionAdmission{limit: 1, minIdle: time.Minute, finishedIdle: time.Minute},
-				dispatcher: &zeroWindowCancelDispatcher{onWrite: func(link *transport.Link) {
+				dispatcher: &zeroWindowCancelDispatcher{onWrite: func(link *buf.Link) {
 					for range tcpAsyncThreshold / buf.Size {
 						b := buf.New()
 						_, _ = b.Write(make([]byte, buf.Size))
@@ -660,7 +663,8 @@ func TestHandlerZeroWindowCancellationReleasesAdmission(t *testing.T) {
 						}
 					}
 					// Peer ACKs all outstanding bytes and advertises a zero TCP window.
-					s.Input(makeSeg(101, serverSeq+1+tcpAsyncThreshold, tcpAck, 0, nil))
+					app.ack, app.window = serverSeq+1+tcpAsyncThreshold, 0
+					s.Input(app.bytes(101, tcpAck, nil, nil))
 					b := buf.New()
 					_, _ = b.Write(make([]byte, buf.Size))
 					if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
@@ -698,5 +702,23 @@ func TestHandlerZeroWindowCancellationReleasesAdmission(t *testing.T) {
 			}
 			next.release()
 		})
+	}
+}
+
+func TestInitRetainsDNSDependenciesForStartup(t *testing.T) {
+	instance := runtime.NewInstance(t.Context())
+	t.Cleanup(func() { _ = instance.Close() })
+	instance.Policy = new(policy.Instance)
+	client := localdns.New()
+	instance.DNS = client
+
+	ctx := proxyman.ContextWithHandler(instance.Ctx, new(proxyman.AlwaysOnInboundHandler))
+	handler, err := New(ctx, new(Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(handler.cancel)
+	if got := runtime.MustFromContext(handler.ctx).DNS; got != client {
+		t.Fatalf("startup DNS client = %v, want %v", got, client)
 	}
 }

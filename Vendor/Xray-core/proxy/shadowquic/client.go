@@ -27,6 +27,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -34,12 +37,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/socks"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -71,7 +71,7 @@ func (c valuesContext) Value(key any) any {
 
 type Client struct {
 	config   *ClientConfig
-	policy   policy.Manager
+	policy   *policy.Instance
 	up, down stats.Counter
 
 	mu      sync.Mutex
@@ -146,20 +146,17 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if config.Address == nil || config.Port == 0 || config.Port > 65535 || config.Username == "" || config.Password == "" || config.ServerName == "" {
 		return nil, errors.New("invalid ShadowQUIC client configuration")
 	}
-	v := core.MustFromContext(ctx)
-	closeCtx, closeCancel := context.WithCancel(context.Background())
-	c := &Client{
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	closeCtx, closeCancel := context.WithCancel(parent.Ctx)
+	return &Client{
 		config:      config,
-		policy:      v.GetFeature(policy.ManagerType()).(policy.Manager),
+		policy:      instance.Policy,
+		up:          parent.UplinkCounter,
+		down:        parent.DownlinkCounter,
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
-	}
-	if h := session.FullHandlerFromContext(ctx); h != nil && h.Tag() != "" {
-		sm := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		c.up = sm.GetCounter("outbound>>>" + h.Tag() + ">>>traffic>>>uplink")
-		c.down = sm.GetCounter("outbound>>>" + h.Tag() + ">>>traffic>>>downlink")
-	}
-	return c, nil
+	}, nil
 }
 
 var _ proxy.LargePacketCarrier = (*Client)(nil)
@@ -167,9 +164,9 @@ var _ proxy.LargePacketCarrier = (*Client)(nil)
 // CarriesLargePackets implements proxy.LargePacketCarrier.
 func (c *Client) CarriesLargePackets() {}
 
-// Process implements proxy.Outbound. The dialer is unused: the ShadowQUIC client owns
-// the socket to the server, and the hop to the client is loopback.
-func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+// Process implements proxy.Outbound. It does not dial with the outbound's handler: the ShadowQUIC client
+// owns the socket to the server, and the hop to the client is loopback.
+func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 || !outbounds[len(outbounds)-1].Target.IsValid() {
 		return errors.New("ShadowQUIC target not specified")
@@ -210,19 +207,8 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	var detached context.Context
-	var detach context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		detached, detach = context.WithCancel(context.Background())
-	}
 	ctx, cancel := context.WithCancel(ctx)
-	end := func() {
-		cancel()
-		if detach != nil {
-			detach()
-		}
-	}
-	timer := signal.CancelAfterInactivity(ctx, end, p.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, p.Timeouts.ConnectionIdle)
 	exchange := proxy.NewExchange(ctx, timer, p.Timeouts, target)
 
 	var reader buf.Reader
@@ -243,7 +229,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 			var control [1]byte
 			for {
 				if _, err := conn.Read(control[:]); err != nil {
-					end()
+					cancel()
 					return
 				}
 			}
@@ -256,9 +242,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 	}
 	responseDone := func() error {
 		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
-	}
-	if detached != nil {
-		ctx = detached
 	}
 	if err := exchange.Run(ctx, link.Writer, requestDone, responseDone); err != nil {
 		return errors.New("connection ends").Base(err)
@@ -360,13 +343,8 @@ func (c *Client) pick(ctx context.Context) (up *upstream, old *upstream, err err
 			c.mu.Unlock()
 			return c.replaceAfterMove(ctx, cur)
 		}
-		if cur != nil {
-			c.current = nil
-			if cur.flows.Load() > 0 && cur.native.Running() {
-				c.draining = append(c.draining, cur)
-			} else if c.forget(cur) {
-				old = cur
-			}
+		if cur != nil && c.forget(cur) {
+			old = cur
 		}
 		if c.failed != nil && time.Since(c.failedAt) < startRetry {
 			err = c.failed
@@ -395,20 +373,8 @@ func (c *Client) pick(ctx context.Context) (up *upstream, old *upstream, err err
 	}
 }
 
-func (c *Client) ownedContext() context.Context {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closeCtx == nil {
-		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
-		if c.closed {
-			c.closeCancel()
-		}
-	}
-	return c.closeCtx
-}
-
 func (c *Client) lookupContext(flow context.Context) (context.Context, context.CancelFunc) {
-	base := c.ownedContext()
+	base := c.closeCtx
 	if flow != nil {
 		base = valuesContext{Context: base, values: flow}
 	}
@@ -424,27 +390,14 @@ func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstr
 	locCtx, locCancel := c.lookupContext(ctx)
 	now, nowBound, locErr := locateServer(c, locCtx)
 	locCancel()
-	if locErr != nil {
+	if locErr != nil || nowBound == cur.binding && c.keepsServer(ctx, cur.server, now) {
 		c.mu.Lock()
 		c.replacing = false
-		// An unreadable path keeps the client that runs; a later flow looks again (Elarni).
-		c.moved.Store(true)
-		c.lookupFailedAt = time.Now()
-		if c.closed {
-			c.mu.Unlock()
-			return nil, nil, os.ErrClosed
+		if locErr != nil {
+			// An unreadable path keeps the client that runs; a later flow looks again (Elarni).
+			c.moved.Store(true)
+			c.lookupFailedAt = time.Now()
 		}
-		if active := c.current; active != nil && active.native.Running() {
-			active.flows.Add(1)
-			c.mu.Unlock()
-			return active, nil, nil
-		}
-		c.mu.Unlock()
-		return c.pick(ctx)
-	}
-	if nowBound == cur.binding && c.keepsServer(ctx, cur.server, now) {
-		c.mu.Lock()
-		c.replacing = false
 		if c.closed {
 			c.mu.Unlock()
 			return nil, nil, os.ErrClosed
@@ -469,19 +422,6 @@ func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstr
 		}
 		return nil, nil, os.ErrClosed
 	}
-	if startErr != nil {
-		c.failed, c.failedAt = startErr, time.Now()
-		if previous := c.current; previous != nil {
-			c.current = nil
-			if previous.flows.Load() > 0 && previous.native.Running() {
-				c.draining = append(c.draining, previous)
-			} else if c.forget(previous) {
-				old = previous
-			}
-		}
-		c.mu.Unlock()
-		return nil, old, startErr
-	}
 	if previous := c.current; previous != nil {
 		c.current = nil
 		if previous.flows.Load() > 0 && previous.native.Running() {
@@ -489,6 +429,11 @@ func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstr
 		} else if c.forget(previous) {
 			old = previous
 		}
+	}
+	if startErr != nil {
+		c.failed, c.failedAt = startErr, time.Now()
+		c.mu.Unlock()
+		return nil, old, startErr
 	}
 	next.flows.Store(1)
 	c.failed, c.current = nil, next
@@ -724,7 +669,6 @@ func (c *Client) discard(up *upstream) {
 }
 
 // Close stops every client: the one of new flows and, Elarni, those that still carried flows after a change.
-// A start under way holds the lock, so its client is among them.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -732,7 +676,6 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
-	cancel := c.closeCancel
 	all := slices.Clone(c.draining)
 	if c.current != nil {
 		all = append(all, c.current)
@@ -741,9 +684,7 @@ func (c *Client) Close() error {
 	unwatch := c.unwatch
 	c.unwatch = nil
 	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	c.closeCancel()
 	if unwatch != nil {
 		unwatch()
 	}
@@ -791,10 +732,4 @@ var errNotLinked = errors.New("the ShadowQUIC client is not part of this program
 // logLine passes a warning or an error of the client to the core's log.
 func logLine(line string) {
 	errors.LogWarning(context.Background(), "shadowquic: ", line)
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ClientConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewClient(ctx, config.(*ClientConfig))
-	}))
 }

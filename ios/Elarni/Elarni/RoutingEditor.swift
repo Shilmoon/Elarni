@@ -20,7 +20,6 @@ struct RoutingEditor: View {
   @State private var baseline: [String: Any]
   @State private var baselinePolicy: RoutingPolicyDocument?
   @State private var snapshot: PolicyEditingSnapshot?
-  @State private var openedRevision: UInt64 = 0
   @State private var section: String
   @State private var leaving = false
   @State private var overview: RoutingOverviewData?
@@ -60,7 +59,6 @@ struct RoutingEditor: View {
     _baseline = State(initialValue: draft.composed())
     _baselinePolicy = State(initialValue: draft.policy)
     _snapshot = State(initialValue: initialSnapshot)
-    _openedRevision = State(initialValue: initialSnapshot?.revision ?? 0)
     _section = State(initialValue: initialSection)
   }
 
@@ -76,7 +74,6 @@ struct RoutingEditor: View {
     _baseline = State(initialValue: draft.composed())
     _baselinePolicy = State(initialValue: nil)
     _snapshot = State(initialValue: nil)
-    _openedRevision = State(initialValue: 0)
     _section = State(initialValue: "dns")
   }
 
@@ -110,13 +107,8 @@ struct RoutingEditor: View {
   private var files: RoutingFiles { profile?.explainFiles ?? RoutingFiles() }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   private var composed: [String: Any] { draft.composed() }
-  private static func sameJSON(_ a: [String: Any], _ b: [String: Any]) -> Bool {
-    guard let left = try? JSONSerialization.data(withJSONObject: a, options: [.sortedKeys]),
-          let right = try? JSONSerialization.data(withJSONObject: b, options: [.sortedKeys]) else { return false }
-    return left == right
-  }
   private var activeSnapshot: PolicyEditingSnapshot { snapshot ?? model.policyEditingSnapshot() }
-  private var dirty: Bool { !Self.sameJSON(baseline, composed) || baselinePolicy != draft.policy }
+  private var dirty: Bool { !RoutingChanges.same(baseline, composed) || baselinePolicy != draft.policy }
   private var policyProblem: String? {
     draft.policy.flatMap {
       model.draftPolicyProblem(profileID: profile?.id, profileObject: composed, policy: $0, groups: activeSnapshot.policyGroups)
@@ -138,7 +130,7 @@ struct RoutingEditor: View {
     )
     let changes = (try? described.get()) ?? []
     let describeFailed = if case .failure = described { true } else { false }
-    let dirty = !Self.sameJSON(baseline, current) || baselinePolicy != draft.policy
+    let dirty = !RoutingChanges.same(baseline, current) || baselinePolicy != draft.policy
     AppForm {
       if custom {
         // Its scope, before Save: every server, while it is chosen.
@@ -153,6 +145,7 @@ struct RoutingEditor: View {
           }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.section")
         }
       }
+      problems
       switch custom ? "dns" : section {
       case "dns": dnsTab
       case "advanced": advancedTab
@@ -211,10 +204,7 @@ struct RoutingEditor: View {
         .accessibilityIdentifier("routing.changes")
       }
     }
-    .confirmationDialog(String(localized: "Discard changes?"), isPresented: $leaving, titleVisibility: .visible) {
-      Button("Discard", role: .destructive) { dismiss() }
-      Button("Cancel", role: .cancel) {}
-    } message: { Text("Changes to \(title) are not saved yet.") }
+    .discardDialog($leaving, message: Text("Changes to \(title) are not saved yet.")) { dismiss() }
     .sheet(item: $chip) { selection in
       RoutingChipSheet(action: selection.action, rule: selection.rule,
                        view: RoutingWords.editorView(rule: selection.rule, sites: draft.sites(selection.action), labels: labels),
@@ -306,7 +296,6 @@ struct RoutingEditor: View {
       if !custom && snapshot == nil {
         let captured = model.policyEditingSnapshot()
         snapshot = captured
-        openedRevision = captured.revision
         if !dirty, let id = profile?.id, let freshProfile = captured.profile(id: id) {
           let freshDraft = RoutingDraft(freshProfile, policy: captured.policy(profileID: id))
           draft = freshDraft
@@ -315,6 +304,7 @@ struct RoutingEditor: View {
         }
       }
     }
+    .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { _ in draft.beginTyping() }
     .task(id: OverviewInput(json: draft.json, files: files, udp: serverCarriesUdp)) { await loadOverview() }
     .task(id: files) { lists = await RoutingListsCache.shared.lists(files) }
     .task(id: CheckInput(text: query.trimmingCharacters(in: .whitespacesAndNewlines), json: draft.json, invalid: invalid)) { await runCheck() }
@@ -365,9 +355,8 @@ struct RoutingEditor: View {
     return used
   }
 
-  // MARK: Rules
-
-  @ViewBuilder private var rulesTab: some View {
+  /// Why the profile was not saved or cannot be, on every tab.
+  @ViewBuilder private var problems: some View {
     if let conflictMessage {
       Section {
         VStack(alignment: .leading, spacing: 8) {
@@ -390,6 +379,11 @@ struct RoutingEditor: View {
           .accessibilityIdentifier("routing.editor.budgetWarning")
       }
     }
+  }
+
+  // MARK: Rules
+
+  @ViewBuilder private var rulesTab: some View {
     Section {
       HStack(spacing: 8) {
         Image(systemName: "magnifyingglass").foregroundStyle(AppPalette.secondary)
@@ -686,7 +680,7 @@ struct RoutingEditor: View {
           .accessibilityIdentifier("routing.editor.dns.listsUnused")
       }
       Menu {
-        Button("Resolver") { draft.addDNSRow() }.disabled(rows.count >= RoutingDraft.maxDNSRows).accessibilityIdentifier("routing.editor.dns.addResolver")
+        Button("Resolver") { draft.addDNSRow() }.disabled(rows.count >= DNSDomain.maxRows).accessibilityIdentifier("routing.editor.dns.addResolver")
         Button { draft.system = [] } label: {
           Text("System DNS"); Text("Only these domains · DNS goes directly to your network")
         }.disabled(draft.system != nil).accessibilityIdentifier("routing.editor.dns.addSystem")
@@ -874,12 +868,7 @@ struct RoutingEditor: View {
           }
         }
         let added = field(\.pending)
-        let add = {
-          let items = added.wrappedValue.split(whereSeparator: \.isWhitespace).map(String.init)
-          var seen = Set(sites)
-          if !items.isEmpty { draft.setDNSSites(index, sites + items.filter { seen.insert($0).inserted }) }
-          added.wrappedValue = ""
-        }
+        let add = { draft.addPendingSites(index) }
         HStack {
           // Custom DNS has no profile whose geodata files a list reads.
           TextField(custom ? "Add a site…" : "Add a site or a list…", text: added).onSubmit(add)
@@ -894,23 +883,22 @@ struct RoutingEditor: View {
 
   // MARK: Advanced
 
-  private func binding(_ key: String) -> Binding<String> { Binding(get: { draft.string(key) }, set: { draft[key] = $0 }) }
+  private func binding(_ key: String) -> Binding<String> { Binding(get: { draft.string(key) }, set: { draft[key, typing: true] = $0 }) }
 
   /// A list file's link, shown from the key or its alias; an edit writes the key alone.
   private func geofile(_ key: String, alias: String) -> Binding<String> {
-    Binding(get: { draft.string(key).isEmpty ? draft.string(alias) : draft.string(key) }, set: { draft[key] = $0; draft[alias] = nil })
+    Binding(get: { draft.string(key).isEmpty ? draft.string(alias) : draft.string(key) }, set: {
+      draft[key, typing: true] = $0; draft[alias, typing: true] = nil
+    })
   }
 
   private func source(_ index: Int, _ key: String) -> Binding<String> {
-    Binding(get: { draft.sources.indices.contains(index) ? draft.sources[index][key] as? String ?? "" : "" }, set: { text in
-      guard draft.sources.indices.contains(index) else { return }
-      draft.sources[index][key] = text
-    })
+    Binding(get: { draft.sources.indices.contains(index) ? draft.sources[index][key] as? String ?? "" : "" }, set: { draft.setSource(at: index, key, $0) })
   }
 
   @ViewBuilder private var advancedTab: some View {
     Section {
-      LabeledContent("Profile name") { TextField("Profile name", text: binding("Name")).multilineTextAlignment(.trailing) }
+      LabeledContent("Profile name") { TextField("Profile name", text: binding("Name")).multilineTextAlignment(.trailing).accessibilityIdentifier("routing.editor.name") }
     }
     Section {
       Picker("Network lists", selection: Binding<String>(get: {
@@ -929,7 +917,7 @@ struct RoutingEditor: View {
       Text("Network rules need an address. This sets when a site’s name is looked up to get one.")
     }
     Section {
-      LabeledContent("Sites") { TextField("List URL", text: geofile("Geositeurl", alias: "GeositeUrl")).keyboardType(.URL).multilineTextAlignment(.trailing) }
+      LabeledContent("Sites") { TextField("List URL", text: geofile("Geositeurl", alias: "GeositeUrl")).keyboardType(.URL).multilineTextAlignment(.trailing).accessibilityIdentifier("routing.editor.geosite") }
       LabeledContent("Networks") { TextField("List URL", text: geofile("Geoipurl", alias: "GeoipUrl")).keyboardType(.URL).multilineTextAlignment(.trailing) }
       Toggle("Reduce routing-data size", isOn: Binding(get: { draft.flag("UseChunkFiles") }, set: { draft["UseChunkFiles"] = $0 }))
     } header: { Text("List files").textCase(nil) } footer: {
@@ -942,7 +930,8 @@ struct RoutingEditor: View {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 8) {
             TextField("List URL", text: source(index, "url")).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-            if draft.sources.count > 1 {
+            // With a policy, the rules' own order decides (Rules).
+            if draft.sources.count > 1 && draft.policy == nil {
               Button { draft.moveSource(from: index, to: index - 1) } label: { Image(systemName: "arrow.up") }
                 .buttonStyle(.borderless).disabled(index == 0)
                 .accessibilityLabel(Text("Move up"))
@@ -1003,7 +992,7 @@ struct RoutingEditor: View {
       return
     }
     takeRevision(of: model.policyEditingSnapshot())
-    let expectedRevision = snapshot?.revision ?? openedRevision
+    let expectedRevision = snapshot?.revision ?? 0
     model.launch {
       do {
         let text = try prettyJSON(draft.validated())
@@ -1016,7 +1005,6 @@ struct RoutingEditor: View {
         )
         let fresh = model.policyEditingSnapshot()
         snapshot = fresh
-        openedRevision = fresh.revision
         baseline = draft.composed()
         baselinePolicy = draft.policy
         draft.clearHistory()
@@ -1038,7 +1026,6 @@ struct RoutingEditor: View {
   private func reloadAtomically() {
     let fresh = model.policyEditingSnapshot()
     snapshot = fresh
-    openedRevision = fresh.revision
     conflictMessage = nil
     saveProblem = nil
     if let id = profile?.id {
@@ -1060,29 +1047,14 @@ struct RoutingEditor: View {
   @discardableResult private func takeRevision(of fresh: PolicyEditingSnapshot) -> Bool {
     guard let existing = snapshot, profile.map({ existing.same(in: fresh, profile: $0.id) }) ?? true else { return false }
     snapshot = fresh
-    openedRevision = fresh.revision
     return true
   }
 
   /// Takes the groups as they are after Server groups closes, and this profile when nothing in it was edited.
   private func followCatalog() {
-    let fresh = model.policyEditingSnapshot()
     if !dirty {
-      snapshot = fresh
-      openedRevision = fresh.revision
-      if let id = profile?.id {
-        if let reloaded = fresh.profile(id: id) {
-          let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
-          draft = next
-          baseline = next.composed()
-          baselinePolicy = next.policy
-          deletedRemotely = false
-        } else {
-          deletedRemotely = true
-          saveProblem = String(localized: "This routing profile was deleted.")
-        }
-      }
-    } else if snapshot != nil, !takeRevision(of: fresh) {
+      reloadAtomically()
+    } else if snapshot != nil, !takeRevision(of: model.policyEditingSnapshot()) {
       conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
     }
   }

@@ -11,12 +11,7 @@ import 'tunnel_channel.dart';
 typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
-typedef _EndpointFacts = ({
-  Set<String> lanes,
-  bool? roles,
-  bool dnsTunnel,
-  int? trojanMux,
-});
+typedef _EndpointFacts = ({Set<String> lanes, bool? roles, bool dnsTunnel});
 
 /// What the routing policy needs to know about a server: whether a rule may
 /// name it, and the digests that recognize it after a refresh.
@@ -25,10 +20,13 @@ typedef NodeFacts = ({
   String identityDigest,
   String stableIdentityDigest,
 });
-typedef PerAppTargetEligibility = ({
-  List<String> chained,
-  List<String> missing,
-  List<String> chainedServers,
+
+/// What a compile worker makes its own catalog of; an isolate can be sent it.
+typedef CompileSource = ({
+  CatalogMap data,
+  CatalogMap? portableDefaults,
+  int policyGroupImportVersion,
+  PolicyReleaseCheckpoint releaseCheckpoint,
 });
 
 CatalogMap catalogMap(Object? value) =>
@@ -232,15 +230,29 @@ final class DesktopCatalog {
       'assignments': <String, Object?>{},
     };
   }
-  DesktopCatalog copy() => DesktopCatalog(
-    copyCatalog(data),
+  DesktopCatalog copy() => _with(copyCatalog(data), facts: _facts);
+
+  /// This catalog's host values over other [data]. Only a whole copy shares
+  /// [facts]: the cache drops what the catalog that asks lacks.
+  DesktopCatalog _with(
+    CatalogMap data, {
+    Map<Object?, NodeFacts>? facts,
+  }) => DesktopCatalog(
+    data,
     native,
     domain,
     clock: clock,
     portableDefaults: _portableDefaults,
     policyGroupImportVersion: policyGroupImportVersion,
     releaseCheckpoint: releaseCheckpoint,
-    facts: _facts,
+    facts: facts,
+  );
+
+  CompileSource get compileSource => (
+    data: data,
+    portableDefaults: _portableDefaults,
+    policyGroupImportVersion: policyGroupImportVersion,
+    releaseCheckpoint: releaseCheckpoint,
   );
 
   /// What a compile of one server reads: that server alone in its
@@ -291,15 +303,7 @@ final class DesktopCatalog {
           };
           sliced.remove('policyGroups');
           sliced.remove('policyBindings');
-          return DesktopCatalog(
-            sliced,
-            native,
-            domain,
-            clock: clock,
-            portableDefaults: _portableDefaults,
-            policyGroupImportVersion: policyGroupImportVersion,
-            releaseCheckpoint: releaseCheckpoint,
-          );
+          return _with(sliced);
         }
         final keptSubscriptions = <CatalogMap>[];
         final keptGroupIds = <String>{};
@@ -365,21 +369,13 @@ final class DesktopCatalog {
                 for (final g in data['policyGroups'] as List? ?? const [])
                   if (g is Map && keptGroupIds.contains(g['id'])) g,
               ];
-        return DesktopCatalog(
-          {
-            ...data,
-            'subscriptions': keptSubscriptions,
-            'profiles': [if (matchedProfile != null) matchedProfile],
-            if (keptGroups != null) 'policyGroups': keptGroups,
-            ...overrides,
-          },
-          native,
-          domain,
-          clock: clock,
-          portableDefaults: _portableDefaults,
-          policyGroupImportVersion: policyGroupImportVersion,
-          releaseCheckpoint: releaseCheckpoint,
-        );
+        return _with({
+          ...data,
+          'subscriptions': keptSubscriptions,
+          'profiles': [if (matchedProfile != null) matchedProfile],
+          if (keptGroups != null) 'policyGroups': keptGroups,
+          ...overrides,
+        });
       }
     }
     throw desktopError('invalid_profile');
@@ -393,9 +389,6 @@ final class DesktopCatalog {
       'name': source['name'] as String? ?? '',
       'isLocal': source['url'] == null,
       'metadataHideUrl': hideUrl is bool ? hideUrl : null,
-      'hasHiddenNode': catalogList(
-        source['nodes'],
-      ).any((node) => node['hideURL'] == true),
     };
   }
 
@@ -710,7 +703,6 @@ final class DesktopCatalog {
     int version,
     CatalogMap document,
     List<CatalogMap> excluded,
-    CatalogMap? exclusionCounts,
   })
   backupAuto() {
     if (!hasV2Features) {
@@ -719,7 +711,6 @@ final class DesktopCatalog {
         version: catalogVersionV1,
         document: v1.document,
         excluded: v1.excluded,
-        exclusionCounts: null,
       );
     }
     final excluded = <CatalogMap>[];
@@ -735,7 +726,6 @@ final class DesktopCatalog {
       policyGroupImportVersion: policyGroupImportVersion,
     );
     final normalized = catalogMap(sanitized['catalog']);
-    final counts = catalogMap(sanitized['excluded']);
     final hadRestrictedRoute = routes.any((r) => r['hideURL'] == true);
     if ((excluded.isNotEmpty || hadRestrictedRoute) &&
         catalogList(normalized['subscriptions']).isEmpty &&
@@ -751,7 +741,6 @@ final class DesktopCatalog {
       version: catalogBackupVersionV2,
       document: normalized,
       excluded: excluded,
-      exclusionCounts: counts,
     );
   }
 
@@ -966,7 +955,6 @@ final class DesktopCatalog {
     return {
       'version': catalogBackupVersionV2,
       'remap': remap,
-      'repair': result['repair'],
       if (budgetPreview != null) 'budget': budgetPreview,
     };
   }
@@ -1030,7 +1018,6 @@ final class DesktopCatalog {
         for (final s in rawSources)
           {
             'id': s['id']! as String,
-            'isLocal': s['url'] == null,
             'manualRouting': s['manualRouting'] == true,
             'nodes': [
               for (final n in catalogList(s['nodes']))
@@ -1234,48 +1221,6 @@ final class DesktopCatalog {
         if (value.startsWith('node:') && _perAppServer(value) == null) process,
   ];
 
-  static PerAppTargetEligibility decodePerAppTargetEligibility(
-    CatalogMap reply,
-  ) {
-    if (reply['schemaVersion'] != 1) {
-      throw desktopError('invalid_configuration');
-    }
-    List<String> stringList(String key) {
-      final raw = reply[key];
-      if (raw is! List) throw desktopError('invalid_configuration');
-      return [
-        for (final item in raw)
-          if (item is String)
-            item
-          else
-            throw desktopError('invalid_configuration'),
-      ];
-    }
-
-    return (
-      chained: stringList('chained'),
-      missing: stringList('missing'),
-      chainedServers: stringList('chainedServers'),
-    );
-  }
-
-  static PerAppTargetEligibility perAppTargetEligibility({
-    required CatalogMap servers,
-    required List<CatalogMap> rules,
-    required DomainRequest domain,
-  }) {
-    if (rules.isEmpty) {
-      return const (
-        chained: <String>[],
-        missing: <String>[],
-        chainedServers: <String>[],
-      );
-    }
-    return decodePerAppTargetEligibility(
-      domain('perAppTargetEligibility', {'servers': servers, 'rules': rules}),
-    );
-  }
-
   /// The rules among the core's per-app [targets] whose server connects
   /// through another one, in their order. The compiler refuses such a server
   /// as a target, as one whose first outbound names a dialerProxy, but does
@@ -1298,47 +1243,39 @@ final class DesktopCatalog {
       rules.add({'id': target['process']! as String, 'serverId': serverId});
     }
     if (rules.isEmpty) return const [];
-    return perAppTargetEligibility(
-      servers: servers,
-      rules: rules,
-      domain: domain,
-    ).chained;
+    final reply = domain('perAppTargetEligibility', {
+      'servers': servers,
+      'rules': rules,
+    });
+    final chained = reply['chained'];
+    if (reply['schemaVersion'] != 1 ||
+        chained is! List ||
+        chained.any((item) => item is! String)) {
+      throw desktopError('invalid_configuration');
+    }
+    return List<String>.from(chained);
   }
 
   /// The per-app rules whose server dials through another one, in the
   /// settings' order. Off sends no target, so none is chained then.
   List<String> chainedPerAppTargetRules(TunnelSettings settings) {
-    if (settings.perAppMode == 'off' || settings.perAppTargets.isEmpty) {
-      return const [];
-    }
-    final servers = <String, Object?>{};
-    final rules = <CatalogMap>[];
-    Map<String, Object?>? configs;
-    for (final MapEntry(key: process, :value)
-        in settings.perAppTargets.entries) {
-      if (!value.startsWith('node:')) continue;
-      final nodeId = value.substring(5);
-      if (configs == null) {
-        configs = <String, Object?>{};
-        for (final source in sources) {
-          for (final node in catalogList(source['nodes'])) {
-            if (node['id'] case final String id) {
-              configs.putIfAbsent(id, () => node['config']);
-            }
-          }
+    if (settings.perAppMode == 'off') return const [];
+    late final configs = () {
+      final byId = <Object?, Object?>{};
+      for (final source in sources) {
+        for (final node in catalogList(source['nodes'])) {
+          byId.putIfAbsent(node['id'], () => node['config']);
         }
       }
-      final config = configs[nodeId];
-      if (config == null) continue;
-      servers.putIfAbsent(nodeId, () => config);
-      rules.add({'id': process, 'serverId': nodeId});
-    }
-    if (rules.isEmpty) return const [];
-    return perAppTargetEligibility(
-      servers: servers,
-      rules: rules,
-      domain: domain,
-    ).chained;
+      return byId;
+    }();
+    return chainedPerAppTargets([
+      for (final MapEntry(key: process, :value)
+          in settings.perAppTargets.entries)
+        if (value.startsWith('node:'))
+          if (configs[value.substring(5)] case final Object config)
+            {'process': process, 'target': 'server', 'server': config},
+    ], domain: domain);
   }
 
   /// The per-app rules whose server [before] had and this catalog lacks.
@@ -1878,7 +1815,7 @@ final class DesktopCatalog {
   _EndpointFacts _endpointFacts(CatalogMap node) {
     final config = node['config'];
     if (config is! Map)
-      return (lanes: const {}, roles: null, dnsTunnel: false, trojanMux: null);
+      return (lanes: const {}, roles: null, dnsTunnel: false);
     return _endpoints[config] ??= () {
       try {
         final reply = domain('profileEndpoints', {
@@ -1902,16 +1839,10 @@ final class DesktopCatalog {
                   _ => false,
                 },
           ),
-          trojanMux: reply['trojanMux'] as int?,
         );
       } on Object {
         // A profile the domain rejects is not probed either.
-        return (
-          lanes: const <String>{},
-          roles: null,
-          dnsTunnel: false,
-          trojanMux: null,
-        );
+        return (lanes: const <String>{}, roles: null, dnsTunnel: false);
       }
     }();
   }
@@ -1983,11 +1914,21 @@ final class DesktopCatalog {
             'json': jsonEncode(item['profile']),
             if (item['policy'] is Map)
               'policy': copyCatalog(catalogMap(item['policy'])),
-            if (_snapshotManagedLists(item) case final managed
-                when managed.isNotEmpty)
+            if (_byManagedSource(
+                  item,
+                  'lists',
+                  (list) => list is List
+                      ? list.whereType<String>().toList()
+                      : null,
+                )
+                case final managed when managed.isNotEmpty)
               'managedLists': managed,
-            if (_snapshotManagedRevisions(item) case final revs
-                when revs.isNotEmpty)
+            if (_byManagedSource(
+                  item,
+                  'managedRevisions',
+                  (revision) => revision is String ? revision : null,
+                )
+                case final revs when revs.isNotEmpty)
               'managedRevisions': revs,
             'managedStatus': _managedStatus(item, managedCode),
             'managedError': managedCode == null
@@ -1999,87 +1940,40 @@ final class DesktopCatalog {
     ],
   };
 
-  static Map<String, List<String>> _snapshotManagedLists(CatalogMap item) {
-    final rawLists = item['lists'];
-    if (rawLists is! Map || rawLists.isEmpty) return const {};
-    final profile = item['profile'];
-    if (profile is! Map) return const {};
-    final out = <String, List<String>>{};
-    for (final src in catalogList(profile['ManagedSources'])) {
-      final sid = src['id'];
-      if (sid is String && rawLists[sid] is List) {
-        out[sid] = [
-          for (final d in rawLists[sid] as List)
-            if (d is String) d,
-        ];
-      }
-    }
-    return out;
-  }
-
-  static Map<String, String> _snapshotManagedRevisions(CatalogMap item) {
-    final rawRevs = item['managedRevisions'];
-    if (rawRevs is! Map || rawRevs.isEmpty) return const {};
-    final profile = item['profile'];
-    if (profile is! Map) return const {};
-    final out = <String, String>{};
-    for (final src in catalogList(profile['ManagedSources'])) {
-      final sid = src['id'];
-      if (sid is String && rawRevs[sid] is String) {
-        out[sid] = rawRevs[sid] as String;
-      }
-    }
-    return out;
+  /// What [read] takes from [item]'s stored [key] map for each managed
+  /// source its profile still has.
+  static Map<String, T> _byManagedSource<T extends Object>(
+    CatalogMap item,
+    String key,
+    T? Function(Object?) read,
+  ) {
+    final stored = item[key], profile = item['profile'];
+    if (stored is! Map || profile is! Map) return const {};
+    return {
+      for (final source in catalogList(profile['ManagedSources']))
+        if (source['id'] case final String id)
+          if (read(stored[id]) case final T value) id: value,
+    };
   }
 
   List<CatalogMap> policyGroupsSnapshot() => [
     for (final group in policyGroups) copyCatalog(group),
   ];
 
-  /// Looks up a visible or hidden server node by `(subscriptionId, nodeId)`.
-  ({String subscriptionId, CatalogMap node, bool hidden})? findServer(
-    ServerRef server,
-  ) {
-    for (final source in sources) {
-      if (source['id'] != server.subscriptionId) continue;
-      for (final item in catalogList(source['nodes'])) {
-        if (item['id'] == server.nodeId) {
-          return (
-            subscriptionId: server.subscriptionId,
-            node: item,
-            hidden: false,
-          );
-        }
-      }
-      for (final item in catalogList(source['hiddenNodes'] ?? const [])) {
-        if (item['id'] == server.nodeId) {
-          return (
-            subscriptionId: server.subscriptionId,
-            node: item,
-            hidden: true,
-          );
-        }
-      }
-      return null;
-    }
-    return null;
-  }
-
-  /// Looks up a visible or hidden server node across all subscriptions by ID.
-  ({String subscriptionId, CatalogMap node, bool hidden})? findNodeById(
-    String nodeId,
-  ) {
+  /// Looks up a visible or hidden server node by ID, in [subscriptionId]
+  /// alone when it is given.
+  ({String subscriptionId, CatalogMap node})? findNodeById(
+    String nodeId, {
+    String? subscriptionId,
+  }) {
     for (final source in sources) {
       final subId = source['id']! as String;
-      for (final item in catalogList(source['nodes'])) {
-        if (item['id'] == nodeId) {
-          return (subscriptionId: subId, node: item, hidden: false);
-        }
-      }
-      for (final item in catalogList(source['hiddenNodes'] ?? const [])) {
-        if (item['id'] == nodeId) {
-          return (subscriptionId: subId, node: item, hidden: true);
-        }
+      if (subscriptionId != null && subId != subscriptionId) continue;
+      for (final node in [
+        ...catalogList(source['nodes']),
+        ...catalogList(source['hiddenNodes']),
+      ]) {
+        if (node['id'] == nodeId) return (subscriptionId: subId, node: node);
       }
     }
     return null;
@@ -2788,10 +2682,13 @@ final class DesktopCatalog {
         .toList();
     data['assignments'] = assignments
       ..removeWhere((_, value) => value == targetId);
-    if (hasV2Features) {
-      reconcilePolicies();
-      bumpRevision();
-    }
+    _settlePolicies();
+  }
+
+  void _settlePolicies() {
+    if (!hasV2Features) return;
+    reconcilePolicies();
+    bumpRevision();
   }
 
   // Canonical identities omit only root display fields. Matching
@@ -2863,19 +2760,6 @@ final class DesktopCatalog {
     return reply;
   }
 
-  /// Evaluates a non-feed refresh outcome (`cancelled`, `staleRevision`,
-  /// `approvalRequired`, `allRefused`, `emptyFeed`) through Rust `catalogMutation`.
-  CatalogMap planRefreshOutcome(
-    String outcome, {
-    int expectedRevision = 0,
-    int currentRevision = 0,
-  }) => _catalogMutation({
-    'op': 'refreshPlan',
-    'outcome': outcome,
-    'expectedRevision': expectedRevision,
-    'currentRevision': currentRevision,
-  });
-
   CatalogMap _automationInput() {
     final auto = catalogMap(data['automation'] ?? const {});
     return {
@@ -2891,14 +2775,16 @@ final class DesktopCatalog {
     };
   }
 
-  Map<String, String> _perAppTargetsInput() {
+  Map<String, String> _perAppTargetsInput() =>
+      _stringMap(catalogMap(data['settings'] ?? const {})['perAppTargets']);
+
+  void _storePerAppTargets(Object? next) {
     final settingsMap = catalogMap(data['settings'] ?? const {});
-    final raw = settingsMap['perAppTargets'];
-    if (raw is! Map) return const {};
-    return {
-      for (final MapEntry(:key, :value) in raw.entries)
-        if (key is String && value is String) key: value,
-    };
+    if (settingsMap['perAppTargets'] is! Map) return;
+    final targets = catalogMap(next);
+    if (jsonEncode(targets) == jsonEncode(settingsMap['perAppTargets'])) return;
+    settingsMap['perAppTargets'] = targets;
+    data['settings'] = settingsMap;
   }
 
   void _applyReconciledAutomation(CatalogMap reconciled) {
@@ -2959,26 +2845,7 @@ final class DesktopCatalog {
     String? migratedURL,
     int expectedRevision = 0,
     int currentRevision = 0,
-    String outcome = 'feed',
   }) {
-    if (outcome != 'feed') {
-      final plan = planRefreshOutcome(
-        outcome,
-        expectedRevision: expectedRevision,
-        currentRevision: currentRevision,
-      );
-      if (plan['action'] == 'discardCancelled' ||
-          plan['action'] == 'discardStale') {
-        throw desktopError('cancelled');
-      }
-      if (plan['action'] == 'rejectAllRefused' ||
-          plan['action'] == 'rejectEmpty') {
-        throw desktopError(
-          plan['error'] as String? ?? 'unsupported_profile',
-        );
-      }
-      throw desktopError('invalid_profile');
-    }
     final parsed = [
       for (final item in catalogList(imported['profiles']))
         item['format'] == 'telegram' && item['url'] is String
@@ -3070,7 +2937,7 @@ final class DesktopCatalog {
     final skippedReply = catalogMap(reply['skipped']);
     final plan = _catalogMutation({
       'op': 'refreshPlan',
-      'outcome': outcome,
+      'outcome': 'feed',
       'expectedRevision': expectedRevision,
       'currentRevision': currentRevision,
       'feed': {
@@ -3115,7 +2982,6 @@ final class DesktopCatalog {
         'mergeSelection': catalogMap(reply['selection']),
         'selectionAtMerge': selected,
         'currentSelected': selected,
-        'explicitImport': explicitImport,
         'recovery': {
           'enabled': automation['enabled'] == true,
           'nodeIds': listed,
@@ -3210,16 +3076,9 @@ final class DesktopCatalog {
       selection: {
         'action': plan['selectedAction'],
         'id': plan['selectedNodeId'],
-        'candidates': List<String>.from(
-          plan['replacementCandidates'] as List? ?? const [],
-        ),
         'ended': plan['endedSelection'] == true,
       },
       skipped: {
-        'count': skippedServers ?? 0,
-        'kinds': skippedKinds == null || skippedKinds.isEmpty
-            ? const <String>[]
-            : skippedKinds.split(', '),
         if (skippedServers != null) 'skippedServers': skippedServers,
         if (skippedKinds != null) 'skippedKinds': skippedKinds,
       },
@@ -3235,44 +3094,11 @@ final class DesktopCatalog {
     );
   }
 
-  /// Rewrites per-app server targets naming any of [nodeIds] to follow the
-  /// routing rules instead, so deleted or hidden servers never leave broken
-  /// targets.
-  void routePerAppTargetsInstead(Iterable<String> nodeIds) {
-    final ids = nodeIds.toSet();
-    if (ids.isEmpty) return;
-    final settingsMap = catalogMap(data['settings'] ?? const {});
-    if (settingsMap['perAppTargets'] is! Map) return;
-    final currentTargets = _perAppTargetsInput();
-    if (currentTargets.isEmpty) return;
-    final surviving = <String>{
-      for (final target in currentTargets.values)
-        if (target.startsWith('node:') && !ids.contains(target.substring(5)))
-          target.substring(5),
-    };
-    final plan = _catalogMutation({
-      'op': 'reconcileCatalog',
-      'selectedNodeId': selected,
-      'subscriptions': [
-        {'id': '_surviving', 'nodeIds': surviving.toList()},
-      ],
-      'removedSourceId': null,
-      'assignments': const <String, String>{},
-      'perAppTargets': currentTargets,
-      'automation': _automationInput(),
-    });
-    final updated = catalogMap(plan['perAppTargets']);
-    if (jsonEncode(updated) != jsonEncode(settingsMap['perAppTargets'])) {
-      settingsMap['perAppTargets'] = updated;
-      data['settings'] = settingsMap;
-    }
-  }
-
   /// The selected server and a subscription's last one stay. A provider's
   /// server is hidden instead, so that its next refresh keeps it out.
   /// When v2 policy rules or groups reference the server, requires an explicit
   /// [policyResolution] rather than silently falling back to Direct or Proxy.
-  CatalogMap? deleteNode(
+  void deleteNode(
     String id, {
     int? expectedRevision,
     CatalogMap? policyResolution,
@@ -3283,7 +3109,7 @@ final class DesktopCatalog {
   );
 
   /// All-or-none delete/hide of [ids] planned by Rust `catalogMutation`.
-  CatalogMap? deleteNodes(
+  void deleteNodes(
     List<String> ids, {
     int? expectedRevision,
     CatalogMap? policyResolution,
@@ -3311,7 +3137,6 @@ final class DesktopCatalog {
       'automation': _automationInput(),
     });
     if (plan['ok'] != true) throw desktopError('invalid_profile');
-    CatalogMap? impact;
     if (hasV2Features) {
       final removed = [
         for (final change in catalogList(plan['subscriptions']))
@@ -3328,7 +3153,7 @@ final class DesktopCatalog {
                 ),
               ),
       ];
-      impact = policyImpact([
+      final impact = policyImpact([
         for (final (:kind, :server) in removed)
           {'kind': kind, 'server': server.toMap()},
       ]);
@@ -3363,22 +3188,14 @@ final class DesktopCatalog {
           ],
       });
     }
-    final settingsMap = catalogMap(data['settings'] ?? const {});
-    if (settingsMap['perAppTargets'] is Map) {
-      final remapped = catalogMap(plan['remappedPerAppTargets']);
-      if (jsonEncode(remapped) != jsonEncode(settingsMap['perAppTargets'])) {
-        settingsMap['perAppTargets'] = remapped;
-        data['settings'] = settingsMap;
-      }
-    }
+    _storePerAppTargets(plan['remappedPerAppTargets']);
     data['selectedNodeId'] = plan['selectedNodeId'];
     _applyReconciledAutomation(catalogMap(plan['automation']));
-    return impact;
   }
 
   /// Removes subscription [subId], checking cross-source v2 policy impact and
   /// preserving Per-App target cleanup (`Follow routing rules`).
-  CatalogMap? deleteSubscription(
+  void deleteSubscription(
     String subId, {
     int? expectedRevision,
     CatalogMap? policyResolution,
@@ -3386,9 +3203,8 @@ final class DesktopCatalog {
     checkExpectedRevision(expectedRevision);
     final current = source(subId);
     final id = current['id']! as String;
-    CatalogMap? impact;
     if (hasV2Features) {
-      impact = policyImpact([
+      final impact = policyImpact([
         {'kind': 'removeSubscription', 'subscriptionId': id},
       ]);
       if (impact['requiresResolution'] == true) {
@@ -3432,14 +3248,10 @@ final class DesktopCatalog {
     final validRoutes = routes.map((item) => item['id']).toSet();
     data['assignments'] = assignments
       ..removeWhere((_, value) => !validRoutes.contains(value));
-    if (hasV2Features) {
-      reconcilePolicies();
-      bumpRevision();
-    }
-    return impact;
+    _settlePolicies();
   }
 
-  CatalogMap? showNode(String id) {
+  void showNode(String id) {
     final plan = _catalogMutation({
       'op': 'showNode',
       'subscriptions': [
@@ -3473,12 +3285,7 @@ final class DesktopCatalog {
         for (final hid in plan['hiddenNodeIds']! as List) byId[hid]!,
       ],
     });
-    if (hasV2Features) {
-      final summary = reconcilePolicies();
-      bumpRevision();
-      return summary;
-    }
-    return null;
+    _settlePolicies();
   }
 
   void updateNode(String id, CatalogMap fields) {
@@ -3493,27 +3300,22 @@ final class DesktopCatalog {
     throw desktopError('invalid_profile');
   }
 
-  /// Why the configuration of server [id] may be neither shown nor edited.
-  String? _configRefusal(String id) {
+  /// A hand edit must still parse as one Xray server; the provider's next
+  /// refresh replaces it like any other change.
+  Future<void> replaceNodeConfig(String id, String content) async {
+    final current = node(id);
     final source = sources.firstWhere(
       (source) => catalogList(source['nodes']).any((node) => node['id'] == id),
     );
     final eligibility = sharingEligibility({
       'action': 'nodeConfig',
       'source': sharingSourceSummary(source),
-      'node': sharingNodeSummary(node(id)),
+      'node': sharingNodeSummary(current),
       'formatFirst': false,
     });
-    return eligibility['allowed'] == true
-        ? null
-        : eligibility['reason']! as String;
-  }
-
-  /// A hand edit must still parse as one Xray server; the provider's next
-  /// refresh replaces it like any other change.
-  Future<CatalogMap?> replaceNodeConfig(String id, String content) async {
-    final current = node(id);
-    if (_configRefusal(id) case final reason?) throw desktopError(reason);
+    if (eligibility['allowed'] != true) {
+      throw desktopError(eligibility['reason']! as String);
+    }
     final profiles = catalogList(
       (await native('importClientProfiles', {
         'text': content,
@@ -3528,31 +3330,7 @@ final class DesktopCatalog {
       if (identity(current['config']) != identity(nextConfig))
         'configurationRevision': desktopID(),
     });
-    if (hasV2Features) {
-      final summary = reconcilePolicies();
-      bumpRevision();
-      return summary;
-    }
-    return null;
-  }
-
-  /// Server [id] when it is Trojan with Mux on, and whether its provider keeps
-  /// the app from changing it.
-  ({String nodeId, bool hidden})? trojanMux(String id) {
-    if (_endpointFacts(node(id)).trojanMux == null) return null;
-    return (nodeId: id, hidden: _configRefusal(id) == 'sharing_disabled');
-  }
-
-  /// Turns Mux off where [trojanMux] found it on, as an edit of the server's
-  /// configuration that changes nothing else.
-  Future<void> turnTrojanMuxOff(String id) async {
-    final current = node(id);
-    final index = _endpointFacts(current).trojanMux;
-    if (index == null) return;
-    final config = copyCatalog(catalogMap(current['config']));
-    final outbound = (config['outbounds']! as List)[index] as Map;
-    (outbound['mux']! as Map)['enabled'] = false;
-    await replaceNodeConfig(id, jsonEncode(config));
+    _settlePolicies();
   }
 
   void recordSuccess(String id) {
@@ -3602,16 +3380,7 @@ final class DesktopCatalog {
     if (removedSourceId != null) {
       data['assignments'] = catalogMap(plan['assignments']);
     }
-    if (rewritePerAppTargets) {
-      final settingsMap = catalogMap(data['settings'] ?? const {});
-      if (settingsMap['perAppTargets'] is Map) {
-        final updated = catalogMap(plan['perAppTargets']);
-        if (jsonEncode(updated) != jsonEncode(settingsMap['perAppTargets'])) {
-          settingsMap['perAppTargets'] = updated;
-          data['settings'] = settingsMap;
-        }
-      }
-    }
+    if (rewritePerAppTargets) _storePerAppTargets(plan['perAppTargets']);
   }
 
   /// Local imports join one group and skip servers it already has; the
@@ -3842,10 +3611,6 @@ final class DesktopCatalog {
       'followAccountPage': true,
     });
     if (feed['warning'] case final Map warning) {
-      final plan = planRefreshOutcome('approvalRequired');
-      if (plan['action'] != 'awaitApproval') {
-        throw desktopError('cancelled');
-      }
       // A captive portal or a redirect may be gone in two hours; the scheduled
       // retry applies nothing over a chain the user did not approve.
       putSource({
@@ -3941,7 +3706,6 @@ final class DesktopCatalog {
     bool explicitImport = false,
     int expectedRevision = 0,
     int currentRevision = 0,
-    String outcome = 'feed',
   }) {
     final current = source(id);
     final feed = catalogMap(fetched['feed']);
@@ -3986,11 +3750,9 @@ final class DesktopCatalog {
       migratedURL: migratedURL,
       expectedRevision: expectedRevision,
       currentRevision: currentRevision,
-      outcome: outcome,
     );
     final usage = catalogMap(provider['usage'] ?? const {});
     final providerNotices = {...?(provider['notices'] as List?)};
-    final skipped = merged.skipped;
     final metadata = <String, Object?>{
       for (final key in ['upload', 'download', 'total', 'expire'])
         if (usage[key] is int) key: usage[key],
@@ -4009,10 +3771,7 @@ final class DesktopCatalog {
         'dnsNotice':
             "The provider's DNS asks this device's resolver, outside the tunnel. "
             'Elarni uses its own DNS for these servers.',
-      if (skipped['skippedServers'] case final int count) ...{
-        'skippedServers': count,
-        'skippedKinds': skipped['skippedKinds'] as String? ?? '',
-      },
+      ...merged.skipped,
     };
     final providerLinks = catalogMap(provider['links'] ?? const {});
     final newLinks = <String, Object?>{
@@ -4074,12 +3833,10 @@ final class DesktopCatalog {
         for (final MapEntry(:key, :value) in merged.mergeEvidence.entries)
           ServerRef(subscriptionId: id, nodeId: key): value,
       };
-      lastReconcileSummary = reconcilePolicies(
+      reconcilePolicies(
         mergeEvidenceByServer: mergeEvidenceByServer,
       );
       bumpRevision();
-    } else {
-      lastReconcileSummary = null;
     }
     return merged.selection['ended'] == true;
   }
@@ -4093,9 +3850,6 @@ final class DesktopCatalog {
       return {...catalogMap(moved), 'at': now, 'hidden': false};
     return null;
   }
-
-  /// Most recent policy reconciliation summary produced by [applyFeed].
-  CatalogMap? lastReconcileSummary;
 
   static const _directiveNotice = 'Unsupported provider directives';
 
@@ -4255,7 +4009,6 @@ final class DesktopCatalog {
       (_managedSchedule({
             'op': 'retryDelay',
             'failures': failures < 0 ? 0 : failures,
-            'mode': 'cap',
           })['delay']!
           as num)
           .round();
@@ -4291,47 +4044,30 @@ final class DesktopCatalog {
         !{'automatic', 'ipv4', 'ipv6'}.contains(preference)) {
       throw desktopError('invalid_settings');
     }
-    for (final source in sources) {
-      final nodes = catalogList(source['nodes']);
-      final index = nodes.indexWhere((item) => item['id'] == nodeID);
-      if (index < 0) continue;
-      if (nodes[index]['format'] != 'xrayProfile')
-        throw desktopError('unsupported_profile');
-      nodes[index]['ipPreference'] = preference;
-      putSource({...source, 'nodes': nodes});
-      return;
-    }
-    throw desktopError('invalid_profile');
+    if (node(nodeID)['format'] != 'xrayProfile')
+      throw desktopError('unsupported_profile');
+    updateNode(nodeID, {'ipPreference': preference});
   }
 
   void selectGroup(String nodeID, String groupName, String choice) {
-    for (final source in sources) {
-      final nodes = catalogList(source['nodes']);
-      final index = nodes.indexWhere((item) => item['id'] == nodeID);
-      if (index < 0) continue;
-      final node = nodes[index], config = catalogMap(nodes[index]['config']);
-      final groups = catalogList(config['elarniGroups']);
-      final group = groups.firstWhere(
-        (item) => item['name'] == groupName,
-        orElse: () => throw desktopError('invalid_group'),
-      );
-      if (!(group['options'] as List).contains(choice))
-        throw desktopError('invalid_group');
-      group['selected'] = choice;
-      config['elarniGroups'] = groups;
-      nodes[index] = {
-        ...node,
-        'config': config,
-        'configurationRevision': desktopID(),
-        'groupOverrides': {
-          ...catalogMap(node['groupOverrides'] ?? {}),
-          groupName: choice,
-        },
-      };
-      putSource({...source, 'nodes': nodes});
-      return;
-    }
-    throw desktopError('invalid_profile');
+    final node = this.node(nodeID), config = catalogMap(node['config']);
+    final groups = catalogList(config['elarniGroups']);
+    final group = groups.firstWhere(
+      (item) => item['name'] == groupName,
+      orElse: () => throw desktopError('invalid_group'),
+    );
+    if (!(group['options'] as List).contains(choice))
+      throw desktopError('invalid_group');
+    group['selected'] = choice;
+    config['elarniGroups'] = groups;
+    updateNode(nodeID, {
+      'config': config,
+      'configurationRevision': desktopID(),
+      'groupOverrides': {
+        ...catalogMap(node['groupOverrides'] ?? {}),
+        groupName: choice,
+      },
+    });
   }
 
   // Once the user assigns a subscription's routing, or attaches a local policy
@@ -4367,7 +4103,6 @@ final class DesktopCatalog {
     String? update,
     bool asNew = false,
     CatalogMap? policy,
-    bool overwritePolicy = false,
     bool discardPolicy = false,
     int? expectedRevision,
   }) {
@@ -4447,8 +4182,7 @@ final class DesktopCatalog {
     if (provider == null &&
         update == null &&
         !asNew &&
-        previous?['policy'] is Map &&
-        !overwritePolicy) {
+        previous?['policy'] is Map) {
       throw desktopError(
         'policy_revision_conflict',
         details: {
@@ -4559,6 +4293,44 @@ final class DesktopCatalog {
 
   static Set<String> _managedUrls(List<CatalogMap> sources) =>
       {for (final s in sources) if (s['url'] case final String u when u.isNotEmpty) u};
+
+  /// The failure of a download of [url], a routing profile's geofile or list, that
+  /// needs the user's approval: its details are what the window asks.
+  static PlatformException resourceApproval(String url, Map warning) =>
+      desktopError(
+        'approval_required',
+        details: {
+          'url': url,
+          for (final key in ['chain', 'riskCodes', 'destinations'])
+            key: warning[key] ?? <Object?>[],
+        },
+      );
+
+  /// The user approved [url], a geofile or list of the profile [id], and the
+  /// [chain] of fetches its download makes.
+  void approveResource(String id, String url, List<String> chain) {
+    final item = route(id), profile = catalogMap(item['profile']);
+    final used = {
+      profile['Geoipurl'],
+      profile['Geositeurl'],
+      ..._managedUrls(catalogList(profile['ManagedSources'])),
+    };
+    if (!used.contains(url)) throw desktopError('not_found');
+    final waiting = (managedApprovalRequired(item)..remove(url)).toList()
+      ..sort();
+    putRoute({
+      ...item,
+      'approvedResources': {
+        ...catalogMap(item['approvedResources'] ?? {})
+          ..removeWhere((key, _) => !used.contains(key)),
+        url: chain,
+      },
+      'managedApprovalRequired': waiting,
+      if (waiting.isEmpty && item['managedError'] == 'approval_required')
+        'managedError': null,
+    });
+  }
+
   static Set<String> managedApprovalRequired(CatalogMap route) =>
       {if (route['managedApprovalRequired'] case final List items) for (final item in items) if (item is String && item.isNotEmpty) item};
 
@@ -4566,9 +4338,9 @@ final class DesktopCatalog {
   // the route records the first error and retries on the shared schedule.
   // Only [sourceId], when given; its success says nothing of the other lists,
   // so it leaves the route's error and schedule as they were. Returns the
-  // error this refresh recorded. [fetch], when given, downloads instead of
+  // first download the user can approve, else the recorded error. [fetch], when given, downloads instead of
   // [native]: Connect bounds its downloads.
-  Future<String?> refreshManaged(
+  Future<PlatformException?> refreshManaged(
     String id, {
     String? sourceId,
     String? proxy,
@@ -4585,16 +4357,19 @@ final class DesktopCatalog {
           source['id']! as String: previous[source['id']],
     };
     final approvalRequired = managedApprovalRequired(item)..retainWhere(_managedUrls(sources).contains);
-    String? error;
+    final approved = catalogMap(item['approvedResources'] ?? {});
+    PlatformException? error, approvable;
     for (final source in sources) {
       if (sourceId != null && source['id'] != sourceId) continue;
       final url = source['url'] as String?;
       try {
         final feed = await (fetch ?? native)('fetchSubscription', {
           'url': source['url'],
+          if (approved[url] case final List chain) 'approvedChain': chain,
           if (proxy != null) 'proxy': proxy,
         });
-        if (feed['warning'] != null) throw desktopError('approval_required');
+        if (feed['warning'] case final Map warning)
+          throw resourceApproval(url!, warning);
         lists[source['id']! as String] = domain('parseManagedDomains', {
           'text': feed['body'],
           'matchMode': source['matchMode'],
@@ -4602,8 +4377,11 @@ final class DesktopCatalog {
         approvalRequired.remove(url);
       } on PlatformException catch (failure) {
         if (failure.code == 'cancelled') rethrow;
-        if (failure.code == 'approval_required' && url != null) approvalRequired.add(url);
-        error ??= failure.code;
+        if (failure.code == 'approval_required' && url != null) {
+          approvalRequired.add(url);
+          approvable ??= failure;
+        }
+        error ??= failure;
       }
     }
     Object? routeModel;
@@ -4615,7 +4393,7 @@ final class DesktopCatalog {
     } on PlatformException catch (failure) {
       // The merged lists are unusable, for example over the routing limits,
       // so the route keeps its previous lists.
-      error = failure.code;
+      error = failure;
     }
     final previousFailures = item['managedFailures'] as int? ?? 0;
     final previousNext = item['nextManagedRefreshAt'];
@@ -4650,13 +4428,13 @@ final class DesktopCatalog {
       },
       if (outcome != null) ...{
         'nextManagedRefreshAt': outcome['nextRefreshAt'],
-        'managedError': error,
+        'managedError': error?.code,
         'managedFailures': (outcome['failures']! as num).toInt(),
       } else if (item['managedError'] == 'approval_required' &&
           sortedApproval.isEmpty) ...{
         'managedError': null,
       },
     });
-    return error;
+    return approvable ?? error;
   }
 }

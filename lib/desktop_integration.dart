@@ -12,7 +12,7 @@ import 'update_check.dart';
 import 'strings.dart';
 
 export 'platform_services.dart'
-    show desktopPlatformChannel, desktopPlatformChannelName;
+    show desktopPlatformChannel;
 
 /// The tray icon's look for a status [state] the app sends: grouped as Home
 /// colors the same states, and `off` for anything else.
@@ -92,12 +92,6 @@ final class DesktopIntegration extends ChangeNotifier {
     'quit': strings.trayQuitElarni,
   };
 
-  static AppLocalizations _stringsForLanguage(String languageCode) {
-    final locale = Locale(languageCode);
-    return AppLocalizations.delegate.isSupported(locale)
-        ? lookupAppLocalizations(locale)
-        : l10n;
-  }
   // The order of the Settings menu.
   static final accents = <String, PaletteAccent>{
     for (final name in ['evergreen', 'blue', 'teal', 'purple', 'orange'])
@@ -474,15 +468,8 @@ final class DesktopIntegration extends ChangeNotifier {
 
   /// Remembers the closed Home groups; waits for a save in progress and never
   /// throws, as a group opens and closes whether or not that is stored.
-  Future<void> rememberClosedGroups(Set<String> groups) async {
-    while (saving && !_closed) await _saved?.future;
-    if (_closed || !available) return;
-    try {
-      await update(closedGroups: groups.take(maxClosedGroups).toSet());
-    } on Object {
-      /* update() publishes its error. */
-    }
-  }
+  Future<void> rememberClosedGroups(Set<String> groups) =>
+      _store(closedGroups: groups.take(maxClosedGroups).toSet());
 
   // Saves for the update logic: they wait for a save in progress and never
   // throw; a failure keeps the error update() published.
@@ -494,6 +481,7 @@ final class DesktopIntegration extends ChangeNotifier {
     bool? strictDirectNoticeShown,
     String? dismissedUpdate,
     bool? updateDiscardPending,
+    Set<String>? closedGroups,
   }) async {
     while (saving && !_closed) await _saved?.future;
     if (_closed || !available) return false;
@@ -506,6 +494,7 @@ final class DesktopIntegration extends ChangeNotifier {
         strictDirectNoticeShown: strictDirectNoticeShown,
         dismissedUpdate: dismissedUpdate,
         updateDiscardPending: updateDiscardPending,
+        closedGroups: closedGroups,
       );
       return true;
     } on Object {
@@ -1198,7 +1187,16 @@ final class DesktopIntegration extends ChangeNotifier {
 
     updateStage = UpdateStage.installing;
     notifyListeners();
-    if (reconnect) await _store(reconnectAfterUpdate: true);
+    // The Windows helper ends this app, so only the next start sees that the install did not go
+    // through. That start must not end the app once more to try it again.
+    final attempted = user && updateSupport?.kind == 'msi'
+        ? updateVersion
+        : null;
+    if (reconnect || attempted != null)
+      await _store(
+        reconnectAfterUpdate: reconnect ? true : null,
+        updateAttempted: attempted,
+      );
     if (_closed) {
       await releaseReservation();
       return;
@@ -1237,10 +1235,12 @@ final class DesktopIntegration extends ChangeNotifier {
     if (_discardPending || generation != _feedGeneration) {
       return discardInvalidated();
     }
-    final denied =
-        failure is PlatformException && failure.code == 'elevation_denied';
-    updateStage = denied ? UpdateStage.ready : UpdateStage.failed;
-    if (!denied && updateVersion != null) _refusedUpdates.add(updateVersion!);
+    // Nothing is wrong with the release: Install stays.
+    final retry =
+        failure is PlatformException &&
+        const {'elevation_denied', 'update_busy'}.contains(failure.code);
+    updateStage = retry ? UpdateStage.ready : UpdateStage.failed;
+    if (!retry && updateVersion != null) _refusedUpdates.add(updateVersion!);
     notifyListeners();
     if (reconnectAfterUpdate) await _store(reconnectAfterUpdate: false);
   }
@@ -1357,7 +1357,7 @@ final class DesktopIntegration extends ChangeNotifier {
     _statusSending = true;
     var changed = false;
     try {
-      final strings = _stringsForLanguage(value.language);
+      final strings = l10n;
       await channel.invokeMethod<void>('setStatus', {
         'state': value.state,
         'icon': trayIcon(value.state),

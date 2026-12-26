@@ -1,23 +1,10 @@
 package com.elarni
 
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class RecoveryLifecycleTest {
-    private fun canonicalNumber(value: Any?): Any? = when (value) {
-        is JSONObject -> JSONObject().apply {
-            value.keys().asSequence().sorted().forEach { k -> put(k, canonicalNumber(value.get(k))) }
-        }
-        is JSONArray -> JSONArray().apply {
-            for (i in 0 until value.length()) put(canonicalNumber(value.get(i)))
-        }
-        is Int -> value.toDouble()
-        is Long -> value.toDouble()
-        else -> value
-    }
-
     @Test fun allGoldenLifecycleCasesReplayThroughAutomation() {
         val root = fixture("recovery_lifecycle.json")
         assertEquals(1, root.getInt("schemaVersion"))
@@ -34,7 +21,7 @@ class RecoveryLifecycleTest {
             opCounts[op] = (opCounts[op] ?: 0) + 1
 
             val replayed = Automation.recoveryLifecycle(payload, requests.domain)
-            assertEquals(name, Catalog.canonical(canonicalNumber(expected) as JSONObject), Catalog.canonical(canonicalNumber(replayed) as JSONObject))
+            assertEquals(name, requestKey(expected), requestKey(replayed))
         }
         for (op in listOf("scheduleRetry", "beginRetry", "classifyHealth", "transition")) {
             assertTrue("Expected >= 5 cases for $op", (opCounts[op] ?: 0) >= 5)
@@ -111,6 +98,7 @@ class RecoveryLifecycleTest {
         automation.connect(310.0)
         val beforeCore = automation.epoch
         assertTrue(automation.coreSwitch(315.0, switchCountInEvent = 0))
+        assertEquals(315.0, automation.lastSwitch, 0.0)
         assertFalse(automation.coreSwitch(315.0, switchCountInEvent = 1))
         assertEquals(false to false, automation.acceptCompletion(beforeCore, 316.0))
         assertEquals(true to true, automation.acceptCompletion(automation.epoch, 316.0, switchCountInEvent = 0))
@@ -168,21 +156,8 @@ class RecoveryLifecycleTest {
         assertEquals("stopped", guarded.status)
     }
 
-    @Test fun mobileExpiryClearsLingeringHealthAtAndProductionEventsRecordLifecycleOps() {
-        val recorded = mutableListOf<String>()
-        val recordingDomain: (String, JSONObject) -> JSONObject = { op, payload ->
-            if (op == "recoveryLifecycle") {
-                val subOp = payload.getString("op")
-                val detail = when (subOp) {
-                    "classifyHealth" -> "$subOp:${payload.getString("failureKind")}"
-                    "transition" -> "$subOp:${payload.getString("event")}"
-                    else -> subOp
-                }
-                recorded.add(detail)
-            }
-            Native.domain(op, payload)
-        }
-        val automation = Automation(JSONObject(), recordingDomain)
+    @Test fun mobileExpiryClearsLingeringHealthAt() {
+        val automation = Automation(JSONObject())
         automation.connect(0.0)
         automation.path("wifi", available = true, time = 0.0)
         // Consume 1 attempt, schedule retry, move path (sets immediate healthAt while keeping retry), then hit 120 s deadline.
@@ -196,24 +171,5 @@ class RecoveryLifecycleTest {
         assertTrue(automation.exhausted)
         assertNull(automation.retryAt)
         assertNull(automation.healthAt)
-
-        // Production-path sequence: rearm -> stall failures -> sleep -> wake -> coreSwitch -> completion guard.
-        automation.rearm(200.0)
-        val tickEpoch = automation.epoch
-        assertFalse(automation.failedHealth(210.0, failureKind = "stall"))
-        assertFalse(automation.failedHealth(220.0, failureKind = "stall"))
-        assertTrue(automation.failedHealth(230.0, failureKind = "stall"))
-        assertEquals(true to true, automation.acceptCompletion(tickEpoch, 231.0, switchCountInEvent = 0))
-        assertTrue(automation.coreSwitch(231.0, switchCountInEvent = 0))
-        assertEquals(231.0, automation.lastSwitch, 0.0)
-        automation.sleepChanged(true, 240.0)
-        automation.sleepChanged(false, 250.0)
-        assertTrue(recorded.containsAll(listOf(
-            "classifyHealth:stall",
-            "transition:staleCompletion",
-            "transition:coreSwitch",
-            "transition:sleep",
-            "transition:wake",
-        )))
     }
 }

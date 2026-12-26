@@ -1,8 +1,10 @@
 package xdns
 
 import (
+	"context"
+
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // HandleDial tells FinalMask that XDNS opens its own sockets, to the resolvers. The
@@ -14,11 +16,11 @@ func (c *Config) HandleDial() {}
 // a name only the resolvers carry questions to: their logs leave it and the resolvers' addresses out (Elarni).
 func (c *Config) LogicalDestination() {}
 
-func (c *Config) WrapPacketConnClient(conn net.PacketConn, dest *net.Destination, dialer *finalmask.Dialer) (net.PacketConn, error) {
-	return NewClient(c, dialer)
+func (c *Config) WrapPacketConnClient(ctx context.Context, conn net.PacketConn, dest *net.Destination, dialer *internet.MaskDialer) (net.PacketConn, error) {
+	return NewClient(ctx, c, dialer)
 }
 
-func (c *Config) WrapPacketConnServer(conn net.PacketConn, addr net.Addr, lc *finalmask.ListenConfig) (net.PacketConn, error) {
+func (c *Config) WrapPacketConnServer(_ context.Context, conn net.PacketConn) (net.PacketConn, error) {
 	return NewServer(c, conn)
 }
 
@@ -32,7 +34,7 @@ type Mask struct {
 }
 
 // Owned gives each outbound its own query budget and counts. ToMemoryStreamConfig calls it (Elarni).
-func (c *Config) Owned() finalmask.UDPMask { return c.newMask() }
+func (c *Config) Owned() internet.UDPMask { return c.newMask() }
 
 func (c *Config) newMask() *Mask {
 	m := &Mask{Config: c, counts: new(counts)}

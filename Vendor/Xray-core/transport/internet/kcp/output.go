@@ -7,7 +7,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/retry"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type SegmentWriter interface {
@@ -54,7 +54,7 @@ func (w *RetryableWriter) Write(seg Segment) error {
 	var refused error
 	err := retry.Timed(5, 100).On(func() error {
 		err := w.writer.Write(seg)
-		if errors.Is(err, finalmask.ErrBackpressure) {
+		if errors.Is(err, internet.ErrBackpressure) {
 			refused = err
 			return nil
 		}

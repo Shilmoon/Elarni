@@ -15,7 +15,7 @@ struct RoutingDetailView: View {
   @State private var resetting = false
   @State private var exporting = false
   private var profile: RoutingProfile? { model.routingProfiles.first { $0.id == profileID } }
-  private var resetMessage: String {
+  static func resetMessage(_ model: IOSAppModel, profileID: String) -> String {
     guard let preview = model.resetPreview(profileID: profileID), preview.hasPolicy,
           preview.removedCustomRules > 0 || preview.removedManagedBindings > 0 else {
       return String(localized: "Your edits to this profile will be replaced with the provider’s version.")
@@ -47,10 +47,10 @@ struct RoutingDetailView: View {
               Text(RoutingProfile.geofileSourceText(file["source"] as? String)).font(.caption).foregroundStyle(AppPalette.secondary)
               if let bytes = RoutingProfile.bytes(file) { Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)).font(.caption.monospacedDigit()) }
               Text(RoutingProfile.geofileUpdatedText(file["updatedAt"] as? String)).font(.caption).foregroundStyle(AppPalette.secondary)
-              AppActionRow("Refresh \(file["name"] as? String ?? "file")", systemImage: "arrow.clockwise") { model.launch { try await model.refreshAssets(profile, file: file["name"] as? String) } }.disabled(model.busy)
+              AppActionRow("Refresh \(file["name"] as? String ?? "file")", systemImage: "arrow.clockwise") { model.launchRoutingRefresh { try await model.refreshAssets(profile, file: file["name"] as? String) } }.disabled(model.busy)
             }.padding(.vertical, 4)
           }
-          AppActionRow("Refresh routing data", systemImage: "arrow.clockwise") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
+          AppActionRow("Refresh routing data", systemImage: "arrow.clockwise") { model.launchRoutingRefresh { try await model.refreshAssets(profile) } }.disabled(model.busy)
         }.opacity(profile.enabled ? 1 : 0.55)
         // Reading the lists parses the profile's JSON, so the body reads them once.
         let managedSources = profile.managedSources
@@ -67,7 +67,7 @@ struct RoutingDetailView: View {
                 } else { Text("Not downloaded yet").font(.caption).foregroundStyle(AppPalette.secondary) }
                 if status["error"] is String { Text("The last download failed. The previous list is kept.").font(.caption).foregroundStyle(AppPalette.secondary) }
                 AppActionRow("Refresh list", systemImage: "arrow.clockwise") {
-                  model.launch {
+                  model.launchRoutingRefresh {
                     guard let id = source["id"] as? String else { throw IOSAppError.invalidSettings }
                     try await model.refreshManaged(profileID: profile.id, sourceID: id)
                     model.notice = String(localized: "Domain list refreshed.")
@@ -76,7 +76,7 @@ struct RoutingDetailView: View {
               }.padding(.vertical, 4)
             }
             AppActionRow("Refresh all lists", systemImage: "arrow.clockwise") {
-              model.launch {
+              model.launchRoutingRefresh {
                 for source in managedSources {
                   guard let id = source["id"] as? String else { throw IOSAppError.invalidSettings }
                   try await model.refreshManaged(profileID: profile.id, sourceID: id)
@@ -113,7 +113,7 @@ struct RoutingDetailView: View {
     }
     .confirmationDialog("Replace your edits with the provider’s version?", isPresented: $resetting, titleVisibility: .visible) {
       Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profileID) } } }
-    } message: { Text(resetMessage) }
+    } message: { Text(Self.resetMessage(model, profileID: profileID)) }
   }
 }
 
@@ -191,12 +191,7 @@ struct RoutingJSONEditor: View {
           }
         }
       }
-      .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
-        Button("Discard", role: .destructive) { dismiss() }
-        Button("Cancel", role: .cancel) {}
-      } message: {
-        Text("Changes to \(profileName) are not saved yet.")
-      }
+      .discardDialog($discarding, message: Text("Changes to \(profileName) are not saved yet.")) { dismiss() }
       .confirmationDialog("Remove bound downloaded list rules?", isPresented: $confirmingDiscardBoundLists, titleVisibility: .visible) {
         Button("Remove and save", role: .destructive) { save(discardRemovedPolicyRules: true) }
         Button("Cancel", role: .cancel) {}

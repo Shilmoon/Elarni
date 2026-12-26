@@ -38,8 +38,11 @@ func executable(name string) string {
 
 // UseClientProgram points the outbound at the client program the tests built.
 func UseClientProgram(t testing.TB) {
-	SetProgramPath(Artifact(t, executable("elarni-shadowquic")))
+	path := Artifact(t, executable("elarni-shadowquic"))
+	clientProgram = func() (string, error) { return path, nil }
 }
+
+var TCPEcho, UDPEcho = tcpEcho, udpEchoServer
 
 // onlyProgram makes the outbound start the client program even where a client is
 // linked into the test.

@@ -440,26 +440,18 @@ extension _ProxyProbes on DesktopProxy {
     'probe_network_changed',
     'probe_scheduler_closed',
     'probe_busy',
-    'probe_budget_exhausted',
     'policy_session_changed',
     'policy_invalid',
   };
 
-  static bool _isProbeSchedulerNonFailure(String code) =>
-      _probeSchedulerNonFailureCodes.contains(code);
-
   static String? _probeSchedulerNonFailureCode(PlatformException error) {
-    if (_isProbeSchedulerNonFailure(error.code)) return error.code;
+    if (_probeSchedulerNonFailureCodes.contains(error.code)) return error.code;
     final details = error.details;
     if (details is Map) {
-      final detailCode = details['code'];
-      if (detailCode is String && _isProbeSchedulerNonFailure(detailCode)) {
-        return detailCode;
-      }
       final diag = details['diagnostics'];
       if (diag is Map) {
         final diagCode = diag['code'];
-        if (diagCode is String && _isProbeSchedulerNonFailure(diagCode)) {
+        if (diagCode is String && _probeSchedulerNonFailureCodes.contains(diagCode)) {
           return diagCode;
         }
       }
@@ -697,7 +689,7 @@ extension _ProxyProbes on DesktopProxy {
     }
 
     final target = () async {
-      final compiled = await _compileFull(catalog, node);
+      final compiled = await _compileTunnel(catalog, node);
       final config = compiled.raw;
       final reply = await _domainOffCall('profileEndpoints', {
         if (compiled.policyManifest != null) ...{

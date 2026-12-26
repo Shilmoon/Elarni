@@ -290,9 +290,6 @@ func (w *CarrierWatch) window(p CarrierProbe, bound, tick time.Duration) int {
 	received := p.Received()
 	for ticks := 1; ; ticks++ {
 		sent := w.probe(p, start, tick)
-		if closed(p.Done) {
-			return windowClosed
-		}
 		if opened.IsZero() && sent {
 			opened = time.Now()
 		}
@@ -320,15 +317,6 @@ func (w *CarrierWatch) window(p CarrierProbe, bound, tick time.Duration) int {
 			}
 			return int(CarrierUnprobed)
 		}
-	}
-}
-
-func closed(done <-chan struct{}) bool {
-	select {
-	case <-done:
-		return true
-	default:
-		return false
 	}
 }
 

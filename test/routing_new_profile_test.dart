@@ -12,18 +12,26 @@ import 'elarni_app_test.dart'
     show openRoutingOverview, openSettings, openSubscriptions, selectCategory;
 import 'support/fake_tunnel_control.dart';
 
-/// A catalog with a subscription and no routing profile. New profile's save
-/// stores what the backend returns: one more profile, named as saved.
+/// A catalog with a subscription and no routing profile unless [routing] has
+/// one. New profile's save stores what the backend returns: one more profile,
+/// named as saved. The presets wait for [gate].
 Future<FakeTunnelControl> mount(
   WidgetTester tester, {
   TunnelSettings settings = const TunnelSettings(),
+  RoutingSnapshot routing = const RoutingSnapshot(profiles: [], assignments: {}),
+  Completer<void>? gate,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1280, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final control = FakeTunnelControl()
     ..snapshot = fixtureSubscriptions
     ..settings = settings
-    ..routingSnapshot = const RoutingSnapshot(profiles: [], assignments: {});
+    ..routingSnapshot = routing;
+  if (gate != null) {
+    control.explainGate = (op, _) async {
+      if (op == 'routingPresets') await gate.future;
+    };
+  }
   control.onCreateRouting = (content) async {
     final current = control.routingSnapshot;
     final id = 'new-${current.profiles.length + 1}';
@@ -49,6 +57,28 @@ Future<FakeTunnelControl> mount(
   await tester.pumpAndSettle();
   return control;
 }
+
+final existing = RoutingSnapshot(
+  profiles: [
+    RoutingProfile(
+      id: 'existing',
+      name: 'Existing profile',
+      source: 'local',
+      edited: false,
+      enabled: true,
+      geofileStatus: 'ready',
+      json: jsonEncode({
+        'Name': 'Existing profile',
+        'DirectSites': ['example.test'],
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '1.1.1.1',
+      }),
+    ),
+  ],
+  assignments: const {'group': 'existing'},
+);
 
 Future<void> save(WidgetTester tester) async {
   await tester.tap(find.text('Validate and save'));
@@ -91,7 +121,6 @@ void main() {
     expect(find.byType(AlertDialog), findsNothing);
     expect(control.routingActions, ['create', 'create']);
     expect(control.routingSnapshot.profiles.single.name, 'Home lab');
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('New profile asks only for a name, adds the profile and shows '
@@ -150,7 +179,6 @@ void main() {
       control.routingActions.where((action) => action.startsWith('assign')),
       isEmpty,
     );
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('a name longer than the domain takes is not typed', (
@@ -165,7 +193,6 @@ void main() {
     await tester.enterText(name, 'я' * 64);
     await tester.enterText(name, 'я' * 65);
     expect(tester.widget<TextField>(name).controller!.text, 'я' * 64);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Rules names a new profile while none is shown, then opens '
@@ -188,7 +215,6 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(control.routingSnapshot.profiles, hasLength(1));
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Rules opens the profile it made, not one a refresh added '
@@ -228,7 +254,6 @@ void main() {
       ),
       findsOneWidget,
     );
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('an empty subscription routing picker offers New profile', (
@@ -247,7 +272,6 @@ void main() {
     // Subscriptions stays, its picker now offering the profile.
     expect(find.byType(RoutingEditor), findsNothing);
     expect(offer, findsNothing);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Settings DNS without a profile opens a new one on its DNS', (
@@ -268,104 +292,52 @@ void main() {
     // Save goes back to Settings, which lists the profile to edit its DNS.
     expect(find.byType(RoutingEditor), findsNothing);
     expect(find.text('My routing'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets(
-    'a late New profile preset response does not replace a newer dirty editor',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1280, 800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final gate = Completer<void>();
-      final control = FakeTunnelControl()
-        ..explainGate = ((op, _) =>
-            op == 'routingPresets' ? gate.future : Future<void>.value())
-        ..snapshot = fixtureSubscriptions
-        ..routingSnapshot = RoutingSnapshot(
-          profiles: [
-            RoutingProfile(
-              id: 'existing',
-              name: 'Existing profile',
-              source: 'local',
-              edited: false,
-              enabled: true,
-              geofileStatus: 'ready',
-              json: jsonEncode({
-                'Name': 'Existing profile',
-                'DirectSites': ['example.test'],
-                'RemoteDNSType': 'DoU',
-                'RemoteDNSIP': '1.1.1.1',
-                'DomesticDNSType': 'DoU',
-                'DomesticDNSIP': '1.1.1.1',
-              }),
-            ),
-          ],
-          assignments: const {'group': 'existing'},
+  for (final (opened, key) in [
+    ('New profile', 'routing-new-profile'),
+    ('Custom DNS', 'routing-dns-custom'),
+  ])
+    testWidgets(
+      'a late $opened preset response does not replace a newer dirty editor',
+      (tester) async {
+        final gate = Completer<void>();
+        await mount(tester, routing: existing, gate: gate);
+        await openRoutingOverview(tester);
+        // Open it while routingPresets is gated.
+        await tester.tap(find.byKey(Key(key)));
+        await tester.pump();
+        expect(find.byType(RoutingEditor), findsNothing);
+        // Open the existing profile and make a dirty edit before the gate finishes.
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        expect(find.byType(RoutingEditor), findsOneWidget);
+        expect(find.text('Existing profile'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-field:DirectSites')),
+          'example.test\nkept-dirty.test',
         );
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
-      await openRoutingOverview(tester);
-      // Trigger New profile while routingPresets is gated.
-      await tester.tap(find.byKey(const Key('routing-new-profile')));
-      await tester.pump();
-      expect(find.byType(RoutingEditor), findsNothing);
-      // Open the existing profile and make a dirty edit before the gate finishes.
-      await tester.tap(find.byKey(const Key('routing-edit-rules')));
-      await tester.pumpAndSettle();
-      expect(find.byType(RoutingEditor), findsOneWidget);
-      expect(find.text('Existing profile'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byKey(const ValueKey('routing-field:DirectSites')),
-        'example.test\nkept-dirty.test',
-      );
-      await tester.pump();
-      // Releasing the earlier New profile preset response must not replace the dirty editor.
-      gate.complete();
-      await tester.pumpAndSettle();
-      expect(find.byType(RoutingEditor), findsOneWidget);
-      expect(find.text('Existing profile'), findsOneWidget);
-      final field = tester.widget<TextField>(
-        find.byKey(const ValueKey('routing-field:DirectSites')),
-      );
-      expect(field.controller!.text, 'example.test\nkept-dirty.test');
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
+        await tester.pump();
+        // Releasing the earlier preset response must not replace the dirty editor.
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(find.byType(RoutingEditor), findsOneWidget);
+        expect(find.text('Existing profile'), findsOneWidget);
+        final field = tester.widget<TextField>(
+          find.byKey(const ValueKey('routing-field:DirectSites')),
+        );
+        expect(field.controller!.text, 'example.test\nkept-dirty.test');
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
 
   testWidgets(
     'opening the JSON routing editor invalidates a pending New profile open',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1280, 800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
       final gate = Completer<void>();
-      final control = FakeTunnelControl()
-        ..explainGate = ((op, _) =>
-            op == 'routingPresets' ? gate.future : Future<void>.value())
-        ..snapshot = fixtureSubscriptions
-        ..routingSnapshot = RoutingSnapshot(
-          profiles: [
-            RoutingProfile(
-              id: 'existing',
-              name: 'Existing profile',
-              source: 'local',
-              edited: false,
-              enabled: true,
-              geofileStatus: 'ready',
-              json: jsonEncode({
-                'Name': 'Existing profile',
-                'RemoteDNSType': 'DoU',
-                'RemoteDNSIP': '1.1.1.1',
-                'DomesticDNSType': 'DoU',
-                'DomesticDNSIP': '1.1.1.1',
-              }),
-            ),
-          ],
-          assignments: const {'group': 'existing'},
-        );
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
+      await mount(tester, routing: existing, gate: gate);
       await openRoutingOverview(tester);
       // Start New profile while routingPresets is pending.
       await tester.tap(find.byKey(const Key('routing-new-profile')));
@@ -382,7 +354,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsOneWidget);
       expect(find.byType(RoutingEditor), findsNothing);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 }

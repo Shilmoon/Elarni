@@ -1,22 +1,23 @@
 package xdns
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"time"
 
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type Resolver interface {
 	Addr() *net.UDPAddr
 	Read(p []byte) (int, error)
 	// Send sends p, or hands it over to be sent, and returns an error for a query that will not leave: after
-	// Close, when the resolver could not send or take it before deadline, or when it failed to send it. The
-	// zero time is no deadline. Right before it sends, the resolver calls depart, which waits for the turn
-	// of the query to leave at the rate of the account, and sends only if depart returns nil. The write of a
-	// query that took its turn counts as under way until Send returns: the next turns count from then (Elarni)
+	// Close, when the resolver could not send or take it before deadline, or when it failed to send it. Right
+	// before it sends, the resolver calls depart, which waits for the turn of the query to leave at the rate of the
+	// account, and sends only if depart returns nil. The write of a query that took its turn counts as under
+	// way until Send returns: the next turns count from then (Elarni)
 	Send(p []byte, deadline time.Time, depart func() error) error
 	Close()
 }
@@ -26,23 +27,14 @@ var (
 	errNoSocket     = errors.New("xdns: no socket to the resolver")
 )
 
-// expiry is a channel that gets a time at deadline, none for the zero time, and what stops its timer.
-func expiry(deadline time.Time) (<-chan time.Time, func() bool) {
-	if deadline.IsZero() {
-		return nil, func() bool { return false }
-	}
-	timer := time.NewTimer(time.Until(deadline))
-	return timer.C, timer.Stop
-}
-
-func NewResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
+func NewResolver(ctx context.Context, config *ResolverProto, dialer *internet.MaskDialer) (Resolver, error) {
 	switch config.Type {
 	case "tcp":
-		return NewTCPResolver(config, dialer)
+		return NewTCPResolver(ctx, config, dialer)
 	case "udp":
-		return NewUDPResolver(config, dialer)
+		return NewUDPResolver(ctx, config, dialer)
 	case "https":
-		return NewDOHResolver(config, dialer)
+		return NewDOHResolver(ctx, config, dialer)
 	default:
 		return nil, errors.New("unknown type")
 	}
@@ -58,15 +50,15 @@ type query struct {
 }
 
 // handOver gives a copy of p to a free worker on sendCh and returns whether the query leaves. With every
-// worker busy the query waits until its deadline or closeCh, and is dropped then without its turn.
-func handOver(sendCh chan<- *query, closeCh <-chan struct{}, p []byte, deadline time.Time, depart func() error) error {
+// worker busy the query waits until its deadline or closed, and is dropped then without its turn.
+func handOver(sendCh chan<- *query, closed <-chan struct{}, p []byte, deadline time.Time, depart func() error) error {
 	q := &query{p: append([]byte(nil), p...), deadline: deadline, depart: depart, left: make(chan error, 1)}
-	expired, stop := expiry(deadline)
-	defer stop()
+	expired := time.NewTimer(time.Until(deadline))
+	defer expired.Stop()
 	select {
-	case <-closeCh:
+	case <-closed:
 		return io.ErrClosedPipe
-	case <-expired:
+	case <-expired.C:
 		return errSendDeadline
 	case sendCh <- q:
 		return <-q.left
@@ -83,7 +75,7 @@ func (q *query) take() bool {
 
 // leave has a query that deadline still allows take its turn to leave, and tells whether it may be sent then.
 func leave(deadline time.Time, depart func() error) error {
-	passed := func() bool { return !deadline.IsZero() && !time.Now().Before(deadline) }
+	passed := func() bool { return !time.Now().Before(deadline) }
 	if passed() {
 		return errSendDeadline
 	}

@@ -18,10 +18,7 @@ final class ElarniRoutingUITests: XCTestCase {
 
   @MainActor
   private func routingPath(language: String?, words: RoutingWords) throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString] + (language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
-    app.launch()
+    let app = launchApp(language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
     let suffix = language ?? "en"
     func shot(_ name: String) {
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-\(name)-\(suffix)"; image.lifetime = .keepAlways; add(image)
@@ -134,10 +131,7 @@ final class ElarniRoutingUITests: XCTestCase {
   // Routing tab's DNS card says which DNS is in force.
   @MainActor
   func testCustomDNSWorksWithoutAServerOrProfile() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "DNS")
     let open = app.buttons["settings.customDNS"]
@@ -167,10 +161,7 @@ final class ElarniRoutingUITests: XCTestCase {
   // level, and the warnings go.
   @MainActor
   func testStrictWithADirectRuleWarnsAndOffersStandard() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
@@ -197,49 +188,69 @@ final class ElarniRoutingUITests: XCTestCase {
     XCTAssertTrue(home.waitForNonExistence(timeout: 10))
     app.tabBars.buttons["Routing"].tap()
     XCTAssertTrue(element("routing.strictWarning").waitForNonExistence(timeout: 10))
+    XCTAssertTrue(element("routing.standardDirectWarning").waitForExistence(timeout: 10))
     app.tabBars.buttons["Settings"].tap()
     XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
     XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
   }
 
-  /// PR 35B: Standard Direct warning on Routing tab and Recent connections screen in Troubleshooting.
+  // A list on a local server downloads only when the user approves its address, and then without asking again.
   @MainActor
-  func testRoutingStandardDirectWarningAndRecentConnections() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
-    func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
-
+  func testARefreshAsksToApproveALocalListOnce() throws {
+    let feed = try FeedFixture(body: "example.org\n")
+    defer { feed.stop() }
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
-    importClipboard(app, text: #"{"Name":"Direct rules","DirectSites":["domain:example.com"],"RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
-    XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
-    tapWhenEnabled(app.buttons["routing.use"])
-    XCTAssertTrue(element("routing.chip.domain:example.com").waitForExistence(timeout: 10))
+    let address = "http://127.0.0.1:\(feed.port)"
+    importClipboard(app, text: #"{"Name":"Local list","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ManagedSources":[{"id":"list","url":"\#(address)/list.txt","destination":"direct","matchMode":"exact"}]}"#)
+    let refresh = app.buttons["routing.refresh"], question = app.alerts["Review download destination"]
+    XCTAssertTrue(refresh.waitForExistence(timeout: 15))
+    tapWhenEnabled(refresh)
+    XCTAssertTrue(question.waitForExistence(timeout: 10))
+    let text = "This download uses an unencrypted HTTP connection. It contacts this device. Destinations: \(address)."
+    XCTAssertTrue(question.staticTexts[text].exists, question.debugDescription)
+    let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-approval"; image.lifetime = .keepAlways; add(image)
+    question.buttons["Cancel"].tap()
+    XCTAssertTrue(question.waitForNonExistence(timeout: 5))
+    XCTAssertEqual(feed.requests, 0)
+    tapWhenEnabled(refresh)
+    XCTAssertTrue(question.waitForExistence(timeout: 10))
+    question.buttons["Continue"].tap()
+    XCTAssertTrue(question.waitForNonExistence(timeout: 5))
+    tapWhenEnabled(refresh)
+    waitUntilEnabled(refresh)
+    XCTAssertFalse(app.alerts.firstMatch.exists)
+    XCTAssertEqual(feed.requests, 2)
+  }
 
-    // Enable Standard kill switch in Settings › Apps & routes -> Routing shows Standard Direct warning.
-    app.tabBars.buttons["Settings"].tap()
-    settingsCategory(app, "Apps & routes")
-    let killSwitch = app.buttons["killSwitch"]
-    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
-    killSwitch.tap()
-    menuChoice(app, "Standard", forward: true)
-    app.tabBars.buttons["Routing"].tap()
-    XCTAssertTrue(element("routing.standardDirectWarning").waitForExistence(timeout: 10))
-    XCTAssertFalse(element("routing.strictWarning").exists)
-
-    // Open Settings › System info › Troubleshooting › Recent connections.
-    app.tabBars.buttons["Settings"].tap()
-    app.navigationBars["Apps & routes"].buttons["Settings"].tap()
-    settingsCategory(app, "System info")
-    let troubleshoot = app.buttons["Troubleshooting"]
-    reveal(troubleshoot, in: app)
-    troubleshoot.tap()
-    XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
-    let recent = app.buttons["support.recentConnections"]
-    reveal(recent, in: app)
-    recent.tap()
-    XCTAssertTrue(app.navigationBars["Recent connections"].waitForExistence(timeout: 10))
+  // Each address of a redirect asks once, and the second approval keeps the first.
+  @MainActor
+  func testARefreshAsksOnceForEachAddressOfARedirect() throws {
+    let feed = try FeedFixture(body: "example.org\n")
+    defer { feed.stop() }
+    let address = "http://127.0.0.1:\(feed.port)"
+    let first = try FeedFixture(body: "", redirect: "\(address)/list.txt")
+    defer { first.stop() }
+    let app = launchApp()
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    let origin = "http://127.0.0.1:\(first.port)"
+    importClipboard(app, text: #"{"Name":"Redirected list","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ManagedSources":[{"id":"list","url":"\#(origin)/list.txt","destination":"direct","matchMode":"exact"}]}"#)
+    let refresh = app.buttons["routing.refresh"], question = app.alerts["Review download destination"]
+    XCTAssertTrue(refresh.waitForExistence(timeout: 15))
+    tapWhenEnabled(refresh)
+    for destinations in [origin, "\(origin), \(address)"] {
+      let names = NSPredicate(format: "label ENDSWITH %@", " Destinations: \(destinations).")
+      XCTAssertTrue(question.staticTexts.matching(names).firstMatch.waitForExistence(timeout: 10), question.debugDescription)
+      question.buttons["Continue"].tap()
+    }
+    XCTAssertTrue(question.waitForNonExistence(timeout: 5))
+    waitUntilEnabled(refresh)
+    XCTAssertEqual(feed.requests, 1)
+    tapWhenEnabled(refresh)
+    waitUntilEnabled(refresh)
+    XCTAssertFalse(app.alerts.firstMatch.exists)
+    XCTAssertEqual(feed.requests, 2)
   }
 }

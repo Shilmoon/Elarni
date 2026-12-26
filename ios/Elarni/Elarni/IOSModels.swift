@@ -183,10 +183,6 @@ struct ExitResult {
   let revision: String
   var countryName: String { country == "XX" ? String(localized: "unknown country") : country == "T1" ? "Tor" : ServerLocation.fromCode(country)?.name ?? country }
   /// The name's country and the exit's, when they disagree. A provider's label is not evidence; the trace is.
-  func mismatch(name: String) -> (named: ServerLocation, exit: ServerLocation)? {
-    guard let named = ServerLocation.fromName(name), named.code != "EU", let exit = ServerLocation.fromCode(country), exit.code != named.code else { return nil }
-    return (named, exit)
-  }
   func mismatch(for node: ServerNode) -> (named: ServerLocation, exit: ServerLocation)? {
     guard let named = ServerLocation.of(node), named.code != "EU", let exit = ServerLocation.fromCode(country), exit.code != named.code else { return nil }
     return (named, exit)
@@ -407,17 +403,7 @@ struct IOSTunnelSettings: Codable, Equatable {
   /// or an empty one.
   func strictDirectWarning(_ sources: [DirectSource]?) -> String? {
     guard killSwitch == .strict, let sources, !sources.isEmpty else { return nil }
-    let names = sources.map { source in
-      let name = switch source.id {
-      case .rules: String(localized: "routing rules")
-      case .defaultRoute: String(localized: "the default route")
-      case .dns: String(localized: "DNS")
-      case .perApp: String(localized: "per-app rules")
-      case .profileOwn: String(localized: "the provider profile’s own rules")
-      }
-      return source.certainty == .possible ? String(localized: "\(name) (possibly)") : name
-    }
-    return String(localized: "In Strict mode iOS blocks Direct connections. Going Direct now: \(names.joined(separator: ", ")). Standard removes the system-level block and keeps Direct working.")
+    return String(localized: "In Strict mode iOS blocks Direct connections. Going Direct now: \(sources.warningNames). Standard removes the system-level block and keeps Direct working.")
   }
 
   /// Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`.
@@ -427,30 +413,14 @@ struct IOSTunnelSettings: Codable, Equatable {
 
   /// Resolves portable defaults from Rust `settingsPlan(op: "defaults")`, preserving local iOS fresh-install `onDemandEnabled: true`.
   static func resolvedDefaults() -> IOSTunnelSettings {
-    var base = IOSTunnelSettings()
-    guard let portable = try? settingsPlan(["op": "defaults"]) else { return base }
-    if let v = portable["socksPort"] as? Int { base.socksPort = v }
-    if let v = portable["httpPort"] as? Int { base.httpPort = v }
-    if let v = portable["httpInboundEnabled"] as? Bool { base.httpInboundEnabled = v }
-    if let v = portable["allowLAN"] as? Bool { base.allowLAN = v }
-    if let v = portable["inboundAuthEnabled"] as? Bool { base.inboundAuthEnabled = v }
-    if let v = portable["preferredIP"] as? String { base.preferredIP = v }
-    if let v = portable["profilePreferredIP"] as? String { base.profilePreferredIP = v }
-    if let v = portable["profileDNSMode"] as? String { base.profileDNSMode = v }
-    if let v = portable["sniffingEnabled"] as? Bool { base.sniffingEnabled = v }
-    if let v = portable["fragmentationEnabled"] as? Bool { base.fragmentationEnabled = v }
-    if let v = portable["fragmentPackets"] as? String { base.fragmentPackets = v }
-    if let v = portable["fragmentLength"] as? String { base.fragmentLength = v }
-    if let v = portable["fragmentInterval"] as? String { base.fragmentInterval = v }
-    if let v = portable["muxEnabled"] as? Bool { base.muxEnabled = v }
-    if let v = portable["tlsFingerprint"] as? String, v != "server" { base.tlsFingerprint = v }
-    if let v = portable["idleTimeoutSeconds"] as? Int { base.idleTimeoutSeconds = v }
-    if let v = portable["tcpMaxConnections"] as? Int { base.tcpMaxConnections = v }
-    if let v = portable["udpMaxConnections"] as? Int { base.udpMaxConnections = v }
-    if let v = portable["includedRoutes"] as? [String] { base.includedRoutes = v }
-    if let v = portable["excludedRoutes"] as? [String] { base.excludedRoutes = v }
-    if let v = portable["trustedWiFiNetworks"] as? [String], !v.isEmpty { base.trustedWiFiNetworks = v }
-    return base
+    let base = IOSTunnelSettings()
+    guard let portable = try? settingsPlan(["op": "defaults"]), var map = try? base.savedMap() else { return base }
+    for (key, value) in portable where map[key] != nil { map[key] = value }
+    guard let data = try? JSONSerialization.data(withJSONObject: map),
+          var resolved = try? JSONDecoder().decode(IOSTunnelSettings.self, from: data) else { return base }
+    if let v = portable["tlsFingerprint"] as? String, v != "server" { resolved.tlsFingerprint = v }
+    if let v = portable["trustedWiFiNetworks"] as? [String], !v.isEmpty { resolved.trustedWiFiNetworks = v }
+    return resolved
   }
 
   /// Migrates legacy saved probe modes (such as `activeProxy` -> `proxy`) through Rust `settingsPlan`.

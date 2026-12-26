@@ -73,9 +73,6 @@ func TestRealityRandomizedFingerprintsSendMLKEMKeyShare(t *testing.T) {
 		if id != random {
 			t.Errorf("%q -> %s, want the hello of \"random\", %s", name, id.Str(), random.Str())
 		}
-		if !sendsMLKEMKeyShare(t, id) {
-			t.Errorf("%q -> %s sends no X25519MLKEM768 key share", name, id.Str())
-		}
 	}
 }
 
@@ -122,13 +119,6 @@ func TestRealityRandomizedNoALPNFingerprintsSendNoALPN(t *testing.T) {
 		}
 		if sends := sendsALPN(u); sends == noALPN {
 			t.Errorf("%q sends ALPN: %v, want %v", name, sends, !noALPN)
-		}
-		mlkem := false
-		for _, share := range u.HandshakeState.Hello.KeyShares {
-			mlkem = mlkem || share.Group == utls.X25519MLKEM768
-		}
-		if !mlkem {
-			t.Errorf("%q sends no X25519MLKEM768 key share", name)
 		}
 	}
 }

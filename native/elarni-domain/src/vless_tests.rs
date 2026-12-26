@@ -35,11 +35,10 @@ fn vless_compiles_modern_and_legacy_endpoint_shapes() {
         "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]
     }]});
     for source in [modern, legacy] {
-        let (bytes, host) =
+        let bytes =
             compile_outbound_with(source.clone(), &routes(), &RuntimeOptions::default()).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         let proxy = &config["outbounds"][0];
-        assert_eq!(host, "proxy.example.com");
         assert_eq!(proxy["settings"], source["settings"]);
         assert_eq!(proxy["streamSettings"], source["streamSettings"]);
         assert_eq!(proxy["tag"], "elarni-proxy");
@@ -71,8 +70,7 @@ fn vless_reality_normalizes_legacy_names_without_replacing_current_sni() {
         }
         source["streamSettings"] =
             json!({"network": "tcp", "security": "reality", "realitySettings": reality});
-        let (bytes, _) =
-            compile_outbound_with(source, &routes(), &RuntimeOptions::default()).unwrap();
+        let bytes = compile_outbound_with(source, &routes(), &RuntimeOptions::default()).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         let normalized = &config["outbounds"][0]["streamSettings"]["realitySettings"];
         assert_eq!(
@@ -102,7 +100,7 @@ fn vless_vision_keeps_runtime_mux_off_and_reverse_is_removed() {
         "flow": "xtls-rprx-vision", "reverse": {"tag": "portal"}
     }]}]});
     for source in [modern, legacy] {
-        let (bytes, _) = compile_outbound_with(source, &routes(), &options).unwrap();
+        let bytes = compile_outbound_with(source, &routes(), &options).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         // Vision servers reject mux connections that carry TCP.
         assert_eq!(config["outbounds"][0]["mux"]["enabled"], false);
@@ -120,8 +118,7 @@ fn routing_dns_hosts_beyond_32_compile() {
         json!({"rules": [], "dnsServers": ["192.0.2.53"], "staticHosts": hosts}),
     )
     .unwrap();
-    let (bytes, _) =
-        compile_outbound_with(outbound(), &routes, &RuntimeOptions::default()).unwrap();
+    let bytes = compile_outbound_with(outbound(), &routes, &RuntimeOptions::default()).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         config["dns"]["hosts"]["host39.example.com"],
@@ -136,7 +133,7 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
         fragmentation_enabled: true,
         ..RuntimeOptions::default()
     };
-    let (bytes, _) = compile_outbound_with(outbound(), &routes(), &options).unwrap();
+    let bytes = compile_outbound_with(outbound(), &routes(), &options).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(config["outbounds"][0]["mux"]["enabled"], true);
     assert_eq!(
@@ -150,7 +147,7 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
     source["mux"] = json!({"enabled": false});
     source["streamSettings"]["network"] = json!("ws");
     // WebSocket cannot carry fragments, so the server connects without them.
-    let (bytes, _) = compile_outbound_with(source.clone(), &routes(), &options).unwrap();
+    let bytes = compile_outbound_with(source.clone(), &routes(), &options).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(
         config["outbounds"][0]
@@ -165,7 +162,7 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
             .any(|outbound| outbound["tag"] == "elarni-fragment")
     );
     assert_eq!(config["outbounds"][0]["mux"]["enabled"], false);
-    let (bytes, _) = compile_outbound_with(
+    let bytes = compile_outbound_with(
         source,
         &routes(),
         &RuntimeOptions {
@@ -192,7 +189,7 @@ fn vless_xhttp_tls_and_reality_support_fragmentation() {
         source["streamSettings"]["sockopt"] = Value::Null;
         source["streamSettings"]["security"] = json!(security);
         source["streamSettings"]["xhttpSettings"] = json!({"path": "/fixture", "mode": "auto"});
-        let (bytes, _) = compile_outbound_with(source.clone(), &routes(), &options).unwrap();
+        let bytes = compile_outbound_with(source.clone(), &routes(), &options).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         let stream = &config["outbounds"][0]["streamSettings"];
         assert_eq!(stream["network"], "xhttp");
@@ -210,7 +207,7 @@ fn vless_xhttp_tls_and_reality_support_fragmentation() {
 #[test]
 fn vless_native_and_xray_tun_backends_keep_the_socks_listener() {
     for backend in [PacketBackend::NativeTun2Proxy, PacketBackend::XrayTun] {
-        let (bytes, _) = compile_xray_outbound_config_with_options(
+        let bytes = compile_xray_outbound_config_with_options(
             outbound(),
             &routes(),
             1080,
@@ -268,11 +265,10 @@ fn client_protocols_preserve_modern_and_legacy_server_settings() {
                 "streamSettings": {"network": "ws", "security": "tls",
                     "tlsSettings": {"serverName": "peer.example.com"},
                     "wsSettings": {"path": "/fixture", "host": "cdn.example.com"}}});
-            let (bytes, host) =
+            let bytes =
                 compile_outbound_with(source.clone(), &routes(), &RuntimeOptions::default())
                     .unwrap();
             let config: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(host, "proxy.example.com");
             assert_eq!(config["outbounds"][0]["protocol"], protocol);
             assert_eq!(config["outbounds"][0]["settings"], settings);
             assert_eq!(
@@ -290,9 +286,8 @@ fn wireguard_preserves_peers_and_uses_the_remote_endpoint() {
         "peers": [{"publicKey": "fixture-peer", "endpoint": "[2001:db8::1]:51820",
             "allowedIPs": ["0.0.0.0/0", "::/0"], "keepAlive": 25}]
     }});
-    let (bytes, host) =
+    let bytes =
         compile_outbound_with(source.clone(), &routes(), &RuntimeOptions::default()).unwrap();
-    assert_eq!(host, "2001:db8::1");
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     let mut expected = source["settings"].clone();
     expected["noKernelTun"] = json!(true);

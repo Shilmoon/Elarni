@@ -230,13 +230,6 @@ object RoutingExplain {
     fun keepDiscovery(tunnelOpen: Boolean, tunnelKeepDiscovery: Boolean, lockdown: Boolean): Boolean =
         if (tunnelOpen) tunnelKeepDiscovery else lockdown
 
-    /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
-    fun routes(
-        settings: JSONObject,
-        lockdown: Boolean = false,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): JSONObject? = RoutePlan.checkRoutes(settings, keepDiscovery = lockdown, domain = domain)
-
     // The last overviews, by request: a tab switch or a return from an editor reads the same profile and files again.
     private val overviews = object : LinkedHashMap<String, PathOverview?>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PathOverview?>) = size > 24
@@ -264,8 +257,6 @@ object RoutingExplain {
         null
     }
 
-    // --- Versioned policy-aware routingOverview & routingCheck (policyVersion: 1, Plan §§3.5, 4.7 PR 35D) ---
-
     private val policyOverviews = object : LinkedHashMap<String, RoutingExplainResult<PolicyPathOverview>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RoutingExplainResult<PolicyPathOverview>>) = size > 24
     }
@@ -277,17 +268,16 @@ object RoutingExplain {
     private val validDirectSourceIds = setOf("rules", "defaultRoute", "dns", "perApp", "profileOwn")
     private val validDirectCertainties = setOf("certain", "possible")
 
-    private fun requirePolicyVersion(response: JSONObject): Int {
+    private fun requirePolicyVersion(response: JSONObject) {
         requireSupportedSchema(response)
         if (!response.has("policyVersion") || response.isNull("policyVersion")) {
             throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
         }
         val ver = strictLong(response.opt("policyVersion"))
         if (ver != PolicyRouting.ROUTING_POLICY_VERSION.toLong()) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-        return PolicyRouting.ROUTING_POLICY_VERSION
     }
 
-    private fun parseServerRef(obj: JSONObject?): Pair<String, String>? {
+    internal fun parseServerRef(obj: JSONObject?): Pair<String, String>? {
         if (obj == null) return null
         val sid = obj.string("subscriptionId"); val nid = obj.string("nodeId")
         return if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
@@ -341,8 +331,6 @@ object RoutingExplain {
                 PolicyExplainTarget.Proxy(proxyKind, value.text("label"), value.text("sourceLabel"))
             }
             "server" -> PolicyExplainTarget.Server(
-                slot = parseIntOpt(value, "slot"),
-                server = parseServerRef(value.optJSONObject("server")),
                 label = value.text("label"),
                 sourceLabel = value.text("sourceLabel"),
                 available = value.optBoolean("available", true),
@@ -354,7 +342,6 @@ object RoutingExplain {
                 if (state !in validGroupStates) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
                 val strategy = value.text("strategy")
                 if (strategy != null && strategy !in PolicyRouting.VALID_STRATEGIES) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-                val members = if (summary) emptyList() else value.optJSONArray("members")?.objects()?.map(::parseExplainMember) ?: emptyList()
                 PolicyExplainTarget.Group(
                     slot = parseIntOpt(value, "slot"),
                     groupId = value.text("groupId"),
@@ -363,11 +350,8 @@ object RoutingExplain {
                     state = state,
                     blocked = value.optBoolean("blocked", false),
                     reason = value.text("reason"),
-                    generation = parseLongOpt(value, "generation"),
                     activeMember = if (summary) null else value.optJSONObject("activeMember")?.let(::parseExplainMember),
                     intendedMember = if (summary) null else value.optJSONObject("intendedMember")?.let(::parseExplainMember),
-                    members = members,
-                    memberCount = if (summary) value.optInt("memberCount", 0) else members.size,
                 )
             }
             "unavailable" -> {
@@ -416,39 +400,21 @@ object RoutingExplain {
             field = value.getString("field"),
             label = PathLabel(label.getString("kind"), label.text("value").orEmpty()),
             listKind = list?.text("kind"),
-            listState = list?.text("state"),
             count = list?.takeUnless { it.isNull("count") }?.optInt("count"),
             inverted = value.optBoolean("inverted"),
             plain = value.optBoolean("plain"),
         )
     }
 
-    private fun parseWarning(value: JSONObject) = PolicyExplainWarning(
-        code = value.getString("code"),
-        ruleId = value.text("ruleId"),
-        groupId = value.text("groupId"),
-        sourceId = value.text("sourceId"),
-        domain = value.text("domain"),
-    )
-
-    private fun parseRuntimeMeta(value: JSONObject?) = value?.let {
-        PolicyRuntimeMeta(
-            revision = parseLongOpt(it, "revision"),
-            policySequence = parseLongOpt(it, "policySequence"),
-            usingPreviousConfig = it.optBoolean("usingPreviousConfig", false),
-        )
-    }
-
     /** Strictly decodes a v2 `routingOverview` response (`policyVersion: 1`). Rejects unknown versions or targets. */
     fun policyOverview(response: JSONObject): PolicyPathOverview {
-        val ver = requirePolicyVersion(response)
+        requirePolicyVersion(response)
         val rules = response.getJSONArray("rules").objects().map { row ->
             PolicyPathRuleRow(
                 id = row.getString("id"),
                 origin = parseRuleOrigin(row.getJSONObject("origin")),
                 target = parseExplainTarget(row.getJSONObject("target")),
                 matchers = row.optJSONArray("matchers")?.objects()?.map(::parsePolicyMatcher) ?: emptyList(),
-                matcherCount = row.optInt("matcherCount"),
                 managedStatus = row.text("managedStatus"),
             )
         }
@@ -459,76 +425,53 @@ object RoutingExplain {
             if (type !in setOf("DoH", "DoU", "Tcp")) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
             PolicyPathResolver(
                 type = type,
-                address = r.string("address"),
                 host = r.getString("host"),
                 route = r.optJSONObject("route")?.let { parseExplainTarget(it, summary = true) },
-                forced = r.optBoolean("forced"),
                 answers = r.string("answers", "all"),
                 sites = r.optJSONArray("sites")?.objects()?.map(::parsePolicyMatcher) ?: emptyList(),
                 lists = r.optJSONArray("lists")?.strings() ?: emptyList(),
             )
-        } ?: emptyList()
-        val suppressed = dns.optJSONArray("systemSuppressed")?.objects()?.map { w ->
-            PolicyDnsSuppression(w.getString("code"), w.string("ruleId"), w.string("domain"))
         } ?: emptyList()
         val overlaps = response.optJSONArray("overlaps")?.objects()?.map { ov ->
             val kind = ov.getString("kind")
             if (kind !in validOverlapKinds) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
             PolicyPathOverlap(
                 ruleId = ov.getString("ruleId"),
-                origin = parseRuleOrigin(ov.getJSONObject("origin")),
-                target = parseExplainTarget(ov.getJSONObject("target"), summary = true),
                 field = ov.getString("field"),
-                matcher = ov.getString("matcher"),
                 normalizedMatcher = ov.getString("normalizedMatcher"),
                 kind = kind,
-                identicalMatcher = ov.optBoolean("identicalMatcher"),
                 sites = ov.optBoolean("sites", true),
                 taken = ov.optInt("taken"),
-                whole = ov.optInt("whole"),
-                checked = ov.optInt("checked"),
-                complete = ov.optBoolean("complete", true),
                 never = ov.optBoolean("never"),
                 examples = ov.optJSONArray("examples")?.objects()?.map { ex ->
                     PolicyPathOverlapExample(
                         item = ex.getString("item"),
-                        ruleId = ex.getString("ruleId"),
-                        origin = parseRuleOrigin(ex.getJSONObject("origin")),
                         target = parseExplainTarget(ex.getJSONObject("target"), summary = true),
-                        matcher = ex.getString("matcher"),
-                        normalizedMatcher = ex.getString("normalizedMatcher"),
                     )
                 } ?: emptyList(),
             )
         } ?: emptyList()
         return PolicyPathOverview(
-            policyVersion = ver,
             rules = rules,
             fallback = fallback,
-            domainStrategy = response.string("domainStrategy", "IPIfNonMatch"),
             networkNote = response.text("networkNote"),
             dns = PolicyPathDns(
                 resolvers = resolvers,
                 system = dns.optJSONObject("system")?.let { it.optJSONArray("names")?.strings() ?: emptyList() },
-                systemSuppressed = suppressed,
+                systemSuppressed = dns.optJSONArray("systemSuppressed")?.objects()?.map { it.string("domain") } ?: emptyList(),
                 systemDisabledByStrict = dns.optBoolean("systemDisabledByStrict"),
                 hosts = dns.optJSONArray("hosts")?.objects()?.map(::host) ?: emptyList(),
                 fakeDns = dns.optBoolean("fakeDns"),
                 preliminaryLookupPossible = dns.optBoolean("preliminaryLookupPossible"),
             ),
             overlaps = overlaps,
-            overlapsComplete = response.optBoolean("overlapsComplete", true),
-            warnings = response.optJSONArray("warnings")?.objects()?.map(::parseWarning) ?: emptyList(),
-            runtime = parseRuntimeMeta(response.optJSONObject("runtime")),
-            draftRevision = response.text("draftRevision"),
-            assetRevision = response.text("assetRevision"),
-            cacheKey = response.string("cacheKey"),
+            warnings = response.optJSONArray("warnings")?.objects()?.map { it.getString("code") } ?: emptyList(),
         )
     }
 
     /** Strictly decodes a v2 `routingCheck` response (`policyVersion: 1`). Rejects unknown versions or target/choice kinds. */
     fun policyCheck(response: JSONObject): PolicyPathCheck {
-        val ver = requirePolicyVersion(response)
+        requirePolicyVersion(response)
         val target = response.optJSONObject("target")
         val decision = response.optJSONObject("decision")?.let { dec ->
             PolicyCheckDecision(
@@ -555,23 +498,9 @@ object RoutingExplain {
             val kind = alt.getString("kind")
             if (kind !in validOverlapKinds) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
             PolicyAlternateHit(
-                ruleId = alt.getString("ruleId"),
-                origin = parseRuleOrigin(alt.getJSONObject("origin")),
                 target = parseExplainTarget(alt.getJSONObject("target"), summary = true),
-                field = alt.getString("field"),
                 matcher = alt.getString("matcher"),
-                normalizedMatcher = alt.getString("normalizedMatcher"),
                 kind = kind,
-                identicalMatcher = alt.optBoolean("identicalMatcher"),
-            )
-        } ?: emptyList()
-        val unchecked = response.optJSONArray("unchecked")?.objects()?.map { u ->
-            PolicyUncheckedEntry(
-                ruleId = u.getString("ruleId"),
-                origin = parseRuleOrigin(u.getJSONObject("origin")),
-                target = parseExplainTarget(u.getJSONObject("target"), summary = true),
-                matcher = u.getString("matcher"),
-                reason = u.getString("reason"),
             )
         } ?: emptyList()
         val dns = response.optJSONObject("dns")?.let { d ->
@@ -581,32 +510,25 @@ object RoutingExplain {
                 fixed = d.optJSONObject("fixed")?.let(::host),
                 system = d.text("system"),
                 systemSuppressed = d.optBoolean("systemSuppressed"),
-                systemSuppressedByRuleId = d.text("systemSuppressedByRuleId"),
                 systemDisabledByStrict = d.optBoolean("systemDisabledByStrict"),
                 fake = d.optBoolean("fake"),
                 resolvers = d.optJSONArray("resolvers")?.let { items -> (0 until items.length()).map(items::getInt) } ?: emptyList(),
                 path = path,
-                preliminaryLookup = d.optBoolean("preliminaryLookup"),
                 pinnedTarget = d.optJSONObject("pinnedTarget")?.let { parseExplainTarget(it) },
                 uncertain = d.optBoolean("uncertain"),
-                warnings = d.optJSONArray("warnings")?.objects()?.map(::parseWarning) ?: emptyList(),
             )
         }
         return PolicyPathCheck(
-            policyVersion = ver,
             name = target?.text("name"),
             address = target?.text("address"),
             outsideVpn = response.optBoolean("outsideVpn"),
             decision = decision,
             hit = hit,
             alsoMatch = alsoMatch,
-            unchecked = unchecked,
+            unchecked = response.optJSONArray("unchecked")?.objects()?.map { it.getString("matcher") } ?: emptyList(),
             note = response.text("note"),
             uncertain = response.optBoolean("uncertain"),
-            uncertaintyReasons = response.optJSONArray("uncertaintyReasons")?.strings() ?: emptyList(),
             dns = dns,
-            runtime = parseRuntimeMeta(response.optJSONObject("runtime")),
-            cacheKey = response.string("cacheKey"),
         )
     }
 
@@ -716,35 +638,35 @@ object RoutingExplain {
     /** Builds a v2 `routingOverview` request (`policyVersion: 1`, secret-free). Never carries live runtime state for non-active previews. */
     fun policyOverviewRequest(
         catalog: Catalog,
-        route: JSONObject,
+        route: JSONObject?,
         files: JSONObject,
         node: JSONObject?,
         serverRouting: Boolean,
         serverCarriesUdp: Boolean,
-        systemDnsUnavailable: Boolean = false,
         liveSnapshot: PolicyLiveSnapshot? = null,
         includeRuntime: Boolean = true,
     ): JSONObject {
         val payload = obj(
             "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
-            "profile" to route.mapObject("profile").toString(),
             "files" to files,
             "defaultProxy" to buildDefaultProxyMeta(catalog, node, serverRouting, serverCarriesUdp),
             "serverCarriesUdp" to serverCarriesUdp,
-            "systemDnsUnavailable" to systemDnsUnavailable,
         )
-        route.optJSONObject("policy")?.let { p ->
-            (PolicyRouting.stripNullFields(p) as? JSONObject)?.let { payload.put("policy", it) }
+        if (route != null) {
+            payload.put("profile", route.mapObject("profile").toString())
+            route.optJSONObject("policy")?.let { p ->
+                (PolicyRouting.stripNullFields(p) as? JSONObject)?.let { payload.put("policy", it) }
+            }
+            val managed = buildManagedLists(route)
+            if (managed.length() > 0) payload.put("managedLists", managed)
+            route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf(String::isNotEmpty)?.let {
+                payload.put("assetRevision", it)
+            }
         }
         val explainCatalog = buildExplainCatalog(catalog)
         if (explainCatalog.length() > 0) payload.put("catalog", explainCatalog)
-        val managed = buildManagedLists(route)
-        if (managed.length() > 0) payload.put("managedLists", managed)
         if (includeRuntime) liveSnapshot?.explained()?.let { payload.put("runtimeSnapshot", it) }
         if (catalog.revision > 0L) payload.put("draftRevision", catalog.revision.toString())
-        route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf(String::isNotEmpty)?.let {
-            payload.put("assetRevision", it)
-        }
         return payload
     }
 
@@ -758,35 +680,11 @@ object RoutingExplain {
         node: JSONObject?,
         serverRouting: Boolean,
         serverCarriesUdp: Boolean,
-        systemDnsUnavailable: Boolean = false,
         liveSnapshot: PolicyLiveSnapshot? = null,
         includeRuntime: Boolean = true,
-    ): JSONObject {
-        val payload = obj(
-            "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
-            "files" to files,
-            "target" to target,
-            "defaultProxy" to buildDefaultProxyMeta(catalog, node, serverRouting, serverCarriesUdp),
-            "serverCarriesUdp" to serverCarriesUdp,
-            "systemDnsUnavailable" to systemDnsUnavailable,
-        )
-        if (route != null) {
-            payload.put("profile", route.mapObject("profile").toString())
-            route.optJSONObject("policy")?.let { p ->
-                (PolicyRouting.stripNullFields(p) as? JSONObject)?.let { payload.put("policy", it) }
-            }
-            val managed = buildManagedLists(route)
-            if (managed.length() > 0) payload.put("managedLists", managed)
-            route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf(String::isNotEmpty)?.let {
-                payload.put("assetRevision", it)
-            }
-        }
-        if (routes != null) payload.put("routes", routes)
-        val explainCatalog = buildExplainCatalog(catalog)
-        if (explainCatalog.length() > 0) payload.put("catalog", explainCatalog)
-        if (includeRuntime) liveSnapshot?.explained()?.let { payload.put("runtimeSnapshot", it) }
-        if (catalog.revision > 0L) payload.put("draftRevision", catalog.revision.toString())
-        return payload
+    ): JSONObject = policyOverviewRequest(catalog, route, files, node, serverRouting, serverCarriesUdp, liveSnapshot, includeRuntime).apply {
+        put("target", target)
+        if (routes != null) put("routes", routes)
     }
 
     /**
@@ -821,7 +719,6 @@ object RoutingExplain {
         route: JSONObject?,
         settings: JSONObject,
         liveSnapshot: PolicyLiveSnapshot?,
-        strictKillSwitch: Boolean,
     ): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         fun feed(part: String?) {
@@ -847,7 +744,6 @@ object RoutingExplain {
         feed(liveSnapshot?.policySequence?.toString())
         feed(liveSnapshot?.unknown?.toString())
         feed(liveSnapshot?.stale?.toString())
-        feed(strictKillSwitch.toString())
         feed(settings.toString())
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
@@ -971,12 +867,12 @@ object RoutingPathCheck {
         for (rule in overview.rules) {
             for (matcher in rule.matchers) {
                 if (!matcher.inverted && (matcher.text.replaceFirst(prefix, "").lowercase().contains(query) || matcherName(matcher).lowercase().contains(query))) {
-                    return PolicyNamedRule(rule.id, rule.target, matcher.text, matcher.field, matcher.normalized)
+                    return PolicyNamedRule(rule.id, rule.target, matcher.text)
                 }
             }
             val managedUrl = (rule.origin as? PolicyRuleOrigin.Managed)?.url
             if (managedUrl != null && listName(managedUrl).lowercase().contains(query)) {
-                return PolicyNamedRule(rule.id, rule.target, managedUrl, "sites", managedUrl)
+                return PolicyNamedRule(rule.id, rule.target, managedUrl)
             }
         }
         return null
@@ -1091,10 +987,7 @@ sealed interface PolicyDestination {
                 "block" -> Block
                 "direct" -> Direct
                 "proxy" -> Proxy
-                "server" -> target.optJSONObject("server")?.let { s ->
-                    val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
-                    if (sid.isNotEmpty() && nid.isNotEmpty()) Server(sid, nid) else null
-                }
+                "server" -> RoutingExplain.parseServerRef(target.optJSONObject("server"))?.let { (sid, nid) -> Server(sid, nid) }
                 "group" -> target.string("groupId").takeIf(String::isNotEmpty)?.let(::Group)
                 "unavailable" -> target.string("reason").takeIf { it in PolicyRouting.VALID_UNAVAILABLE_REASONS }?.let(::Unavailable)
                 else -> null
@@ -1111,7 +1004,6 @@ data class PolicyServerCandidate(
     val subscriptionName: String,
     val endpoint: String,
     val displayLabel: String,
-    val disambiguation: String?,
     private val reason: Lazy<String?>,
 ) {
     /** Why it cannot be a rule's server or a group member: "hidden", or what the library says a connect would; null when it can. */
@@ -1123,35 +1015,17 @@ data class PolicyServerCandidate(
 /** Pure helper for disambiguating servers across subscriptions and classifying policy-target eligibility. */
 object PolicyPickerHelper {
     /** Builds catalog server candidates in catalog order with cross-subscription disambiguation labels. */
-    fun serverCandidates(
-        catalog: Catalog,
-        includeHidden: Boolean = true,
-    ): List<PolicyServerCandidate> {
+    fun serverCandidates(catalog: Catalog): List<PolicyServerCandidate> {
         data class Raw(val subId: String, val subName: String, val node: JSONObject, val hidden: Boolean, val endpoint: String)
         val raw = mutableListOf<Raw>()
         catalog.sources.forEach { source ->
             val sid = source.string("id"); val sname = source.string("name")
             source.objects("nodes").forEach { raw += Raw(sid, sname, it, false, Catalog.endpoint(it)) }
-            if (includeHidden) source.objects("hiddenNodes").forEach { raw += Raw(sid, sname, it, true, Catalog.endpoint(it)) }
+            source.objects("hiddenNodes").forEach { raw += Raw(sid, sname, it, true, Catalog.endpoint(it)) }
         }
         val targets = raw.map { PerAppList.TargetServer("${it.subId}\u0000${it.node.string("id")}", it.node.string("name"), it.subName, it.endpoint) }
-        val details = HashMap<String, String>()
         val labels = PerAppList.serverLabels(targets, { it }) { name, detail ->
             "$name ($detail)"
-        }
-        val byName = targets.groupBy { it.name }
-        targets.forEach { item ->
-            val named = byName.getValue(item.name)
-            if (named.size > 1) {
-                val inSub = named.filter { it.subscription == item.subscription }
-                val sameEp = inSub.filter { it.endpoint == item.endpoint }
-                val parts = listOfNotNull(
-                    item.subscription.takeIf(String::isNotEmpty),
-                    item.endpoint.takeIf { inSub.size > 1 && it.isNotEmpty() },
-                    "#${sameEp.indexOfFirst { it.id == item.id } + 1}".takeIf { sameEp.size > 1 },
-                )
-                if (parts.isNotEmpty()) details[item.id] = parts.joinToString(", ")
-            }
         }
         // Most callers only want the labels, which need no answer from the library.
         val facts by lazy { PolicyRouting.nodeFacts(raw.map { it.node }, catalog.domain) }
@@ -1165,7 +1039,6 @@ object PolicyPickerHelper {
                 subscriptionName = item.subName,
                 endpoint = item.endpoint,
                 displayLabel = labels[key] ?: item.node.string("name"),
-                disambiguation = details[key],
                 reason = lazy { if (item.hidden) "hidden" else facts[index].eligibility.takeIf { it != "eligible" } },
             )
         }
@@ -1181,10 +1054,8 @@ object PolicyPickerHelper {
     }
 
     fun serverLabel(catalog: Catalog, subscriptionId: String, nodeId: String): String? =
-        serverCandidates(catalog, includeHidden = true).firstOrNull { it.subscriptionId == subscriptionId && it.nodeId == nodeId }?.displayLabel
+        serverCandidates(catalog).firstOrNull { it.subscriptionId == subscriptionId && it.nodeId == nodeId }?.displayLabel
 }
-
-// --- PR 35D · Versioned v2 explanation, live policy status, historical exit & redaction models ---
 
 sealed interface RoutingExplainResult<out T> {
     data class Ok<T>(val value: T) : RoutingExplainResult<T>
@@ -1216,8 +1087,6 @@ sealed interface PolicyExplainTarget {
     data object Direct : PolicyExplainTarget
     data class Proxy(val defaultProxyKind: String, val label: String?, val sourceLabel: String?) : PolicyExplainTarget
     data class Server(
-        val slot: Int?,
-        val server: Pair<String, String>?,
         val label: String?,
         val sourceLabel: String?,
         val available: Boolean,
@@ -1232,11 +1101,8 @@ sealed interface PolicyExplainTarget {
         val state: String,
         val blocked: Boolean,
         val reason: String?,
-        val generation: Long?,
         val activeMember: PolicyExplainMember?,
         val intendedMember: PolicyExplainMember?,
-        val members: List<PolicyExplainMember>,
-        val memberCount: Int,
     ) : PolicyExplainTarget
     data class Unavailable(val reason: String, val blocked: Boolean = true) : PolicyExplainTarget
 }
@@ -1256,7 +1122,6 @@ data class PolicyPathMatcher(
     val field: String,
     val label: PathLabel,
     val listKind: String?,
-    val listState: String?,
     val count: Int?,
     val inverted: Boolean,
     val plain: Boolean = false,
@@ -1269,88 +1134,50 @@ data class PolicyPathRuleRow(
     val origin: PolicyRuleOrigin,
     val target: PolicyExplainTarget,
     val matchers: List<PolicyPathMatcher>,
-    val matcherCount: Int,
     val managedStatus: String?,
 )
 
-data class PolicyPathOverlapExample(
-    val item: String,
-    val ruleId: String,
-    val origin: PolicyRuleOrigin,
-    val target: PolicyExplainTarget,
-    val matcher: String,
-    val normalizedMatcher: String,
-)
+data class PolicyPathOverlapExample(val item: String, val target: PolicyExplainTarget)
 
 data class PolicyPathOverlap(
     val ruleId: String,
-    val origin: PolicyRuleOrigin,
-    val target: PolicyExplainTarget,
     val field: String,
-    val matcher: String,
     val normalizedMatcher: String,
     val kind: String,
-    val identicalMatcher: Boolean,
     val sites: Boolean,
     val taken: Int,
-    val whole: Int,
-    val checked: Int,
-    val complete: Boolean,
     val never: Boolean,
     val examples: List<PolicyPathOverlapExample>,
 )
 
 data class PolicyPathResolver(
     val type: String,
-    val address: String,
     val host: String,
     val route: PolicyExplainTarget?,
-    val forced: Boolean,
     val answers: String,
     val sites: List<PolicyPathMatcher>,
     val lists: List<String>,
 )
 
-data class PolicyDnsSuppression(val code: String, val ruleId: String, val domain: String)
-
 data class PolicyPathDns(
     val resolvers: List<PolicyPathResolver>,
     val system: List<String>?,
-    val systemSuppressed: List<PolicyDnsSuppression>,
+    /** Domains. */
+    val systemSuppressed: List<String>,
     val systemDisabledByStrict: Boolean,
     val hosts: List<PathHost>,
     val fakeDns: Boolean,
     val preliminaryLookupPossible: Boolean,
 )
 
-data class PolicyExplainWarning(
-    val code: String,
-    val ruleId: String?,
-    val groupId: String?,
-    val sourceId: String?,
-    val domain: String?,
-)
-
-data class PolicyRuntimeMeta(
-    val revision: Long?,
-    val policySequence: Long?,
-    val usingPreviousConfig: Boolean,
-)
-
 data class PolicyPathOverview(
-    val policyVersion: Int,
     val rules: List<PolicyPathRuleRow>,
     val fallback: PolicyExplainTarget,
-    val domainStrategy: String,
     val networkNote: String?,
     val dns: PolicyPathDns,
     val overlaps: List<PolicyPathOverlap>,
-    val overlapsComplete: Boolean,
-    val warnings: List<PolicyExplainWarning>,
-    val runtime: PolicyRuntimeMeta?,
-    val draftRevision: String?,
-    val assetRevision: String?,
-    val cacheKey: String,
+    /** Error codes. */
+    val warnings: List<String>,
 ) {
     val ruleCount: Int get() = rules.sumOf { if (it.origin is PolicyRuleOrigin.Managed) 1 else it.matchers.size }
     fun matcher(text: String): PolicyPathMatcher? = rules.firstNotNullOfOrNull { row -> row.matchers.firstOrNull { it.text == text || it.normalized == text } }
@@ -1376,38 +1203,18 @@ data class PolicyRuleHit(
     val normalizedMatcher: String,
 )
 
-data class PolicyAlternateHit(
-    val ruleId: String,
-    val origin: PolicyRuleOrigin,
-    val target: PolicyExplainTarget,
-    val field: String,
-    val matcher: String,
-    val normalizedMatcher: String,
-    val kind: String,
-    val identicalMatcher: Boolean,
-)
-
-data class PolicyUncheckedEntry(
-    val ruleId: String,
-    val origin: PolicyRuleOrigin,
-    val target: PolicyExplainTarget,
-    val matcher: String,
-    val reason: String,
-)
+data class PolicyAlternateHit(val target: PolicyExplainTarget, val matcher: String, val kind: String)
 
 data class PolicyDnsCheck(
     val fixed: PathHost?,
     val system: String?,
     val systemSuppressed: Boolean,
-    val systemSuppressedByRuleId: String?,
     val systemDisabledByStrict: Boolean,
     val fake: Boolean,
     val resolvers: List<Int>,
     val path: String,
-    val preliminaryLookup: Boolean,
     val pinnedTarget: PolicyExplainTarget?,
     val uncertain: Boolean,
-    val warnings: List<PolicyExplainWarning>,
 )
 
 data class PolicyCheckDecision(
@@ -1421,20 +1228,17 @@ data class PolicyCheckDecision(
 )
 
 data class PolicyPathCheck(
-    val policyVersion: Int,
     val name: String?,
     val address: String?,
     val outsideVpn: Boolean,
     val decision: PolicyCheckDecision?,
     val hit: PolicyRuleHit?,
     val alsoMatch: List<PolicyAlternateHit>,
-    val unchecked: List<PolicyUncheckedEntry>,
+    /** Matchers. */
+    val unchecked: List<String>,
     val note: String?,
     val uncertain: Boolean,
-    val uncertaintyReasons: List<String>,
     val dns: PolicyDnsCheck?,
-    val runtime: PolicyRuntimeMeta?,
-    val cacheKey: String,
 ) {
     val valid: Boolean get() = name != null || address != null
 }
@@ -1445,8 +1249,6 @@ data class PolicyNamedRule(
     val ruleId: String,
     val target: PolicyExplainTarget,
     val matcher: String,
-    val field: String,
-    val normalized: String,
 )
 
 data class PolicyPathFound(
@@ -1609,7 +1411,7 @@ data class PolicyRevisionLabels(
 ) {
     companion object {
         fun capture(catalog: Catalog, revision: Long = catalog.revision): PolicyRevisionLabels {
-            val servers = PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel }
+            val servers = PolicyPickerHelper.serverCandidates(catalog).associate { it.ref to it.displayLabel }
             val groups = LinkedHashMap<String, String>()
             val members = LinkedHashMap<Pair<String, String>, String>()
             catalog.policyGroups.forEach { g ->
@@ -1788,52 +1590,25 @@ object ConnectionHistoryResolver {
         if (previous != null && (!previous.unavailable || previous.groupName != null || previous.serverLabel != null)) {
             return previous
         }
-        val preGroup = entry.string("policyGroupLabel").takeIf(String::isNotEmpty)
-        val preServer = entry.string("policyServerLabel").takeIf(String::isNotEmpty)
-        val preUnavail = entry.optBoolean("policyExitUnavailable", false)
         val hasPolicy = entry.has("policyRevision") && entry.optLong("policyRevision", 0L) > 0L ||
             entry.has("policyGroupSlot") || entry.has("policyGroupId") ||
-            entry.has("policyMemberSlot") || entry.has("policyMemberId") || entry.has("policyServer") ||
-            preGroup != null || preServer != null || preUnavail
+            entry.has("policyMemberSlot") || entry.has("policyMemberId") || entry.has("policyServer")
         if (!hasPolicy) return null
 
         val rev = entry.optLong("policyRevision", -1L).takeIf { it > 0L }
         val groupId = entry.string("policyGroupId").takeIf(String::isNotEmpty)
         val memberId = entry.string("policyMemberId").takeIf(String::isNotEmpty)
-        val serverRef = entry.optJSONObject("policyServer")?.let { s ->
-            val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
-            if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
-        }
+        val serverRef = RoutingExplain.parseServerRef(entry.optJSONObject("policyServer"))
         val revLabels = rev?.let(revisionLabels::get)
         val catalogMatchesRev = rev == null || (catalog.revision > 0L && catalog.revision == rev)
-        val groupName = preGroup
-            ?: groupId?.let { gid ->
-                revLabels?.groups?.get(gid)
-                    ?: if (catalogMatchesRev) catalog.policyGroups.firstOrNull { it.string("id") == gid }?.string("name")?.takeIf(String::isNotEmpty) else null
-            }
-        val serverLabel = preServer
-            ?: serverRef?.let { revLabels?.servers?.get(it) }
+        val groupName = groupId?.let { gid ->
+            revLabels?.groups?.get(gid)
+                ?: if (catalogMatchesRev) catalog.policyGroups.firstOrNull { it.string("id") == gid }?.string("name")?.takeIf(String::isNotEmpty) else null
+        }
+        val serverLabel = serverRef?.let { revLabels?.servers?.get(it) }
             ?: (if (groupId != null && memberId != null) revLabels?.members?.get(groupId to memberId) else null)
             ?: if (catalogMatchesRev) serverRef?.let { PolicyPickerHelper.serverLabel(catalog, it.first, it.second) } else null
-        val unavailable = preUnavail || (serverLabel == null)
-        return HistoricalExitView(groupName = groupName, serverLabel = serverLabel, policyRevision = rev, unavailable = unavailable)
-    }
-
-    /** Attaches private historical exit labels onto a `readConnections` result in-place (never exported). */
-    fun annotateConnections(
-        result: JSONObject,
-        revisionLabels: Map<Long, PolicyRevisionLabels>,
-        catalog: Catalog,
-    ): JSONObject {
-        val items = result.optJSONArray("connections") ?: return result
-        for (i in 0 until items.length()) {
-            val conn = items.optJSONObject(i) ?: continue
-            val resolved = resolve(conn, revisionLabels, catalog) ?: continue
-            resolved.groupName?.let { conn.put("policyGroupLabel", it) }
-            resolved.serverLabel?.let { conn.put("policyServerLabel", it) }
-            if (resolved.unavailable) conn.put("policyExitUnavailable", true)
-        }
-        return result
+        return HistoricalExitView(groupName = groupName, serverLabel = serverLabel, policyRevision = rev, unavailable = serverLabel == null)
     }
 
     /** Merges paged `readConnections` updates into a bounded 500-entry history while keeping historical exit labels immutable per `(epoch, key)`. */
@@ -1933,32 +1708,4 @@ object PolicyDiagnosticsSummary {
             "reasonCodes" to JSONArray(reasons.take(32)),
         )
     }
-}
-
-/** Verifies exported/shared/diagnostic text leaks zero private target metadata from [catalog] or historical labels. */
-object PolicyRedactionGuard {
-    fun forbiddenSentinels(catalog: Catalog, extraSecrets: Collection<String> = emptyList()): List<String> {
-        val out = LinkedHashSet<String>()
-        catalog.sources.forEach { s ->
-            s.string("id").takeIf { it.length >= 6 }?.let(out::add)
-            if (PolicyRouting.sourceSharingStatus(s) != "eligible") {
-                s.string("url").takeIf(String::isNotEmpty)?.let(out::add)
-            }
-            (s.objects("nodes") + s.objects("hiddenNodes")).forEach { n ->
-                n.string("id").takeIf { it.length >= 6 }?.let(out::add)
-                n.string("name").takeIf { it.length >= 4 }?.let(out::add)
-                Catalog.endpoint(n).takeIf { it.length >= 4 }?.let(out::add)
-            }
-        }
-        catalog.policyGroups.forEach { g ->
-            g.string("id").takeIf { it.length >= 4 }?.let(out::add)
-            g.string("name").takeIf { it.length >= 4 }?.let(out::add)
-            g.objects("members").forEach { m -> m.string("id").takeIf { it.length >= 4 }?.let(out::add) }
-        }
-        extraSecrets.filter(String::isNotEmpty).forEach(out::add)
-        return out.toList()
-    }
-
-    fun leakedSentinels(text: String, catalog: Catalog, extraSecrets: Collection<String> = emptyList()): List<String> =
-        forbiddenSentinels(catalog, extraSecrets).filter { it in text }
 }

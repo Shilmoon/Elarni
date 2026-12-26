@@ -1,21 +1,17 @@
 package kcp
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
-	gonet "net"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
@@ -72,7 +68,7 @@ func requireFlushed(t *testing.T, step string, got, want flushed) {
 	}
 }
 
-var errNoCredit = fmt.Errorf("write: %w", finalmask.ErrBackpressure)
+var errNoCredit = fmt.Errorf("write: %w", internet.ErrBackpressure)
 
 // A segment the writer refuses for want of credit was not sent: it keeps its state, the segments after it are
 // not tried, and the next flush sends them.
@@ -128,7 +124,7 @@ func TestRetryableWriterDoesNotRetryWithoutCredit(t *testing.T) {
 	w := &limitedWriter{err: errNoCredit}
 	start := time.Now()
 	err := NewRetryableWriter(w).Write(&DataSegment{})
-	if took := time.Since(start); !errors.Is(err, finalmask.ErrBackpressure) || w.calls != 1 || took > 50*time.Millisecond {
+	if took := time.Since(start); !errors.Is(err, internet.ErrBackpressure) || w.calls != 1 || took > 50*time.Millisecond {
 		t.Fatalf("a write without credit returned %v after %d tries and %v", err, w.calls, took)
 	}
 	failOnce := &failingWriter{failures: 1}
@@ -174,11 +170,7 @@ func TestXDNSQueryBudgetBelongsToOneStream(t *testing.T) {
 // A retry sends the same data segment. Even an empty queue would reject
 // a full 1350-byte segment forever at 10 questions per second.
 func TestXDNSLowRateAdmitsFullKCPSegment(t *testing.T) {
-	resolver, err := gonet.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resolver.Close()
+	resolver := silentResolver(t)
 	mask := serial.ToTypedMessage(&xdns.Config{
 		QueriesPerSecond: 10,
 		Domains:          []*xdns.DomainProto{{Name: "t.example.com", LenLimit: 255, LabelLimit: 63}},
@@ -188,7 +180,7 @@ func TestXDNSLowRateAdmitsFullKCPSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := DialKCP(context.Background(), net.TCPDestination(net.DomainAddress("vpn.invalid"), 443), settings)
+	conn, err := dialXDNS(newDialer(settings))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +212,7 @@ func TestXDNSLowRateAdmitsFullKCPSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, err := DialKCP(context.Background(), net.TCPDestination(net.DomainAddress("vpn.invalid"), 443), settings); err == nil {
+	if c, err := dialXDNS(newDialer(settings)); err == nil {
 		c.(*Connection).SetState(StateTerminated)
 		t.Fatal("accepted a path that cannot carry one mKCP data byte")
 	} else if !strings.Contains(err.Error(), "no room for mKCP payload") {

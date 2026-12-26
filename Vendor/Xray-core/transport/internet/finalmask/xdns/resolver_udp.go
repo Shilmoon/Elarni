@@ -1,60 +1,61 @@
 package xdns
 
 import (
+	"context"
 	"io"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type UDPResolver struct {
+	ctx    context.Context
+	cancel context.CancelFunc
 	dest   net.Destination
-	dialer *finalmask.Dialer
+	dialer *internet.MaskDialer
 
 	conn    net.PacketConn
 	udpAddr *net.UDPAddr
 
-	readCh  chan []byte
-	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
+	readCh    chan []byte
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.Mutex
 	// dialing is open while a redial runs. The redial has a goroutine of its own, so that neither a send,
 	// which waits for it or for Close, nor Close waits for a dial that hangs (Elarni)
 	dialing chan struct{}
 }
 
-func NewUDPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
+func NewUDPResolver(ctx context.Context, config *ResolverProto, dialer *internet.MaskDialer) (Resolver, error) {
 	dest, err := net.ParseDestination("udp:" + config.Addr)
 	if err != nil {
 		return nil, err
 	}
+	connCtx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), dialer.Owner())
 	r := &UDPResolver{
-		dest:    dest,
-		dialer:  dialer,
-		readCh:  make(chan []byte),
-		closeCh: make(chan struct{}),
+		ctx:    connCtx,
+		cancel: cancel,
+		dest:   dest,
+		dialer: dialer,
+		readCh: make(chan []byte),
 	}
-	conn, err := dialer.DialUDP(dest)
+	conn, remoteAddr, err := dialer.DialUDP(ctx, dest)
 	if err != nil {
 		r.Close()
 		return nil, err
 	}
 	r.mu.Lock()
-	r.install(conn)
+	err = r.install(conn, remoteAddr)
 	r.mu.Unlock()
-	return r, nil
-}
-
-func (r *UDPResolver) closed() bool {
-	select {
-	case <-r.closeCh:
-		return true
-	default:
-		return false
+	if err != nil {
+		r.Close()
+		return nil, err
 	}
+	return r, nil
 }
 
 // socket returns the socket and the address it sends to. Without a socket it starts a redial, if none runs,
@@ -62,7 +63,7 @@ func (r *UDPResolver) closed() bool {
 // dial that failed (Elarni).
 func (r *UDPResolver) socket(deadline time.Time) (net.PacketConn, *net.UDPAddr, error) {
 	r.mu.Lock()
-	if r.closed() {
+	if r.ctx.Err() != nil {
 		r.mu.Unlock()
 		return nil, nil, io.ErrClosedPipe
 	}
@@ -76,12 +77,12 @@ func (r *UDPResolver) socket(deadline time.Time) (net.PacketConn, *net.UDPAddr, 
 	}
 	dialing := r.dialing
 	r.mu.Unlock()
-	expired, stop := expiry(deadline)
-	defer stop()
+	expired := time.NewTimer(time.Until(deadline))
+	defer expired.Stop()
 	select {
-	case <-r.closeCh:
+	case <-r.ctx.Done():
 		return nil, nil, io.ErrClosedPipe
-	case <-expired:
+	case <-expired.C:
 		return nil, nil, errSendDeadline
 	case <-dialing:
 	}
@@ -93,13 +94,13 @@ func (r *UDPResolver) socket(deadline time.Time) (net.PacketConn, *net.UDPAddr, 
 	return r.conn, r.udpAddr, nil
 }
 
-// redial dials a socket in place of a dead one. Close does not wait for it (Elarni).
+// redial dials a socket in place of a dead one. Close cancels it and does not wait for it (Elarni).
 func (r *UDPResolver) redial(dialing chan struct{}) {
-	conn, err := r.dialer.DialUDP(r.dest)
+	conn, remoteAddr, err := r.dialer.DialUDP(r.ctx, r.dest)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err == nil {
-		r.install(conn)
+		_ = r.install(conn, remoteAddr)
 	}
 	r.dialing = nil
 	close(dialing)
@@ -107,16 +108,16 @@ func (r *UDPResolver) redial(dialing chan struct{}) {
 
 // install takes the socket of a dial and starts its reader, under mu. A socket that comes after Close is
 // closed and gets no reader (Elarni).
-func (r *UDPResolver) install(c net.Conn) {
-	conn := c.(*net.PacketConnWrapper).PacketConn
-	if r.closed() {
+func (r *UDPResolver) install(conn net.PacketConn, remoteAddr net.Addr) error {
+	if err := r.ctx.Err(); err != nil {
 		_ = conn.Close()
-		return
+		return err
 	}
 	r.conn = conn
-	r.udpAddr = c.RemoteAddr().(*net.UDPAddr)
+	r.udpAddr = remoteAddr.(*net.UDPAddr)
 	r.wg.Add(1)
 	go r.recv(conn, r.udpAddr)
+	return nil
 }
 
 func (r *UDPResolver) recv(conn net.PacketConn, udpAddr *net.UDPAddr) {
@@ -141,7 +142,7 @@ func (r *UDPResolver) recv(conn net.PacketConn, udpAddr *net.UDPAddr) {
 		p := pool.Get().([]byte)
 		copy(p, buf[:n])
 		select {
-		case <-r.closeCh:
+		case <-r.ctx.Done():
 			pool.Put(p[:cap(p)])
 		case r.readCh <- p[:n]:
 		}
@@ -188,10 +189,6 @@ func (r *UDPResolver) Send(p []byte, deadline time.Time, depart func() error) er
 		return err
 	}
 	_ = conn.SetWriteDeadline(deadline)
-	if deadline.IsZero() {
-		_, err = conn.WriteTo(p, udpAddr)
-		return err
-	}
 	// 0 while the write is under way, 1 once it has ended, 2 once deadline has cut it off
 	var state atomic.Int32
 	cutOff := time.AfterFunc(time.Until(deadline), func() {
@@ -208,17 +205,16 @@ func (r *UDPResolver) Send(p []byte, deadline time.Time, depart func() error) er
 }
 
 func (r *UDPResolver) Close() {
-	r.mu.Lock()
-	if r.closed() {
+	r.closeOnce.Do(func() {
+		r.cancel()
+		r.mu.Lock()
+		conn := r.conn
+		r.conn = nil
 		r.mu.Unlock()
-		return
-	}
-	close(r.closeCh)
-	conn := r.conn
-	r.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
-	}
-	r.wg.Wait()
-	close(r.readCh)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		r.wg.Wait()
+		close(r.readCh)
+	})
 }

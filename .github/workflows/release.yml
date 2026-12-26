@@ -111,7 +111,7 @@ jobs:
             android/gradlew -p android :app:assembleRelease --no-daemon --console=plain
             mkdir -p .build/android-release && cp android/app/build/outputs/apk/release/*.apk .build/android-release/
             for apk in .build/android-release/*.apk; do
-              python3 scripts/release_draft.py --check-apk-version "$apk" --pubspec pubspec.yaml
+              python3 scripts/release_draft.py --check-apk-version "$apk"
             done
             cp -r .build/release-candidate .build/release-source .build/release-dependencies .build/android-release /out/'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -259,7 +259,7 @@ jobs:
         env:
           COMMIT: ${{ steps.draft.outputs.commit }}
           ELARNI_APK_CERT_SHA256: ${{ vars.ELARNI_APK_CERT_SHA256 }}
-        run: python3 scripts/release_draft.py dist --repo "$GH_REPO" --tag "$TAG" --commit "$COMMIT" --update-go Vendor/libXray/update/update.go
+        run: python3 scripts/release_draft.py dist --repo "$GH_REPO" --tag "$TAG" --commit "$COMMIT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign SHA256SUMS
         # Keyless: the signature names this workflow. The check is the one docs/RELEASING.md gives users

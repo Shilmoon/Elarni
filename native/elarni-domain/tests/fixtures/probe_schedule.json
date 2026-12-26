@@ -1,7 +1,6 @@
 {
   "schemaVersion": 1,
   "about": "Cross-platform probe scheduling and per-caller request-limit contract. Lane keys are opaque strings (raw domains on desktop/Android, SHA-256 hex hashes on Apple). Per-lane spacing is 500 ms and concurrency cap is 2. Per-caller request limits are pinned explicitly without widening any platform.",
-  "constants": {"laneGapMs": 500, "maxConcurrentPerLane": 2},
   "scheduleCases": [
     {
       "name": "spacing_raw_domains_500ms_gap_and_overlap",

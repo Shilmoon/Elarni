@@ -107,7 +107,6 @@ extension XrayCore {
   var checkRoute: CoreCheckRoute { .routing }
   func clearPreparedCache() {}
   func restoreFailover(_ outbounds: [Data], token: String) async throws {}
-  func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
   func policyCapabilities() async throws -> ProviderPolicyCapabilities {
     throw ProviderPolicyError.code("policy_runtime_unsupported")
   }
@@ -397,29 +396,9 @@ struct EndpointPreparationOutcome: Codable, Equatable, Sendable {
   let pinned: Bool
   let domainStrategy: String
   let staticAddresses: [String]?
+}
 
-  init(
-    addressPath: String, outboundTag: String, host: String, port: UInt16, physical: Bool,
-    ownerKind: String, groupSlots: [UInt32], memberSlots: [MemberSlot], status: String,
-    reason: String?, resolvedAddress: String?, pinned: Bool, domainStrategy: String,
-    staticAddresses: [String]?
-  ) {
-    self.addressPath = addressPath
-    self.outboundTag = outboundTag
-    self.host = host
-    self.port = port
-    self.physical = physical
-    self.ownerKind = ownerKind
-    self.groupSlots = groupSlots
-    self.memberSlots = memberSlots
-    self.status = status
-    self.reason = reason
-    self.resolvedAddress = resolvedAddress
-    self.pinned = pinned
-    self.domainStrategy = domainStrategy
-    self.staticAddresses = staticAddresses
-  }
-
+extension EndpointPreparationOutcome {
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     addressPath = try c.decode(String.self, forKey: .addressPath)
@@ -444,41 +423,7 @@ struct PreparationReadiness: Codable, Equatable, Sendable {
   let requiresDefaultProxy: Bool
   let defaultReady: Bool
   let primaryUsable: Bool
-  let recoveryRequired: Bool
-  let usableRecoveryTags: [String]
   let selectedRecoveryTag: String?
-  let explicitDirectFallback: Bool
-  let preparedPolicyGroups: Int
-  let totalPolicyGroups: Int
-
-  init(
-    requiresDefaultProxy: Bool, defaultReady: Bool, primaryUsable: Bool, recoveryRequired: Bool,
-    usableRecoveryTags: [String], selectedRecoveryTag: String?, explicitDirectFallback: Bool,
-    preparedPolicyGroups: Int, totalPolicyGroups: Int
-  ) {
-    self.requiresDefaultProxy = requiresDefaultProxy
-    self.defaultReady = defaultReady
-    self.primaryUsable = primaryUsable
-    self.recoveryRequired = recoveryRequired
-    self.usableRecoveryTags = usableRecoveryTags
-    self.selectedRecoveryTag = selectedRecoveryTag
-    self.explicitDirectFallback = explicitDirectFallback
-    self.preparedPolicyGroups = preparedPolicyGroups
-    self.totalPolicyGroups = totalPolicyGroups
-  }
-
-  init(from decoder: Decoder) throws {
-    let c = try decoder.container(keyedBy: CodingKeys.self)
-    requiresDefaultProxy = try c.decode(Bool.self, forKey: .requiresDefaultProxy)
-    defaultReady = try c.decode(Bool.self, forKey: .defaultReady)
-    primaryUsable = try c.decode(Bool.self, forKey: .primaryUsable)
-    recoveryRequired = try c.decode(Bool.self, forKey: .recoveryRequired)
-    usableRecoveryTags = try c.decodeIfPresent([String].self, forKey: .usableRecoveryTags) ?? []
-    selectedRecoveryTag = try c.decodeIfPresent(String.self, forKey: .selectedRecoveryTag)
-    explicitDirectFallback = try c.decode(Bool.self, forKey: .explicitDirectFallback)
-    preparedPolicyGroups = try c.decode(Int.self, forKey: .preparedPolicyGroups)
-    totalPolicyGroups = try c.decode(Int.self, forKey: .totalPolicyGroups)
-  }
 }
 
 struct PreparedXray: Sendable {
@@ -551,6 +496,14 @@ struct PreparedXray: Sendable {
     return leftData == rightData
   }
 
+  private static func sameJSON(_ lhs: String, _ rhs: String) -> Bool {
+    func object(_ text: String) -> NSDictionary? {
+      (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? NSDictionary
+    }
+    guard let left = object(lhs) else { return false }
+    return left == object(rhs)
+  }
+
   /// This core once it took `tags` back (PreparedFailover.restoring) with the addresses `next` found for them, running
   /// `config`. Whose address each is stays known, for the routes of the next change.
   func restoring(_ tags: [String], config: String, from next: PreparedXray) -> PreparedXray {
@@ -563,35 +516,6 @@ struct PreparedXray: Sendable {
     }
     for owned in byTag.values { updated.formUnion(owned) }
     let restoredTags = Set(tags)
-    let updatedManifest: Data? = policyManifest.map { manifestData in
-      guard var object = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any] else {
-        return manifestData
-      }
-      object["configDigest"] = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
-      return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? manifestData
-    }
-    var restoredPaths = Set<String>()
-    for outcome in pathOutcomes where restoredTags.contains(outcome.outboundTag) {
-      restoredPaths.insert(outcome.addressPath)
-    }
-    for outcome in next.pathOutcomes where restoredTags.contains(outcome.outboundTag) {
-      restoredPaths.insert(outcome.addressPath)
-    }
-    if !retryableOptionalPaths.isEmpty,
-       let data = config.data(using: .utf8),
-       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-       let outbounds = object["outbounds"] as? [Any] {
-      for path in retryableOptionalPaths {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        if parts.count > 2, parts[0].isEmpty, parts[1] == "outbounds",
-           let index = Int(parts[2]), outbounds.indices.contains(index),
-           let tag = (outbounds[index] as? [String: Any])?["tag"] as? String,
-           restoredTags.contains(tag) {
-          restoredPaths.insert(path)
-        }
-      }
-    }
-    let updatedRetryable = retryableOptionalPaths.filter { !restoredPaths.contains($0) }
     var updatedOutcomes = pathOutcomes
     if !restoredTags.isEmpty, !next.pathOutcomes.isEmpty {
       let nextByPath = Dictionary(
@@ -606,27 +530,45 @@ struct PreparedXray: Sendable {
       }
     }
     let nextFailover = failover?.restored(tags)
+    var updatedConfig = config
+    var updatedManifest: Data? = policyManifest.map { manifestData in
+      guard var object = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any] else {
+        return manifestData
+      }
+      object["configDigest"] = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
+      return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? manifestData
+    }
     let updatedPreparationDigest: String?
+    let updatedSource: Data?
     let updatedReadiness: PreparationReadiness?
     if restoredTags.isEmpty {
       updatedPreparationDigest = preparationDigest
+      updatedSource = source
       updatedReadiness = readiness
     } else if nextFailover?.missing == next.failover?.missing,
               byTag == next.addressesByTag,
               updatedOutcomes == next.pathOutcomes,
-              updatedRetryable.sorted() == next.retryableOptionalPaths.sorted() {
+              retryableOptionalPaths.sorted() == next.retryableOptionalPaths.sorted() {
       updatedPreparationDigest = next.preparationDigest
+      updatedSource = next.source
       updatedReadiness = next.readiness ?? readiness
+      // Written again here, the same configuration has other bytes (`\/`), and the manifest is bound to its bytes.
+      if Self.sameJSON(config, next.config),
+         Self.samePolicyManifestIgnoringConfigDigest(policyManifest, next.policyManifest) {
+        updatedConfig = next.config
+        updatedManifest = next.policyManifest
+      }
     } else {
       updatedPreparationDigest = nil
+      updatedSource = nil
       updatedReadiness = readiness
     }
-    return PreparedXray(config: config, addresses: updated.sorted(),
-                        memoryLimitBytes: memoryLimitBytes, failover: nextFailover,
+    return PreparedXray(config: updatedConfig, addresses: updated.sorted(),
+                        memoryLimitBytes: memoryLimitBytes, source: updatedSource, failover: nextFailover,
                         perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute, resolversOnly: resolversOnly,
                         addressesByTag: byTag, standbyTags: standbyTags,
                         policyManifest: updatedManifest, preparationDigest: updatedPreparationDigest,
-                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: updatedRetryable,
+                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: retryableOptionalPaths,
                         serverUse: serverUse)
   }
 
@@ -638,21 +580,12 @@ struct PreparedXray: Sendable {
           perAppTargetUnresolved == other.perAppTargetUnresolved,
           policyManifest == other.policyManifest,
           readiness == other.readiness,
-          retryableOptionalPaths.sorted() == other.retryableOptionalPaths.sorted() else {
+          retryableOptionalPaths.sorted() == other.retryableOptionalPaths.sorted(),
+          preparationDigest == other.preparationDigest,
+          pathOutcomes == other.pathOutcomes else {
       return false
     }
-    if let lhsDigest = preparationDigest, let rhsDigest = other.preparationDigest {
-      guard lhsDigest == rhsDigest else { return false }
-    } else if preparationDigest != other.preparationDigest {
-      return false
-    }
-    if !pathOutcomes.isEmpty || !other.pathOutcomes.isEmpty {
-      guard pathOutcomes == other.pathOutcomes else { return false }
-    }
-    if let lhsSource = source, let rhsSource = other.source {
-      return lhsSource == rhsSource
-    }
-    return source == other.source && config == other.config
+    return source == other.source && (source != nil || config == other.config)
   }
 }
 
@@ -1527,7 +1460,6 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
   private var armedContext: Context?
   private var unresolvedPaths: [String] = []
   private var attempt: Int = 0
-  private var inFlightEpoch: UInt64?
   private var immediateWake: Bool = false
   private var sleepTask: Task<Void, Never>?
   private var loopTask: Task<Void, Never>?
@@ -1544,9 +1476,6 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
   }
 
   var isArmed: Bool { lock.withLock { armedContext != nil } }
-  var isInFlight: Bool { lock.withLock { inFlightEpoch != nil } }
-  var attemptCount: Int { lock.withLock { attempt } }
-  var pendingPaths: [String] { lock.withLock { unresolvedPaths } }
   var currentContext: Context? { lock.withLock { armedContext } }
 
   func nextDelay(forAttempt index: Int) -> Double {
@@ -1675,24 +1604,14 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
       }
       if Task.isCancelled { return }
       let context: Context? = lock.withLock {
-        guard self.epoch == myEpoch, let current = armedContext, !unresolvedPaths.isEmpty, inFlightEpoch != myEpoch else {
+        guard self.epoch == myEpoch, let current = armedContext, !unresolvedPaths.isEmpty else {
           return nil
         }
-        inFlightEpoch = myEpoch
         return current
       }
-      guard let context else {
-        let stillActive = lock.withLock { self.epoch == myEpoch && armedContext != nil }
-        if !stillActive { return }
-        continue
-      }
+      guard let context else { return }
       let result: Result<Outcome, Error>
       do {
-        defer {
-          lock.withLock {
-            if self.inFlightEpoch == myEpoch { self.inFlightEpoch = nil }
-          }
-        }
         result = .success(try await onRetry(context))
       } catch is CancellationError {
         return
@@ -1758,7 +1677,6 @@ enum TunnelPlanInputLoader {
   struct LoadedInputs {
     var endpoint: SecretValue
     var servers: [String: SecretValue]
-    var chargedInputBytes: Int
 
     mutating func clear() {
       endpoint.clear()
@@ -1885,7 +1803,7 @@ enum TunnelPlanInputLoader {
           }
         }
       }
-      return LoadedInputs(endpoint: endpoint, servers: servers, chargedInputBytes: runningBytes)
+      return LoadedInputs(endpoint: endpoint, servers: servers)
     } catch {
       clearAll()
       throw error
@@ -2052,15 +1970,7 @@ enum ProviderAtomicReloadCoordinator {
     guard hooks.isPathCurrent(generation, expectedPath) else {
       return .pathMoved(needsRestartRollback: false)
     }
-    guard let currentPolicy = try? await xray.readPolicyGroups() else {
-      guard hooks.isActive(generation), !Task.isCancelled else {
-        return .cancelled(restored: true)
-      }
-      guard hooks.isPathCurrent(generation, expectedPath) else {
-        return .pathMoved(needsRestartRollback: false)
-      }
-      return .fallbackToRestart
-    }
+    let read = try? await xray.readPolicyGroups()
     // Re-check cancellation and path currency after awaiting `readPolicyGroups()` and BEFORE mutating Go.
     guard hooks.isActive(generation), !Task.isCancelled else {
       return .cancelled(restored: true)
@@ -2068,6 +1978,7 @@ enum ProviderAtomicReloadCoordinator {
     guard hooks.isPathCurrent(generation, expectedPath) else {
       return .pathMoved(needsRestartRollback: false)
     }
+    guard let currentPolicy = read else { return .fallbackToRestart }
 
     // Track native mutation BEFORE the blocking Go invoke so cancellation during the invoke
     // can never falsely claim the old configuration stayed untouched if Go already switched.
@@ -2123,13 +2034,5 @@ enum ProviderAtomicReloadCoordinator {
     }
     // Native routing still holds `candidate` (or generation already tore down): keep mutation armed.
     return wasCancelled ? .cancelled(restored: false) : .pathMoved(needsRestartRollback: true)
-  }
-}
-
-private extension NSLock {
-  func withLock<T>(_ body: () throws -> T) rethrows -> T {
-    lock()
-    defer { unlock() }
-    return try body()
   }
 }

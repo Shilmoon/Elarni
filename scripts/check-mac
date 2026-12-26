@@ -30,12 +30,7 @@ START = r"""set -eu
 W=$1 RUN=$2 COMMIT=$3; shift 4
 cd "$HOME/$W"
 mkdir -p runs source gocache
-if ! mkdir lock 2>/dev/null; then
-  if kill -0 "$(cat lock/pid 2>/dev/null)" 2>/dev/null; then echo "Another run holds $W: $(cat lock/run)" >&2; exit 75; fi
-  rm -rf lock && mkdir lock
-fi
 mkdir "runs/$RUN"
-echo "$RUN" > lock/run
 cat > "runs/$RUN/run.sh" <<'RUNSCRIPT'
 set -e
 W=$HOME/$1 RUN=$2 COMMIT=$3; shift 4
@@ -60,10 +55,38 @@ touch "$W/runs/$RUN/started"
 set +e
 caffeinate -i "$@"
 RUNSCRIPT
-nohup sh -c 'sh "$0/run.sh" "$@"; echo $? > "$0/exit"; rm -rf "$HOME/$1/lock"' "$HOME/$W/runs/$RUN" "$W" "$RUN" "$COMMIT" -- "$@" \
-  < /dev/null > "runs/$RUN/log" 2>&1 &
-echo $! > lock/pid
+# The run takes the lock itself, so the pid in it is the run's own from the start, and prints whose the lock is. The
+# system frees the guard, held while the lock is checked and replaced, so two runs cannot both replace a dead one's.
+HOLDER=$(nohup sh -c '
+  set -e
+  cd "$HOME/$1"
+  exec 9> lock.guard
+  python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"
+  # The name first: the lock can be released between the two reads, and is free then.
+  HELD=$(cat lock/run 2>/dev/null) || true
+  if kill -0 "$(cat lock/pid 2>/dev/null)" 2>/dev/null; then echo "$HELD"; exit; fi
+  rm -rf lock lock.new
+  mkdir lock.new
+  echo $$ > lock.new/pid
+  echo "$2" > lock.new/run
+  mv lock.new lock
+  echo "$2"
+  exec 9>&- > "runs/$2/log" 2>&1
+  set +e
+  sh "runs/$2/run.sh" "$@"; echo $? > "runs/$2/exit"
+  # Renamed first, so that the next run does not lose its lock.
+  [ "$(cat lock/pid)" != $$ ] || { mv lock "lock.$2" && rm -rf "lock.$2"; }
+' run "$W" "$RUN" "$COMMIT" -- "$@" < /dev/null &)
+[ "$HOLDER" != "$RUN" ] || exit 0
+rm -rf "runs/$RUN"
+[ -n "$HOLDER" ] || { echo "The run could not take $HOME/$W/lock" >&2; exit 1; }
+echo "Another run holds $W: $HOLDER" >&2
+exit 75
 """
+
+
+def run_name(commit):
+    return f'{time.strftime("%Y%m%dT%H%M%S")}-{commit[:8]}-{os.urandom(4).hex()}'
 
 
 def main():
@@ -86,7 +109,7 @@ def main():
     # The host keeps a bare copy of the history, so each run pushes only new objects.
     subprocess.run([*ssh, f'mkdir -p {shlex.quote(workspace)} && git init -q --bare {shlex.quote(workspace)}/repo.git'], check=True)
     subprocess.run(['git', '-C', str(ROOT), 'push', '-q', f'{host}:{workspace}/repo.git', f'{commit}:refs/snapshots/{commit}'], check=True)
-    run = time.strftime('%Y%m%dT%H%M%S') + f'-{commit[:8]}'
+    run = run_name(commit)
     started = subprocess.run([*ssh, shlex.join(['sh', '-s', workspace, run, commit, '--', *command])], input=START.encode())
     if started.returncode:
         return started.returncode

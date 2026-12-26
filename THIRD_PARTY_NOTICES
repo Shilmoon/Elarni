@@ -311,12 +311,17 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-## Xray-core v26.11.9 (676eaf66)
+## Xray-core v26.12.22 (cb0b20ee)
 
 Copyright XTLS contributors. Licensed under Mozilla Public License 2.0.
 Source snapshot with Elarni changes recorded in `third_party/modifications.json`:
 `Vendor/Xray-core`. License: `Vendor/Xray-core/LICENSE`.
 Any distribution must include MPL notices and corresponding source for covered files.
+
+`Vendor/Xray-core/common/http2` is Xray's changed copy of the HTTP/2 client of
+`golang.org/x/net/http2`. Copyright 2009 The Go Authors. Licensed under the
+3-clause BSD license: `Vendor/Xray-core/common/http2/LICENSE`, with the patent
+grant in `Vendor/Xray-core/common/http2/PATENTS`.
 
 ## libXray v26.7.28
 
@@ -408,9 +413,8 @@ License: `Vendor/shadowquic/LICENSE`.
 
 The ShadowQUIC client resolves `quinn-jls v0.4.0`, `quinn-proto-jls v0.4.0`,
 `quinn-udp-jls v0.4.0` (MIT OR Apache-2.0), `rustls-jls v1.3.7`
-(Apache-2.0 OR ISC OR MIT), `ring v0.17.14` (Apache-2.0 AND ISC),
-`brutal-core v0.1.0` (MIT) and `webpki-roots v1.0.12`
-(CDLA-Permissive-2.0); `Cargo.lock` pins the complete graph.
+(Apache-2.0 OR ISC OR MIT), `ring v0.17.14` (Apache-2.0 AND ISC) and
+`brutal-core v0.1.0` (MIT); `Cargo.lock` pins the complete graph.
 
 ## GPL-3.0-or-later runtime components
 

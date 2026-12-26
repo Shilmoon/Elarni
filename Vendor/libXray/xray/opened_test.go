@@ -21,10 +21,9 @@ import (
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // An opened-before test starts copies of the test binary, other programs, which hold a
@@ -152,6 +151,20 @@ func resolvedTempDir(t *testing.T) string {
 	return dir
 }
 
+// perAppConfig is a core with the tunnel's inbound, whose router has rules.
+func perAppConfig(rules ...any) string {
+	raw, _ := json.Marshal(map[string]any{
+		"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
+			"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
+		"outbounds": []any{
+			map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
+			map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
+		},
+		"routing": map[string]any{"rules": rules},
+	})
+	return string(raw)
+}
+
 // A listed app that was running before the tunnel started keeps connections that skip per-app
 // routing. The core resets them where the system lets it, so the app reconnects through the
 // tunnel, and the connections view lists them either way. A listed app whose target is Direct
@@ -170,23 +183,13 @@ func TestMoveOpenedConnectionsResetsTheListedAppsConnections(t *testing.T) {
 	}
 	t.Cleanup(func() { outsideTunnel = previous })
 
-	config := map[string]any{
-		"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
-			"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
-		"outbounds": []any{
-			map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
-			map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
-		},
-		"routing": map[string]any{"rules": []any{
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{listed.path},
-				"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{direct.path},
-				"outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-listed-1"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-other"},
-		}},
-	}
-	raw, _ := json.Marshal(config)
-	if err := RunXrayFromJSON(string(raw)); err != nil {
+	if err := RunXrayFromJSON(perAppConfig(
+		map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{listed.path},
+			"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
+		map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{direct.path},
+			"outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-listed-1"},
+		map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-other"},
+	)); err != nil {
 		t.Fatal(err)
 	}
 	defer StopXray()
@@ -246,16 +249,7 @@ func TestAReloadMovesOnlyTheConnectionsOfTheAppsItPutIntoTheTunnel(t *testing.T)
 				"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-" + strconv.Itoa(i)})
 		}
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-other"})
-		raw, _ := json.Marshal(map[string]any{
-			"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
-				"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
-			"outbounds": []any{
-				map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
-				map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
-			},
-			"routing": map[string]any{"rules": rules},
-		})
-		return string(raw)
+		return perAppConfig(rules...)
 	}
 	if err := RunXrayFromJSON(config(listed.path)); err != nil {
 		t.Fatal(err)
@@ -268,7 +262,7 @@ func TestAReloadMovesOnlyTheConnectionsOfTheAppsItPutIntoTheTunnel(t *testing.T)
 		t.Fatal(err)
 	}
 
-	reset, kept, _ := MoveOpenedConnectionsSince(nil, nil, nil, ReplacedPerAppGate())
+	reset, kept, _ := MoveOpenedConnectionsForGeneration(CurrentTunnelGeneration(), nil, nil, nil, ReplacedPerAppGate())
 	result, err := ReadConnections(0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -329,23 +323,13 @@ func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
 	}
 
 	// Listed apps skip the tunnel: direct goes direct, listed and the others into the tunnel.
-	config := map[string]any{
-		"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
-			"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
-		"outbounds": []any{
-			map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
-			map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
-		},
-		"routing": map[string]any{"rules": []any{
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{listed.path},
-				"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{direct.path, lost.path},
-				"outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-listed-1"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-other"},
-		}},
-	}
-	raw, _ := json.Marshal(config)
-	if err := RunXrayFromJSON(string(raw)); err != nil {
+	if err := RunXrayFromJSON(perAppConfig(
+		map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{listed.path},
+			"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
+		map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{direct.path, lost.path},
+			"outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-listed-1"},
+		map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-other"},
+	)); err != nil {
 		t.Fatal(err)
 	}
 	defer StopXray()
@@ -376,7 +360,7 @@ func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
 	}
 	listed.alive(t)
 
-	reset, kept, outside := MoveOpenedConnectionsSince(nil, routed, cut, nil)
+	reset, kept, outside := MoveOpenedConnectionsForGeneration(CurrentTunnelGeneration(), nil, routed, cut, nil)
 	// listed's connection is reset, or cut by the firewall where the core cannot reset it; server's
 	// is kept.
 	if reset != 1 || kept != 1 || !sameSet(outside, end(direct), end(server), end(own)) {
@@ -398,7 +382,7 @@ func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
 	server.alive(t)
 	lost.alive(t)
 	// A later pass resets and keeps nothing more, and lists again what the first kept.
-	if reset, kept, outside := MoveOpenedConnectionsSince(nil, routed, cut, nil); reset != 0 || kept != 0 || !sameSet(outside, end(direct), end(server), end(own)) {
+	if reset, kept, outside := MoveOpenedConnectionsForGeneration(CurrentTunnelGeneration(), nil, routed, cut, nil); reset != 0 || kept != 0 || !sameSet(outside, end(direct), end(server), end(own)) {
 		t.Fatalf("a second pass: reset %d, kept %d, outside %v", reset, kept, outside)
 	}
 }
@@ -535,17 +519,7 @@ func TestMoveOpenedConnectionsResetsWhatTheTunnelNowTakes(t *testing.T) {
 			} else {
 				own = holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
 			}
-			config := map[string]any{
-				"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
-					"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
-				"outbounds": []any{
-					map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
-					map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
-				},
-				"routing": map[string]any{"rules": c.rules(direct.path)},
-			}
-			raw, _ := json.Marshal(config)
-			if err := RunXrayFromJSON(string(raw)); err != nil {
+			if err := RunXrayFromJSON(perAppConfig(c.rules(direct.path)...)); err != nil {
 				t.Fatal(err)
 			}
 			defer StopXray()
@@ -579,8 +553,8 @@ func TestMoveOpenedConnectionsResetsWhatTheTunnelNowTakes(t *testing.T) {
 func TestPerAppTunnelFollowsTheFirstMatchingRule(t *testing.T) {
 	gate := newPerAppTunnel([]perAppRule{{processes: []string{"helper"}}, {processes: []string{"helper", "tool"}, tunnel: true}})
 	for name, want := range map[string]bool{"helper": false, "tool": true, "other": false} {
-		if got := gate.takes(xnet.Process{Name: name}); got != want {
-			t.Errorf("%s: tunnel %t, want %t", name, got, want)
+		if tunnel, listed := gate.decides(xnet.Process{Name: name}); (tunnel && listed) != want {
+			t.Errorf("%s: tunnel %t, want %t", name, tunnel && listed, want)
 		}
 	}
 }
@@ -713,18 +687,7 @@ func TestIsOwnExecutableLinuxRequiresCanonicalFullPath(t *testing.T) {
 }
 
 func TestConcurrentMoveOpenedAndOpenedOutsideNoRace(t *testing.T) {
-	config := map[string]any{
-		"inbounds": []any{map[string]any{
-			"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
-			"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9},
-		}},
-		"outbounds": []any{
-			map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
-		},
-		"routing": map[string]any{"rules": []any{}},
-	}
-	raw, _ := json.Marshal(config)
-	if err := RunXrayFromJSON(string(raw)); err != nil {
+	if err := RunXrayFromJSON(perAppConfig()); err != nil {
 		t.Fatal(err)
 	}
 	defer StopXray()
@@ -925,7 +888,7 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 	_, initial := startPolicyFixture(t, cfg, manifest)
 
 	// Enable passive health tracking on the shared policy outbound handler before opening flows.
-	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	manager := coreServer.Outbound
 	health := manager.GetHandler("elarni-policy-client-b").(*proxyman.Handler).Health()
 	g1Owner, g2Owner := proxyman.PolicyGroupHealthOwner("elarni-policy-g1"), proxyman.PolicyGroupHealthOwner("elarni-policy-g2")
 
@@ -985,7 +948,7 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 	}
 
 	// Direct (freedom) traffic is classified as FlowOwnerDirect, never FlowOwnerFixed.
-	open := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	open := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher)
 	if closed := open.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerFixed}); closed != 0 {
 		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerFixed) closed %d connections, want 0 (must spare Direct)", closed)
 	}

@@ -11,12 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
-	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
-	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
 )
 
 // Elarni: a UDP transport whose server is a name races the name's addresses, as Happy Eyeballs
@@ -144,7 +141,7 @@ var lookupProcessIPs = func(ctx context.Context, host string) ([]net.IP, error) 
 // first while the name still has it. An address, a name that SRV or TXT records replace, a name
 // a dialer proxy resolves, or a name under a final mask other than salamander and udphop is dest
 // alone, which the transport dials as before.
-func UDPCandidates(ctx context.Context, dest net.Destination, sockopt *SocketConfig, mask *finalmask.FinalMask) ([]net.Destination, error) {
+func UDPCandidates(ctx context.Context, dest net.Destination, sockopt *SocketConfig, mask *FinalMask) ([]net.Destination, error) {
 	if !dest.Address.Family().IsDomain() || sockopt != nil && sockopt.AddressPortStrategy != AddressPortStrategy_None || maskReadsDestination(mask) {
 		return []net.Destination{dest}, nil
 	}
@@ -152,7 +149,7 @@ func UDPCandidates(ctx context.Context, dest net.Destination, sockopt *SocketCon
 	var ips []net.IP
 	if sockopt != nil && sockopt.DomainStrategy.HasStrategy() {
 		src, strategy := dialSource(ctx, dest, sockopt)
-		resolved, err := LookupForIPContext(ctx, domain, strategy, src)
+		resolved, err := LookupForIP(ctx, domain, strategy, src)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
 			if sockopt.DomainStrategy.ForceIP() || dns.IsTerminalContextError(err) {
@@ -182,17 +179,15 @@ func UDPCandidates(ctx context.Context, dest net.Destination, sockopt *SocketCon
 	return candidates, nil
 }
 
-// maskReadsDestination reports whether mask has a UDP mask other than salamander and udphop,
-// which send to whichever address the dial gives them: xicmp and xdns read the destination
+// maskReadsDestination reports whether mask has a UDP mask that does not say it sends to whichever
+// address the dial gives it, as salamander and udphop do: xicmp and xdns read the destination
 // themselves.
-func maskReadsDestination(mask *finalmask.FinalMask) bool {
+func maskReadsDestination(mask *FinalMask) bool {
 	if mask == nil {
 		return false
 	}
 	for _, m := range mask.UDPMasks() {
-		switch m.(type) {
-		case *salamander.Config, *salamander.GeckoConfig, *udphop.Config:
-		default:
+		if _, ok := m.(interface{ SendsToDialedAddress() }); !ok {
 			return true
 		}
 	}

@@ -3,7 +3,6 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:elarni/elarni_app.dart';
-import 'package:elarni/server_locations.dart';
 import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -118,12 +117,10 @@ void main() {
   final nowSec = now.millisecondsSinceEpoch / 1000;
 
   setUp(() {
-    ServerLocation.clearCache();
     appLocale = const Locale('en');
   });
 
   tearDown(() {
-    ServerLocation.clearCache();
     appLocale = const Locale('en');
   });
 

@@ -5,26 +5,9 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
-
-// idleDispatcher is the routing.Dispatcher of name servers that are built and never asked.
-type idleDispatcher struct{}
-
-func (idleDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (idleDispatcher) Start() error      { return nil }
-func (idleDispatcher) Close() error      { return nil }
-func (idleDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
-	return nil, errors.New("not dispatched")
-}
-func (idleDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return errors.New("not dispatched")
-}
 
 func nameServer(address string, port uint32, domains ...string) *NameServer {
 	rules, err := geodata.ParseDomainRules(domains, geodata.Domain_Substr)
@@ -39,9 +22,6 @@ func nameServer(address string, port uint32, domains ...string) *NameServer {
 // query types (SRV, TXT, ...) as they are, so it asks the client which server its domain rules
 // give a name, picked by the rule the config generators use for the outbound's default server.
 func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	common.Must(instance.AddFeature(idleDispatcher{}))
 	withTag := func(ns *NameServer, tag string) *NameServer {
 		ns.Tag = tag
 		return ns
@@ -50,7 +30,7 @@ func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) 
 		ns.FinalQuery = true
 		return ns
 	}
-	d, err := New(context.WithValue(context.Background(), core.XrayKey(1), instance), &Config{
+	d, err := New(context.Background(), &Config{
 		Tag: "dns-default",
 		NameServer: []*NameServer{
 			nameServer("192.0.2.10", 5353, "domain:voice.test"),
@@ -67,7 +47,7 @@ func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) 
 			nameServer("quic+local://192.0.2.15", 0, "domain:quic.test"),
 			nameServer("192.0.2.20", 53), // the fallback
 		},
-	})
+	}, newF5TestDispatcher(nil), nil)
 	common.Must(err)
 	defer d.Close()
 	for _, c := range []struct {
@@ -95,6 +75,36 @@ func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) 
 		got, ok := d.ServerFor(c.domain)
 		if want := c.want.Address != nil; ok != want || got != c.want {
 			t.Errorf("%s: ServerFor(%q) = %v, %t; want %v, %t", c.name, c.domain, got, ok, c.want, want)
+		}
+	}
+}
+
+// Elarni: a DNS of a rule's own server makes its own servers from the address in the configuration.
+// Upstream parses that address once, and a DoH server writes "https" over the scheme it was given:
+// made from the parsed one, the second server of an "https+local" address asked through the
+// tunnel, and that of an "h2c" one spoke TLS.
+func TestAClonedClientReachesItsServerTheSameWay(t *testing.T) {
+	for _, address := range []string{
+		"https://192.0.2.12/dns-query",
+		"https+local://192.0.2.12/dns-query",
+		"h2c+local://192.0.2.12/dns-query",
+		"tcp://192.0.2.12",
+		"tcp+local://192.0.2.12",
+		"udp://192.0.2.12",
+		"udp+local://192.0.2.12",
+		"192.0.2.12",
+	} {
+		d, err := New(context.Background(), &Config{NameServer: []*NameServer{nameServer(address, 0)}}, newF5TestDispatcher(nil), nil)
+		common.Must(err)
+		defer d.Close()
+		client := d.clients[0]
+		cloned, err := client.cloneForContext()
+		if err != nil {
+			t.Fatalf("%s: %v", address, err)
+		}
+		defer common.Close(cloned.server)
+		if cloned.server == client.server || cloned.Name() != client.Name() {
+			t.Errorf("%s: the clone's server is %s, want another %s", address, cloned.Name(), client.Name())
 		}
 	}
 }

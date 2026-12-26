@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -46,10 +45,7 @@ func prepareCatalogSave(current catalogEnvelope, payload json.RawMessage) (catal
 		Revision string          `json:"revision"`
 		Catalog  json.RawMessage `json:"catalog"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	var trailing any
-	if decoder.Decode(&incoming) != nil || decoder.Decode(&trailing) != io.EOF ||
+	if decodeStrictJSON(payload, &incoming) != nil ||
 		len(incoming.Catalog) == 0 || len(incoming.Catalog) > maxCatalogBytes ||
 		incoming.Catalog[0] != '{' || !json.Valid(incoming.Catalog) {
 		return catalogEnvelope{}, nil, errors.New("invalid_catalog")

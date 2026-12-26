@@ -6,7 +6,7 @@ import (
 	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type SendingWindow struct {
@@ -120,7 +120,7 @@ func (sw *SendingWindow) Flush(current uint32, rto uint32, maxInFlightSize uint3
 
 		segment.Timestamp = current
 		segment.transmit++
-		if err := sw.writer.Write(segment); errors.Is(err, finalmask.ErrBackpressure) {
+		if err := sw.writer.Write(segment); errors.Is(err, internet.ErrBackpressure) {
 			// the writer had no credit for the segment, so it was not sent: it is as it was before, and it
 			// and the segments after it wait for the next flush (Elarni)
 			segment.timeout, segment.Timestamp = timeout, timestamp

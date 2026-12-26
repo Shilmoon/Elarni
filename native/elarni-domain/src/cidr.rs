@@ -354,28 +354,9 @@ fn dedup_prefixes(iter: impl IntoIterator<Item = CidrPrefix>) -> Vec<CidrPrefix>
     out
 }
 
-fn parse_canonical_list(raw: &[String]) -> Option<Vec<CidrPrefix>> {
-    let mut seen = HashSet::with_capacity(raw.len());
-    let mut out = Vec::with_capacity(raw.len());
-    for entry in raw {
-        let prefix = CidrPrefix::parse(entry)?;
-        if seen.insert(prefix) {
-            out.push(prefix);
-        }
-    }
-    Some(out)
-}
-
-fn parse_host_list(raw: &[String]) -> Option<Vec<CidrPrefix>> {
-    let mut seen = HashSet::with_capacity(raw.len());
-    let mut out = Vec::with_capacity(raw.len());
-    for entry in raw {
-        let prefix = CidrPrefix::parse_host(entry)?;
-        if seen.insert(prefix) {
-            out.push(prefix);
-        }
-    }
-    Some(out)
+fn parse_list(raw: &[String], parse: fn(&str) -> Option<CidrPrefix>) -> Option<Vec<CidrPrefix>> {
+    let prefixes: Option<Vec<_>> = raw.iter().map(|entry| parse(entry)).collect();
+    prefixes.map(dedup_prefixes)
 }
 
 fn parse_constants(values: &[&str]) -> Vec<CidrPrefix> {
@@ -423,9 +404,9 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
     }
 
     let (Some(included_prefixes), Some(excluded_prefixes), Some(extra_dns_prefixes)) = (
-        parse_canonical_list(&req.included_routes),
-        parse_canonical_list(&req.excluded_routes),
-        parse_host_list(&req.extra_protected_dns),
+        parse_list(&req.included_routes, CidrPrefix::parse),
+        parse_list(&req.excluded_routes, CidrPrefix::parse),
+        parse_list(&req.extra_protected_dns, CidrPrefix::parse_host),
     ) else {
         return RoutePlanResponse::failure(RoutePlanError::InvalidCidr, Vec::new(), Vec::new());
     };
@@ -559,28 +540,15 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
 
     let preview_included = if preview_include_all {
         vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()]
-    } else if matches!(req.platform, RoutePlatform::Macos | RoutePlatform::Ios) {
-        dedup_prefixes(
-            included_prefixes.iter().copied().chain(
-                required_prefixes
-                    .iter()
-                    .copied()
-                    .filter(|needed| !included_prefixes.iter().any(|inc| inc.covers(*needed))),
-            ),
-        )
-        .into_iter()
-        .map(|p| p.to_string())
-        .collect()
     } else {
-        dedup_prefixes(
-            included_prefixes
-                .iter()
-                .copied()
-                .chain(required_prefixes.iter().copied()),
-        )
-        .into_iter()
-        .map(|p| p.to_string())
-        .collect()
+        let apple = matches!(req.platform, RoutePlatform::Macos | RoutePlatform::Ios);
+        let required = required_prefixes
+            .iter()
+            .filter(|needed| !apple || !included_prefixes.iter().any(|inc| inc.covers(**needed)));
+        dedup_prefixes(included_prefixes.iter().chain(required).copied())
+            .into_iter()
+            .map(|p| p.to_string())
+            .collect()
     };
 
     let mut protected_prefixes = required_prefixes;
@@ -605,12 +573,6 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
     let mut preview_excluded = Vec::new();
     let mut seen_preview_excluded = HashSet::new();
     for entry in raw_preview_excluded {
-        if !protected_prefixes.iter().any(|r| entry.overlaps(*r)) {
-            if seen_preview_excluded.insert(entry) {
-                preview_excluded.push(entry.to_string());
-            }
-            continue;
-        }
         for kept in subtract_cidrs(&[entry], &protected_prefixes) {
             if seen_preview_excluded.insert(kept) {
                 preview_excluded.push(kept.to_string());

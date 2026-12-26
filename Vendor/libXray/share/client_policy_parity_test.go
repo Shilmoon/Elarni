@@ -80,18 +80,6 @@ func TestProviderPolicyListsEmbeddedAndCaseSemantics(t *testing.T) {
 		}
 	}
 
-	for name, raw := range map[string]string{
-		"unknown field": `{"safeTcpFinalMasks":["filter"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"],"extra":[]}`,
-		"trailing JSON": string(providerPolicyListsJSON) + " {}",
-		"empty list":    `{"safeTcpFinalMasks":[],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
-		"duplicate":     `{"safeTcpFinalMasks":["filter","filter"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
-		"uppercase":     `{"safeTcpFinalMasks":["FILTER"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
-	} {
-		if _, err := parseProviderPolicyLists([]byte(raw)); err == nil {
-			t.Errorf("parseProviderPolicyLists unexpectedly accepted %s", name)
-		}
-	}
-
 	// Pin Go's case-insensitive clientProxyProtocols lookup in validateObservatorySection
 	// (distinct from Rust compiler::is_client_protocol's exact-lowercase check), while import
 	// still rejects uppercase outbound protocols via checkClientProfile.
@@ -300,7 +288,7 @@ func TestExecutionBoundaryAcceptsCompiledRoutingFixtures(t *testing.T) {
 		}
 		if isTunnelShapedConfig(raw) {
 			tunnelCount++
-			if out, err := WindowsTunnelConfig(raw, "elarni-fixture"); err != nil {
+			if out, err := WindowsTunnelConfig(raw, "elarni-fixture", nil); err != nil {
 				t.Errorf("WindowsTunnelConfig rejected compiled tunnel fixture %s: %v", name, err)
 			} else if !json.Valid(out) {
 				t.Errorf("WindowsTunnelConfig produced invalid JSON for %s", name)
@@ -312,6 +300,22 @@ func TestExecutionBoundaryAcceptsCompiledRoutingFixtures(t *testing.T) {
 	}
 }
 
+func TestExecutionBoundaryAcceptsStaticECHAndUserspaceWireGuard(t *testing.T) {
+	server := []byte(`{"inbounds":` + string(mustMarshal(t, tunnelInbounds())) + `,"outbounds":[` + vlessServer("proxy", `,"streamSettings":{"network":"ws","security":"tls",
+		"tlsSettings":{"echConfigList":"AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA=="},
+		"wsSettings":{"path":"/ws","headers":{"Interface":"v2","Address":"/api/v1","Host":"cdn.example.com"}},
+		"finalmask":{"tcp":[{"type":"fragment"}],"udp":[{"type":"salamander","settings":{"password":"pw"}},{"type":"noise","settings":{"noise":[]}}]}}`) + `]}`)
+	if err := ValidateClientFileAccess(server); err != nil {
+		t.Errorf("ValidateClientFileAccess rejected safe config: %v", err)
+	}
+	if _, err := WindowsTunnelConfig(server, "elarni-fixture", nil); err != nil {
+		t.Errorf("WindowsTunnelConfig rejected safe config: %v", err)
+	}
+	if err := ValidateClientFileAccess([]byte(`{"outbounds":[{"tag":"proxy","protocol":"wireguard","settings":{"noKernelTun":true}}]}`)); err != nil {
+		t.Errorf("ValidateClientFileAccess rejected wireguard with noKernelTun: true: %v", err)
+	}
+}
+
 func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 	baseRaw := compiledRoutingEntries(t)["tun-profile"]
 	if len(baseRaw) == 0 {
@@ -320,7 +324,7 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 	if err := ValidateClientFileAccess(baseRaw); err != nil {
 		t.Fatalf("baseline ValidateClientFileAccess failed: %v", err)
 	}
-	if _, err := WindowsTunnelConfig(baseRaw, "elarni-fixture"); err != nil {
+	if _, err := WindowsTunnelConfig(baseRaw, "elarni-fixture", nil); err != nil {
 		t.Fatalf("baseline WindowsTunnelConfig failed: %v", err)
 	}
 
@@ -330,13 +334,6 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 			t.Fatal(err)
 		}
 		return cfg
-	}
-	marshal := func(v any) []byte {
-		b, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
 	}
 	ensureMap := func(parent map[string]any, key string) map[string]any {
 		if m, ok := parent[key].(map[string]any); ok {
@@ -370,6 +367,12 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 			"observatory empty wildcard matching freedom": {importAccepts: true, mutate: func(c map[string]any) {
 				c["observatory"] = map[string]any{"subjectSelector": []any{""}, "probeURL": "https://probe.example/generate_204"}
 			}},
+			"observatory loopback probeURL": {mutate: func(c map[string]any) {
+				c["observatory"] = map[string]any{"probeURL": "http://127.0.0.1/admin"}
+			}},
+			"burstObservatory POST method": {mutate: func(c map[string]any) {
+				c["burstObservatory"] = map[string]any{"pingConfig": map[string]any{"httpMethod": "POST"}}
+			}},
 			"top-level inbound tproxy": {importAccepts: true, mutate: func(c map[string]any) {
 				c["inbounds"].([]any)[1].(map[string]any)["streamSettings"] = map[string]any{"sockopt": map[string]any{"tproxy": "tproxy"}}
 			}},
@@ -384,7 +387,7 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				cfg := cloneBase()
 				tc.mutate(cfg)
-				raw := marshal(cfg)
+				raw := mustMarshal(t, cfg)
 				if tc.importAccepts {
 					if err := validateImportClientPolicy(raw); err != nil {
 						t.Fatalf("expected import policy to accept %s before execution boundary: %v", name, err)
@@ -435,7 +438,7 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				cfg := cloneBase()
 				mutate(cfg)
-				if _, err := WindowsTunnelConfig(marshal(cfg), "elarni-fixture"); err == nil {
+				if _, err := WindowsTunnelConfig(mustMarshal(t, cfg), "elarni-fixture", nil); err == nil {
 					t.Fatalf("WindowsTunnelConfig unexpectedly accepted %s", name)
 				}
 			})

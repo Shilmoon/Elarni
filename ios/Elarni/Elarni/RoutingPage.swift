@@ -128,7 +128,7 @@ struct RoutingView: View {
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     .toolbar { toolbar }
     .navigationDestination(item: $details) { RoutingDetailView(profileID: $0) }
-    .navigationDestination(isPresented: $routes) { ConnectionEditor(kind: .routes, initial: model.settings, inline: true) }
+    .navigationDestination(isPresented: $routes) { ConnectionEditor(kind: .routes, initial: model.settings) }
     .navigationDestination(item: $editing) { target in
       RoutingEditor(
         profile: target.profileID.flatMap { id in target.snapshot?.profile(id: id) ?? model.routingProfiles.first { $0.id == id } },
@@ -156,12 +156,7 @@ struct RoutingView: View {
     .confirmationDialog("Replace your edits with the provider’s version?", isPresented: $resetting, titleVisibility: .visible, presenting: shown) { profile in
       Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profile.id) } } }
     } message: { profile in
-      if let preview = model.resetPreview(profileID: profile.id), preview.hasPolicy,
-         preview.removedCustomRules > 0 || preview.removedManagedBindings > 0 {
-        Text("Resets to the provider’s version and removes \(preview.removedCustomRules) custom rules and \(preview.removedManagedBindings) downloaded list bindings.")
-      } else {
-        Text("Your edits to this profile will be replaced with the provider’s version.")
-      }
+      Text(RoutingDetailView.resetMessage(model, profileID: profile.id))
     }
     .task(id: overviewKey) {
       if let overviewKey, let active {
@@ -206,7 +201,7 @@ struct RoutingView: View {
       check = CheckState(text: text, outcome: nil)
       return
     }
-    if RoutingCheckOutcome.isWord(text) {
+    if PolicyCheckOutcome.isWord(text) {
       check = CheckState(text: text, outcome: rules.flatMap { PolicyCheckOutcome.namedRule(text, in: $0) }.map { .named($0) } ?? .nothingNamed(text))
       return
     }
@@ -518,16 +513,13 @@ struct RoutingView: View {
       Text(problem).font(.subheadline.weight(.semibold))
       HStack(spacing: 16) {
         if profile.geofileError != nil || profile.managedError != nil {
-          Button("Refresh routing data") { model.launch { try await model.refreshRoutingData(profile) } }.disabled(model.busy)
+          Button("Refresh routing data") { model.launchRoutingRefresh { try await model.refreshRoutingData(profile) } }.disabled(model.busy)
         }
         Button("Profile details") { details = profile.id }
       }
       .font(.subheadline).buttonStyle(.borderless).tint(RoutingColors.failure.foreground)
     }
-    .foregroundStyle(RoutingColors.failure.foreground)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(RoutingColors.failure.background, in: RoundedRectangle(cornerRadius: 12))
+    .routingBanner(RoutingColors.failure)
   }
 
   /// Active vs pending revision divergence banner when the tunnel safely keeps a previous configuration.
@@ -548,10 +540,7 @@ struct RoutingView: View {
         .disabled(model.busy).accessibilityIdentifier("routing.previousConfig.repair")
       }
     }
-    .foregroundStyle(RoutingColors.caution.foreground)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .routingBanner(RoutingColors.caution)
     .accessibilityElement(children: .contain).accessibilityIdentifier("routing.previousConfigBanner")
   }
 
@@ -570,25 +559,18 @@ struct RoutingView: View {
       .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
       .disabled(model.busy).accessibilityIdentifier("routing.liveUnknown.refresh")
     }
-    .foregroundStyle(RoutingColors.caution.foreground)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .routingBanner(RoutingColors.caution)
     .accessibilityElement(children: .contain).accessibilityIdentifier("routing.liveUnknownBanner")
   }
 
   /// Standard kill switch lets Direct rules leave outside the VPN.
   private func standardDirectNote(_ text: String) -> some View {
-    let colors = RoutingColors.tag(.direct)
-    return VStack(alignment: .leading, spacing: 4) {
+    VStack(alignment: .leading, spacing: 4) {
       Label(String(localized: "Standard kill switch"), systemImage: "info.circle.fill")
         .font(.subheadline.weight(.semibold))
       Text(text).font(.footnote).fixedSize(horizontal: false, vertical: true)
     }
-    .foregroundStyle(colors.foreground)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(colors.background, in: RoundedRectangle(cornerRadius: 12))
+    .routingBanner(RoutingColors.tag(.direct))
     .accessibilityElement(children: .combine).accessibilityIdentifier("routing.standardDirectWarning")
   }
 
@@ -631,10 +613,7 @@ struct RoutingView: View {
       .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
       .disabled(model.busy).accessibilityIdentifier("routing.repair")
     }
-    .foregroundStyle(RoutingColors.caution.foreground)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .routingBanner(RoutingColors.caution)
     .accessibilityElement(children: .contain).accessibilityIdentifier("routing.repairBanner")
   }
 
@@ -648,10 +627,7 @@ struct RoutingView: View {
       .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
       .disabled(model.busy).accessibilityIdentifier("routing.switchToStandard")
     }
-    .foregroundStyle(RoutingColors.caution.foreground)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .routingBanner(RoutingColors.caution)
     .accessibilityElement(children: .contain).accessibilityIdentifier("routing.strictWarning")
   }
 
@@ -781,11 +757,12 @@ struct RoutingView: View {
   }
 
   private var otherStep: some View {
-    let direct = restServer != nil && restServer == directRestServer
+    let unread = active != nil && rules == nil
+    let direct = !unread && restServer != nil && restServer == directRestServer
     return RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3,
                 dim: (stopStep != nil && stopStep != 3) || (stopStep == nil && profileInactive),
                 identifier: "routing.step.other") {
-      if direct { RuleTag(action: .direct) } else { PolicyTargetTag(target: fallbackTarget, serverRouting: serverRouting) }
+      if direct { RuleTag(action: .direct) } else if !unread { PolicyTargetTag(target: fallbackTarget, serverRouting: serverRouting) }
     } content: {
       if direct { subtle(String(localized: "By the server configuration’s rules")) }
     }
@@ -854,9 +831,9 @@ struct RoutingView: View {
 
   @ViewBuilder private func dnsRows(_ overview: PolicyOverviewData) -> some View {
     let dns = overview.dns
-    if let system = dns.system {
+    if dns.system != nil || dns.systemDisabledByStrict {
       dnsRow(String(localized: "System DNS")) {
-        Text(RoutingWords.join(system.names)).lineLimit(2)
+        if let system = dns.system { Text(RoutingWords.join(system.names)).lineLimit(2) }
         Group {
           if dns.systemDisabledByStrict || model.settings.includeAllNetworks {
             Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
@@ -866,16 +843,10 @@ struct RoutingView: View {
         }.font(.caption).foregroundStyle(AppPalette.secondary)
       }
       .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
-    } else if dns.systemDisabledByStrict {
-      dnsRow(String(localized: "System DNS")) {
-        Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
-          .font(.caption).foregroundStyle(AppPalette.secondary)
-      }
-      .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
     }
-    if !dns.systemSuppressed.isEmpty {
+    if let suppressed = dns.systemSuppressed {
       dnsRow(String(localized: "Protected DNS")) {
-        Text("System DNS suppressed for protected domains: \(RoutingWords.join(dns.systemSuppressed.map(\.domain))).")
+        Text("System DNS suppressed for protected domains: \(RoutingWords.join(suppressed.map(\.domain))).")
           .font(.caption).foregroundStyle(RoutingColors.caution.foreground)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -924,7 +895,7 @@ struct RoutingView: View {
   @ToolbarContentBuilder private var toolbar: some ToolbarContent {
     ToolbarItem(placement: .topBarTrailing) {
       Button("Refresh routing data", systemImage: "arrow.clockwise") {
-        if let shown { model.launch { try await model.refreshRoutingData(shown) } }
+        if let shown { model.launchRoutingRefresh { try await model.refreshRoutingData(shown) } }
       }
       .appToolbarIcon().disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
     }
@@ -996,17 +967,22 @@ extension View {
   func newRoutingProfileAlert(isPresented: Binding<Bool>) -> some View { modifier(NewRoutingProfileAlert(isPresented: isPresented)) }
 }
 
+private extension View {
+  /// A note's coloured box across the page.
+  func routingBanner(_ colors: (background: Color, foreground: Color)) -> some View {
+    foregroundStyle(colors.foreground)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 12).padding(.vertical, 9)
+      .background(colors.background, in: RoundedRectangle(cornerRadius: 12))
+  }
+}
+
 /// The rules editor the Routing tab pushes: a profile, or a new one, opened on a tab from one snapshot.
 struct RoutingEditorTarget: Identifiable, Hashable {
   let profileID: String?
   let section: String
   let snapshot: PolicyEditingSnapshot?
   let id = UUID()
-  init(profileID: String?, section: String, snapshot: PolicyEditingSnapshot? = nil) {
-    self.profileID = profileID
-    self.section = section
-    self.snapshot = snapshot
-  }
   static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
   func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }

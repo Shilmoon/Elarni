@@ -10,7 +10,6 @@ import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
-import 'desktop_catalog.dart' show CatalogMap, DomainRequest;
 import 'desktop_integration.dart';
 import 'elarni_widgets.dart';
 import 'per_app_presets.dart';
@@ -117,7 +116,6 @@ Future<PolicyServerOption?> pickPolicyServer(
   ServerRef? selected,
   Set<ServerRef> excluded = const {},
   String? title,
-  bool showHidden = true,
 }) => showDialog<PolicyServerOption>(
   context: context,
   builder: (context) => _PolicyServerPickerDialog(
@@ -125,7 +123,6 @@ Future<PolicyServerOption?> pickPolicyServer(
     servers: servers,
     selected: selected,
     excluded: excluded,
-    showHidden: showHidden,
   ),
 );
 
@@ -135,14 +132,12 @@ class _PolicyServerPickerDialog extends StatefulWidget {
     required this.servers,
     required this.selected,
     required this.excluded,
-    required this.showHidden,
   });
 
   final String title;
   final List<PolicyServerOption> servers;
   final ServerRef? selected;
   final Set<ServerRef> excluded;
-  final bool showHidden;
 
   @override
   State<_PolicyServerPickerDialog> createState() =>
@@ -163,14 +158,10 @@ class _PolicyServerPickerDialogState extends State<_PolicyServerPickerDialog> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final selectedColors = elarniSelectedColors(context);
-    final visible = [
-      for (final server in widget.servers)
-        if (widget.showHidden || !server.hidden) server,
-    ];
-    final labels = policyServerLabels(visible);
+    final labels = policyServerLabels(widget.servers);
     final query = _search.text.trim().toLowerCase();
     final filtered = [
-      for (final server in visible)
+      for (final server in widget.servers)
         if (query.isEmpty ||
             server.name.toLowerCase().contains(query) ||
             (labels[server.ref] ?? '').toLowerCase().contains(query) ||
@@ -188,7 +179,7 @@ class _PolicyServerPickerDialogState extends State<_PolicyServerPickerDialog> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (visible.isNotEmpty) ...[
+            if (widget.servers.isNotEmpty) ...[
               TextField(
                 key: const Key('policy-server-picker-search'),
                 controller: _search,
@@ -202,7 +193,7 @@ class _PolicyServerPickerDialogState extends State<_PolicyServerPickerDialog> {
               const SizedBox(height: 10),
             ],
             Expanded(
-              child: visible.isEmpty
+              child: widget.servers.isEmpty
                   ? Padding(
                       padding: const EdgeInsets.only(top: 8),
                       child: Text(
@@ -326,65 +317,6 @@ final class PerAppProfile {
 
   String get platformName => platformLabel(platform);
 
-  static CatalogMap _perAppDomain(DomainRequest domain, CatalogMap payload) {
-    final reply = domain('perAppRouting', payload);
-    final version = reply['schemaVersion'];
-    if (version is! int || version != 1) {
-      throw FormatException(l10n.perAppInvalidProfile);
-    }
-    return reply;
-  }
-
-  static String _messageForCause(
-    String cause, {
-    required String platform,
-    required int processCount,
-    String? rule,
-    String? profilePlatform,
-    String Function(String rule)? name,
-  }) => switch (cause) {
-    'platform' => l10n.perAppUnsupportedPlatform,
-    'needsApp' => l10n.perAppNeedsOneApp,
-    'count' => l10n.perAppTooManyRules(processCount),
-    'ownPort' when rule != null => l10n.perAppTargetOwnPort(
-      name?.call(rule) ?? rule,
-    ),
-    'linuxRule' => l10n.perAppLinuxRulesElsewhere(platformLabel(platform)),
-    'serviceRule' => l10n.perAppServiceRulesElsewhere(platformLabel(platform)),
-    'androidPackages' => l10n.perAppAndroidPackages,
-    'windowsPath' => l10n.perAppWindowsPathsElsewhere(platformLabel(platform)),
-    'macBundle' => l10n.perAppMacBundlesOnLinux,
-    'unixPath' => l10n.perAppUnixPathsOnWindows,
-    'tooLarge' => l10n.perAppProfileTooLarge,
-    'unsupportedProfile' => l10n.perAppUnsupportedProfile,
-    'otherPlatform' => l10n.perAppOtherPlatformProfile(
-      platformLabel(profilePlatform ?? ''),
-      platformLabel(platform),
-    ),
-    _ => l10n.perAppInvalidProfile,
-  };
-
-  /// Why a local proxy target is refused, or null when valid. Uses Rust
-  /// `perAppRouting` when [domain] is supplied and validates `schemaVersion == 1`.
-  static String? validateProxy(
-    String text,
-    TunnelSettings settings, {
-    DomainRequest? domain,
-  }) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'validateProxy',
-        'text': text,
-        'socksPort': settings.socksPort,
-        'httpPort': settings.httpPort,
-        'httpInboundEnabled': settings.httpInboundEnabled,
-      });
-      if (reply['ok'] == true) return null;
-      return reply['problem'] as String? ?? 'scheme';
-    }
-    return TunnelSettings.perAppProxyError(text, settings);
-  }
-
   /// Why the profile cannot be used as data, copied or read: no port is
   /// Elarni's own until it is saved into settings.
   String? get validationError => validationErrorFor(null);
@@ -400,32 +332,7 @@ final class PerAppProfile {
     TunnelSettings? settings, {
     String Function(String rule)? name,
     bool edited = false,
-    DomainRequest? domain,
   }) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'validateSettings',
-        'platform': platform,
-        'mode': mode,
-        'processes': processes,
-        'targets': targets,
-        'xrayTunEnabled': true,
-        'edited': edited,
-        if (settings != null) ...{
-          'socksPort': settings.socksPort,
-          'httpPort': settings.httpPort,
-          'httpInboundEnabled': settings.httpInboundEnabled,
-        },
-      });
-      if (reply['ok'] == true) return null;
-      return _messageForCause(
-        reply['cause'] as String? ?? '',
-        platform: platform,
-        processCount: processes.length,
-        rule: reply['rule'] as String?,
-        name: name,
-      );
-    }
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       return l10n.perAppUnsupportedPlatform;
     }
@@ -474,50 +381,27 @@ final class PerAppProfile {
       return l10n.perAppAndroidPackages;
     }
     // Names can be shared deliberately; absolute paths belong to their OS.
-    final paths = processes.map(rulePath).toList();
     final windowsPath = RegExp(r'^[A-Za-z]:[\\/]');
     if (platform != 'windows' &&
-        paths.any(
+        rules.any(
           (path) => windowsPath.hasMatch(path) || path.startsWith(r'\\'),
         )) {
       return l10n.perAppWindowsPathsElsewhere(platformName);
     }
     if (platform == 'linux' &&
-        paths.any(
+        rules.any(
           (path) => path.split('/').any((part) => part.endsWith('.app')),
         )) {
       return l10n.perAppMacBundlesOnLinux;
     }
     if (platform == 'windows' &&
-        paths.any((path) => path.startsWith('/') && !path.startsWith('//'))) {
+        rules.any((path) => path.startsWith('/') && !path.startsWith('//'))) {
       return l10n.perAppUnixPathsOnWindows;
     }
     return null;
   }
 
-  String encode({DomainRequest? domain}) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'encodeProfile',
-        'platform': platform,
-        'mode': mode,
-        'processes': processes,
-        'targets': targets,
-      });
-      if (reply['ok'] != true) {
-        throw FormatException(
-          _messageForCause(
-            reply['cause'] as String? ?? '',
-            platform: platform,
-            processCount: processes.length,
-            rule: reply['rule'] as String?,
-          ),
-        );
-      }
-      final text = reply['text'];
-      if (text is! String) throw FormatException(l10n.perAppInvalidProfile);
-      return text;
-    }
+  String encode() {
     final error = validationError;
     if (error != null) throw FormatException(error);
     final shared = portableTargets;
@@ -542,54 +426,7 @@ final class PerAppProfile {
     required String platform,
     TunnelSettings? settings,
     String Function(String rule)? name,
-    DomainRequest? domain,
   }) {
-    if (domain != null) {
-      final reply = _perAppDomain(domain, {
-        'op': 'decodeProfile',
-        'platform': platform,
-        'text': text,
-        if (settings != null) ...{
-          'socksPort': settings.socksPort,
-          'httpPort': settings.httpPort,
-          'httpInboundEnabled': settings.httpInboundEnabled,
-        },
-      });
-      if (reply['ok'] != true) {
-        throw FormatException(
-          _messageForCause(
-            reply['cause'] as String? ?? '',
-            platform: platform,
-            processCount: reply['processes'] is List
-                ? (reply['processes'] as List).length
-                : 257,
-            rule: reply['rule'] as String?,
-            profilePlatform: reply['profilePlatform'] as String?,
-            name: name,
-          ),
-        );
-      }
-      final decodedPlatform = reply['platform'];
-      final decodedMode = reply['mode'];
-      final decodedProcesses = reply['processes'];
-      final decodedTargets = reply['targets'];
-      if (decodedPlatform is! String ||
-          decodedMode is! String ||
-          decodedProcesses is! List ||
-          !decodedProcesses.every((item) => item is String) ||
-          decodedTargets is! Map ||
-          !decodedTargets.entries.every(
-            (entry) => entry.key is String && entry.value is String,
-          )) {
-        throw FormatException(l10n.perAppUnsupportedProfile);
-      }
-      return PerAppProfile(
-        decodedPlatform,
-        decodedMode,
-        List<String>.from(decodedProcesses),
-        Map<String, String>.from(decodedTargets),
-      );
-    }
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       throw FormatException(l10n.perAppUnsupportedPlatform);
     }
@@ -847,21 +684,16 @@ final class _HostIcons extends ChangeNotifier {
     final list = _list;
     _reading = true;
     Map<Object?, Object?>? reply;
-    var unsupported = false;
     var failed = false;
     try {
       reply = await _read(ids);
     } on MissingPluginException {
-      unsupported = true;
+      _closed = true;
     } on Object {
       failed = true;
     }
     _reading = false;
     if (_closed) return;
-    if (unsupported) {
-      _closed = true;
-      return;
-    }
     if (failed) {
       if (list == _list) {
         _errorRetries++;
@@ -1299,8 +1131,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   _AppGroup _group = _AppGroup.apps;
   // Saved from this editor, with no edit since: the heading says so.
   bool _justSaved = false;
-  bool get toolsExpanded => draft.toolsExpanded;
-  set toolsExpanded(bool value) => draft.toolsExpanded = value;
 
   String get platform => widget.linux
       ? 'linux'
@@ -1349,17 +1179,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   @override
   void didUpdateWidget(covariant PerAppRoutingEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // A page that owns the draft rebases it, which notes changed targets;
-    // the editor's own draft learns them here.
-    if (widget.draft == null) {
-      draft._noteTargets(oldWidget.settings, widget.settings);
-    }
-    if (widget.draft == null &&
-        (oldWidget.settings.perAppMode != widget.settings.perAppMode ||
-            oldWidget.settings.perAppProcesses.join('\n') !=
-                widget.settings.perAppProcesses.join('\n'))) {
-      draft.reset(widget.settings);
-    }
     // The page is built now; an open Details follows after this frame.
     if (oldWidget.enabled != widget.enabled) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1480,9 +1299,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       : _AppGroup.apps;
 
   /// What kind of app a rule names, when its path does not.
-  String? _kind(String rule) => _innerKind(rulePath(rule));
-
-  String? _innerKind(String process) => process.startsWith('flatpak:')
+  String? _kind(String process) => process.startsWith('flatpak:')
       ? 'Flatpak'
       : process.startsWith('appimage:')
       ? 'AppImage'
@@ -1687,7 +1504,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     }
   }
 
-  /// Follows a change of the list or of the mode; call within setState. A
+  /// Follows a change of the list; call within setState. A
   /// rule taken off the list, by any of the ways to take one off, takes its
   /// target with it, so added again it follows the mode.
   void _countChanged() {
@@ -2132,13 +1949,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
               ..sort(_byName);
             _added.add(_RoutingApp(perAppRuleName(rule), rule));
           }
+          notice = l10n.perAppConnectionAdded(perAppRuleName(rule));
         });
-        if (mounted) {
-          setState(() {
-            notice = l10n.perAppConnectionAdded(perAppRuleName(rule));
-            _countChanged();
-          });
-        }
       });
 
   // Whether a listed rule already names the program: its app's rule, its
@@ -2263,7 +2075,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       return l10n.perAppConnectionLocalProxy(_proxyAddress(target));
     }
     if (!target.startsWith('node:')) return null;
-    final name = _serverName(target.substring(5));
+    final name = _serverLabels[target.substring(5)];
     return name == null ? null : l10n.perAppConnectionServer(name);
   }
 
@@ -2474,7 +2286,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       apps.addAll(chosen);
       _added.addAll(chosen);
       apps.sort(_byName);
-      _countChanged();
     });
   });
 
@@ -2507,7 +2318,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       targets = listed.targets;
       view = _AppView.picker;
       notice = null;
-      _countChanged();
     });
   }
 
@@ -2523,16 +2333,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       _proxyAddress(value),
     ),
     final value when value.startsWith('node:') =>
-      _serverName(value.substring(5)) ?? l10n.targetMissingServer,
+      _serverLabels[value.substring(5)] ?? l10n.targetMissingServer,
     _ => target,
   };
 
   // A proxy target's host and port.
   static String _proxyAddress(String target) =>
       Uri.tryParse(target.substring(6))?.authority ?? target.substring(6);
-
-  // A server's label; null for a server not offered.
-  String? _serverName(String id) => _serverLabels[id];
 
   // The labels of the offered servers by ID, made once for each list of
   // them: the target menus and the connections list ask on every build.
@@ -2836,10 +2643,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     onDiscard: _discard,
     onSave: _save,
   );
-
-  /// A short warning-toned or muted label after an app's name.
-  Widget _tag(String text, {bool warning = true}) =>
-      PerAppTag(text, warning: warning);
 
   /// An app's name with [tag] after it; a tag that does not fit goes under it.
   Widget _tagged(Widget name, Widget? tag) => tag == null
@@ -3232,7 +3035,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     Widget appRow(String process, _RoutingApp app, {required bool narrow}) {
       final was = kept[process];
       // An app the draft adds, or whose rule Details changed, is not saved.
-      final tag = was == process ? null : _tag(l10n.perAppNotSavedTag);
+      final tag = was == process ? null : PerAppTag(l10n.perAppNotSavedTag);
       final targetUnsaved =
           was != null && targets[process] != saved.perAppTargets[was];
       final details = TextButton(
@@ -3329,6 +3132,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       );
     }
 
+    final modeHelp = switch (mode) {
+      'bypass' => l10n.perAppBypassHelp,
+      'proxyOnly' => l10n.perAppOnlyHelp,
+      _ => l10n.perAppOffHelp,
+    };
     return LayoutBuilder(
       builder: (context, constraints) {
         final narrow =
@@ -3342,12 +3150,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
               child: ElarniHelpLabel(
                 l10n.perAppRouting,
                 // What the mode does, then what an app's target can be.
-                help:
-                    '${switch (mode) {
-                      'bypass' => l10n.perAppBypassHelp,
-                      'proxyOnly' => l10n.perAppOnlyHelp,
-                      _ => l10n.perAppOffHelp,
-                    }}\n\n${l10n.perAppTargetsHelp}',
+                help: '$modeHelp\n\n${l10n.perAppTargetsHelp}',
               ),
             ),
             // The help label above names the control for screen readers too.
@@ -3375,10 +3178,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   ),
                 ],
                 onChanged: enabled
-                    ? (value) => setState(() {
-                        mode = value!;
-                        _countChanged();
-                      })
+                    ? (value) => setState(() => mode = value!)
                     : null,
               ),
             ),
@@ -3394,11 +3194,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Text(
-                switch (mode) {
-                  'bypass' => l10n.perAppBypassHelp,
-                  'proxyOnly' => l10n.perAppOnlyHelp,
-                  _ => l10n.perAppOffHelp,
-                },
+                modeHelp,
                 style: TextStyle(
                   fontSize: 13,
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -3643,7 +3439,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   itemCount: visible.length,
                   itemBuilder: (context, index) {
                     final app = visible[index];
-                    final kind = _kind(app.process);
+                    final kind = _kind(rulePath(app.process));
                     final checked = selected.contains(row(app.process));
                     final unsaved =
                         checked && addedRows.contains(row(app.process));
@@ -3652,11 +3448,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       title: _tagged(
                         Text(app.name),
                         unsaved
-                            ? _tag(l10n.perAppNotSavedTag)
+                            ? PerAppTag(l10n.perAppNotSavedTag)
                             : checked
-                            ? _tag(l10n.perAppInList, warning: false)
+                            ? PerAppTag(l10n.perAppInList, warning: false)
                             : removedRows.contains(row(app.process))
-                            ? _tag(l10n.perAppWillBeRemoved)
+                            ? PerAppTag(l10n.perAppWillBeRemoved)
                             : null,
                       ),
                       subtitle: kind == null ? null : Text(kind),
@@ -3685,8 +3481,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           title: Text(l10n.profileAndExecutableTools),
           tilePadding: EdgeInsets.zero,
           childrenPadding: EdgeInsets.zero,
-          initiallyExpanded: toolsExpanded,
-          onExpansionChanged: (value) => toolsExpanded = value,
+          initiallyExpanded: draft.toolsExpanded,
+          onExpansionChanged: (value) => draft.toolsExpanded = value,
           children: [
             Align(
               alignment: Alignment.centerLeft,
@@ -3940,7 +3736,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               targets = listed.targets;
                               view = _AppView.picker;
                               notice = l10n.perAppProfileLoaded(platformName);
-                              _countChanged();
                             });
                           })
                   : null,

@@ -36,12 +36,6 @@ updates:
     multi-ecosystem-group: dependencies
     cooldown:
       default-days: 7
-  - package-ecosystem: npm
-    directory: /
-    patterns: ['*']
-    multi-ecosystem-group: dependencies
-    cooldown:
-      default-days: 7
   # The Go forks follow upstream Xray-core, libXray, quic-go and wireguard-go: security updates only.
   - package-ecosystem: gomod
     directories: [/Vendor/Xray-core, /Vendor/libXray, /Vendor/quic-go, /Vendor/sagernet-quic-go, /Vendor/wireguard-go]

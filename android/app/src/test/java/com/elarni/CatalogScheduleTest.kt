@@ -8,13 +8,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CatalogScheduleTest {
-    companion object {
-        private val fixtureCases: List<JSONObject> by lazy {
-            fixtureCases("managed_refresh_schedule.json")
-        }
-    }
-
     @Test fun replaysSharedFixtureThroughCatalogHelpers() {
+        val fixtureCases = fixtureCases("managed_refresh_schedule.json")
         val requests = FixtureRequests("managedRefreshSchedule", fixtureCases)
         val domain = requests.domain
         fun source(id: String, url: String) = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
@@ -23,14 +18,7 @@ class CatalogScheduleTest {
             val payload = entry.getJSONObject("payload")
             val response = entry.getJSONObject("response")
             when (payload.getString("op")) {
-                "retryDelay" -> when (payload.optString("mode")) {
-                    "cap" -> assertEquals(name, response.getDouble("delay").toInt(), Catalog.retryDelay(payload.getInt("failures"), domain))
-                    "reset" -> {
-                        val failures = payload.getInt("failures")
-                        assertEquals(name, failures >= 4, response.isNull("delay"))
-                        assertEquals(name, if (failures >= 4) 0 else failures, response.getInt("nextRetryIndex"))
-                    }
-                }
+                "retryDelay" -> assertEquals(name, response.getDouble("delay").toInt(), Catalog.retryDelay(payload.getInt("failures"), domain))
                 "clockCheck" -> {
                     val at = if (payload.isNull("at")) Double.NaN else payload.getDouble("at")
                     assertEquals(name, response.getBoolean("due"), Catalog.refreshDue(at, payload.getDouble("now"), payload.getDouble("longest"), domain))
@@ -78,7 +66,7 @@ class CatalogScheduleTest {
         for (entry in fixtureCases) {
             val p = entry.getJSONObject("payload"); val op = p.getString("op")
             val hostManagedOutcome = op == "managedOutcome" && !(p.getBoolean("hasApprovalRequired") && !p.getBoolean("failed"))
-            val covered = op == "clockCheck" || hostManagedOutcome || (op == "retryDelay" && p.optString("mode") == "cap") || (op == "approvalWait" && p.has("interval"))
+            val covered = op == "clockCheck" || hostManagedOutcome || op == "retryDelay" || (op == "approvalWait" && p.has("interval"))
             if (covered) assertTrue("Missed fixture case: ${entry.getString("name")}", requestKey(p) in requests.sent)
         }
         assertFalse("Fixture must not be empty", requests.sent.isEmpty())

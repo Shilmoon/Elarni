@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
@@ -16,22 +18,17 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/http"
 	"github.com/xtls/xray-core/proxy/tun"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/udp"
 )
 
 // Server is a SOCKS 5 proxy server
 type Server struct {
 	config        *ServerConfig
-	policyManager policy.Manager
-	cone          bool
+	policyManager *policy.Instance
 	httpServer    *http.Server
 	// Elarni: with udpSocketFlows, each UDP association is one app socket, served as the TUN serves one
 	socketFlows *tun.SocketFlows
@@ -39,11 +36,10 @@ type Server struct {
 
 // NewServer creates a new Server object.
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
 	s := &Server{
 		config:        config,
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
-		cone:          ctx.Value("cone").(bool),
+		policyManager: instance.Policy,
 	}
 	if config.UdpSocketFlows {
 		s.socketFlows = tun.NewSocketFlows(ctx)
@@ -126,7 +122,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		Reader: buf.NewReader(conn),
 		Buffer: buf.MultiBuffer{buf.FromBytes(firstbyte)},
 	}
-	request, tempUDPConn, err := svrSession.Handshake(reader, conn)
+	request, tempUDPConn, err := svrSession.Handshake(ctx, reader, conn)
 	defer common.CloseIfExists(tempUDPConn)
 	if err != nil {
 		if inbound.Source.IsValid() {
@@ -156,6 +152,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 				To:     dest,
 				Status: log.AccessAccepted,
 				Reason: "",
+				Email:  inbound.User.Email,
 			})
 		}
 		if inbound.CanSpliceCopy == 2 {
@@ -163,7 +160,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		}
 		w := proxy.NewReplyWriter(conn) // Elarni: an interrupted reply ends with a RST, a finished one with a FIN
 		err := dispatcher.DispatchLink(
-			ctx, dest, &transport.Link{
+			ctx, dest, &buf.Link{
 				Reader: reader,
 				Writer: w,
 			},
@@ -209,7 +206,7 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 	if s.socketFlows != nil {
 		return s.handleUDPSocket(ctx, conn, dispatcher)
 	}
-	udpServer := udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
+	udpServer := routing.NewUDPDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
 		payload := packet.Payload
 		errors.LogDebug(ctx, "writing back UDP response with ", payload.Len(), " bytes")
 
@@ -238,7 +235,7 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 		conn.Write(udpMessage.Bytes())
 		udpMessage.Release()
 	})
-	defer udpServer.RemoveRay()
+	defer udpServer.Close()
 
 	inbound := session.InboundFromContext(ctx)
 
@@ -290,12 +287,13 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 					To:     destination,
 					Status: log.AccessAccepted,
 					Reason: "",
+					Email:  inbound.User.Email,
 				})
 			}
 
 			payload.UDP = &destination
 
-			if !s.cone || dest == nil {
+			if dest == nil {
 				dest = &destination
 			}
 
@@ -327,7 +325,7 @@ func (s *Server) handleUDPSocket(ctx context.Context, conn stat.Connection, disp
 		ctx = session.ContextWithInbound(ctx, &newInbound)
 		errors.LogInfo(ctx, "client UDP connection from ", source)
 	}
-	serve := func(ctx context.Context, destination net.Destination, link *transport.Link) {
+	serve := func(ctx context.Context, destination net.Destination, link *buf.Link) {
 		ctx = c.ContextWithID(ctx, session.NewID())
 		// each flow is routed on its own: fresh outbounds and content, which DispatchLink writes
 		ctx = session.SubContextFromMuxInbound(ctx)
@@ -372,10 +370,4 @@ func (s *Server) handleUDPSocket(ctx context.Context, conn stat.Connection, disp
 			return err
 		}
 	}
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ServerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewServer(ctx, config.(*ServerConfig))
-	}))
 }

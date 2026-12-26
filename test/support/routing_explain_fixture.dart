@@ -24,6 +24,7 @@ Map<String, Object?> _withGeoFiles(Map<String, Object?> payload) => switch (payl
 };
 
 final explainCases = fixtureCases('routing_explain.json');
+final policyExplainCases = fixtureCases('routing_explain.json', key: 'policyCases');
 
 final routingPresetsFixture = Map<String, Object?>.unmodifiable(
   liveDomain('routingPresets', const {}),
@@ -123,9 +124,8 @@ mixin FakeRoutingExplain implements RoutingExplain {
   @override
   Future<DnsDraftData> dnsDraft({
     required Map<String, Object?> profile,
-    List<String>? managedListIds,
   }) async => DnsDraftData.fromMap(
-    await _explain('dnsDraft', dnsDraftPayload(profile: profile, managedListIds: managedListIds)),
+    await _explain('dnsDraft', dnsDraftPayload(profile: profile)),
   );
 
   @override

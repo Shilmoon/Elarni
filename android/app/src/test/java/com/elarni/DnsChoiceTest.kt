@@ -1,20 +1,10 @@
 package com.elarni
 
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Before
 import org.junit.Test
 
 class DnsChoiceTest {
-    @Before fun installFixture() {
-        RoutingPresets.setLoaderForTest { fixture("routing_presets.json") }
-    }
-
-    @After fun resetPresets() {
-        RoutingPresets.resetForTest()
-    }
-
     private fun saved(flag: Boolean, mode: String) = JSONObject().put("useDNSFromJSON", flag).put("profileDNSMode", mode).put("socksPort", 10890)
     private fun pair(value: JSONObject) = value.getBoolean("useDNSFromJSON") to value.getString("profileDNSMode")
 
@@ -44,7 +34,7 @@ class DnsChoiceTest {
     // Custom DNS is chosen on purpose: a load keeps it whatever the old flag said, and a save keeps it.
     @Test fun customDnsIsKeptByALoadAndASave() {
         for (flag in listOf(true, false)) {
-            val value = saved(flag, "custom").put("customDNS", RoutingPresets.current().customDnsDefaults)
+            val value = saved(flag, "custom").put("customDNS", RoutingPresets.load().customDnsDefaults)
             assertEquals(!flag, DnsChoice.migrate(value))
             assertEquals(true to "custom", pair(value))
             assertFalse(DnsChoice.migrate(value))
@@ -53,7 +43,7 @@ class DnsChoiceTest {
     }
 
     @Test fun customDnsKeepsOnlyItsResolverKeys() {
-        val presets = RoutingPresets.current()
+        val presets = RoutingPresets.load()
         val profile = presets.customDnsDefaults.put("Name", "Profile").put("DirectSites", org.json.JSONArray(listOf("domain:example.test")))
             .put("DnsHosts", JSONObject().put("fixture.test", "192.0.2.1")).put("DomesticDNSDomains", org.json.JSONArray(listOf("domain:example.test")))
         val fields = DnsChoice.customFields(profile)
@@ -63,9 +53,9 @@ class DnsChoiceTest {
 
     // The Routing card and the Settings tile name each resolver once: a DoH resolver by its URL's host.
     @Test fun customDnsSummaryNamesEachResolver() {
-        val defaults = RoutingPresets.current().customDnsDefaults
+        val defaults = RoutingPresets.load().customDnsDefaults
         assertEquals("1.1.1.1 · UDP", DnsChoice.customSummary(defaults))
-        val doh = RoutingPresets.current().customDnsDefaults.put("RemoteDNSType", "DoH").put("RemoteDNSDomain", "https://dns.example.test/dns-query").put("RemoteDNSIP", "192.0.2.53")
+        val doh = RoutingPresets.load().customDnsDefaults.put("RemoteDNSType", "DoH").put("RemoteDNSDomain", "https://dns.example.test/dns-query").put("RemoteDNSIP", "192.0.2.53")
         assertEquals("dns.example.test · DoH, 1.1.1.1 · UDP", DnsChoice.customSummary(doh))
         // A DoH URL with no host is named by its bootstrap address.
         assertEquals("192.0.2.53 · DoH, 1.1.1.1 · UDP", DnsChoice.customSummary(doh.put("RemoteDNSDomain", "")))

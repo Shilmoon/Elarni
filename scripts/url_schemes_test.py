@@ -1,4 +1,7 @@
-"""Every desktop URL scheme registration and link bound matches design/url_schemes.json."""
+"""The platform files' URL schemes and the Windows and Linux link bounds match design/url_schemes.json.
+
+test/desktop_link_bounds_test.dart checks the schemes and bounds of lib/desktop_proxy.dart, and
+macos/Checks/NativeControlChecks.swift the macOS bounds."""
 import json
 from pathlib import Path
 import plistlib
@@ -25,16 +28,6 @@ def parse_literal_list(body, item_pattern, label):
     if not re.fullmatch(rf'\s*(?:{item_pattern}(?:\s*,\s*{item_pattern})*\s*,?\s*)?', body):
         raise AssertionError(f'Unexpected token or separator in {label}')
     return re.findall(item_pattern, body)
-
-
-def dart_schemes(text):
-    match = re.search(
-        r'final\s+scheme\s*=\s*Uri\.tryParse\(value\)\?\.scheme\.toLowerCase\(\);\s*'
-        r'if\s*\(\s*!\s*\{([^}]*)\}\.contains\(scheme\)\s*\)',
-        text, re.S)
-    if not match:
-        raise AssertionError('Could not locate scheme set in lib/desktop_proxy.dart')
-    return parse_literal_list(match[1], r"'([^'\\]+)'", 'lib/desktop_proxy.dart')
 
 
 def windows_schemes(text):
@@ -123,11 +116,6 @@ class UrlSchemesManifestTest(unittest.TestCase):
         self.max_bytes = self.manifest['maxLinkBytes']
         self.max_queued = self.manifest['maxQueuedLinks']
 
-    def assert_bound(self, text, pattern, expected, label):
-        match = re.search(pattern, text, re.S)
-        self.assertIsNotNone(match, f'Missing {label}')
-        self.assertEqual(eval_int_product(match[1]), expected, label)
-
     def test_manifest_is_canonical(self):
         self.assertEqual(len(self.schemes), 16)
         self.assertEqual(len(set(self.schemes)), len(self.schemes))
@@ -136,9 +124,8 @@ class UrlSchemesManifestTest(unittest.TestCase):
         self.assertEqual(self.max_bytes, 4 * 1024 * 1024)
         self.assertEqual(self.max_queued, 16)
 
-    def test_all_five_desktop_sites_match_manifest_order(self):
+    def test_every_platform_file_matches_manifest_order(self):
         sites = {
-            'lib/desktop_proxy.dart': dart_schemes(read_text('lib/desktop_proxy.dart')),
             'windows/runner/flutter_window.cpp': windows_schemes(read_text('windows/runner/flutter_window.cpp')),
             'linux/com.elarni.Elarni.desktop': linux_desktop_schemes(read_text('linux/com.elarni.Elarni.desktop')),
             'macos/Runner/Info.plist': macos_plist_schemes((ROOT / 'macos/Runner/Info.plist').read_bytes()),
@@ -147,16 +134,6 @@ class UrlSchemesManifestTest(unittest.TestCase):
         for site, found in sites.items():
             with self.subTest(site=site):
                 self.assertEqual(found, self.schemes, f'{site} drifted from design/url_schemes.json')
-
-    def test_dart_handle_links_enforces_manifest_bounds(self):
-        fn = re.search(r'Future<void>\s+_handleLinks\([^)]*\)\s+async\s*\{(.*?)\n  \}',
-                       read_text('lib/desktop_proxy.dart'), re.S)
-        self.assertIsNotNone(fn)
-        self.assert_bound(fn[1], r'values\.take\((\d+)\)', self.max_queued, 'Dart queue cap')
-        self.assert_bound(
-            fn[1],
-            rf"utf8\.encode\(value\)\.length\s*>\s*({INT_PRODUCT})\s*\)\s*throw\s+desktopError\('import_too_large'\)",
-            self.max_bytes, 'Dart UTF-8 byte cap')
 
     def test_windows_wm_copydata_bounds_and_nul_terminator_contract(self):
         # Windows argv converts UTF-16 to UTF-8 before WM_COPYDATA transport.
@@ -169,16 +146,6 @@ class UrlSchemesManifestTest(unittest.TestCase):
             r'const_cast<char\*>\(argument\.c_str\(\)\)\};')
         check_windows_bounds(sender, read_text('windows/runner/flutter_window.cpp'), self.max_bytes, self.max_queued)
 
-    def test_macos_deep_link_inbox_enforces_manifest_bounds(self):
-        inbox = re.search(r'enum\s+RoutingDeepLinkInbox\s*\{(.*?)\n\}',
-                          read_text('macos/Runner/AppDelegate.swift'), re.S)
-        self.assertIsNotNone(inbox)
-        self.assert_bound(inbox[1], rf'guard\s+value\.utf8\.count\s*<=\s*({INT_PRODUCT})\s+else',
-                          self.max_bytes, 'macOS UTF-8 byte cap')
-        self.assert_bound(inbox[1], r'guard\s+pending\.count\s*<\s*(\d+)\s+else',
-                          self.max_queued, 'macOS queue cap')
-        self.assertIn('pending.removeAll()', inbox[1])
-
     def test_linux_desktop_host_links_enforces_manifest_bounds(self):
         check_linux_bounds(read_text('linux/runner/desktop_host.cc'), self.max_bytes, self.max_queued)
 
@@ -188,8 +155,6 @@ class UrlSchemesManifestTest(unittest.TestCase):
         for commented in ('/* "incy", */', '// "incy",\n'):
             with self.assertRaises(AssertionError):
                 macos_delegate_schemes(read_text('macos/Runner/AppDelegate.swift').replace('"incy",', commented))
-        with self.assertRaises(AssertionError):
-            dart_schemes(read_text('lib/desktop_proxy.dart').replace("'elarni',", "'elarni', \"extra\","))
 
         sender, receiver = read_text('windows/runner/main.cpp'), read_text('windows/runner/flutter_window.cpp')
         for bad_s, bad_r in [

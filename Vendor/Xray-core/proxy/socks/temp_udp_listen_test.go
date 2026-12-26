@@ -21,7 +21,7 @@ func TestTempUDPConnClosesBeforeAndAfterTimeoutSetup(t *testing.T) {
 			left, right := net.Pipe()
 			defer left.Close()
 			defer right.Close()
-			conn := socks.NewTempUDPConn(udp, left, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			conn := socks.NewTempUDPConn(t.Context(), udp, left, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			defer func() {
 				if value := recover(); value != nil {
 					t.Fatalf("closing UDP association panicked: %v", value)
@@ -60,7 +60,7 @@ func TestTempUDPConnReadsOnlyItsClient(t *testing.T) {
 	defer stranger.Close()
 	left, right := net.Pipe()
 	defer right.Close()
-	conn := socks.NewTempUDPConn(udp, left, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	conn := socks.NewTempUDPConn(t.Context(), udp, left, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	conn.SetTimeout(time.Minute)
 	defer conn.Close()
 	reader := buf.NewPacketReader(conn)
@@ -98,7 +98,7 @@ func benchmarkAssociation(b *testing.B) (*socks.TempUDPConn, net.PacketConn) {
 		b.Fatal(err)
 	}
 	left, right := net.Pipe()
-	conn := socks.NewTempUDPConn(udp, left, client.LocalAddr().(*net.UDPAddr))
+	conn := socks.NewTempUDPConn(b.Context(), udp, left, client.LocalAddr().(*net.UDPAddr))
 	conn.SetTimeout(time.Hour)
 	b.Cleanup(func() { conn.Close(); client.Close(); right.Close() })
 	return conn, client

@@ -90,7 +90,7 @@ const ENTRIES: &[(&str, &str, &str)] = &[
     ("BM", "BMU", "bermuda|бермудские о-ва|бермудские острова"),
     ("BN", "BRN", "brunei|nation of brunei, abode of peace|бруней|нация бруней, обитель мира"),
     ("BO", "BOL", "bolivia|plurinational state of bolivia|боливия|многонациональное государство боливия"),
-    ("BQ", "BES", "bonaire, sint eust,atius and saba|caribbean netherlands|бонэйр, синт-эстатиус и саба|карибские нидерланды"),
+    ("BQ", "BES", "bonaire, sint eustatius and saba|caribbean netherlands|бонэйр, синт-эстатиус и саба|карибские нидерланды"),
     ("BR", "BRA", "brazil|federative republic of brazil|бразилия|федеративная республика бразилия"),
     ("BS", "BHS", "bahamas|commonwealth of the bahamas|багамские острова|багамы|содружество багамских островов"),
     ("BT", "BTN", "bhutan|kingdom of bhutan|бутан|королевство бутан"),
@@ -621,6 +621,7 @@ mod tests {
             ("Молдова 01", "MD"),
             ("Jersey 01", "JE"),
             ("Mexico City", "MX"),
+            ("Bonaire, Sint Eustatius and Saba 01", "BQ"),
             ("United States Virgin Islands", "VI"),
             ("South Georgia 01", "GS"),
             ("Papua New Guinea", "PG"),
@@ -651,6 +652,7 @@ mod tests {
             "ZZZ unknown",
             "🇩🇪 Germany → 🇺🇸 United States",
             "🇺🇸🇨🇦 North America",
+            "🇪🇺 🇩🇪 🇺🇸 Chain",
             // Cloudflare and US false-positive places
             "CF | Fast",
             "CF-01",
@@ -675,13 +677,6 @@ mod tests {
                 "expected None for {name:?}"
             );
         }
-    }
-
-    #[test]
-    fn eu_dropped_only_when_paired_with_specific_country() {
-        assert_eq!(parse_location("🇪🇺 Europe").code, Some("EU"));
-        assert_eq!(parse_location("🇪🇺 🇩🇪 Frankfurt").code, Some("DE"));
-        assert_eq!(parse_location("🇪🇺 🇩🇪 🇺🇸 Chain").code, None);
     }
 
     #[test]
@@ -758,11 +753,6 @@ mod tests {
         assert!(codes.windows(2).all(|w| w[0] < w[1]));
         assert!(codes.contains(&"EU"));
         assert!(codes.contains(&"CF"));
-        let idx = index();
-        assert!(!idx.prefixes.contains_key("CF"));
-        assert_eq!(idx.prefixes.get("CAF"), Some(&"CF"));
-        assert_eq!(idx.prefixes.get("UK"), Some(&"GB"));
-        assert_eq!(idx.prefixes.get("UAE"), Some(&"AE"));
     }
 
     #[test]

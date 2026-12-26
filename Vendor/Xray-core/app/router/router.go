@@ -7,28 +7,26 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	routing_dns "github.com/xtls/xray-core/features/routing/dns"
 )
 
-// Router is an implementation of routing.Router.
+// Router selects an outbound handler for a request. Its zero value disables routing rules.
 type Router struct {
 	domainStrategy Config_DomainStrategy
-	rules          atomic.Pointer[[]*Rule]
 	script         *scriptEngine
 	balancers      atomic.Pointer[map[string]*Balancer]
 	dns            dns.Client
 
 	ctx         context.Context
 	ohm         outbound.Manager
-	dispatcher  routing.Dispatcher
+	observer    observatory.Observatory
 	mu          sync.Mutex
 	publication atomic.Uint64 // Odd while handlers and rules are being published together.
 	// Elarni: whether this router holds the TUN's socket-owner prefetch (net.HoldSocketOwnerPrefetch).
@@ -96,12 +94,12 @@ func (r *Router) HasProcessRules() bool {
 }
 
 // Init initializes the Router.
-func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm outbound.Manager, dispatcher routing.Dispatcher) error {
+func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm outbound.Manager, observer observatory.Observatory) error {
 	r.domainStrategy = config.DomainStrategy
 	r.dns = d
 	r.ctx = ctx
 	r.ohm = ohm
-	r.dispatcher = dispatcher
+	r.observer = observer
 	if ohm != nil {
 		r.ownProxies = newProxyGuard(ohm)
 	}
@@ -114,10 +112,8 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	emptyRules := []*Rule{}
-	r.rules.Store(&emptyRules)
 	r.balancers.Store(&map[string]*Balancer{})
-	r.state.Store(&routerState{ownRules: emptyRules})
+	r.state.Store(&routerState{})
 	if err := r.ReloadRules(config, false); err != nil {
 		return err
 	}
@@ -226,17 +222,11 @@ func (r *Router) matchRoute(ctx routing.Context, mode matchMode) (routing.Route,
 	st := r.loadState()
 	chosen := r.pinnedOf(ctx, st)
 	currentRules := mode == matchCurrentRules
-	if mode == matchFreshSnapshot {
-		if chosen == nil {
-			chosen = st.current
-		} else if chosen.explicitPin {
+	if mode == matchFreshSnapshot && chosen != nil {
+		if chosen.explicitPin {
 			currentRules = true
-		} else if chosen.set != nil {
-			chosen = st.latestOf(chosen.set.name)
-		} else if st.current == nil || st.current.set == nil {
-			chosen = st.current
 		} else {
-			chosen = st.latestOf("")
+			chosen = st.latestOf(chosen.RuleSet())
 		}
 	}
 	if decisionPinned != nil {
@@ -267,8 +257,10 @@ func (r *Router) matchRoute(ctx routing.Context, mode matchMode) (routing.Route,
 	}, rule, nil
 }
 
-// AddRule implements routing.Router.
 func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
+	if r.state.Load() == nil {
+		return common.ErrNoClue
+	}
 	inst, err := config.GetInstance()
 	if err != nil {
 		return err
@@ -284,6 +276,9 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 var reloadRulesCopied func()
 
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+	if r.state.Load() == nil {
+		return common.ErrNoClue
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.reloadRules(config, shouldAppend, nil)
@@ -297,18 +292,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 func (r *Router) ReloadPublishing(base *Config, sets map[string]*Config, publish func()) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if publish != nil {
-		apply := publish
-		publish = func() {
-			r.publication.Add(1)
-			apply()
-		}
-		defer func() {
-			if r.publication.Load()&1 != 0 {
-				r.publication.Add(1)
-			}
-		}()
-	}
+	defer r.endPublication()
 	if sets != nil {
 		_, _, err := r.reloadRuleSets(base, sets, nil, publish)
 		return err
@@ -322,6 +306,7 @@ func (r *Router) published(publish func(), lists ...[]*Rule) {
 	if publish == nil {
 		return
 	}
+	r.publication.Add(1)
 	publish()
 	if r.ownProxies == nil {
 		return
@@ -330,6 +315,13 @@ func (r *Router) published(publish func(), lists ...[]*Rule) {
 		for _, rule := range rules {
 			r.ownProxies.guard(rule)
 		}
+	}
+}
+
+// endPublication ends the publication that published began, if it ran. Holds r.mu.
+func (r *Router) endPublication() {
+	if r.publication.Load()&1 != 0 {
+		r.publication.Add(1)
 	}
 }
 
@@ -372,7 +364,6 @@ func (r *Router) reloadRules(config *Config, shouldAppend bool, publish func()) 
 	r.published(publish, newRules[len(newRules)-len(config.Rule):])
 
 	r.balancers.Store(&newBalancers)
-	r.rules.Store(&newRules)
 	r.commitRulesReloadLocked(st, newRules, nil, r.initialized)
 	r.holdOwnerPrefetch(r.everyRule())
 	if !shouldAppend {
@@ -410,12 +401,11 @@ func (r *Router) build(config *Config, oldRules []*Rule, oldBalancers map[string
 		if _, found := newBalancers[rule.Tag]; found {
 			return failed(errors.New("duplicate balancer tag"))
 		}
-		balancer, err := rule.Build(r.ohm, r.dispatcher)
+		balancer, err := rule.Build(r.ctx, r.ohm, r.observer)
 		if err != nil {
 			return failed(err)
 		}
 		balancer.tag = rule.Tag
-		balancer.InjectContext(r.ctx)
 		// Elarni: a balancer that stays keeps the outbound it was told to use. Failover in the core
 		// selects its server that way, and a change of the per-app rules replaces every balancer.
 		if old, kept := oldBalancers[rule.Tag]; kept {
@@ -445,7 +435,7 @@ func (r *Router) build(config *Config, oldRules []*Rule, oldBalancers map[string
 		}
 		existTags[rr.RuleTag] = true
 		if wh := rule.GetWebhook(); wh != nil {
-			notifier, err := NewWebhookNotifier(wh)
+			notifier, err := NewWebhookNotifier(r.ctx, wh)
 			if err != nil {
 				return failed(err)
 			}
@@ -468,8 +458,10 @@ func (r *Router) build(config *Config, oldRules []*Rule, oldBalancers map[string
 	return newRules, newBalancers, nil
 }
 
-// RemoveRule implements routing.Router.
 func (r *Router) RemoveRule(tag string) error {
+	if r.state.Load() == nil {
+		return common.ErrNoClue
+	}
 	if tag == "" {
 		return errors.New("empty tag name!")
 	}
@@ -492,16 +484,14 @@ func (r *Router) RemoveRule(tag string) error {
 			removed = append(removed, rule)
 		}
 	}
-	r.rules.Store(&newRules)
 	r.commitRulesReloadLocked(st, newRules, nil, len(removed) > 0 && r.initialized)
 	r.holdOwnerPrefetch(newRules)
 	closeWebhooks(removed)
 	return nil
 }
 
-// ListRule implements routing.Router
 func (r *Router) ListRule() []routing.Route {
-	rules := *r.rules.Load()
+	rules := r.loadState().ownRules
 	ruleList := make([]routing.Route, 0, len(rules))
 	for _, rule := range rules {
 		ruleList = append(ruleList, &Route{
@@ -528,10 +518,10 @@ func (r *Router) pickRouteInternal(ctx routing.Context, st *routerState, chosen 
 	// through the pinned protected primary remote resolver without local system DNS fallback.
 	withDNS := func(base routing.Context) routing.Context {
 		if chosen != nil && chosen.hasPolicies {
-			lookupCtx := routing.ContextWithSkipSystemDNS(routing.ContextWithPinned(context.Background(), chosen), true)
-			return routing_dns.ContextWithDNSClientAndContext(base, client, lookupCtx)
+			lookupCtx := routing.ContextWithSkipSystemDNS(routing.ContextWithPinned(r.ctx, chosen), true)
+			return contextWithDNSClient(lookupCtx, base, client)
 		}
-		return routing_dns.ContextWithDNSClient(base, client)
+		return contextWithDNSClient(r.ctx, base, client)
 	}
 	if domainStrategy == Config_IpOnDemand && !skipDNSResolve && len(ctx.GetTargetIPs()) == 0 {
 		ctx = withDNS(ctx)
@@ -644,7 +634,6 @@ func (r *Router) guardOwnProxies() {
 	anyChanged := false
 	if rules, changed := guarded(ownRules); changed {
 		ownRules = rules
-		r.rules.Store(&rules)
 		anyChanged = true
 	}
 	// Elarni: and of every rule set, in use or not.
@@ -702,11 +691,6 @@ func (r *Router) Close() error {
 	return nil
 }
 
-// Type implements common.HasType.
-func (*Router) Type() interface{} {
-	return routing.RouterType()
-}
-
 // GetOutboundGroupTags implements routing.Route.
 func (r *Route) GetOutboundGroupTags() []string {
 	return r.outboundGroupTags
@@ -754,14 +738,7 @@ func (r *Route) RouteGeneration() uint64 {
 	return r.routeGeneration
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		r := new(Router)
-		if err := core.RequireFeatures(ctx, func(d dns.Client, ohm outbound.Manager, dispatcher routing.Dispatcher) error {
-			return r.Init(ctx, config.(*Config), d, ohm, dispatcher)
-		}); err != nil {
-			return nil, err
-		}
-		return r, nil
-	}))
+// Enabled reports whether routing was configured.
+func (r *Router) Enabled() bool {
+	return r != nil && r.state.Load() != nil
 }

@@ -127,9 +127,7 @@ def isolated(core, user, protocol='vless', appimage=None):
             assert 'Uid:\t'+str(account.pw_uid)+'\t' in status,'Launcher retained root'
             assert 'Gid:\t'+str(account.pw_gid)+'\t' in status,'Launcher retained root group'
             if result=='no':
-                owner.send('runVPN',request)
-                reply=owner.replies.get(timeout=15)
-                assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
+                owner.request('runVPN',request,success=False,expected_error='elevation_denied')
                 owner.close();vpn['wait_clean']()
                 print('elevation-denied: passed',flush=True)
             else:
@@ -204,27 +202,21 @@ def isolated(core, user, protocol='vless', appimage=None):
             # Without this account in the unit, Connect takes pkexec, which polkit refuses.
             unit.write_text(SERVICE_UNIT.format(helper=helper,users=account.pw_uid+1))
             owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
-            owner.send('runVPN',request)
-            reply=owner.replies.get(timeout=15)
-            assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
+            owner.request('runVPN',request,success=False,expected_error='elevation_denied')
             assert len(accepted)==1,'An unlisted account dialed the service'
             owner.close();vpn['wait_clean']()
             # A socket unit other than the one Elarni writes is not dialed.
             unit.write_text(SERVICE_UNIT.format(helper=helper,users=account.pw_uid))
             socket_unit.write_text(SOCKET_UNIT.replace('MaxConnections=16\n','MaxConnections=17\n'))
             owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
-            owner.send('runVPN',request)
-            reply=owner.replies.get(timeout=15)
-            assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
+            owner.request('runVPN',request,success=False,expected_error='elevation_denied')
             assert len(accepted)==1,'A changed socket unit was dialed'
             owner.close();vpn['wait_clean']()
             # A broker started with accounts the unit file no longer holds refuses before the hello.
             socket_unit.write_text(SOCKET_UNIT)
             stale.append('ExecStart='+helper+' --linux-broker '+str(account.pw_uid)+','+str(account.pw_uid+1))
             owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
-            owner.send('runVPN',request)
-            reply=owner.replies.get(timeout=15)
-            assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
+            owner.request('runVPN',request,success=False,expected_error='elevation_denied')
             assert len(accepted)==2,'The stale broker was not dialed: '+str(accepted)
             try:assert services[1].wait(timeout=10)==1,'The stale broker did not refuse'
             except subprocess.TimeoutExpired:raise AssertionError('The stale broker kept its connection')

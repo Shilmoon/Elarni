@@ -55,15 +55,8 @@ func isASCII(text string) bool {
 
 // WindowsTunnelConfig is an independent elevation boundary. It accepts the
 // compiled client graph but reconstructs every privileged local resource.
-func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePolicy) ([]byte, error) {
+func WindowsTunnelConfig(raw []byte, adapter string, policy *WindowsRoutePolicy) ([]byte, error) {
 	invalid := errors.New("invalid_vpn_config")
-	if len(policies) > 1 {
-		return nil, invalid
-	}
-	var policy *WindowsRoutePolicy
-	if len(policies) == 1 {
-		policy = policies[0]
-	}
 	routes, err := WindowsRoutes(policy)
 	if err != nil {
 		return nil, err
@@ -159,8 +152,8 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		if !ok {
 			return nil, invalid
 		}
-		protocolVal, _, _, protoDup := foldedField(outbound, "protocol")
-		tagVal, _, _, tagDup := foldedField(outbound, "tag")
+		protocolVal, _, _, protoDup := FoldedField(outbound, "protocol")
+		tagVal, _, _, tagDup := FoldedField(outbound, "tag")
 		if protoDup || tagDup {
 			return nil, invalid
 		}
@@ -169,11 +162,11 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		if !protocols[protocol] || isReservedWindowsDNSTag(obTag) {
 			return nil, invalid
 		}
-		if psVal, _, hasPS, psDup := foldedField(outbound, "proxysettings"); psDup {
+		if psVal, _, hasPS, psDup := FoldedField(outbound, "proxysettings"); psDup {
 			return nil, invalid
 		} else if hasPS && psVal != nil {
 			if psMap, ok := psVal.(map[string]any); ok {
-				if ptVal, _, hasPT, ptDup := foldedField(psMap, "tag"); ptDup {
+				if ptVal, _, hasPT, ptDup := FoldedField(psMap, "tag"); ptDup {
 					return nil, invalid
 				} else if hasPT && ptVal != nil {
 					if pt, ok := ptVal.(string); !ok || isReservedWindowsDNSTag(pt) {
@@ -182,15 +175,15 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 				}
 			}
 		}
-		if ssVal, _, hasSS, ssDup := foldedField(outbound, "streamsettings"); ssDup {
+		if ssVal, _, hasSS, ssDup := FoldedField(outbound, "streamsettings"); ssDup {
 			return nil, invalid
 		} else if hasSS && ssVal != nil {
 			if ssMap, ok := ssVal.(map[string]any); ok {
-				if soVal, _, hasSO, soDup := foldedField(ssMap, "sockopt"); soDup {
+				if soVal, _, hasSO, soDup := FoldedField(ssMap, "sockopt"); soDup {
 					return nil, invalid
 				} else if hasSO && soVal != nil {
 					if soMap, ok := soVal.(map[string]any); ok {
-						if dpVal, _, hasDP, dpDup := foldedField(soMap, "dialerproxy"); dpDup {
+						if dpVal, _, hasDP, dpDup := FoldedField(soMap, "dialerproxy"); dpDup {
 							return nil, invalid
 						} else if hasDP && dpVal != nil {
 							if dp, ok := dpVal.(string); !ok || isReservedWindowsDNSTag(dp) {
@@ -205,7 +198,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			policyBlockFound = true
 		}
 		if protocol == "dns" {
-			settingsVal, _, _, sDup := foldedField(outbound, "settings")
+			settingsVal, _, _, sDup := FoldedField(outbound, "settings")
 			if sDup {
 				return nil, invalid
 			}
@@ -213,7 +206,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			if obTag != "" {
 				dnsOutbounds[obTag] = settings
 			}
-			if v, _, _, dup := foldedField(settings, "checkipv6"); dup {
+			if v, _, _, dup := FoldedField(settings, "checkipv6"); dup {
 				return nil, invalid
 			} else if v == true {
 				checkIPv6 = true
@@ -323,8 +316,8 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	// only), non-A/AAAA types return empty without inventing an unconfigured resolver. HTTPS
 	// records stay empty: their address hints bypass FakeDNS.
 	dns, _ := config["dns"].(map[string]any)
-	dnsTagVal, _, _, dnsTagDup := foldedField(dns, "tag")
-	dnsServersVal, _, _, dnsServersDup := foldedField(dns, "servers")
+	dnsTagVal, _, _, dnsTagDup := FoldedField(dns, "tag")
+	dnsServersVal, _, _, dnsServersDup := FoldedField(dns, "servers")
 	if dnsTagDup || dnsServersDup {
 		return nil, invalid
 	}
@@ -379,7 +372,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		if !ok {
 			return nil, invalid
 		}
-		setsVal, setsKey, hasSets, setsDup := foldedField(object, "sets")
+		setsVal, setsKey, hasSets, setsDup := FoldedField(object, "sets")
 		if setsDup || !hasSets || setsKey != "sets" {
 			return nil, invalid
 		}
@@ -392,7 +385,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			if !ok {
 				return nil, invalid
 			}
-			setRoutingVal, setRoutingKey, hasSetRouting, setRoutingDup := foldedField(set, "routing")
+			setRoutingVal, setRoutingKey, hasSetRouting, setRoutingDup := FoldedField(set, "routing")
 			if setRoutingDup || !hasSetRouting || setRoutingKey != "routing" {
 				return nil, invalid
 			}
@@ -407,7 +400,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			if !ok && setRouting["rules"] != nil {
 				return nil, invalid
 			}
-			setDNSVal, setDNSKey, hasSetDNS, setDNSDup := foldedField(set, "dns")
+			setDNSVal, setDNSKey, hasSetDNS, setDNSDup := FoldedField(set, "dns")
 			if setDNSDup || (hasSetDNS && setDNSKey != "dns") {
 				return nil, invalid
 			}
@@ -415,8 +408,8 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			if !ok && setDNSVal != nil {
 				return nil, invalid
 			}
-			setDNSTagVal, _, _, setDNSTagDup := foldedField(setDNS, "tag")
-			setDNSServersVal, _, _, setDNSServersDup := foldedField(setDNS, "servers")
+			setDNSTagVal, _, _, setDNSTagDup := FoldedField(setDNS, "tag")
+			setDNSServersVal, _, _, setDNSServersDup := FoldedField(setDNS, "servers")
 			if setDNSTagDup || setDNSServersDup {
 				return nil, invalid
 			}
@@ -424,7 +417,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			if tag, _ := setDNSTagVal.(string); tag != dnsTag {
 				return nil, invalid
 			}
-			itsVal, itsKey, hasIts, itsDup := foldedField(set, "dnsoutbounds")
+			itsVal, itsKey, hasIts, itsDup := FoldedField(set, "dnsoutbounds")
 			if itsDup || (hasIts && itsKey != "dnsOutbounds") {
 				return nil, invalid
 			}
@@ -445,7 +438,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 					settings = given
 				}
 				if settingsMap, _ := settings.(map[string]any); settingsMap != nil {
-					if v, _, _, dup := foldedField(settingsMap, "checkipv6"); dup {
+					if v, _, _, dup := FoldedField(settingsMap, "checkipv6"); dup {
 						return nil, invalid
 					} else if v == true {
 						setCheckIPv6 = true
@@ -519,7 +512,7 @@ func dnsForwardTarget(servers any) (string, int, string) {
 
 // foldedField looks up canonical (already folded via jsonKey) inside obj using Xray's
 // encoding/json key-folding rules, reporting duplicates if multiple keys fold to canonical.
-func foldedField(obj map[string]any, canonical string) (val any, actualKey string, exists bool, dup bool) {
+func FoldedField(obj map[string]any, canonical string) (val any, actualKey string, exists bool, dup bool) {
 	for k, v := range obj {
 		if jsonKey(k) == canonical {
 			if exists {
@@ -614,7 +607,7 @@ func validateWindowsPolicyRouting(routing map[string]any, hasPolicy bool, policy
 		}
 		seenRouting[folded] = true
 	}
-	if rawRules, rulesKey, exists, dup := foldedField(routing, "rules"); dup {
+	if rawRules, rulesKey, exists, dup := FoldedField(routing, "rules"); dup {
 		return false
 	} else if exists && rawRules != nil {
 		// Reject alternate casing (e.g. "Rules") because WindowsTunnelConfig prepends into
@@ -650,7 +643,7 @@ func validateWindowsPolicyRouting(routing map[string]any, hasPolicy bool, policy
 			}
 		}
 	}
-	rawBalancers, _, exists, dup := foldedField(routing, "balancers")
+	rawBalancers, _, exists, dup := FoldedField(routing, "balancers")
 	if dup {
 		return false
 	}

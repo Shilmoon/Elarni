@@ -18,7 +18,8 @@ class PingSelectionTest {
 
     @Test fun aTestThatDidNotRunAgainstTheServerDoesNotCount() {
         for (code in listOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "assets_unavailable",
-            "probe_busy", "probe_cancelled", "cancelled", "not_found", "invalid_input", "invalid_target", "invalid_assets", "storage_corrupt", "storage_unavailable"))
+            "probe_busy", "probe_cancelled", "probe_queue_timeout", "probe_network_changed", "probe_scheduler_closed", "probe_rate_limited",
+            "probe_budget_exhausted", "probe_permit_expired", "cancelled", "not_found", "invalid_input", "invalid_target", "invalid_assets", "storage_corrupt", "storage_unavailable"))
             assertFalse(code, pingUnreachable(node, failed(code), time))
     }
 

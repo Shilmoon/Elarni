@@ -150,40 +150,6 @@ struct RuleChipView: View {
   }
 }
 
-/// A group of the Rules step: its tag, then its rules in at most two rows of chips, then how many more.
-struct RuleLane: View {
-  let action: RuleAction
-  let chips: [RuleChip]
-  let tagWidth: CGFloat
-  /// The rule a check stops at in this group.
-  var ring: String?
-  /// A check stops in another group.
-  var dim = false
-  @State private var width: CGFloat = 0
-  var body: some View {
-    HStack(alignment: .top, spacing: 8) {
-      RuleTag(action: action).frame(width: tagWidth, alignment: .leading).padding(.top, 2)
-      chipRows.frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width = $0 }
-    }
-    .padding(.vertical, 7)
-    .opacity(dim ? routingDimmed : 1)
-    .accessibilityElement(children: .contain)
-    .accessibilityIdentifier("routing.lane.\(action.rawValue)\(dim ? ".dim" : "")")
-  }
-  private var chipRows: some View {
-    let pinned = Set(chips.indices.filter { chips[$0].rule == ring })
-    let folded = RuleChips.fold(widths: chips.map { RuleChips.width($0.text, badge: RuleChipView.badge($0.overlap)) },
-      moreWidth: { RuleChips.width(String(localized: "\($0) more")) }, width: width > 0 ? width : 200, spacing: 5, rows: 2, pinned: pinned)
-    return FlowLayout(spacing: 5, lineSpacing: 5) {
-      ForEach(folded.shown, id: \.self) { index in
-        RuleChipView(chip: chips[index], ring: chips[index].rule == ring, dim: ring != nil && chips[index].rule != ring)
-      }
-      if folded.more > 0 { MoreChip(count: folded.more, dim: ring != nil) }
-    }
-  }
-}
-
 /// "N more": the chips that do not fit in two rows.
 struct MoreChip: View {
   let count: Int
@@ -274,11 +240,11 @@ struct PolicyTargetTag: View {
       } else {
         RuleTag(action: .proxy, compact: compact)
       }
-    case .server(_, _, let label, _, _, let blocked, _):
+    case .server(let label, _, let blocked, _):
       let text = label ?? String(localized: "Server")
       let colors = blocked ? RoutingColors.failure : RoutingColors.tag(.proxy)
       pill(text: text, icon: blocked ? "exclamationmark.triangle.fill" : "server.rack", colors: colors)
-    case .group(_, _, let name, _, let state, let blocked, _, _, let active, _, _, _):
+    case .group(let name, let state, let blocked, _, let active, _):
       let base = name ?? String(localized: "Server group")
       let text = (!compact && (state == .ready || state == .degraded) && active?.label != nil) ? "\(base) · \(active!.label!)" : base
       let colors: (background: Color, foreground: Color) = switch state {

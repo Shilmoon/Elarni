@@ -48,12 +48,7 @@ type sourceDir struct {
 }
 
 func (d *sourceDir) Close() error {
-	if d == nil || d.handle == 0 || d.handle == windows.InvalidHandle {
-		return nil
-	}
-	handle := d.handle
-	d.handle = 0
-	return windows.CloseHandle(handle)
+	return windows.CloseHandle(d.handle)
 }
 
 func openSourceDir(source string, asCaller func(func() error) error) (*sourceDir, error) {

@@ -96,6 +96,16 @@
           }
         }
       }
+    },
+    "Status unavailable" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Состояние недоступно"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

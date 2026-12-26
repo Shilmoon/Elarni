@@ -8,12 +8,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/cache"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features"
-	"github.com/xtls/xray-core/features/dns"
 )
 
 type Holder struct {
@@ -37,10 +35,6 @@ func (fkdns *Holder) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.A
 		return fkdns.GetFakeIPForDomain(domain)
 	}
 	return []net.Address{}
-}
-
-func (*Holder) Type() interface{} {
-	return (*dns.FakeDNSEngine)(nil)
 }
 
 func (fkdns *Holder) Start() error {
@@ -107,7 +101,7 @@ func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
 // of names and addresses with its lock, which both share from then on, and the pool keeps it when next starts
 // (Elarni). A switch of the tunnel's core calls it before the new core starts: the apps go on sending to the
 // addresses the old core gave them, through the new one. Each is a FakeDNS engine of a core, or nil.
-func TakeOver(next, previous features.Feature) {
+func TakeOver(next, previous dns.FakeDNSEngine) {
 	older := holders(previous)
 	for _, holder := range holders(next) {
 		for i, old := range older {
@@ -123,7 +117,7 @@ func TakeOver(next, previous features.Feature) {
 }
 
 // holders are the pools of a FakeDNS engine.
-func holders(engine features.Feature) []*Holder {
+func holders(engine dns.FakeDNSEngine) []*Holder {
 	switch engine := engine.(type) {
 	case *HolderMulti:
 		return slices.Clone(engine.holders)
@@ -152,11 +146,7 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 	ipBytes := make([]byte, ipWidth)
 	var ip net.Address
 	for {
-		if bigIntIP.BitLen() > bits {
-			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
-		}
-		bigIntIP.FillBytes(ipBytes)
-		ip = net.IPAddress(ipBytes)
+		ip = net.IPAddress(bigIntIP.FillBytes(ipBytes))
 
 		// if we run for a long time, we may go back to beginning and start seeing the IP in use
 		if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
@@ -164,12 +154,7 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 		}
 
 		bigIntIP = bigIntIP.Add(bigIntIP, big.NewInt(1))
-		if bigIntIP.BitLen() > bits {
-			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
-			continue
-		}
-		bigIntIP.FillBytes(ipBytes)
-		if !fkdns.ipRange.Contains(net.IP(ipBytes)) {
+		if bigIntIP.BitLen() > bits || !fkdns.ipRange.Contains(bigIntIP.FillBytes(ipBytes)) {
 			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
 		}
 	}
@@ -232,10 +217,6 @@ func (h *HolderMulti) GetDomainFromFakeDNS(ip net.Address) string {
 	return ""
 }
 
-func (h *HolderMulti) Type() interface{} {
-	return (*dns.FakeDNSEngine)(nil)
-}
-
 func (h *HolderMulti) Start() error {
 	for _, v := range h.holders {
 		if v.config != nil && v.config.IpPool != "" && v.config.LruSize != 0 {
@@ -274,24 +255,4 @@ func NewFakeDNSHolderMulti(conf *FakeDnsPoolMulti) (*HolderMulti, error) {
 		return nil, err
 	}
 	return holderMulti, nil
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*FakeDnsPool)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		var f *Holder
-		var err error
-		if f, err = NewFakeDNSHolderConfigOnly(config.(*FakeDnsPool)); err != nil {
-			return nil, err
-		}
-		return f, nil
-	}))
-
-	common.Must(common.RegisterConfig((*FakeDnsPoolMulti)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		var f *HolderMulti
-		var err error
-		if f, err = NewFakeDNSHolderMulti(config.(*FakeDnsPoolMulti)); err != nil {
-			return nil, err
-		}
-		return f, nil
-	}))
 }

@@ -16,7 +16,6 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
@@ -102,11 +101,11 @@ type restoreScene struct {
 }
 
 type sceneOptions struct {
-	amnezia   bool
-	ctx       context.Context        // the first dial's, which the bind dials its sockets with; Background when nil
-	sockopt   *internet.SocketConfig // the outbound's socket settings
-	finalMask *finalmask.FinalMask
-	holdLoss  bool
+	amnezia  bool
+	ctx      context.Context        // the first dial's, which the bind dials its sockets with; Background when nil
+	sockopt  *internet.SocketConfig // the outbound's socket settings
+	udpMasks []internet.UDPMask
+	holdLoss bool
 }
 
 func newRestoreScene(t *testing.T, amnezia bool) *restoreScene {
@@ -175,8 +174,8 @@ func newRestoreSceneWith(t *testing.T, o sceneOptions) *restoreScene {
 		}})
 	s.fixture = f
 	s.handler = f.handler
-	if o.sockopt != nil || o.finalMask != nil {
-		f.handler.streamSettings = &internet.MemoryStreamConfig{SocketSettings: o.sockopt, FinalMask: o.finalMask}
+	if o.sockopt != nil || o.udpMasks != nil {
+		f.handler.streamSettings = &internet.MemoryStreamConfig{FinalMask: internet.NewFinalMask(nil, o.udpMasks, o.sockopt)}
 	}
 	ctx := o.ctx
 	if ctx == nil {
@@ -276,38 +275,27 @@ func forBothEngines(t *testing.T, test func(t *testing.T, amnezia bool)) {
 
 // Regression: a network change whose new socket failed to open took the device down, and the next
 // change only rebound the down device, which opens nothing. Flows an app held through the tunnel stayed
-// dead until the app opened a new one, the only thing that brought the device back up.
-func TestWireGuardComesBackAfterAFailedRebind(t *testing.T) {
+// dead until the app opened a new one, the only thing that brought the device back up. Each change after a
+// failing one must try the new path again, and the one that works must open one socket: Up opens it itself,
+// and a rebind right after would close it with the first handshake initiation sent from it, so the reply
+// would find no socket.
+func TestWireGuardRestoresOnceAfterFailedChanges(t *testing.T) {
 	forBothEngines(t, func(t *testing.T, amnezia bool) {
-		s := newRestoreScene(t, amnezia)
-		if n := s.move(true); n != 1 {
-			t.Errorf("the failing change tried %d sockets, want 1", n)
-		}
-		s.resetServerPeer(t)
-		n := s.move(false)
-		s.expectRestoredEcho(t, "the held flow stayed dead after the next change")
-		if n != 1 {
-			t.Errorf("the next change opened %d sockets, want 1", n)
-		}
-	})
-}
-
-// Regression: each change after a failing one must try the new path again, and the one that works must
-// open one socket: Up opens it itself, and a rebind right after would close it with the first handshake
-// initiation sent from it, so the reply would find no socket.
-func TestWireGuardRestoresOnceAfterRepeatedFailedChanges(t *testing.T) {
-	forBothEngines(t, func(t *testing.T, amnezia bool) {
-		s := newRestoreScene(t, amnezia)
-		for i := range 3 {
-			if n := s.move(true); n != 1 {
-				t.Errorf("failing change %d tried %d sockets, want 1", i+1, n)
-			}
-		}
-		s.resetServerPeer(t)
-		n := s.move(false)
-		s.expectRestoredEcho(t, "the held flow stayed dead after the change that worked")
-		if n != 1 {
-			t.Errorf("the change that worked opened %d sockets, want 1", n)
+		for _, failures := range []int{1, 3} {
+			t.Run(fmt.Sprintf("failures=%d", failures), func(t *testing.T) {
+				s := newRestoreScene(t, amnezia)
+				for i := range failures {
+					if n := s.move(true); n != 1 {
+						t.Errorf("failing change %d tried %d sockets, want 1", i+1, n)
+					}
+				}
+				s.resetServerPeer(t)
+				n := s.move(false)
+				s.expectRestoredEcho(t, "the held flow stayed dead after the change that worked")
+				if n != 1 {
+					t.Errorf("the change that worked opened %d sockets, want 1", n)
+				}
+			})
 		}
 	})
 }
@@ -338,50 +326,6 @@ func TestWireGuardIgnoresTheCloseOfAReplacedSocket(t *testing.T) {
 					t.Errorf("the tunnel opened %d sockets after the late close, want 0", n)
 				}
 			})
-		}
-	})
-}
-
-// The socket closing under the bind still takes the device down, and the next change brings it back up
-// for the flows held through it.
-func TestWireGuardComesBackAfterItsSocketClosed(t *testing.T) {
-	forBothEngines(t, func(t *testing.T, amnezia bool) {
-		s := newRestoreScene(t, amnezia)
-		b := s.handler.bind
-		b.mu.Lock()
-		socket := b.PacketConn
-		b.mu.Unlock()
-		socket.Close() // as the system does
-		for deadline := time.Now().Add(10 * time.Second); ; {
-			b.mu.Lock()
-			down := b.PacketConn == nil
-			b.mu.Unlock()
-			if down {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("the device stayed up on a closed socket")
-			}
-			time.Sleep(time.Millisecond)
-		}
-		s.resetServerPeer(t)
-		n := s.move(false)
-		s.expectRestoredEcho(t, "the held flow stayed dead after the change")
-		if n != 1 {
-			t.Errorf("the change opened %d sockets, want 1", n)
-		}
-	})
-}
-
-// Control: a change whose new socket opens rebinds the device, and the held flow goes on.
-func TestWireGuardRebindKeepsAHeldFlow(t *testing.T) {
-	forBothEngines(t, func(t *testing.T, amnezia bool) {
-		s := newRestoreScene(t, amnezia)
-		if n := s.move(false); n != 1 {
-			t.Errorf("the change opened %d sockets, want 1", n)
-		}
-		if !s.flow.echoes(echoTimeout) {
-			t.Error("the held flow stopped after the rebind")
 		}
 	})
 }
@@ -443,38 +387,42 @@ func TestWireGuardKeepsItsSocketWhereThePlatformMovesSockets(t *testing.T) {
 	})
 }
 
-// Where the platform moves sockets, a device a closed socket took down (the platform closes one it cannot
-// move) still comes back up on the next change that opens a socket, and tries again on each one after a
-// change whose socket failed to open.
-func TestWireGuardComesBackUpWhereThePlatformMovesSockets(t *testing.T) {
+// The socket closing under the bind takes the device down, and the next change that opens a socket brings it
+// back up for the flows held through it, also after a change whose socket failed to open; and so where the
+// platform moves sockets, which closes one it cannot move.
+func TestWireGuardComesBackAfterItsSocketClosed(t *testing.T) {
 	forBothEngines(t, func(t *testing.T, amnezia bool) {
-		for _, failedFirst := range []bool{false, true} {
-			t.Run(fmt.Sprintf("failedFirst=%t", failedFirst), func(t *testing.T) {
-				withPacketMover(t, func() string { return "" })
-				s := newRestoreScene(t, amnezia)
-				socket, _ := s.socket()
-				socket.Close() // as the platform does with a socket that cannot move
-				for deadline := time.Now().Add(10 * time.Second); ; {
-					if now, _ := s.socket(); now == nil {
-						break
+		for _, mover := range []bool{false, true} {
+			for _, failedFirst := range []bool{false, true} {
+				t.Run(fmt.Sprintf("mover=%t/failedFirst=%t", mover, failedFirst), func(t *testing.T) {
+					if mover {
+						withPacketMover(t, func() string { return "" })
 					}
-					if time.Now().After(deadline) {
-						t.Fatal("the device stayed up on a closed socket")
+					s := newRestoreScene(t, amnezia)
+					socket, _ := s.socket()
+					socket.Close() // as the system does, or the platform with a socket that cannot move
+					for deadline := time.Now().Add(10 * time.Second); ; {
+						if now, _ := s.socket(); now == nil {
+							break
+						}
+						if time.Now().After(deadline) {
+							t.Fatal("the device stayed up on a closed socket")
+						}
+						time.Sleep(time.Millisecond)
 					}
-					time.Sleep(time.Millisecond)
-				}
-				if failedFirst {
-					if n := s.move(true); n != 1 {
-						t.Errorf("the failing change tried %d sockets, want 1", n)
+					if failedFirst {
+						if n := s.move(true); n != 1 {
+							t.Errorf("the failing change tried %d sockets, want 1", n)
+						}
 					}
-				}
-				s.resetServerPeer(t)
-				n := s.move(false)
-				s.expectRestoredEcho(t, "the held flow stayed dead after the change")
-				if n != 1 {
-					t.Errorf("the change opened %d sockets, want 1", n)
-				}
-			})
+					s.resetServerPeer(t)
+					n := s.move(false)
+					s.expectRestoredEcho(t, "the held flow stayed dead after the change")
+					if n != 1 {
+						t.Errorf("the change opened %d sockets, want 1", n)
+					}
+				})
+			}
 		}
 	})
 }
@@ -587,11 +535,11 @@ type wrapperPacketConn struct {
 
 type noopUDPMask struct{}
 
-func (noopUDPMask) WrapPacketConnClient(raw net.PacketConn, _ *xnet.Destination, _ *finalmask.Dialer) (net.PacketConn, error) {
+func (noopUDPMask) WrapPacketConnClient(_ context.Context, raw net.PacketConn, _ *xnet.Destination, _ *internet.MaskDialer) (net.PacketConn, error) {
 	return &wrapperPacketConn{PacketConn: raw}, nil
 }
 
-func (noopUDPMask) WrapPacketConnServer(raw net.PacketConn, _ net.Addr, _ *finalmask.ListenConfig) (net.PacketConn, error) {
+func (noopUDPMask) WrapPacketConnServer(_ context.Context, raw net.PacketConn) (net.PacketConn, error) {
 	return raw, nil
 }
 
@@ -600,16 +548,7 @@ func (noopUDPMask) WrapPacketConnServer(raw net.PacketConn, _ net.Addr, _ *final
 // and rebind on a network change so a closed inner socket cannot leave the tunnel permanently dead.
 func TestWireGuardFinalMaskIsUntrackedAndRebinds(t *testing.T) {
 	withPacketMover(t, func() string { return "" })
-	fm := finalmask.NewFinalMask(nil, []finalmask.UDPMask{noopUDPMask{}}, nil, nil,
-		func(ctx context.Context, dest xnet.Destination) (net.PacketConn, net.Addr, error) {
-			conn, err := internet.DialSystem(ctx, dest, nil)
-			if err != nil {
-				return nil, nil, err
-			}
-			wrapper := conn.(*xnet.PacketConnWrapper)
-			return wrapper.PacketConn, wrapper.Dest, nil
-		}, nil)
-	s := newRestoreSceneWith(t, sceneOptions{finalMask: fm})
+	s := newRestoreSceneWith(t, sceneOptions{udpMasks: []internet.UDPMask{noopUDPMask{}}})
 	if s.handler.bind.socketMoves() {
 		t.Fatal("FinalMask bind reported socketMoves() == true, want false")
 	}

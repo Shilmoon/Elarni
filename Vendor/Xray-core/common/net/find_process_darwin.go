@@ -5,6 +5,7 @@ package net
 import (
 	"bytes"
 	"encoding/binary"
+	"iter"
 	"net"
 	"net/netip"
 	"os"
@@ -80,52 +81,71 @@ var darwinSocketTables = map[string]*processTable{
 	"udp": {fetch: func(uint32) ([]byte, error) { return unix.SysctlRaw("net.inet.udp.pcblist_n") }},
 }
 
+// darwinSocketRecords reads the records of a socket table, with the table's generation.
 // pcblist_n uses length/kind records aligned to 8 bytes, with pack(4) fields.
 // Layout: Apple's bsd/{netinet/in_pcb.h,sys/socketvar.h}; export/grouping:
 // https://github.com/apple/darwin-xnu/blob/main/bsd/netinet/in_pcblist.c
 // These are private ABI records: validate lengths and the PCB handle before use.
-func darwinSocketPID(table []byte, network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) (int32, error) {
+func darwinSocketRecords(table []byte) (generation uint64, records iter.Seq2[[]byte, error], err error) {
 	invalid := errors.New("invalid Darwin socket table")
 	if len(table) < 24 {
-		return 0, invalid
+		return 0, nil, invalid
 	}
 	headerSize := int(binary.NativeEndian.Uint32(table[:4]))
 	if headerSize < 24 || (headerSize+7)&^7 > len(table) {
-		return 0, invalid
+		return 0, nil, invalid
 	}
-	generation := binary.NativeEndian.Uint64(table[8:16])
+	return binary.NativeEndian.Uint64(table[8:16]), func(yield func([]byte, error) bool) {
+		if headerSize == len(table) { // an empty kernel table has no footer
+			return
+		}
+		for offset := (headerSize + 7) &^ 7; len(table)-offset >= 8; {
+			size := int(binary.NativeEndian.Uint32(table[offset:]))
+			aligned := (size + 7) &^ 7
+			if size < 8 || aligned > len(table)-offset {
+				break
+			}
+			if size == 24 && offset+size == len(table) { // final xinpgen
+				return
+			}
+			record := table[offset : offset+size]
+			kind := binary.NativeEndian.Uint32(record[4:8])
+			if kind == darwinRecordPCB && size < 104 || kind == darwinRecordSocket && size < 76 {
+				break
+			}
+			if !yield(record, nil) {
+				return
+			}
+			offset += aligned
+		}
+		yield(nil, invalid)
+	}, nil
+}
+
+const (
+	darwinRecordSocket = 0x001 // XSO_SOCKET / xsocket_n
+	darwinRecordPCB    = 0x010 // XSO_INPCB / xinpcb_n
+)
+
+func darwinSocketPID(table []byte, network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) (int32, error) {
+	generation, records, err := darwinSocketRecords(table)
+	if err != nil {
+		return 0, err
+	}
 	protocol := uint32(unix.IPPROTO_TCP)
 	if network == "udp" {
 		protocol = unix.IPPROTO_UDP
 	}
 	var pcb, socket []byte
 	var found int32
-	complete := headerSize == len(table) // an empty kernel table has no footer
-	for offset := (headerSize + 7) &^ 7; offset < len(table); {
-		if len(table)-offset < 8 {
-			return 0, invalid
+	for record, err := range records {
+		if err != nil {
+			return 0, err
 		}
-		size := int(binary.NativeEndian.Uint32(table[offset:]))
-		aligned := (size + 7) &^ 7
-		if size < 8 || aligned > len(table)-offset {
-			return 0, invalid
-		}
-		if size == 24 && offset+size == len(table) { // final xinpgen
-			complete = true
-			break
-		}
-		record := table[offset : offset+size]
-		offset += aligned
 		switch binary.NativeEndian.Uint32(record[4:8]) {
-		case 0x010: // XSO_INPCB / xinpcb_n
-			if size < 104 {
-				return 0, invalid
-			}
+		case darwinRecordPCB:
 			pcb = record
-		case 0x001: // XSO_SOCKET / xsocket_n
-			if size < 76 {
-				return 0, invalid
-			}
+		case darwinRecordSocket:
 			socket = record
 		default:
 			continue
@@ -169,9 +189,6 @@ func darwinSocketPID(table []byte, network string, src netip.Addr, srcPort uint1
 			return 0, errors.New("ambiguous process match")
 		}
 		found = pid
-	}
-	if !complete {
-		return 0, invalid
 	}
 	return found, nil
 }
@@ -294,24 +311,15 @@ func darwinProcPIDFDSocketInfo(pid, fd int32, buf []byte) bool {
 	return errno == 0 && int32(n) >= darwinSocketFDInfoSize
 }
 
-func darwinLibprocSocketPID(network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) (int32, error) {
+// darwinProcessSockets gives the pid and the socket_fdinfo of every socket of the processes this
+// one may look into. The next socket overwrites the info.
+func darwinProcessSockets(yield func(pid int32, info []byte) bool) {
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
-		return 0, nil
-	}
-	wantProto := int32(unix.IPPROTO_TCP)
-	wantKind := int32(darwinSockInfoTCP)
-	if network == "udp" {
-		wantProto = unix.IPPROTO_UDP
-		wantKind = darwinSockInfoIn
-	}
-	wantFlag := byte(2) // INI_IPV6
-	if src.Is4() {
-		wantFlag = 1 // INI_IPV4
+		return
 	}
 	euid := uint32(os.Geteuid())
-	var sbuf [darwinSocketFDInfoSize]byte
-	var found int32
+	var info [darwinSocketFDInfoSize]byte
 	for _, proc := range procs {
 		pid := proc.Proc.P_pid
 		if pid <= 0 {
@@ -329,31 +337,47 @@ func darwinLibprocSocketPID(network string, src netip.Addr, srcPort uint16, dst 
 				continue
 			}
 			fd := int32(binary.NativeEndian.Uint32(fds[off : off+4]))
-			if !darwinProcPIDFDSocketInfo(pid, fd, sbuf[:]) {
-				continue
+			if darwinProcPIDFDSocketInfo(pid, fd, info[:]) && !yield(pid, info[:]) {
+				return
 			}
-			if int32(binary.NativeEndian.Uint32(sbuf[256:260])) != wantKind ||
-				int32(binary.NativeEndian.Uint32(sbuf[180:184])) != wantProto {
-				continue
-			}
-			fam := int32(binary.NativeEndian.Uint32(sbuf[184:188]))
-			if fam != unix.AF_INET && fam != unix.AF_INET6 {
-				continue
-			}
-			if sbuf[288]&wantFlag == 0 || binary.BigEndian.Uint16(sbuf[268:270]) != srcPort ||
-				!darwinAddrMatchesOrUnspecified(sbuf[312:328], src) {
-				continue
-			}
-			foreignPort := binary.BigEndian.Uint16(sbuf[264:266])
-			if dst.IsValid() && !(network == "udp" && foreignPort == 0 && darwinBytesAreZero(sbuf[296:312])) &&
-				(foreignPort != dstPort || !darwinAddrMatches(sbuf[296:312], dst)) {
-				continue
-			}
-			if found != 0 && found != pid {
-				return 0, errors.New("ambiguous process match")
-			}
-			found = pid
 		}
+	}
+}
+
+func darwinLibprocSocketPID(network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) (int32, error) {
+	wantProto := int32(unix.IPPROTO_TCP)
+	wantKind := int32(darwinSockInfoTCP)
+	if network == "udp" {
+		wantProto = unix.IPPROTO_UDP
+		wantKind = darwinSockInfoIn
+	}
+	wantFlag := byte(2) // INI_IPV6
+	if src.Is4() {
+		wantFlag = 1 // INI_IPV4
+	}
+	var found int32
+	for pid, sbuf := range darwinProcessSockets {
+		if int32(binary.NativeEndian.Uint32(sbuf[256:260])) != wantKind ||
+			int32(binary.NativeEndian.Uint32(sbuf[180:184])) != wantProto {
+			continue
+		}
+		fam := int32(binary.NativeEndian.Uint32(sbuf[184:188]))
+		if fam != unix.AF_INET && fam != unix.AF_INET6 {
+			continue
+		}
+		if sbuf[288]&wantFlag == 0 || binary.BigEndian.Uint16(sbuf[268:270]) != srcPort ||
+			!darwinAddrMatchesOrUnspecified(sbuf[312:328], src) {
+			continue
+		}
+		foreignPort := binary.BigEndian.Uint16(sbuf[264:266])
+		if dst.IsValid() && !(network == "udp" && foreignPort == 0 && darwinBytesAreZero(sbuf[296:312])) &&
+			(foreignPort != dstPort || !darwinAddrMatches(sbuf[296:312], dst)) {
+			continue
+		}
+		if found != 0 && found != pid {
+			return 0, errors.New("ambiguous process match")
+		}
+		found = pid
 	}
 	return found, nil
 }

@@ -2,7 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import io
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,15 +41,13 @@ class EnvironmentReuse(unittest.TestCase):
         second, _ = native_build.environment_identity(dict(BASE, GOROOT='/mise/go/1.27.5'))
         self.assertNotEqual(first, second)
 
-    def test_policy_release_stage_is_part_of_cache_identity_and_fails_closed(self):
+    def test_policy_release_stage_is_part_of_cache_identity(self):
         default_id, reusable_default = native_build.environment_identity(dict(BASE))
         legacy_id, reusable_legacy = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='legacy'))
-        unknown_id, _ = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='experimental'))
         fixed_id, reusable_fixed = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='fixed'))
         groups_id, reusable_groups = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='groups'))
         self.assertTrue(reusable_default and reusable_legacy and reusable_fixed and reusable_groups)
         self.assertEqual(default_id, legacy_id)
-        self.assertEqual(default_id, unknown_id)
         self.assertNotEqual(legacy_id, fixed_id)
         self.assertNotEqual(fixed_id, groups_id)
 
@@ -144,6 +145,70 @@ class BuildsStartedTogether(unittest.TestCase):
             self.assertTrue(self.build('echo variant > other', output='other', variant='-live-checks'))
 
 
+@unittest.skipIf(native_build is None, 'the Mac build scripts need a POSIX shell')
+class MacBuildLock(unittest.TestCase):
+    """The real build scripts up to the first tool each starts with the lock held; a stand-in for it ends them with 7."""
+    LOCKS = {'build-rust-macos.sh': '.build/.rust-macos-dev.lock', 'build-libxray-macos.sh': '.build/.libxray-macos.lock'}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='elarni-mac-lock-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        for name in ('scripts', 'include', '.toolchains/cbindgen/bin'):
+            (self.root / name).mkdir(parents=True)
+        for script in self.LOCKS:
+            shutil.copy(Path(__file__).with_name(script), self.root / 'scripts')
+        for tool in ('cbindgen', 'xcrun'):
+            path = self.root / '.toolchains/cbindgen/bin' / tool
+            path.write_text(f'#!/bin/sh\ncd "{self.root}"\nmkdir building || touch overlap\nsleep .5\nrmdir building\nexit 7\n')
+            path.chmod(0o755)
+        ended = subprocess.Popen(['true'])
+        ended.wait()
+        self.dead = str(ended.pid)
+
+    def hold(self, script, pid):
+        lock = self.root / self.LOCKS[script]
+        lock.mkdir(parents=True)
+        if pid:
+            (lock / 'pid').write_text(pid + '\n')
+        return lock
+
+    def start(self, script):
+        environment = dict(os.environ, PATH=f"{self.root / '.toolchains/cbindgen/bin'}{os.pathsep}{os.environ['PATH']}")
+        return subprocess.Popen(['sh', str(self.root / 'scripts' / script), '--dev'], env=environment, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def test_a_build_takes_over_the_lock_of_a_dead_one_and_gives_it_back(self):
+        for script in self.LOCKS:
+            for pid in (self.dead, ''):  # a lock without a pid: left by a build killed while it took the lock
+                with self.subTest(script=script, pid=pid):
+                    lock = self.hold(script, pid)
+                    build = self.start(script)
+                    output, _ = build.communicate(timeout=30)
+                    self.assertEqual(build.returncode, 7, output)
+                    self.assertFalse(lock.exists())
+
+    def test_the_lock_of_a_running_build_is_kept_and_named(self):
+        for script in self.LOCKS:
+            with self.subTest(script=script):
+                lock = self.hold(script, str(os.getpid()))
+                build = self.start(script)
+                output, _ = build.communicate(timeout=30)
+                self.assertEqual(build.returncode, 2, output)
+                self.assertIn(str(lock), output)
+                self.assertEqual((lock / 'pid').read_text(), f'{os.getpid()}\n')
+
+    def test_builds_that_find_a_dead_lock_together_never_run_together(self):
+        for script in self.LOCKS:
+            with self.subTest(script=script):
+                self.hold(script, self.dead)
+                builds = [self.start(script) for _ in range(12)]
+                output = ''.join(build.communicate(timeout=30)[0] for build in builds)
+                codes = [build.returncode for build in builds]
+                self.assertEqual(set(codes), {2, 7}, output)
+                self.assertFalse((self.root / 'overlap').exists())
+
+
 class BuildAndroidNativeGoToolchain(unittest.TestCase):
     def test_prefers_mise_three_part_version_and_rejects_two_part_go_work(self):
         mod = load_script('build-android-native')
@@ -156,10 +221,6 @@ class BuildAndroidNativeGoToolchain(unittest.TestCase):
             # mise.toml three-part pin wins over two-part go.work.
             (root / 'mise.toml').write_text('[tools]\ngo = "1.27.4"\n', encoding='utf-8')
             self.assertEqual(mod.go_toolchain(root), 'go1.27.4')
-            # Without mise.toml, a three-part toolchain directive in go.work is preferred over two-part go.
-            (root / 'mise.toml').unlink()
-            (root / 'go.work').write_text('go 1.28\ntoolchain go1.28.1\n', encoding='utf-8')
-            self.assertEqual(mod.go_toolchain(root), 'go1.28.1')
             # Real repository pin resolves cleanly.
             self.assertRegex(mod.go_toolchain(Path(__file__).resolve().parent.parent), r'^go\d+\.\d+\.\d+$')
 

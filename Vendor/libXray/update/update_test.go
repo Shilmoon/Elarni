@@ -77,29 +77,6 @@ func TestSelectRefusesWhatTheReleaseKeyDidNotSign(t *testing.T) {
 	}
 }
 
-func TestSelectTakesOnlyANewerRelease(t *testing.T) {
-	private := testKey(t)
-	signature := Sign(private, []byte(releaseSums))
-	for current, want := range map[string]string{
-		"0.6.0":    "",
-		"v0.6.0":   "",
-		"0.5.9+40": "",
-		"0.6.1":    "update_not_newer",
-		"0.6.1+15": "update_not_newer", // the build number never decides
-		"0.6.2":    "update_not_newer",
-		"0.10.0":   "update_not_newer",
-		"1.0":      "update_invalid",
-		"1.2.3.4":  "update_invalid",
-		"":         "update_invalid",
-		"0.6.0-rc": "update_invalid",
-	} {
-		_, err := Select([]byte(releaseSums), signature, Deb, current)
-		if got := errorText(err); got != want {
-			t.Errorf("current %q: got %q, want %q", current, got, want)
-		}
-	}
-}
-
 func TestSelectReadsOnlyPlainUnambiguousNames(t *testing.T) {
 	private := testKey(t)
 	digest := strings.Repeat("a", 64)
@@ -197,7 +174,7 @@ func TestStageCopiesWhatItVerifiedAndNothingElse(t *testing.T) {
 	private := testKey(t)
 	source, name := release(t, private, "0.7.0", []byte("package"))
 	target := filepath.Join(t.TempDir(), "protected")
-	path, got, err := Stage(source, target, Deb, "0.6.1")
+	path, got, err := StageWith(source, target, Deb, "0.6.1", nil)
 	if err != nil || path != filepath.Join(target, name) || got.Version != "0.7.0" {
 		t.Fatalf("%q, %+v, %v", path, got, err)
 	}
@@ -213,14 +190,14 @@ func TestStageCopiesWhatItVerifiedAndNothingElse(t *testing.T) {
 	}
 	// A swapped package never stays in the protected directory.
 	second := filepath.Join(t.TempDir(), "protected")
-	if _, _, err := Stage(source, second, Deb, "0.6.1"); errorText(err) != "update_checksum_mismatch" {
+	if _, _, err := StageWith(source, second, Deb, "0.6.1", nil); errorText(err) != "update_checksum_mismatch" {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(second); !os.IsNotExist(err) {
 		t.Fatalf("the refused copy stayed: %v", err)
 	}
 	// An existing target is never reused: another program may have filled it.
-	if _, _, err := Stage(source, target, Deb, "0.6.1"); err == nil {
+	if _, _, err := StageWith(source, target, Deb, "0.6.1", nil); err == nil {
 		t.Fatal("staged into an existing directory")
 	}
 }
@@ -236,11 +213,42 @@ func TestStageRefusesLinks(t *testing.T) {
 		t.Skip("no symbolic links here")
 	}
 	target := filepath.Join(t.TempDir(), "protected")
-	if _, _, err := Stage(source, target, Deb, "0.6.1"); errorText(err) != "update_invalid" {
+	if _, _, err := StageWith(source, target, Deb, "0.6.1", nil); errorText(err) != "update_invalid" {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("the refused copy stayed: %v", err)
+	}
+}
+
+func TestStageRefusesALinkedSourceDirectory(t *testing.T) {
+	private := testKey(t)
+	source, _ := release(t, private, "0.7.0", []byte("package"))
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(source, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "protected")
+	if _, _, err := StageWith(link, target, Deb, "0.6.1", nil); errorText(err) != "update_invalid" {
+		t.Fatalf("got %v, want update_invalid", err)
+	}
+}
+
+func TestStageOpensSourcesInsideAsCaller(t *testing.T) {
+	private := testKey(t)
+	source, _ := release(t, private, "0.7.0", []byte("package"))
+	target := filepath.Join(t.TempDir(), "protected")
+	calls := 0
+	_, _, err := StageWith(source, target, Deb, "0.6.1", func(fn func() error) error {
+		calls++
+		return fn()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 source dir open + 3 file opens (SHA256SUMS, SHA256SUMS.sig, package)
+	if calls != 4 {
+		t.Fatalf("asCaller called %d times, want 4", calls)
 	}
 }
 

@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
+	dns_feature "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/common/task"
-	dns_feature "github.com/xtls/xray-core/features/dns"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sync/singleflight"
@@ -65,9 +65,6 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 // Close ends the cache controller's periodic cleanup task, cancels background refreshes,
 // and releases cached entries (Elarni F5).
 func (c *CacheController) Close() error {
-	if c == nil {
-		return nil
-	}
 	c.Lock()
 	if c.closed {
 		c.Unlock()
@@ -76,31 +73,10 @@ func (c *CacheController) Close() error {
 	c.closed = true
 	c.ips = nil
 	c.dirtyips = nil
-	cancel := c.cancel
-	cleanup := c.cacheCleanup
 	c.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-	if cleanup != nil {
-		return cleanup.Close()
-	}
-	return nil
-}
-
-func (c *CacheController) context() context.Context {
-	if c == nil || c.ctx == nil {
-		return context.Background()
-	}
-	return c.ctx
-}
-
-func (c *CacheController) done() <-chan struct{} {
-	if c == nil || c.ctx == nil {
-		return nil
-	}
-	return c.ctx.Done()
+	c.cancel()
+	return c.cacheCleanup.Close()
 }
 
 // CacheCleanup clears expired items from cache
@@ -349,7 +325,6 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 	}
 
 	c.ips[req.domain] = newRec
-	startCleanup := !c.serveStale || c.serveExpiredTTL != 0
 	c.Unlock()
 
 	if pubRecord != nil {
@@ -361,20 +336,15 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
-	if startCleanup {
+	if !c.serveStale || c.serveExpiredTTL != 0 {
+		_ = c.cacheCleanup.Start()
+		// Start only sets the timer: one set behind a concurrent Close would hold the controller
+		// until it fires.
 		c.RLock()
 		closed := c.closed
 		c.RUnlock()
-		if !closed {
-			// Cleanup.Start returns a benign "nothing to do. stopping..." error if Close()
-			// concurrently closed/emptied the controller before the task ran; never panic.
-			_ = c.cacheCleanup.Start()
-			c.RLock()
-			closedAfter := c.closed
-			c.RUnlock()
-			if closedAfter {
-				_ = c.cacheCleanup.Close()
-			}
+		if closed {
+			_ = c.cacheCleanup.Close()
 		}
 	}
 }
@@ -382,9 +352,6 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 func (c *CacheController) findRecords(domain string) *record {
 	c.RLock()
 	defer c.RUnlock()
-	if c.closed {
-		return nil
-	}
 
 	rec := c.ips[domain]
 	if rec == nil && c.dirtyips != nil {

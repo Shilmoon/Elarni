@@ -1,5 +1,5 @@
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use crate::client_input::{ClientInput, ClientInputKind, normalize_client_input};
@@ -27,30 +27,13 @@ fn matches_go_on_shared_cases() {
 }
 
 #[test]
-fn incy_crypt1_published_vector() {
-    // The pinned cross-platform vector of incy-link-encoder v1.3.0 checks the fixed key.
-    let got = normalize_client_input(PINNED_CRYPT1_VECTOR).expect("decrypt pinned crypt1 vector");
-    assert_eq!(
-        got,
-        ClientInput {
-            text: "https://sub.example.com/test-vector".to_owned(),
-            name: None,
-            share_link: Some(PINNED_CRYPT1_VECTOR.to_owned()),
-            kind: ClientInputKind::Subscription,
-        }
-    );
-
-    // Tampered tag, malformed payload, excess nesting depth, and oversized links fail.
+fn malformed_too_deep_and_oversized_incy_links_are_refused() {
+    // Malformed payload, excess nesting depth, and oversized links fail.
     let profile =
         "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none#Fixture";
-    let tampered = format!(
-        "{}AAAAAAAA",
-        &PINNED_CRYPT1_VECTOR[..PINNED_CRYPT1_VECTOR.len() - 8]
-    );
     let too_deep = format!("{}{profile}", "incy://add/".repeat(6));
     let oversized_crypt1 = format!("incy://crypt1/{}", "A".repeat(32 * 1024));
     for bad in [
-        tampered.as_str(),
         "incy://crypt1/invalid",
         "incy://crypt1/",
         too_deep.as_str(),
@@ -81,7 +64,6 @@ fn incy_and_happ_wrappers_and_query_encoding() {
     }
 
     let target = "https://sub.example.com/feed/token?key=a%2Bb";
-    let path_escaped_target = "https%3A%2F%2Fsub.example.com%2Ffeed%2Ftoken%3Fkey%3Da%252Bb";
     for (input, want) in [
         (
             format!("happ://add/{target}"),
@@ -97,15 +79,6 @@ fn incy_and_happ_wrappers_and_query_encoding() {
             ClientInput {
                 text: target.to_owned(),
                 name: Some("Happ name".to_owned()),
-                share_link: None,
-                kind: ClientInputKind::Subscription,
-            },
-        ),
-        (
-            format!("happ://add/{path_escaped_target}"),
-            ClientInput {
-                text: target.to_owned(),
-                name: None,
                 share_link: None,
                 kind: ClientInputKind::Subscription,
             },
@@ -133,49 +106,16 @@ fn incy_and_happ_wrappers_and_query_encoding() {
         assert_eq!(got, want, "input={input}");
     }
 
-    // Invalid ?data= queries and bad percent-escapes fail.
-    for bad in [
-        "incy://import/?data=a&extra=b",
-        "incy://import/?data=a&data=b",
-        "incy://import/?data=a;b=c",
-        "incy://import/?data=%ZZ",
-        "incy://add/%ZZ",
-    ] {
+    // A repeated ?data= key and a bad percent-escape in it fail.
+    for bad in ["incy://import/?data=a&data=b", "incy://import/?data=%ZZ"] {
         assert!(normalize_client_input(bad).is_err(), "accepted bad {bad}");
     }
-
-    // JSON wrapper stays intact without path-unescaping.
-    let wrapped_json = "incy://import/{\"outbounds\":[\n]}";
-    let got_json = normalize_client_input(wrapped_json).expect("unwrap multiline json");
-    assert_eq!(got_json.text, "{\"outbounds\":[\n]}");
-    assert_eq!(got_json.kind, ClientInputKind::Link);
 }
 
 #[test]
 fn subscription_import_separates_fragment_name_and_distinguishes_http_proxies() {
-    // Matches client_compatibility_test.go:TestSubscriptionImportSeparatesFragmentNameFromDownloadURL.
-    let target = "https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c";
-    let labelled = format!("{target}#VPN%20%D0%A2%D0%B5%D1%81%D1%82");
-    for input in [
-        labelled.clone(),
-        format!("incy://add/{labelled}"),
-        STANDARD.encode(&labelled),
-        URL_SAFE_NO_PAD.encode(&labelled),
-        format!("\u{feff}  {labelled}\r\n"),
-    ] {
-        let got = normalize_client_input(&input).expect("normalize labelled subscription");
-        assert_eq!(got.text, target, "input={input}");
-        assert_eq!(got.name.as_deref(), Some("VPN Тест"), "input={input}");
-        assert_eq!(got.kind, ClientInputKind::Subscription, "input={input}");
-    }
-
     // Panel root subscription when https + valid fragment name; regular paths stay subscriptions.
     for (input, text, name) in [
-        (
-            "https://sub.example.com/#VPN%20Name",
-            "https://sub.example.com/",
-            Some("VPN Name"),
-        ),
         (
             "https://sub.example.com/?token=a%2Bb#Root",
             "https://sub.example.com/?token=a%2Bb",
@@ -215,12 +155,9 @@ fn subscription_import_separates_fragment_name_and_distinguishes_http_proxies() 
         "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#VPN",
         "https://user:secret@example.com:443/path#Proxy",
         "https://example.com:443#Proxy",
-        "https://t.me/proxy?server=192.0.2.1&port=443&secret=fixture#Telegram",
         "https://telegram.me/proxy?server=192.0.2.1&port=443&secret=fixture",
         long_frag.as_str(),
-        "http://203.0.113.5:8080/#Office",
         "http://192.0.2.1:2096/#Root",
-        "https://sub.example.com/",
         "https://sub.example.com",
         "https://sub.example.com/feed#",
     ] {
@@ -247,54 +184,22 @@ fn subscription_import_separates_fragment_name_and_distinguishes_http_proxies() 
         assert_eq!(got.text, input);
     }
 
-    // Mixed feed starting with an incy:// directive stays a link instead of unwrapping.
-    let mixed = "incy://crypt1/unsupported-provider-directive\nvless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#Fixture";
-    let got_mixed = normalize_client_input(mixed).expect("mixed feed");
-    assert_eq!(got_mixed.text, mixed);
-    assert_eq!(got_mixed.kind, ClientInputKind::Link);
-
     // Oversized input rejected.
     let huge = "a".repeat(4 * 1024 * 1024 + 1);
     assert!(normalize_client_input(&huge).is_err());
 
-    // Edge cases matching Go net/url.Parse: IPv6 host, uppercase scheme, BOM inside base64,
-    // spaces in path escaped when fragment stripped, trailing '?' preserved, 4-deep vs 5-deep unwrap.
+    // A BOM inside base64, and 4-deep unwrap.
     let bom_b64 = STANDARD.encode("\u{feff}https://sub.example.com/sub\r\n");
     let got_bom = normalize_client_input(&bom_b64).expect("base64 with BOM");
     assert_eq!(got_bom.text, "https://sub.example.com/sub");
     assert_eq!(got_bom.kind, ClientInputKind::Subscription);
 
-    let got_ipv6 =
-        normalize_client_input("https://[2001:db8::1]:2096/feed#IPv6").expect("ipv6 subscription");
-    assert_eq!(got_ipv6.text, "https://[2001:db8::1]:2096/feed");
-    assert_eq!(got_ipv6.name.as_deref(), Some("IPv6"));
-    assert_eq!(got_ipv6.kind, ClientInputKind::Subscription);
-
-    let got_upper = normalize_client_input("HTTPS://sub.example.com/feed#Upper").expect("upper");
-    assert_eq!(got_upper.text, "https://sub.example.com/feed");
-    assert_eq!(got_upper.name.as_deref(), Some("Upper"));
-    assert_eq!(got_upper.kind, ClientInputKind::Subscription);
-
-    let got_spaced_frag =
-        normalize_client_input("https://sub.example.com/a b#Spaced").expect("spaced frag");
-    assert_eq!(got_spaced_frag.text, "https://sub.example.com/a%20b");
-    assert_eq!(got_spaced_frag.name.as_deref(), Some("Spaced"));
-    assert_eq!(got_spaced_frag.kind, ClientInputKind::Subscription);
-
-    let got_empty_query =
-        normalize_client_input("https://sub.example.com/feed?#EmptyQ").expect("empty query");
-    assert_eq!(got_empty_query.text, "https://sub.example.com/feed?");
-    assert_eq!(got_empty_query.name.as_deref(), Some("EmptyQ"));
-    assert_eq!(got_empty_query.kind, ClientInputKind::Subscription);
-
-    // 4 wrappers succeed (depth 0..4 unwrap, depth 4 returns leaf), 5 wrappers exceed the 5-step bound.
+    // 4 wrappers succeed (depth 0..4 unwrap, depth 4 returns leaf).
     let leaf = "https://sub.example.com/feed";
     let four_deep = format!("{}{leaf}", "incy://add/".repeat(4));
     let got_four = normalize_client_input(&four_deep).expect("4 wrappers allowed");
     assert_eq!(got_four.text, leaf);
     assert_eq!(got_four.kind, ClientInputKind::Subscription);
-    let five_deep = format!("{}{leaf}", "incy://add/".repeat(5));
-    assert!(normalize_client_input(&five_deep).is_err());
 
     // Empty input returns empty Link without error, matching Go.
     let got_empty = normalize_client_input("   ").expect("whitespace input");

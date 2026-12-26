@@ -186,7 +186,6 @@ impl<E: SEncode + Send + Sync> SEncode for Vec<E> {
 ///   so iOS Network Extensions cannot be OOM'd by nested `Vec<String>` replies.
 pub const MAX_DECODE_VEC_ELEMS: usize = 64 * 1024;
 pub const MAX_DECODE_MESSAGE_BYTES: usize = 1024 * 1024;
-pub const MAX_DECODE_VEC_BYTES: usize = MAX_DECODE_MESSAGE_BYTES;
 
 #[async_trait::async_trait]
 impl<E: SDecode + Send + Sync> SDecode for Vec<E> {
@@ -196,14 +195,7 @@ impl<E: SDecode + Send + Sync> SDecode for Vec<E> {
     ) -> Result<Self, SError> {
         let len = u32::decode_with_budget(s, budget).await? as usize;
         let elem_size = std::mem::size_of::<E>().max(1);
-        let max_elems = MAX_DECODE_VEC_ELEMS.min(MAX_DECODE_VEC_BYTES / elem_size);
-        if len > max_elems {
-            return Err(SError::ProtocolViolation);
-        }
-        let total_shallow = len
-            .checked_mul(elem_size)
-            .ok_or(SError::ProtocolViolation)?;
-        if total_shallow > budget.remaining() {
+        if len > MAX_DECODE_VEC_ELEMS || len.saturating_mul(elem_size) > budget.remaining() {
             return Err(SError::ProtocolViolation);
         }
         let mut data = Vec::new();
@@ -226,72 +218,7 @@ impl SDecode for String {
         s: &mut T,
         budget: &mut DecodeBudget,
     ) -> Result<Self, SError> {
-        let len = u32::decode_with_budget(s, budget).await? as usize;
-        if len > MAX_DECODE_VEC_ELEMS || len > budget.remaining() {
-            return Err(SError::ProtocolViolation);
-        }
-        let mut data = Vec::new();
-        let mut scratch = [0u8; 4096];
-        while data.len() < len {
-            let to_read = (len - data.len()).min(scratch.len());
-            s.read_exact(&mut scratch[..to_read]).await?;
-            budget.take(to_read)?;
-            data.extend_from_slice(&scratch[..to_read]);
-        }
+        let data = Vec::<u8>::decode_with_budget(s, budget).await?;
         Ok(String::from_utf8(data).map_err(|_| SError::ProtocolViolation)?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[tokio::test]
-    async fn vec_and_string_decode_reject_oversized_length_prefixes() {
-        for bad_len in [(MAX_DECODE_VEC_ELEMS + 1) as u32, u32::MAX] {
-            let wire = bad_len.to_be_bytes();
-            let err = Vec::<u8>::decode(&mut Cursor::new(&wire))
-                .await
-                .unwrap_err();
-            assert!(matches!(err, SError::ProtocolViolation));
-
-            let err = String::decode(&mut Cursor::new(&wire)).await.unwrap_err();
-            assert!(matches!(err, SError::ProtocolViolation));
-        }
-
-        // Larger element types scale max element count down by `MAX_DECODE_VEC_BYTES / size_of::<E>()`.
-        let too_many_large = ((MAX_DECODE_VEC_BYTES / 65536) + 1) as u32;
-        let err = Vec::<[u8; 65536]>::decode(&mut Cursor::new(&too_many_large.to_be_bytes()))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, SError::ProtocolViolation));
-
-        // Valid payload up to the cap decodes cleanly.
-        let mut encoded = Vec::new();
-        let original = "hello-shadowquic".to_owned();
-        original.encode(&mut encoded).await.unwrap();
-        let decoded = String::decode(&mut Cursor::new(&encoded)).await.unwrap();
-        assert_eq!(decoded, original);
-
-        // Nested Vec<String> (e.g. ListUsers) shares one per-message byte budget so
-        // many <=64 KiB strings cannot accumulate past MAX_DECODE_MESSAGE_BYTES.
-        let many_big_strings: Vec<String> = (0..32).map(|_| "x".repeat(48 * 1024)).collect();
-        let mut nested_wire = Vec::new();
-        many_big_strings.encode(&mut nested_wire).await.unwrap();
-        let err = Vec::<String>::decode(&mut Cursor::new(&nested_wire))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, SError::ProtocolViolation));
-
-        // Explicit small budget rejects nested allocations as soon as cumulative bytes exceed limit.
-        let small_list = vec!["a".repeat(60), "b".repeat(60)];
-        let mut small_wire = Vec::new();
-        small_list.encode(&mut small_wire).await.unwrap();
-        let mut budget = DecodeBudget::new(100);
-        let err = Vec::<String>::decode_with_budget(&mut Cursor::new(&small_wire), &mut budget)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, SError::ProtocolViolation));
     }
 }

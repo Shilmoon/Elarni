@@ -438,8 +438,7 @@ fn impl_struct_decode(st: &syn::DeriveInput) -> syn::Result<proc_macro2::TokenSt
             let len = <u32 as SDecode>::decode_with_budget(s, budget).await? as usize;
             // The peer chose `len`, and the buffer is allocated before its
             // bytes arrive. No size-tagged struct comes near this limit.
-            const SIZE_LIMIT: usize = 1 << 20;
-            if len > SIZE_LIMIT || len > budget.remaining() {
+            if len > budget.remaining() {
                 return Err(SError::ProtocolViolation);
             }
             let mut buf = Vec::new();

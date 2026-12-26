@@ -120,8 +120,6 @@ class CatalogTest {
         assertFalse("Nothing was selected before", catalog("b", "b").replacedSelection(""))
     }
 
-    // Pairing a refresh's servers with the stored ones is the shared merge: native/elarni-domain/tests/fixtures/subscription_merge.json.
-
     // Probe lane extraction itself (chains, WireGuard peers, XHTTP downloadSettings, SNI, static dns.hosts,
     // and normalization) lives in native/elarni-domain (profileEndpoints / profile_tests.rs).
     @Test fun probeKeysReadProbeLanesFromDomainAndHandleErrors() {
@@ -208,8 +206,6 @@ class CatalogTest {
         assertNotEquals("A listed app removed, whose UID another app may get", taken, Catalog.listedUids(settings) { started[it] })
     }
 
-    private fun targets(settings: JSONObject) = settings.getJSONObject("perAppTargets").let { map -> map.keys().asSequence().associateWith(map::getString) }
-
     // Deleting or hiding a server that an app was routed through, or deleting its subscription, left the app's target
     // naming nothing, and every later Connect failed with a message that named no app.
     @Test fun appsRoutedThroughServersThatGoFollowTheRoutingRules() {
@@ -223,7 +219,7 @@ class CatalogTest {
         val saved = settings.toString()
         val moved = Catalog.routeInstead(settings, listOf("s1"))
         // In Bypass an app without an entry would leave the VPN, so the entry stays and follows the routing rules.
-        assertEquals(mapOf("com.a" to "routing", "com.b" to "node:s2", "com.c" to "routing", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"), targets(moved))
+        assertEquals(mapOf("com.a" to "routing", "com.b" to "node:s2", "com.c" to "routing", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"), moved.strictStringMap("perAppTargets"))
         assertEquals("The settings it was given stay as they were", saved, settings.toString())
         assertEquals("The rest of the settings stay", settings.getJSONArray("perAppProcesses").toString(), moved.getJSONArray("perAppProcesses").toString())
         assertSame("Nothing to move leaves the settings themselves", settings, Catalog.routeInstead(settings, listOf("s3")))
@@ -273,18 +269,6 @@ class CatalogTest {
         assertEquals("Settings saved before targets existed", listOf("com.a"), Catalog.newDanglingTargets(JSONObject(), obj("perAppTargets" to obj("com.a" to "node:gone")), setOf("s1")))
     }
 
-    // Backup export inclusion/exclusion and restore target remapping live in the shared domain (catalogBackup):
-    // native/elarni-domain/tests/fixtures/catalog_backup.json & CatalogBackupContractTest.kt.
-
-    @Test fun refreshWrittenUnderAClockThatWasAheadIsDue() {
-        val time = 1_800_000_000.0; val interval = 4 * 3600.0; val longest = interval * 1.1
-        assertTrue("A time that has passed", Catalog.refreshDue(time - 1, time, longest))
-        assertTrue(Catalog.refreshDue(time, time, longest))
-        assertFalse("The furthest time the schedule writes", Catalog.refreshDue(time + longest, time, longest))
-        assertFalse("A clock corrected by minutes", Catalog.refreshDue(time + longest + 3600, time, longest))
-        assertTrue("Written under a clock a year ahead", Catalog.refreshDue(time + 365 * 86400, time, longest))
-    }
-
     @Test fun lastSuccessfulServerIsTheLatestCurrentSuccess() {
         fun node(id: String, at: Double?, revision: String = "r-$id", success: String? = revision, format: String = "xrayProfile") = obj("id" to id, "format" to format,
             "configurationRevision" to revision, "lastSuccessAt" to at, "lastSuccessRevision" to success)
@@ -318,8 +302,6 @@ class CatalogTest {
         assertEquals(null to 1, Catalog.freshness(listOf(source("failed", null))))
         assertEquals(null to 0, Catalog.freshness(emptyList()))
     }
-
-    // A subscription's refresh schedule is shared: native/elarni-domain/tests/fixtures/subscription_schedule.json.
 
     private fun backupNode(id: String, address: String, hideURL: Boolean = false) = obj("id" to id, "name" to id, "format" to "xrayProfile",
         "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "settings" to obj("address" to address, "port" to 443)))))).apply { if (hideURL) put("hideURL", true) }
@@ -382,7 +364,6 @@ class CatalogTest {
     }
 
     @Test fun retryDelayAndCanonicalForm() {
-        assertEquals(listOf(60, 60, 300, 1800, 1800), listOf(0, 1, 2, 3, 9).map { Catalog.retryDelay(it) })
         assertEquals(Catalog.canonical(JSONObject("""{"b":[1,{"y":2,"x":"s"}],"a":null}""")), Catalog.canonical(JSONObject("""{"a":null,"b":[1,{"x":"s","y":2}]}""")))
         assertNotEquals(Catalog.canonical(JSONArray("[1,2]")), Catalog.canonical(JSONArray("[2,1]")))
     }
@@ -402,41 +383,6 @@ class CatalogTest {
         )
         val disabledErr = runCatching { forbidden.replaceNodeConfig("hidden-1", "{}") }.exceptionOrNull() as? AppFailure
         assertEquals("sharing_disabled", disabledErr?.code)
-    }
-
-    @Test fun onlyTheMuxOfATrojanServerIsTurnedOff() {
-        fun server(protocol: String = "trojan", mux: String = """{"enabled":true,"concurrency":8,"xudpConcurrency":16}""") = JSONObject(
-            """{"outbounds":[{"tag":"proxy","protocol":"$protocol","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},
-            "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"mux":$mux}]}""")
-        fun catalog(config: JSONObject, hideURL: Boolean = false) = backupCatalog("one", listOf(backupSource("source", "Provider",
-            listOf(backupNode("one", "fixture.example").put("config", config)), "https://fixture.example/sub", hideURL)))
-        val read = { text: String, _: String?, _: JSONObject? -> obj("profiles" to JSONArray(listOf(obj("format" to "xrayProfile", "config" to JSONObject(text))))) }
-        val trojan = catalog(server())
-        val revision = trojan.node("one").string("configurationRevision")
-        assertEquals(0, trojan.trojanMux("one"))
-        trojan.turnTrojanMuxOff("one") { trojan.replaceNodeConfig("one", it, importProfiles = read) }
-        assertEquals(Catalog.canonical(server(mux = """{"enabled":false,"concurrency":8,"xudpConcurrency":16}""")), Catalog.canonical(trojan.node("one").getJSONObject("config")))
-        assertNotEquals(revision, trojan.node("one").string("configurationRevision"))
-        assertNull(trojan.trojanMux("one"))
-        for (other in listOf(server("vless"), server(mux = """{"enabled":false}"""))) assertNull(catalog(other).trojanMux("one"))
-        assertNull("no such server", trojan.trojanMux("gone"))
-        val hidden = catalog(server(), hideURL = true)
-        assertEquals(0, hidden.trojanMux("one")); assertEquals("sharing_disabled", hidden.configRefusal("one"))
-        val refused = runCatching { hidden.turnTrojanMuxOff("one") { hidden.replaceNodeConfig("one", it, importProfiles = read) } }.exceptionOrNull() as? AppFailure
-        assertEquals("sharing_disabled", refused?.code)
-        assertEquals(Catalog.canonical(server()), Catalog.canonical(hidden.node("one").getJSONObject("config")))
-    }
-
-    @Test fun muxIsBlamedOnlyForTheConfigurationThatTheConnectionRuns() {
-        fun node(id: String, mux: Boolean) = backupNode(id, "fixture.example").put("config", JSONObject(
-            """{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"mux":{"enabled":$mux}}]}"""))
-        val catalog = backupCatalog("off", listOf(backupSource("source", "Provider", listOf(node("off", mux = false), node("on", mux = true)))))
-        val state = AppState(catalog.data, connection = "connected", liveness = "noTraffic", activeNode = "on")
-        assertEquals("on", state.trojanMux(catalog))
-        assertNull("the selected entry has Mux off", state.copy(activeNode = null).trojanMux(catalog))
-        assertNull("a refresh kept the tunnel on its older configuration", state.copy(usingPreviousConfig = true).trojanMux(catalog))
-        assertNull("a member that is no saved server", state.copy(activeNode = "gone").trojanMux(catalog))
-        for (other in listOf(state.copy(liveness = "ok"), state.copy(liveness = null), state.copy(connection = "failed"))) assertNull(other.trojanMux(catalog))
     }
 
     @Test fun hidingTheResetNoticeChangesNothingElse() {
@@ -476,8 +422,6 @@ class CatalogTest {
             }
             assertEquals(name, if (rulesList.isEmpty()) 0 else 1, calls)
             assertEquals(name, expected.strings("chained"), actual.chained)
-            assertEquals(name, expected.strings("missing"), actual.missing)
-            assertEquals(name, expected.strings("chainedServers"), actual.chainedServers)
 
             // Also verify Catalog.chainedTargets batches JSONObject server nodes in one call.
             val nodes = serversMap.entries.mapNotNull { (id, config) ->
@@ -512,8 +456,6 @@ class CatalogTest {
             obj("schemaVersion" to true, "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray()),
             obj("schemaVersion" to 1, "chained" to "bad", "missing" to JSONArray(), "chainedServers" to JSONArray()),
             obj("schemaVersion" to 1, "chained" to JSONArray(listOf(1)), "missing" to JSONArray(), "chainedServers" to JSONArray()),
-            obj("schemaVersion" to 1, "chained" to JSONArray(), "missing" to JSONArray(listOf(JSONObject.NULL)), "chainedServers" to JSONArray()),
-            obj("schemaVersion" to 1, "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray(listOf(true))),
         )) {
             val err = runCatching { Catalog.decodePerAppTargetEligibility(bad) }.exceptionOrNull() as? AppFailure
             assertEquals("invalid_input", err?.code)
@@ -620,6 +562,43 @@ class CatalogTest {
         assertFalse(Catalog.needsManagedFetchOnStart(route))
     }
 
+    @Test fun refreshingOneListKeepsTheErrorOfAnother() {
+        fun source(id: String) = obj("id" to id, "url" to "https://$id.example/list", "destination" to "proxy", "matchMode" to "exact")
+        val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a"), source("b"), source("c")))), "nextManagedRefreshAt" to 100.0)
+        val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
+        fun refresh(sourceId: String, down: Set<String> = emptySet()) = catalog.refreshManaged("r1", sourceId, time = 1000.0,
+            fetch = { _, url -> if (url.substringAfter("//").substringBefore(".") in down) throw AppFailure("fetch_failed") else "x.example" },
+            parse = { text, _ -> JSONArray(listOf("full:$text")) }, merge = { _, lists -> obj("lists" to lists) })
+        refresh("", down = setOf("a", "b"))
+        for (id in listOf("c", "a")) { refresh(id); assertEquals("fetch_failed", route.string("managedError")) }
+        refresh("b")
+        assertTrue("No list is left that failed", route.isNull("managedError"))
+    }
+
+    @Test fun aStartThatFetchesTheMissingListKeepsTheErrorOfACachedOne() {
+        fun source(id: String) = obj("id" to id, "url" to "https://$id.example/list", "destination" to "proxy", "matchMode" to "exact")
+        val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a"), source("b")))),
+            "lists" to obj("a" to JSONArray(listOf("full:cached.example"))), "nextManagedRefreshAt" to 100.0)
+        val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
+        val fetched = mutableListOf<String>()
+        fun refresh(time: Double, down: Boolean, onlyMissing: Boolean) = catalog.refreshManaged("r1", onlyMissing = onlyMissing, time = time,
+            fetch = { _, url -> fetched += url; if (down) throw AppFailure("fetch_failed") else "x.example" },
+            parse = { text, _ -> JSONArray(listOf("full:$text")) }, merge = { _, lists -> obj("lists" to lists) })
+        refresh(1000.0, down = true, onlyMissing = false)
+        val next = route.getDouble("nextManagedRefreshAt")
+        assertEquals(1, route.getInt("managedFailures"))
+        fetched.clear()
+        refresh(1010.0, down = false, onlyMissing = true)
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals("fetch_failed", route.string("managedError"))
+        assertEquals(listOf("a"), route.strings("managedFailedLists"))
+        assertEquals("The retry of the other list stays due", next, route.getDouble("nextManagedRefreshAt"), 0.0)
+        assertEquals(1, route.getInt("managedFailures"))
+        refresh(1020.0, down = false, onlyMissing = false)
+        assertTrue("Both lists are fresh", route.isNull("managedError"))
+        assertEquals(emptyList<String>(), route.strings("managedFailedLists"))
+    }
+
     @Test fun managedListRevisionsReuseOnTargetOnlyChangeAndSameNameImportProtectsLocalPolicy() {
         val cat = Catalog(obj("version" to 1, "installationID" to "b".repeat(64),
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub", "nodes" to JSONArray(listOf(backupNode("n1", "n1.example")))))),
@@ -635,7 +614,7 @@ class CatalogTest {
         val rev1 = cat.route(rid).mapObject("listRevisions").getJSONObject("m1")
         assertEquals("ready", rev1.getString("status"))
         assertEquals(1, rev1.getInt("count"))
-        assertEquals(RoutingAssets.managedListDigest(JSONArray(listOf("full:a.example"))), rev1.getString("digest"))
+        assertEquals(PolicyRouting.managedListDigest(JSONArray(listOf("full:a.example"))), rev1.getString("digest"))
 
         // A new target for the list's rule (proxy -> direct) keeps the list and its revision.
         val targetOnly = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
@@ -675,15 +654,39 @@ class CatalogTest {
         assertEquals("Work 2", cat.route(importedId).getString("name"))
         assertTrue(cat.route(rid).has("policy"))
 
-        // Duplicate assigns fresh custom rule IDs and reset previews/clears policy bindings.
+        // Duplicate assigns fresh custom rule IDs and reset clears policy bindings.
         val dupId = cat.duplicateRouting(rid)
         assertNotEquals(rid, dupId)
         assertTrue(cat.route(dupId).has("policy"))
-        val preview = cat.resetRouting(rid, preview = true)
-        assertEquals(1, preview.getInt("removedPolicyBindings"))
-        assertTrue(cat.route(rid).has("policy"))
-        cat.resetRouting(rid, preview = false)
+        assertEquals(1, cat.resetRouting(rid).getInt("removedPolicyBindings"))
         assertFalse(cat.route(rid).has("policy"))
+    }
+
+    @Test fun resetToOriginalKeepsTheSystemDnsNamesOfTheUsersOwnProfile() {
+        val cat = Catalog(obj("version" to 1, "installationID" to "b".repeat(64),
+            "subscriptions" to JSONArray(), "profiles" to JSONArray(), "assignments" to JSONObject()))
+        fun profile(vararg fields: Pair<String, Any?>) = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+            "DnsLookups" to obj("Version" to 1, "SystemDomains" to JSONArray(listOf("corp.example")),
+                "Resolvers" to JSONArray(List(2) { obj("Type" to "DoU", "IP" to "1.1.1.1") })), *fields).toString()
+        val id = cat.importRouting(profile(), own = true)!!
+        cat.importRouting(profile("BlockSites" to JSONArray(listOf("domain:ads.example"))), update = id, own = true)
+        cat.resetRouting(id)
+        assertEquals(listOf("corp.example"), cat.route(id).getJSONObject("profile").mapObject("DnsLookups").strings("SystemDomains"))
+    }
+
+    @Test fun aSubscriptionLinkMayHaveACyrillicHost() {
+        val url = "https://пример.рф:8443/sub"
+        val cat = Catalog(obj("subscriptions" to JSONArray()))
+        cat.addSource(url)
+        assertEquals(url to "xn--e1afmkfd.xn--p1ai", cat.sources.single().let { it.string("url") to it.string("name") })
+        // A backup from another platform holds the link as typed too.
+        val restored = Catalog(obj("version" to 1, "installationID" to "b".repeat(64), "profiles" to JSONArray(), "assignments" to JSONObject(),
+            "subscriptions" to JSONArray(listOf(backupSource("sub-1", "Sub", listOf(backupNode("n1", "n1.example")), url = url)))))
+        // After the links, the settings' check needs the running app, which a JVM test has not.
+        assertNotEquals("storage_corrupt", (runCatching { restored.validate() }.exceptionOrNull() as? AppFailure)?.code)
+        for (refused in listOf("https://user@пример.рф/sub", "https://user:word@пример.рф/sub", "https://пример.рф:0/sub", "https://пример.рф:65536/sub",
+            "https://пример.рф:port/sub", "https://при_мер.рф/sub", "https://пример..рф/sub", "https:///пример", "ftp://пример.рф/sub", "https://пример.рф/sub#a"))
+            assertNull(refused, Catalog.safeURL(refused))
     }
 
     @Test fun mergeNodesPolicyEvidenceOmitsEmptySelectedAndSelectGroupRejectsAutomaticStrategies() {

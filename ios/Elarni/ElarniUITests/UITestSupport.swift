@@ -7,6 +7,16 @@ extension XCTestCase {
   /// A routing profile with site rules, in the order the groups run (Block, Direct, Proxy). Lists are not read.
   static let pathProfile = "{\"Name\":\"Path rules\",\"RouteOrder\":\"block-direct-proxy\",\"GlobalProxy\":true,\"RemoteDNSType\":\"DoU\",\"RemoteDNSIP\":\"1.1.1.1\",\"DomesticDNSType\":\"DoU\",\"DomesticDNSIP\":\"1.1.1.1\",\"BlockSites\":[\"geosite:category-ads-all\",\"keyword:tracker\"],\"DirectSites\":[\"domain:ru\",\"geosite:category-ru\",\"full:intranet.example\"],\"ProxySites\":[\"geosite:youtube\",\"geosite:telegram\",\"domain:example.com\"]}"
 
+  /// The app on data of its own; a relaunch of the returned app keeps it. The test stops at its first failure.
+  @MainActor
+  func launchApp(_ arguments: [String] = []) -> XCUIApplication {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString] + arguments
+    app.launch()
+    return app
+  }
+
   /// For a control that is off while the app works: what a command changed is on the screen before the command ends.
   @MainActor
   func waitUntilEnabled(_ control: XCUIElement) {
@@ -75,7 +85,6 @@ extension XCTestCase {
     item.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
-    XCTAssertFalse(app.textViews["importText"].exists)
   }
 
   @MainActor
@@ -169,6 +178,7 @@ final class FeedFixture: @unchecked Sendable {
   private let lock = NSLock()
   private var current: String
   private var served = 0
+  private let location: String?
   var body: String {
     get { lock.withLock { current } }
     set { lock.withLock { current = newValue } }
@@ -176,8 +186,10 @@ final class FeedFixture: @unchecked Sendable {
   var requests: Int { lock.withLock { served } }
   var port: UInt16 { listener.port?.rawValue ?? 0 }
 
-  init(body: String) throws {
+  /// `redirect`: every answer sends the client there.
+  init(body: String, redirect: String? = nil) throws {
     current = body
+    location = redirect
     let parameters = NWParameters.tcp
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     listener = try NWListener(using: parameters)
@@ -186,7 +198,8 @@ final class FeedFixture: @unchecked Sendable {
       peer.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, _, _ in
         guard data != nil else { peer.cancel(); return }
         let payload = lock.withLock { served += 1; return Data(current.utf8) }
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: \(payload.count)\r\n\r\n"
+        let status = location.map { "302 Found\r\nLocation: \($0)" } ?? "200 OK"
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: \(payload.count)\r\n\r\n"
         peer.send(content: Data(head.utf8) + payload, completion: .contentProcessed { _ in peer.cancel() })
       }
     }

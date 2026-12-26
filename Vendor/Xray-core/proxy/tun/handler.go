@@ -11,6 +11,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
@@ -19,27 +24,25 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
+// FlowAdmission decides whether an incoming TUN flow may be dispatched.
+// Returning false closes the connection before routing.
+type FlowAdmission func(source, destination net.Destination) bool
+
 // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
 type Handler struct {
-	// ctx is detached from the instance's; cancel ends it, and with it every dispatch started from it,
-	// when the handler closes, since nothing else would
-	ctx             context.Context
-	cancel          context.CancelFunc
-	config          *Config
-	stack           Stack
-	tun             Tun
-	policyManager   policy.Manager
+	// Each TUN dispatch inherits the handler lifetime under the instance root.
+	ctx    context.Context
+	cancel context.CancelFunc
+	config *Config
+	stack  Stack
+	tun    Tun
+
+	policyManager   *policy.Instance
 	dispatcher      routing.Dispatcher
 	tag             string
 	sniffingRequest session.SniffingRequest
@@ -59,22 +62,29 @@ type Handler struct {
 	held *Hold
 	// Elarni: Start bound the outbounds to an interface; such a device is not held (hold.go)
 	boundOutbounds bool
+
+	flowAdmission atomic.Pointer[FlowAdmission]
 }
 
-// fakeAddress reports an address FakeDNS gave out for a name.
-func (t *Handler) fakeAddress(address net.Address) bool {
-	return fakeDNSAddress(t.fakeDNS.Load(), address)
+// SetFlowAdmission sets the admission callback for incoming flows on this TUN handler.
+// Pass nil to clear it.
+func (t *Handler) SetFlowAdmission(f FlowAdmission) {
+	if f == nil {
+		t.flowAdmission.Store(nil)
+		return
+	}
+	t.flowAdmission.Store(&f)
 }
 
 // fakeDNSAddress reports an address FakeDNS gave out for a name; engine is the instance's FakeDNS pool, nil
-// without one. The TUN and SocketFlows share it and the two below (Elarni).
+// without one (Elarni).
 func fakeDNSAddress(engine *dns.FakeDNSEngineRev0, address net.Address) bool {
 	return engine != nil && address.Family().IsIP() && (*engine).IsIPInIPPool(address)
 }
 
 // flowRules is what the dispatcher (app/dispatcher) tells of a UDP socket's flow and of the tunnel's moves.
 type flowRules interface {
-	SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool
+	SharesOutbound(ctx context.Context, flow *routing.FlowRoute, original, target net.Destination) bool
 	Moves() uint64
 	InUse(ctx context.Context) (context.Context, uint64)
 }
@@ -95,18 +105,8 @@ type quicRules interface {
 
 // attach gives the UDP flows of a stack what this handler knows of FakeDNS, the rules and the tunnel's moves.
 func (t *Handler) attach(u *udpConnectionHandler) {
-	u.fake, u.real, u.realDomain, u.alike = t.fakeAddress, t.realAddress, domainRealAddress, t.sharesRoute
-	u.checkPeers = true
+	u.attach(t.ctx, &t.fakeDNS, t.dispatcher)
 	u.owner = net.PrefetchSocketOwner
-	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
-	u.inUse = func() (context.Context, uint64) { return t.ctx, 0 }
-	if rules, ok := t.dispatcher.(routeFlowRules); ok {
-		u.moves = rules.RouteGeneration
-		u.inUse = func() (context.Context, uint64) { return rules.InUseRoute(t.ctx) }
-	} else if rules, ok := t.dispatcher.(flowRules); ok {
-		u.moves = rules.Moves
-		u.inUse = func() (context.Context, uint64) { return rules.InUse(t.ctx) }
-	}
 	if rules, ok := t.dispatcher.(quicRules); ok {
 		u.noteQUIC = func(src, dst net.Destination, packets buf.MultiBuffer) bool {
 			ctx := session.ContextWithInbound(t.ctx, &session.Inbound{Tag: t.tag, Source: src})
@@ -116,16 +116,33 @@ func (t *Handler) attach(u *udpConnectionHandler) {
 	}
 }
 
+// attach gives u what the TUN and SocketFlows both know: the core in ctx, its FakeDNS pool, once it has one, and
+// the rules and the tunnel's moves by its dispatcher, nil or one that cannot tell for none (Elarni).
+func (u *udpConnectionHandler) attach(ctx context.Context, fakeDNS *atomic.Pointer[dns.FakeDNSEngineRev0], dispatcher routing.Dispatcher) {
+	u.checkPeers = true
+	u.fake = func(address net.Address) bool { return fakeDNSAddress(fakeDNS.Load(), address) }
+	// The DNS is the one ctx is pinned to: the one in use when the app first sent to the name (udp_fullcone.go).
+	u.real = func(ctx context.Context, fake net.Address) (net.Address, error) {
+		return fakeDNSRealAddress(ctx, fakeDNS.Load(), fake)
+	}
+	u.realDomain = domainRealAddress
+	u.alike = func(ctx context.Context, flow *routing.FlowRoute, dst net.Destination) bool {
+		return destinationSharesRoute(ctx, dispatcher, fakeDNS.Load(), flow, dst)
+	}
+	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
+	u.inUse = func() (context.Context, uint64) { return ctx, 0 }
+	if rules, ok := dispatcher.(routeFlowRules); ok {
+		u.moves = rules.RouteGeneration
+		u.inUse = func() (context.Context, uint64) { return rules.InUseRoute(ctx) }
+	} else if rules, ok := dispatcher.(flowRules); ok {
+		u.moves = rules.Moves
+		u.inUse = func() (context.Context, uint64) { return rules.InUse(ctx) }
+	}
+}
+
 // errFakeDNSLookupFailed distinguishes a DNS lookup miss for a mapped FakeDNS name (e.g. when a
 // remote proxy resolves names remotely) from an unmapped FakeDNS IP.
 var errFakeDNSLookupFailed = goerrors.New("FakeDNS domain lookup failed")
-
-// realAddress looks up the address of the name a FakeDNS address stands for, in that address's family, by
-// this core's DNS: the lookup the app would have made itself without FakeDNS. The DNS is the one ctx is
-// pinned to (Elarni: the one in use when the app first sent to the name, udp_fullcone.go).
-func (t *Handler) realAddress(ctx context.Context, fake net.Address) (net.Address, error) {
-	return fakeDNSRealAddress(ctx, t.fakeDNS.Load(), fake)
-}
 
 // fakeDNSRealAddress looks up the address of the name a FakeDNS address stands for, in that address's
 // family, by the DNS of the core in ctx: the lookup the app would have made itself without FakeDNS.
@@ -141,7 +158,7 @@ func fakeDNSRealAddress(ctx context.Context, engine *dns.FakeDNSEngineRev0, fake
 	if fake.Family().IsIPv6() {
 		strategy = internet.DomainStrategy_FORCE_IP6
 	}
-	ips, err := internet.LookupForIPContext(ctx, name, strategy, nil)
+	ips, err := internet.LookupForIP(ctx, name, strategy, nil)
 	if err != nil || len(ips) == 0 {
 		return nil, errors.New("failed to look up ", name).Base(goerrors.Join(errFakeDNSLookupFailed, err))
 	}
@@ -160,26 +177,18 @@ func domainRealAddress(ctx context.Context, addr net.Address, preferredFamily ne
 	} else if preferredFamily.IsIPv6() {
 		strategy = internet.DomainStrategy_FORCE_IP6
 	}
-	ips, err := internet.LookupForIPContext(ctx, addr.Domain(), strategy, nil)
+	ips, err := internet.LookupForIP(ctx, addr.Domain(), strategy, nil)
 	if err != nil || len(ips) == 0 {
 		return nil, errors.New("failed to look up ", addr.Domain()).Base(err)
 	}
 	return net.IPAddress(ips[0]), nil
 }
 
-// sharesRoute reports whether the rules ctx is pinned to send what a socket sends to dst, by its name when
-// dst is a FakeDNS address, to the outbound that the socket's flow, whose route the dispatcher noted in
-// flow, went to. It waits until that flow is routed. A dispatcher that cannot tell leaves every peer in the
-// socket's flow.
-func (t *Handler) sharesRoute(ctx context.Context, flow *routing_session.FlowRoute, dst net.Destination) bool {
-	return destinationSharesRoute(ctx, t.dispatcher, t.fakeDNS.Load(), flow, dst)
-}
-
 // destinationSharesRoute reports whether the rules ctx is pinned to send what a socket sends to dst (a
 // FakeDNS address, a literal IP, or a domain name) to the outbound that the socket's flow, whose route
 // dispatcher noted in flow, went to. It waits until that flow is routed. A dispatcher that cannot
 // tell leaves every destination in the socket's flow.
-func destinationSharesRoute(ctx context.Context, dispatcher routing.Dispatcher, engine *dns.FakeDNSEngineRev0, flow *routing_session.FlowRoute, dst net.Destination) bool {
+func destinationSharesRoute(ctx context.Context, dispatcher routing.Dispatcher, engine *dns.FakeDNSEngineRev0, flow *routing.FlowRoute, dst net.Destination) bool {
 	rules, ok := dispatcher.(flowRules)
 	if !ok {
 		return true
@@ -593,16 +602,10 @@ func (w *TCPWriter) end(cut bool) {
 	w.mu.Unlock()
 	if p != nil {
 		p.abort(w.Reset)
-		if w.Reset == nil && w.CloseWrite != nil {
-			_ = w.CloseWrite()
-		}
-		return
-	}
-	if w.Reset != nil {
+	} else if w.Reset != nil {
 		w.Reset()
-		return
 	}
-	if w.CloseWrite != nil {
+	if w.Reset == nil && w.CloseWrite != nil {
 		_ = w.CloseWrite()
 	}
 }
@@ -651,53 +654,6 @@ var _ ConnectionHandler = (*Handler)(nil)
 
 // Handler implements common.Runnable
 var _ common.Runnable = (*Handler)(nil)
-
-// Init the Handler instance with necessary parameters
-func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routing.Dispatcher) error {
-	// Retrieve tag and sniffing config from context (set by AlwaysOnInboundHandler)
-	if inbound := session.InboundFromContext(ctx); inbound != nil {
-		t.tag = inbound.Tag
-	}
-	if content := session.ContentFromContext(ctx); content != nil {
-		t.sniffingRequest = content.SniffingRequest
-	}
-
-	t.ctx, t.cancel = context.WithCancel(core.ToBackgroundDetachedContext(ctx))
-	t.policyManager = pm
-	t.dispatcher = dispatcher
-	t.tcpAdmission.limit, t.udpAdmission.limit = tcpLimit.Load(), udpLimit.Load()
-	t.tcpAdmission.minIdle, t.udpAdmission.minIdle, t.dnsIdle, t.udpIdle = sessionEvictIdle, sessionEvictIdle, dnsSessionIdle, udpSessionIdle
-	t.tcpAdmission.finishedIdle, t.udpAdmission.finishedIdle = tcpFinishedIdle, dnsFinishedIdle
-	if t.udpAdmission.limit != 0 {
-		t.dnsAdmission.limit = min(dnsSessionLimit, t.udpAdmission.limit)
-	}
-	t.dnsAdmission.minIdle, t.dnsAdmission.finishedIdle = sessionEvictIdle, dnsFinishedIdle
-	t.replyIdle = pm.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle
-
-	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
-		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + t.tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			t.uplinkCounter = c
-		}
-	}
-	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundDownlink {
-		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + t.tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			t.downlinkCounter = c
-		}
-	}
-	if len(t.tag) > 0 {
-		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-		t.tcpSessions, _ = statsManager.GetOrRegisterCounter("inbound>>>" + t.tag + ">>>sessions>>>tcp")
-		t.udpSessions, _ = statsManager.GetOrRegisterCounter("inbound>>>" + t.tag + ">>>sessions>>>udp")
-	}
-
-	return nil
-}
 
 func (t *Handler) Start() error {
 	// Elarni: during a hold the handler takes over the held device instead of opening one (hold.go)
@@ -795,7 +751,7 @@ func (t *Handler) newStack(tunInterface Tun) (Stack, error) {
 		MTU:         t.config.MTU,
 		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
 		// Elarni: a tun that is gone marks the instance that started this inbound, not whichever runs by then
-		OnReadFailure: core.MustFromContext(t.ctx).ReportInboundFailure,
+		OnReadFailure: runtime.MustFromContext(t.ctx).ReportInboundFailure,
 	}, t)
 }
 
@@ -853,6 +809,12 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		return
 	}
 	defer admitted.release()
+
+	source := net.DestinationFromAddr(conn.RemoteAddr())
+	if admit := t.flowAdmission.Load(); admit != nil && !(*admit)(source, destination) {
+		return
+	}
+
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
 	if flow != nil {
@@ -860,7 +822,7 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 			return
 		}
 		if flow.route != nil {
-			ctx = routing_session.ContextWithFlowRoute(ctx, flow.route)
+			ctx = routing.ContextWithFlowRoute(ctx, flow.route)
 		}
 	}
 	closeConn := conn.Close
@@ -902,8 +864,6 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		defer sessionCounter.Add(-1)
 	}
 	ctx = c.ContextWithID(ctx, session.NewID())
-
-	source := net.DestinationFromAddr(conn.RemoteAddr())
 
 	// Elarni: Android names a socket's owner only while it exists; routing asks after sniffing.
 	var owner *net.SocketOwner
@@ -956,7 +916,7 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}
 	}
 
-	link := &transport.Link{
+	link := &buf.Link{
 		Reader: reader,
 		Writer: writer,
 	}
@@ -993,17 +953,34 @@ func (t *Handler) Process(ctx context.Context, network net.Network, conn stat.Co
 	return nil
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		t := &Handler{config: config.(*Config)}
-		core.OptionalFeatures(ctx, func(engine dns.FakeDNSEngine) {
-			if pool, ok := engine.(dns.FakeDNSEngineRev0); ok {
-				t.fakeDNS.Store(&pool)
-			}
-		})
-		err := core.RequireFeatures(ctx, func(pm policy.Manager, dispatcher routing.Dispatcher) error {
-			return t.Init(ctx, pm, dispatcher)
-		})
-		return t, err
-	}))
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	t := &Handler{config: config}
+	t.tag = parent.Tag
+	t.sniffingRequest = parent.SniffingRequest
+	t.ctx, t.cancel = context.WithCancel(ctx)
+	t.policyManager = instance.Policy
+	t.dispatcher = instance.Dispatcher
+	t.uplinkCounter = parent.UplinkCounter
+	t.downlinkCounter = parent.DownlinkCounter
+
+	// Elarni: FakeDNS, the limits and idle times of the session table, and the count of open sessions
+	if pool, ok := instance.FakeDNS.(dns.FakeDNSEngineRev0); ok {
+		t.fakeDNS.Store(&pool)
+	}
+	t.tcpAdmission.limit, t.udpAdmission.limit = tcpLimit.Load(), udpLimit.Load()
+	t.tcpAdmission.minIdle, t.udpAdmission.minIdle, t.dnsIdle, t.udpIdle = sessionEvictIdle, sessionEvictIdle, dnsSessionIdle, udpSessionIdle
+	t.tcpAdmission.finishedIdle, t.udpAdmission.finishedIdle = tcpFinishedIdle, dnsFinishedIdle
+	if t.udpAdmission.limit != 0 {
+		t.dnsAdmission.limit = min(dnsSessionLimit, t.udpAdmission.limit)
+	}
+	t.dnsAdmission.minIdle, t.dnsAdmission.finishedIdle = sessionEvictIdle, dnsFinishedIdle
+	t.replyIdle = t.policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
+	if len(t.tag) > 0 {
+		t.tcpSessions, _ = instance.Stats.GetOrRegisterCounter("inbound>>>" + t.tag + ">>>sessions>>>tcp")
+		t.udpSessions, _ = instance.Stats.GetOrRegisterCounter("inbound>>>" + t.tag + ">>>sessions>>>udp")
+	}
+
+	return t, nil
 }

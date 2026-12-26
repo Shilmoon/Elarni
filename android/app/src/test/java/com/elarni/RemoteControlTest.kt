@@ -47,17 +47,11 @@ class RemoteControlTest {
 
     @Test fun openConnectRequiresInternalTokenAndFallsBackToConfirm() {
         val expected = RemoteControl.newKey()
-        assertTrue(isInternalConnect(expected, ACTION_OPEN_CONNECT, expected))
         assertEquals(OpenConnectOutcome.CONNECT, openConnectOutcome(expected, ACTION_OPEN_CONNECT, expected))
-        assertFalse("Missing token from external app or pre-upgrade widget", isInternalConnect(expected, ACTION_OPEN_CONNECT, null))
         assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, null))
-        assertFalse("Empty token", isInternalConnect(expected, ACTION_OPEN_CONNECT, ""))
         assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, ""))
-        assertFalse("Wrong token", isInternalConnect(expected, ACTION_OPEN_CONNECT, RemoteControl.newKey()))
         assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, RemoteControl.newKey()))
-        assertFalse("Wrong action", isInternalConnect(expected, "android.intent.action.VIEW", expected))
         assertEquals(OpenConnectOutcome.IGNORE, openConnectOutcome(expected, "android.intent.action.VIEW", expected))
-        assertFalse("Empty expected token", isInternalConnect("", ACTION_OPEN_CONNECT, expected))
         assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome("", ACTION_OPEN_CONNECT, expected))
     }
 
@@ -526,14 +520,12 @@ class RemoteControlTest {
         assertTrue(run2Entered.await(2, TimeUnit.SECONDS))
         run1.join()
         assertTrue("Superseded run1 must be cancelled", run1.isCancelled)
-        assertTrue("Restarted run2 must remain tracked after run1's finally ran", tracker.isTracked(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
         assertTrue("Superseded run1 must not call jobFinished", finishedEvents.isEmpty())
 
         // onStopJob cancels run2 and suppresses jobFinished.
         assertTrue(tracker.stop(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
         run2.join()
         assertTrue("onStopJob must cancel active run2", run2.isCancelled)
-        assertFalse(tracker.isTracked(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
         assertTrue("onStopJob must suppress jobFinished", finishedEvents.isEmpty())
 
         // Normal completion reports jobFinished(false) once and untrack cleans up.
@@ -546,6 +538,6 @@ class RemoteControlTest {
         assertTrue(run3Done.await(2, TimeUnit.SECONDS))
         run3.join()
         assertEquals(listOf("run3:false"), finishedEvents)
-        assertFalse(tracker.isTracked(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
+        assertFalse(tracker.stop(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
     }
 }

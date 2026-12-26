@@ -32,7 +32,6 @@ class DiagnosticsError(Exception):
 class Core:
     def __init__(self, executable, request, env):
         self.events = queue.Queue()
-        self.closed = False
         self.process = subprocess.Popen([str(executable)], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         env=env, text=True, encoding='utf-8')
@@ -66,9 +65,6 @@ class Core:
         return reply.get('data', {})
 
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
         try:
             self.process.stdin.close()
         except BrokenPipeError:

@@ -168,6 +168,14 @@ class RoutingEditor extends StatefulWidget {
   State<RoutingEditor> createState() => _RoutingEditorState();
 }
 
+/// The draft before a change. [dns] is the DNS tab as it stood: composing it
+/// into the profile takes a while, and an edit can follow sooner.
+typedef _EditorSnapshot = ({
+  Map<String, dynamic> profile,
+  RoutingPolicy? policy,
+  DnsDraftData dns,
+});
+
 class _RoutingEditorState extends State<RoutingEditor> {
   late Map<String, dynamic> _original;
   late Map<String, dynamic> _profile;
@@ -203,11 +211,13 @@ class _RoutingEditorState extends State<RoutingEditor> {
   var _presetsGeneration = 0;
   bool _undoing = false;
   DnsComposeData? _baselineDnsComposed;
-  Map<String, dynamic>? _normalizedProfile;
   RoutingPolicy? _baselinePolicy;
   RoutingPolicy? _policy;
-  final _undoStack = <({Map<String, dynamic> profile, RoutingPolicy? policy})>[];
-  final _redoStack = <({Map<String, dynamic> profile, RoutingPolicy? policy})>[];
+  final _undoStack = <_EditorSnapshot>[];
+  final _redoStack = <_EditorSnapshot>[];
+
+  /// The field whose typing the last undo step takes back.
+  TextEditingController? _typedField;
   final _editorFocus = FocusNode();
   final _pendingAdds = <void Function({bool notify})>{};
   void Function({bool notify})? _pendingSystemAdd;
@@ -219,16 +229,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
   ];
   bool? _proxyFallback;
   bool _initialNormalized = false;
-  late String _initialRawJson;
-  late Map<String, dynamic> _initialRawProfile;
   late Map<String, String> _initialListTexts;
-  Object? _initialRouteOrder;
-  Object? _initialGlobalProxy;
 
-  late LatestRequest<RoutingOverviewData> _overview =
+  late final LatestRequest<RoutingOverviewData> _overview =
       LatestRequest<RoutingOverviewData>(settle: widget.overviewSettle)
         ..addListener(_onOverviewChanged);
-  late LatestRequest<DnsComposeData> _dnsCompose =
+  late final LatestRequest<DnsComposeData> _dnsCompose =
       LatestRequest<DnsComposeData>(settle: widget.overviewSettle)
         ..addListener(_onDnsComposeChanged);
   late final LatestRequest<RoutingDraftNormalizeData> _draftNormalize =
@@ -276,6 +282,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
   /// The geofile URLs by their key, with the alias the decoder also reads.
   static const _geofiles = {'Geoipurl': 'GeoipUrl', 'Geositeurl': 'GeositeUrl'};
 
+  /// The built-in actions by the target kind of the same name.
+  static final _builtInActions = RuleAction.values.asNameMap();
+
   /// The most managed domain lists the decoder accepts.
   static const _maxSources = 125;
   static final _random = Random.secure();
@@ -284,8 +293,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
   // back only when edited, so an untouched profile saves as it came.
   final _geofileFields = <String, TextEditingController>{};
   final _geofileTexts = <String, String>{};
-  // The geofile keys and aliases as the profile came, absent ones left out.
-  final _geofileSaved = <String, Object?>{};
   final _sources =
       <({Map<String, dynamic> source, TextEditingController url})>[];
   final _hosts =
@@ -304,22 +311,14 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _initFromSource(String rawJson, RoutingPolicy? initialPolicy) {
     _original = Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
     final profile = _cloneProfile(_original);
-    _initialRawProfile = _cloneProfile(_original);
-    _initialRouteOrder = profile['RouteOrder'];
-    _initialGlobalProxy = profile['GlobalProxy'];
     _initialNormalized = false;
-    _normalizedProfile = null;
     _dnsReady = false;
     _geofileTexts.clear();
-    _geofileSaved.clear();
     for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
       _geofileTexts[key] = '${profile[key] ?? profile[alias] ?? ''}';
-      for (final name in [key, alias]) {
-        if (profile.containsKey(name)) _geofileSaved[name] = profile[name];
-      }
     }
-    _baselinePolicy = _clonePolicy(initialPolicy);
-    _policy = _clonePolicy(_baselinePolicy);
+    _baselinePolicy = initialPolicy;
+    _policy = _baselinePolicy;
     _load(profile, initial: true);
     _loadPresets();
     if (_dnsReady) _syncNormalize(_profile, notify: false);
@@ -395,20 +394,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
   @override
   void didUpdateWidget(RoutingEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.overviewSettle != oldWidget.overviewSettle) {
-      _overview
-        ..removeListener(_onOverviewChanged)
-        ..dispose();
-      _overview = LatestRequest<RoutingOverviewData>(
-        settle: widget.overviewSettle,
-      )..addListener(_onOverviewChanged);
-      _dnsCompose
-        ..removeListener(_onDnsComposeChanged)
-        ..dispose();
-      _dnsCompose = LatestRequest<DnsComposeData>(
-        settle: widget.overviewSettle,
-      )..addListener(_onDnsComposeChanged);
-    }
     if (!identical(widget.explain, oldWidget.explain)) {
       _labels.clear();
       _dnsCompose.clear(keepLastGood: true, notify: false);
@@ -432,19 +417,13 @@ class _RoutingEditorState extends State<RoutingEditor> {
       }
       _syncNormalize(_profile, notify: false);
     }
-    if (!routingPolicyEquals(widget.initialPolicy, oldWidget.initialPolicy) &&
-        routingPolicyEquals(_policy, _baselinePolicy) &&
-        _dnsReady &&
-        _sameJson(_compose(), _baseline)) {
-      _baselinePolicy = _clonePolicy(widget.initialPolicy);
-      _policy = _clonePolicy(_baselinePolicy);
-    }
   }
 
   /// Shows [profile] in the fields: as it opened, or as an undo leaves it.
   void _load(
     Map<String, dynamic> profile, {
     required bool initial,
+    DnsDraftData? dns,
     List<DnsDraftRow>? previousPlaced,
   }) {
     _profile = profile;
@@ -480,9 +459,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       };
       _baseline = _composeBase();
       _baselineJson = jsonEncode(_baseline);
-      _initialRawJson = _baselineJson;
     }
-    _loadDns(profile, initial: initial, previousPlaced: previousPlaced);
+    _loadDns(profile, initial: initial, saved: dns, previousPlaced: previousPlaced);
   }
 
   void _cancelPendingSystemAdd() {
@@ -504,6 +482,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _loadDns(
     Map<String, dynamic> profile, {
     required bool initial,
+    DnsDraftData? saved,
     List<DnsDraftRow>? previousPlaced,
   }) {
     final gen = ++_dnsLoadGeneration;
@@ -537,8 +516,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
         if (current()) setState(() { _loadingDns = false; _error = l10n.routingChangeFailed; });
       }
     }
-    Future<void> finishDraft(DnsDraftData draft) async {
+    Future<void> finishDraft([DnsDraftData? known]) async {
       try {
+        final draft = known ?? await client.dnsDraft(profile: snapshot);
+        if (!current()) return;
         List<int?>? matches;
         if (needsMatchPending(draft)) {
           final prevRows = prevPendingRows();
@@ -555,7 +536,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         if (current()) setState(() { _loadingDns = false; _error = l10n.routingChangeFailed; });
       }
     }
-    if (client.peekDnsDraft(profile: snapshot) case final draft?) {
+    if (saved ?? client.peekDnsDraft(profile: snapshot) case final draft?) {
       List<int?>? matches;
       if (needsMatchPending(draft)) {
         final prevRows = prevPendingRows();
@@ -579,20 +560,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
       return;
     }
     beginAsync();
-    unawaited(() async {
-      try {
-        final draft = await client.dnsDraft(profile: snapshot);
-        if (!current()) return;
-        await finishDraft(draft);
-      } on Object {
-        if (current()) setState(() { _loadingDns = false; _error = l10n.routingChangeFailed; });
-      }
-    }());
+    unawaited(finishDraft());
   }
 
   static bool _sameRow(DnsDraftRow a, DnsDraftRow b) =>
       a.type == b.type && a.url == b.url && a.ip == b.ip &&
-      _sameJson(a.domains, b.domains) && _sameJson(a.lists, b.lists);
+      jsonEquals(a.domains, b.domains) && jsonEquals(a.lists, b.lists);
 
   void _applyDnsDraft(
     DnsDraftData draft, {
@@ -666,11 +639,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
     if (initial) {
       _baselineDnsInput = input;
       _baselineDnsComposed = composed;
-      _baseline = _normalizedProfile != null
-          ? _applyComposed(_composeNormalizedBase(_normalizedProfile!), composed)
-          : _applyComposed(_cloneProfile(_baseline), composed);
+      _baseline = _applyComposed(_cloneProfile(_baseline), composed);
       _baselineJson = jsonEncode(_baseline);
-      _initialRawJson = _baselineJson;
       _dnsReady = true;
     }
     final built = _composeWith(composed);
@@ -733,37 +703,31 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
   }
 
-  Map<String, dynamic> _composeNormalizedBase(Map<String, dynamic> normalized) {
-    final profile = _cloneProfile(normalized);
-    for (final key in _dnsOwnedFields) {
+  /// Gives [keys] of [profile] what they had as the profile came: absent ones
+  /// are left out.
+  void _takeOriginal(Map<String, dynamic> profile, Iterable<String> keys) {
+    for (final key in keys) {
       if (_original.containsKey(key)) {
-        profile[key] = _cloneJsonValue(_original[key]);
+        profile[key] = deepJson(_original[key], key);
       } else {
         profile.remove(key);
       }
     }
+  }
+
+  Map<String, dynamic> _composeNormalizedBase(Map<String, dynamic> normalized) {
+    final profile = _cloneProfile(normalized);
+    _takeOriginal(profile, _dnsOwnedFields);
     profile['UseChunkFiles'] ??= 'true';
     for (final key in _lists) {
       final value = profile[key];
       final text = value is List ? value.join('\n') : value?.toString() ?? '';
-      profile[key] = text
-          .trim()
-          .split(RegExp(r'[\r\n]+'))
-          .map((item) => item.trim())
-          .where((item) => item.isNotEmpty)
-          .toSet()
-          .toList();
+      profile[key] = ruleLines(text).toSet().toList();
     }
     final nameText = (profile['Name']?.toString() ?? '').trim();
     profile['Name'] = nameText.isEmpty ? null : nameText;
     for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
-      for (final name in [key, alias]) {
-        if (_geofileSaved.containsKey(name)) {
-          profile[name] = _geofileSaved[name];
-        } else {
-          profile.remove(name);
-        }
-      }
+      _takeOriginal(profile, [key, alias]);
     }
     return profile;
   }
@@ -772,11 +736,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
     if (!_initialNormalized) {
       _initialNormalized = true;
       final normalizedProfile = normalized.cloneProfile();
-      _normalizedProfile = normalizedProfile;
-      if (_profile['RouteOrder'] == _initialRouteOrder) {
+      if (_profile['RouteOrder'] == _original['RouteOrder']) {
         _routeOrder = normalized.routeOrder;
       }
-      if (_profile['GlobalProxy'] == _initialGlobalProxy) {
+      if (_profile['GlobalProxy'] == _original['GlobalProxy']) {
         _proxyFallback = normalized.proxyFallback;
       }
       for (final key in _lists) {
@@ -815,7 +778,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _syncNormalize(Map<String, dynamic> profile, {required bool notify}) {
     final client = widget.explain;
     final key = !_initialNormalized
-        ? (client, client.cacheEpoch, 'initial', _initialRawJson)
+        ? (client, client.cacheEpoch, 'initial', _baselineJson)
         : (
             client,
             client.cacheEpoch,
@@ -827,7 +790,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       return;
     }
     final snapshot = _cloneProfile(
-      !_initialNormalized ? _initialRawProfile : profile,
+      !_initialNormalized ? _original : profile,
     );
     final cached = client.peekDraftNormalize(snapshot);
     if (cached != null) {
@@ -880,42 +843,74 @@ class _RoutingEditorState extends State<RoutingEditor> {
   Map<String, dynamic> _compose() =>
       _composeWith(_dnsCompose.value ?? _dnsCompose.lastGood);
 
-  static RoutingPolicy? _clonePolicy(RoutingPolicy? policy) =>
-      policy == null ? null : RoutingPolicy.fromMap(policy.toMap());
+  _EditorSnapshot _captureSnapshot() {
+    final dns = _dnsComposeInput();
+    return (
+      profile: _cloneProfile(_compose()),
+      policy: _policy,
+      dns: DnsDraftData(
+        rows: dns.rows,
+        placedRows: _effectivePlaced(dnsComposeCurrent: false),
+        system: dns.system,
+        hosts: dns.hosts!,
+        importedHosts: _importedHosts,
+        fakeDns: _fakeDns,
+        domesticDomainsAbsent: _domesticDomainsAbsent,
+        implicitOwnerId: _implicitOwnerId,
+        unsupported: _unsupportedDns,
+      ),
+    );
+  }
 
-  ({Map<String, dynamic> profile, RoutingPolicy? policy}) _captureSnapshot() => (
-    profile: Map<String, dynamic>.from(
-      jsonDecode(jsonEncode(_compose())) as Map,
-    ),
-    policy: _clonePolicy(_policy),
-  );
-
-  void _pushUndo() {
-    _undoStack.add(_captureSnapshot());
+  void _pushUndo([_EditorSnapshot? before]) {
+    _undoStack.add(before ?? _captureSnapshot());
     if (_undoStack.length > 50) _undoStack.removeAt(0);
     _redoStack.clear();
+    _typedField = null;
     _error = null;
     _staleConflict = false;
   }
+
+  void _edit(VoidCallback change) {
+    _pushUndo();
+    setState(change);
+  }
+
+  /// One undo step for what is typed in [field] until another change. A
+  /// formatter, as it runs while the field still has its old text.
+  List<TextInputFormatter> _typing(TextEditingController field) => [
+    TextInputFormatter.withFunction((before, after) {
+      if (before.text != after.text && !identical(_typedField, field)) {
+        _pushUndo();
+        _typedField = field;
+      }
+      return after;
+    }),
+  ];
 
   void _applySnapshot(
     ({Map<String, dynamic> profile, RoutingPolicy? policy}) snapshot, {
+    DnsDraftData? dns,
     List<DnsDraftRow>? previousPlaced,
   }) {
-    final copy = Map<String, dynamic>.from(
-      jsonDecode(jsonEncode(snapshot.profile)) as Map,
-    );
-    _load(copy, initial: false, previousPlaced: previousPlaced);
-    _policy = _clonePolicy(snapshot.policy);
+    final copy = _cloneProfile(snapshot.profile);
+    _load(copy, initial: false, dns: dns, previousPlaced: previousPlaced);
+    _policy = snapshot.policy;
+    _typedField = null;
     _error = null;
     _staleConflict = false;
   }
+
+  void _restore(_EditorSnapshot snapshot) => _applySnapshot((
+    profile: snapshot.profile,
+    policy: snapshot.policy,
+  ), dns: snapshot.dns);
 
   void _undoStep() {
     if (_undoStack.isEmpty) return;
     _redoStack.add(_captureSnapshot());
     final previous = _undoStack.removeLast();
-    setState(() => _applySnapshot(previous));
+    setState(() => _restore(previous));
     _editorFocus.requestFocus();
   }
 
@@ -923,7 +918,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     if (_redoStack.isEmpty) return;
     _undoStack.add(_captureSnapshot());
     final next = _redoStack.removeLast();
-    setState(() => _applySnapshot(next));
+    setState(() => _restore(next));
     _editorFocus.requestFocus();
   }
 
@@ -945,6 +940,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       setState(() {
         _undoStack.clear();
         _redoStack.clear();
+        _typedField = null;
         _error = null;
         _staleConflict = false;
         _initFromSource(fresh.json, fresh.policy);
@@ -983,24 +979,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
     return KeyEventResult.ignored;
   }
 
-  String _newPolicyRuleId() =>
-      'r-${List.generate(8, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
-
-  RoutingPolicy _ensurePolicy() {
-    if (_policy case final existing?) return existing;
-    final rules = <PolicyRule>[
-      for (final action in _order)
-        PolicyRule(kind: 'builtin', action: action.name),
-      for (final row in _sources)
-        if (RuleAction.values.any((a) => a.name == row.source['destination']))
-          PolicyRule(
-            kind: 'managed',
-            sourceId: '${row.source['id']}',
-            target: _targetForActionName(row.source['destination'] as String?),
-          ),
-    ];
-    return _policy = RoutingPolicy(version: routingPolicyVersion, rules: rules);
-  }
+  RoutingPolicy _ensurePolicy() =>
+      _policy ??= startingPolicy(_routeOrder, _sources);
 
   PolicyTarget _targetForActionName(String? name) => switch (name) {
     'direct' => PolicyTarget.direct,
@@ -1023,11 +1003,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       final sid = '${row.source['id'] ?? ''}';
       final target = targetBySourceId[sid];
       if (target != null) {
-        row.source['destination'] = switch (target.kind) {
-          'direct' => 'direct',
-          'proxy' => 'proxy',
-          _ => 'block',
-        };
+        row.source['destination'] =
+            (_builtInActions[target.kind] ?? RuleAction.block).name;
       }
     }
   }
@@ -1043,90 +1020,72 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _moveRuleToTarget(
     RuleAction from,
     String rule,
-    RuleField field,
     PolicyTarget target,
   ) {
     if (target.kind == 'unavailable') return;
     _pushUndo();
     setState(() {
+      // An ext: list can be in both fields.
+      final held = <String>[];
       for (final suffix in ['Sites', 'Ip']) {
         final key = '${ruleKey(from)}$suffix';
-        final lines = _fields[key]!.text
-            .split(RegExp(r'[\r\n]+'))
-            .map((l) => l.trim())
-            .where((l) => l.isNotEmpty && l != rule)
-            .toList();
-        _fields[key]!.text = lines.join('\n');
-      }
-      final builtIn = switch (target.kind) {
-        'block' => RuleAction.block,
-        'direct' => RuleAction.direct,
-        'proxy' => RuleAction.proxy,
-        _ => null,
-      };
-      if (builtIn != null && _policy == null) {
-        final key =
-            '${ruleKey(builtIn)}${field == RuleField.ips ? 'Ip' : 'Sites'}';
-        final lines = _fields[key]!.text
-            .split(RegExp(r'[\r\n]+'))
-            .map((l) => l.trim())
-            .where((l) => l.isNotEmpty)
-            .toList();
-        if (!lines.contains(rule)) lines.add(rule);
-        _fields[key]!.text = lines.join('\n');
-        return;
+        final lines = ruleLines(_fields[key]!.text);
+        if (lines.contains(rule)) held.add(suffix);
+        _fields[key]!.text = lines.where((l) => l != rule).join('\n');
       }
       final policy = _ensurePolicy();
-      final created = PolicyRule(
-        kind: 'custom',
-        id: _newPolicyRuleId(),
-        domains: field == RuleField.sites ? [rule] : const [],
-        ips: field == RuleField.ips ? [rule] : const [],
-        target: target,
-      );
+      final created = [
+        for (final suffix in held)
+          PolicyRule(
+            kind: 'custom',
+            id: newPolicyRuleId(),
+            domains: suffix == 'Sites' ? [rule] : const [],
+            ips: suffix == 'Ip' ? [rule] : const [],
+            target: target,
+          ),
+      ];
       final idx = policy.rules.indexWhere(
         (r) => r.kind == 'builtin' && r.action == from.name,
       );
       final nextRules = [...policy.rules];
-      nextRules.insert(idx < 0 ? nextRules.length : idx, created);
+      nextRules.insertAll(idx < 0 ? nextRules.length : idx, created);
       _policy = RoutingPolicy(version: policy.version, rules: nextRules);
       _syncSourcesWithPolicy(_policy!);
     });
+  }
+
+  /// [policy] with [target] for the list [sid], in a rule at the end when it
+  /// has none.
+  static RoutingPolicy _withManagedTarget(
+    RoutingPolicy policy,
+    String sid,
+    PolicyTarget target,
+  ) {
+    bool ofList(PolicyRule r) => r.kind == 'managed' && r.sourceId == sid;
+    final rule = PolicyRule(kind: 'managed', sourceId: sid, target: target);
+    return RoutingPolicy(
+      version: policy.version,
+      rules: [
+        for (final r in policy.rules) ofList(r) ? rule : r,
+        if (sid.isNotEmpty && !policy.rules.any(ofList)) rule,
+      ],
+    );
   }
 
   void _setManagedTarget(ManagedRow row, PolicyTarget target) {
     if (target.kind == 'unavailable') return;
     _pushUndo();
     setState(() {
-      final builtIn = switch (target.kind) {
-        'block' => 'block',
-        'direct' => 'direct',
-        'proxy' => 'proxy',
-        _ => null,
-      };
+      final builtIn = _builtInActions[target.kind];
       if (builtIn != null && _policy == null) {
-        row.source['destination'] = builtIn;
+        row.source['destination'] = builtIn.name;
         return;
       }
-      final sid = '${row.source['id'] ?? ''}';
-      final policy = _ensurePolicy();
-      var found = false;
-      final nextRules = [
-        for (final r in policy.rules)
-          if (r.kind == 'managed' && r.sourceId == sid) ...[
-            (() {
-              found = true;
-              return PolicyRule(kind: 'managed', sourceId: sid, target: target);
-            })(),
-          ] else
-            r,
-      ];
-      if (!found && sid.isNotEmpty) {
-        nextRules.add(
-          PolicyRule(kind: 'managed', sourceId: sid, target: target),
-        );
-      }
-      _policy = RoutingPolicy(version: policy.version, rules: nextRules);
+      _policy = _withManagedTarget(
+        _ensurePolicy(),
+        '${row.source['id'] ?? ''}',
+        target,
+      );
       _syncSourcesWithPolicy(_policy!);
     });
   }
@@ -1150,22 +1109,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       _syncPolicySourceRemoved(sid);
       return;
     }
-    final target = _targetForActionName(dest);
-    var found = false;
-    final nextRules = [
-      for (final r in policy.rules)
-        if (r.kind == 'managed' && r.sourceId == sid) ...[
-          (() {
-            found = true;
-            return PolicyRule(kind: 'managed', sourceId: sid, target: target);
-          })(),
-        ] else
-          r,
-    ];
-    if (!found) {
-      nextRules.add(PolicyRule(kind: 'managed', sourceId: sid, target: target));
-    }
-    _policy = RoutingPolicy(version: policy.version, rules: nextRules);
+    _policy = _withManagedTarget(policy, sid, _targetForActionName(dest));
   }
 
   /// Whether [after] differs from [before] solely in fields managed by
@@ -1176,9 +1120,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     Map<String, dynamic> after,
   ) {
     Map<String, dynamic> normalize(Map<String, dynamic> raw) {
-      final copy = Map<String, dynamic>.from(
-        jsonDecode(jsonEncode(raw)) as Map,
-      );
+      final copy = _cloneProfile(raw);
       copy.remove('RouteOrder');
       if (copy['ManagedSources'] case final List sources) {
         copy['ManagedSources'] = [
@@ -1195,7 +1137,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       return copy;
     }
 
-    return _sameJson(normalize(before), normalize(after));
+    return jsonEquals(normalize(before), normalize(after));
   }
 
   void _onOverviewChanged() {
@@ -1305,11 +1247,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
     TextEditingController? controller,
     ValueChanged<String>? onSubmitted,
     Key? fieldKey,
+    bool toAdd = false,
   }) {
+    final text = controller ?? _fields[key]!;
     final field = TextField(
       key: fieldKey ?? ValueKey('routing-field:$key'),
-      controller: controller ?? _fields[key],
+      controller: text,
       decoration: InputDecoration(hintText: hint),
+      // Text to add is no change until it is added.
+      inputFormatters: toAdd ? null : _typing(text),
       onSubmitted: onSubmitted,
     );
     return name == null ? field : Semantics(label: name, child: field);
@@ -1369,22 +1315,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
   /// so a `dnsCompose` delta always applies cleanly onto the same base.
   Map<String, dynamic> _composeBase() {
     final profile = Map<String, dynamic>.from(_profile);
-    for (final key in _dnsOwnedFields) {
-      if (_original.containsKey(key)) {
-        profile[key] = _cloneJsonValue(_original[key]);
-      } else {
-        profile.remove(key);
-      }
-    }
+    _takeOriginal(profile, _dnsOwnedFields);
     for (final entry in _fields.entries) {
       final text = entry.value.text.trim();
       if (_lists.contains(entry.key)) {
-        profile[entry.key] = text
-            .split(RegExp(r'[\r\n]+'))
-            .map((item) => item.trim())
-            .where((item) => item.isNotEmpty)
-            .toSet()
-            .toList();
+        profile[entry.key] = ruleLines(text).toSet().toList();
       } else {
         profile[entry.key] = entry.key == 'Name' && text.isEmpty ? null : text;
       }
@@ -1393,13 +1328,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       final text = _geofileFields[key]!.text.trim();
       if (text == _geofileTexts[key]!.trim()) {
         // As it came, even after an undo loaded an edited link.
-        for (final name in [key, alias]) {
-          if (_geofileSaved.containsKey(name)) {
-            profile[name] = _geofileSaved[name];
-          } else {
-            profile.remove(name);
-          }
-        }
+        _takeOriginal(profile, [key, alias]);
         continue;
       }
       profile[key] = text;
@@ -1545,9 +1474,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       if (mounted) {
         setState(() {
           _error = policyErrorMessage(e);
-          _staleConflict =
-              e.code == 'policy_revision_conflict' ||
-              e.code == 'revision_conflict';
+          _staleConflict = e.code == 'policy_revision_conflict';
         });
       }
     } finally {
@@ -1563,9 +1490,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
       Navigator.maybePop(context);
     }
   }
-
-  /// The groups in the order the profile checks them, resolved by Rust `routingDraft`.
-  List<RuleAction> get _order => _routeOrder;
 
   /// The geofiles whose link is as saved: an edited link's file is not
   /// downloaded yet.
@@ -1585,11 +1509,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _addSites(String key, List<String> sites) {
     _pushUndo();
     final field = _fields[key]!;
-    final current = field.text
-        .split(RegExp(r'[\r\n]+'))
-        .map((item) => item.trim())
-        .where((item) => item.isNotEmpty)
-        .toList();
+    final current = ruleLines(field.text);
     field.text = [
       ...current,
       ...sites.where((site) => !current.contains(site)),
@@ -1606,9 +1526,23 @@ class _RoutingEditorState extends State<RoutingEditor> {
     });
   }
 
+  /// Sends the sites of [row] to [destination]; null removes the list.
+  void _setSource(ManagedRow row, String? destination) {
+    _pushUndo();
+    setState(() {
+      if (destination == null) {
+        _sources.remove(row);
+        _removed.add(row.url);
+      } else {
+        row.source['destination'] = destination;
+      }
+      _syncPolicySourceDestination('${row.source['id'] ?? ''}', destination);
+    });
+  }
+
+  /// Adds a list for [_submitRules], which keeps one undo step for all it adds.
   bool _addSource(String url, RuleAction action) {
     if (_sources.length >= _maxSources) return false;
-    _pushUndo();
     final created = {..._newSource(), 'destination': action.name};
     setState(() {
       _sources.add((
@@ -1626,7 +1560,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     bool Function() isInline,
   ) {
     final client = widget.explain, files = _draftFiles;
-    final before = _captureSnapshot();
+    _EditorSnapshot? before;
     var cancelled = false;
     late final void Function({bool notify}) cancel;
     void finish({bool notify = true}) {
@@ -1649,14 +1583,14 @@ class _RoutingEditorState extends State<RoutingEditor> {
           onAddSource: _addSource,
           cancelled: () =>
               cancelled || !mounted || !identical(widget.explain, client),
+          onBeforeAdd: () => before = _captureSnapshot(),
         );
-        if (error == null &&
-            !cancelled &&
-            mounted &&
-            !_sameJson(before.profile, _compose())) {
-          _undoStack.add(before);
-          if (_undoStack.length > 50) _undoStack.removeAt(0);
-          _redoStack.clear();
+        // The list limit can refuse a link after others were added.
+        if (before case final before?
+            when !cancelled &&
+                mounted &&
+                !jsonEquals(before.profile, _compose())) {
+          _pushUndo(before);
         }
         if (error != null && !cancelled && !isInline() && mounted)
           _error = error;
@@ -1676,7 +1610,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     overview: overview,
     unreadable: unreadable,
     fields: _fields,
-    order: _order,
+    order: _routeOrder,
     onOrder: (order) {
       _pushUndo();
       setState(() {
@@ -1696,21 +1630,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       });
     },
     sources: _sources,
-    onAddSource: _addSource,
-    onSource: (row, to) {
-      _pushUndo();
-      setState(() {
-        final sid = '${row.source['id'] ?? ''}';
-        if (to == null) {
-          _sources.remove(row);
-          _removed.add(row.url);
-          _syncPolicySourceRemoved(sid);
-        } else {
-          row.source['destination'] = to.name;
-          _syncPolicySourceDestination(sid, to.name);
-        }
-      });
-    },
+    onSource: (row, to) => _setSource(row, to?.name),
     explain: widget.explain,
     files: _draftFiles,
     describeSettle: widget.describeSettle ?? widget.overviewSettle,
@@ -1719,6 +1639,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     policy: _policy,
     onPolicyChanged: _onPolicyChanged,
     onBeforeEdit: _pushUndo,
+    typing: _typing,
     servers: widget.servers,
     policyGroups: widget.policyGroups,
     linkedGroupCounts: widget.linkedGroupCounts,
@@ -1776,9 +1697,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
       if (dnsComposeCurrent) return _placedRows;
       final unchanged = Iterable<int>.generate(_dnsRows.length).every((i) {
         final row = _dnsRows[i], placed = _placedRows[i];
-        return (row.domains == null || _sameJson(row.domains, placed.domains)) &&
+        return (row.domains == null || jsonEquals(row.domains, placed.domains)) &&
             !(row.domains == null && placed.domains != null && !_domesticDomainsAbsent) &&
-            (row.lists.isEmpty || _sameJson(row.lists, placed.lists));
+            (row.lists.isEmpty || jsonEquals(row.lists, placed.lists));
       });
       if (unchanged) return _placedRows;
     }
@@ -1854,6 +1775,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           controller: field,
           hint: hint,
           onSubmitted: busy ? null : onAdd,
+          toAdd: true,
           fieldKey: ValueKey('routing-field:$key'),
         );
         final add = ValueListenableBuilder<TextEditingValue>(
@@ -1924,7 +1846,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         final added = text
             .split(RegExp(r'\s+'))
             .where((item) => item.isNotEmpty);
-        setState(() {
+        _edit(() {
           keep();
           row.domains = [
             ...current,
@@ -1981,7 +1903,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.arrow_up,
                         index == 0
                             ? null
-                            : () => setState(() {
+                            : () => _edit(() {
                                 keep();
                                 _dnsRows.insert(
                                   index - 1,
@@ -1995,7 +1917,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.arrow_down,
                         index == _dnsRows.length - 1
                             ? null
-                            : () => setState(() {
+                            : () => _edit(() {
                                 keep();
                                 _dnsRows.insert(
                                   index + 1,
@@ -2013,7 +1935,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.xmark,
                         lastGeneral || lists.isNotEmpty
                             ? null
-                            : () => setState(() {
+                            : () => _edit(() {
                                 keep();
                                 _dnsRows.remove(row);
                                 _removed.addAll(row.controllers);
@@ -2031,7 +1953,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         (value: 'DoU', label: l10n.dnsTypeUdp),
                       ],
                       selected: type,
-                      onSelected: (value) => setState(() => row.type = value),
+                      onSelected: (value) => _edit(() => row.type = value),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
@@ -2086,7 +2008,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                   value: sites != null,
                   onChanged: lastGeneral || lists.isNotEmpty
                       ? null
-                      : (value) => setState(() {
+                      : (value) => _edit(() {
                           keep();
                           _domesticDomainsAbsent = false;
                           if (value) {
@@ -2107,7 +2029,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             label: view == null ? site : ruleViewLabel(view),
                             detail: view == null ? null : ruleViewSize(view),
                             tooltip: site,
-                            onRemove: () => setState(() {
+                            onRemove: () => _edit(() {
                               keep();
                               row.domains = [...sites]..remove(site);
                             }),
@@ -2122,7 +2044,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             for (final other in others)
                               MenuItemButton(
                                 key: ValueKey('routing-dns-list-to:$id:$other'),
-                                onPressed: () => setState(() {
+                                onPressed: () => _edit(() {
                                   keep();
                                   row.lists = [...row.lists]..remove(id);
                                   _dnsRows[other].lists = [
@@ -2160,14 +2082,14 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         : OutlinedButton(
                       key: ValueKey('routing-dns-add-list:$index'),
                       onPressed: () async {
-                        final rule = await pickList(
+                        final picked = await pickList(
                           context,
                           title: l10n.addList,
                           explain: widget.explain,
                           files: _draftFiles,
                           kinds: const {ListKind.sites},
                         );
-                        if (rule != null && mounted) addSites(rule);
+                        if (picked != null && mounted) addSites(picked.rule);
                       },
                       child: Text(l10n.addList),
                     ),
@@ -2201,6 +2123,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           }
         }
         if (result.normalizedSystem case final normalized?) {
+          _pushUndo();
           _system = [...normalized];
           if (_systemAdd.text == text) _systemAdd.clear();
           _error = null;
@@ -2256,7 +2179,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             const Key('routing-dns-system-remove'),
                             l10n.dnsSystemRemove,
                             CupertinoIcons.xmark,
-                            () => setState(() {
+                            () => _edit(() {
                               _cancelPendingSystemAdd();
                               _system = null;
                               _systemAdd.clear();
@@ -2286,7 +2209,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             key: ValueKey('routing-dns-system:$name'),
                             label: name,
                             tooltip: name,
-                            onRemove: () => setState(() {
+                            onRemove: () => _edit(() {
                               _cancelPendingSystemAdd();
                               system.remove(name);
                             }),
@@ -2314,7 +2237,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           key: const Key('routing-dns-add-resolver'),
           onPressed: _dnsRows.length >= maxDnsLookups
               ? null
-              : () => setState(() {
+              : () => _edit(() {
                   keep();
                   _dnsRows.add(
                     _DnsRow(DnsDraftRow(id: 'r${_nextRowId++}', type: 'DoU')),
@@ -2326,7 +2249,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           key: const Key('routing-dns-add-system'),
           onPressed: _system != null
               ? null
-              : () => setState(() {
+              : () => _edit(() {
                   _cancelPendingSystemAdd();
                   _system = [];
                 }),
@@ -2418,6 +2341,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host:$index'),
                           controller: row.host,
+                          inputFormatters: _typing(row.host),
                           decoration: InputDecoration(
                             hintText: l10n.dnsHostNameHint,
                           ),
@@ -2431,6 +2355,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host-address:$index'),
                           controller: row.address,
+                          inputFormatters: _typing(row.address),
                           decoration: InputDecoration(
                             hintText: l10n.ipv4OrIpv6Address,
                           ),
@@ -2442,7 +2367,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                       key: ValueKey('routing-host-remove:$index'),
                       tooltip: l10n.removeHost,
                       iconSize: 16,
-                      onPressed: () => setState(() {
+                      onPressed: () => _edit(() {
                         _hosts.remove(row);
                         _removed.addAll([row.host, row.address]);
                       }),
@@ -2455,7 +2380,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               alignment: AlignmentDirectional.centerStart,
               child: TextButton.icon(
                 key: const Key('routing-host-add'),
-                onPressed: () => setState(
+                onPressed: () => _edit(
                   () => _hosts.add((
                     host: TextEditingController(),
                     address: TextEditingController(),
@@ -2474,7 +2399,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
             child: ElarniSwitch(
               key: const Key('routing-fake-dns'),
               value: _fakeDns,
-              onChanged: (value) => setState(() => _fakeDns = value),
+              onChanged: (value) => _edit(() => _fakeDns = value),
             ),
           ),
           children: [
@@ -2533,7 +2458,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               groupValue: strategy,
               onChanged: (value) {
                 if (value != null) {
-                  setState(() => _profile['DomainStrategy'] = value);
+                  _edit(() => _profile['DomainStrategy'] = value);
                 }
               },
               child: Column(
@@ -2581,7 +2506,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               ),
               value: _enabled('UseChunkFiles'),
               onChanged: (value) =>
-                  setState(() => _profile['UseChunkFiles'] = value.toString()),
+                  _edit(() => _profile['UseChunkFiles'] = value.toString()),
             ),
           ],
         ),
@@ -2596,17 +2521,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                 ? null
                 : () {
                     _pushUndo();
-                    final created = _newSource();
-                    setState(() {
-                      _sources.add((
-                        source: created,
-                        url: TextEditingController(),
-                      ));
-                      _syncPolicySourceDestination(
-                        '${created['id']}',
-                        '${created['destination']}',
-                      );
-                    });
+                    _addSource('', RuleAction.block);
                   },
             icon: const Icon(CupertinoIcons.plus, size: 18),
             label: Text(l10n.addList),
@@ -2633,39 +2548,34 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           ),
                         ),
                         const SizedBox(width: 4),
-                        IconButton(
-                          key: ValueKey('routing-source-up:$index'),
-                          tooltip: l10n.moveGroupUp,
-                          iconSize: 16,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: index == 0
-                              ? null
-                              : () => _moveSource(index, -1),
-                          icon: const Icon(CupertinoIcons.arrow_up),
-                        ),
-                        IconButton(
-                          key: ValueKey('routing-source-down:$index'),
-                          tooltip: l10n.moveGroupDown,
-                          iconSize: 16,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: index == _sources.length - 1
-                              ? null
-                              : () => _moveSource(index, 1),
-                          icon: const Icon(CupertinoIcons.arrow_down),
-                        ),
+                        // A policy has its own order, moved on the Rules tab.
+                        if (_policy == null) ...[
+                          IconButton(
+                            key: ValueKey('routing-source-up:$index'),
+                            tooltip: l10n.moveGroupUp,
+                            iconSize: 16,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: index == 0
+                                ? null
+                                : () => _moveSource(index, -1),
+                            icon: const Icon(CupertinoIcons.arrow_up),
+                          ),
+                          IconButton(
+                            key: ValueKey('routing-source-down:$index'),
+                            tooltip: l10n.moveGroupDown,
+                            iconSize: 16,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: index == _sources.length - 1
+                                ? null
+                                : () => _moveSource(index, 1),
+                            icon: const Icon(CupertinoIcons.arrow_down),
+                          ),
+                        ],
                         IconButton(
                           key: ValueKey('routing-source-remove:$index'),
                           tooltip: l10n.removeList,
                           iconSize: 16,
-                          onPressed: () {
-                            _pushUndo();
-                            setState(() {
-                              final sid = '${row.source['id'] ?? ''}';
-                              _sources.remove(row);
-                              _removed.add(row.url);
-                              _syncPolicySourceRemoved(sid);
-                            });
-                          },
+                          onPressed: () => _setSource(row, null),
                           icon: const Icon(CupertinoIcons.xmark),
                         ),
                       ],
@@ -2681,20 +2591,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           keyPrefix: 'routing-source-destination:$index',
                           segments: [
                             for (final action in RuleAction.values)
-                              (value: action.name, label: actionName(action)),
+                              (value: action.name, label: ruleActionName(action)),
                             (value: 'dns', label: l10n.directDns),
                           ],
                           selected: row.source['destination'] as String?,
-                          onSelected: (value) {
-                            _pushUndo();
-                            setState(() {
-                              row.source['destination'] = value;
-                              _syncPolicySourceDestination(
-                                '${row.source['id'] ?? ''}',
-                                value,
-                              );
-                            });
-                          },
+                          onSelected: (value) => _setSource(row, value),
                         ),
                         SegmentSwitch<String?>(
                           keyPrefix: 'routing-source-matchMode:$index',
@@ -2786,7 +2687,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final dirty =
         _dnsReady &&
         (changes.isNotEmpty ||
-            !_sameJson(draft, _baseline) ||
+            !jsonEquals(draft, _baseline) ||
             !routingPolicyEquals(_policy, _baselinePolicy) ||
             _pendingAdds.isNotEmpty ||
             (dnsComposed == null &&
@@ -2804,6 +2705,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final showRepairBanner =
         !widget.customDns &&
         (widget.runningSnapshotDiverged || repairTotal > 0);
+    final (repairTone, repairBackground) = unavailableCount > 0
+        ? (
+            ElarniPalette.danger.of(brightness),
+            ElarniPalette.dangerBackground.of(brightness),
+          )
+        : (
+            ElarniPalette.warning.of(brightness),
+            ElarniPalette.warningBackground.of(brightness),
+          );
     final showPendingBar =
         !widget.customDns && (dirty || _redoStack.isNotEmpty);
     final side = Column(
@@ -2923,17 +2833,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
               key: const Key('routing-repair-banner'),
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
-                color: (unavailableCount > 0
-                        ? ElarniPalette.dangerBackground
-                        : ElarniPalette.warningBackground)
-                    .of(brightness),
+                color: repairBackground,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: (unavailableCount > 0
-                          ? ElarniPalette.danger
-                          : ElarniPalette.warning)
-                      .of(brightness)
-                      .withValues(alpha: 0.35),
+                  color: repairTone.withValues(alpha: 0.35),
                 ),
               ),
               child: Wrap(
@@ -2948,10 +2851,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                       Icon(
                         CupertinoIcons.exclamationmark_triangle_fill,
                         size: 16,
-                        color: (unavailableCount > 0
-                                ? ElarniPalette.danger
-                                : ElarniPalette.warning)
-                            .of(brightness),
+                        color: repairTone,
                       ),
                       const SizedBox(width: 8),
                       Flexible(
@@ -2963,10 +2863,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                               l10n.policyRepairSummary(repairTotal),
                           ].join(' · '),
                           style: TextStyle(
-                            color: (unavailableCount > 0
-                                    ? ElarniPalette.danger
-                                    : ElarniPalette.warning)
-                                .of(brightness),
+                            color: repairTone,
                             fontSize: 12.5,
                             fontWeight: FontWeight.w500,
                           ),
@@ -3254,24 +3151,3 @@ final class _DnsRow {
 
 Map<String, dynamic> _cloneProfile(Map<String, dynamic> map) =>
     Map<String, dynamic>.from(jsonDecode(jsonEncode(map)) as Map);
-
-Object? _cloneJsonValue(Object? value) => switch (value) {
-  final Map map => <String, dynamic>{
-    for (final MapEntry(:key, :value) in map.entries)
-      '$key': _cloneJsonValue(value),
-  },
-  final List list => [for (final item in list) _cloneJsonValue(item)],
-  _ => value,
-};
-
-/// Whether [a] and [b] hold the same JSON values, whatever the order of
-/// their keys.
-bool _sameJson(Object? a, Object? b) => switch ((a, b)) {
-  (final Map a, final Map b) =>
-    a.length == b.length &&
-        a.keys.every((key) => b.containsKey(key) && _sameJson(a[key], b[key])),
-  (final List a, final List b) =>
-    a.length == b.length &&
-        Iterable<int>.generate(a.length).every((i) => _sameJson(a[i], b[i])),
-  _ => a == b,
-};

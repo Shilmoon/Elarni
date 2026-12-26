@@ -23,6 +23,9 @@ void main() {
       trustedWiFiNetworks: ['Home'],
     ),
     bool selected = true,
+    bool intent = false,
+    Duration interval = const Duration(milliseconds: 20),
+    Future<void> Function()? beforeSave,
   }) async {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
@@ -39,6 +42,7 @@ void main() {
       ],
     });
     if (selected) catalog.data['selectedNodeId'] = 'node';
+    if (intent) catalog.data['connectionIntent'] = true;
     catalog.data['settings'] = settings.toMap();
     final intents = <bool>[];
     final proxy = DesktopProxy(
@@ -51,18 +55,20 @@ void main() {
             'revision': '1',
             'catalog': {'version': 1, 'committed': copyCatalog(catalog.data)},
           };
-        if (method == 'saveCatalog')
+        if (method == 'saveCatalog') {
+          if (beforeSave != null) await beforeSave();
           intents.add(
             catalogMap(
                   catalogMap(payload['catalog'])['committed'],
                 )['connectionIntent'] ==
                 true,
           );
+        }
         return {'revision': '2'};
       },
       platformIO: (_, _) async => {},
       wifiNetwork: () async => network(),
-      wifiInterval: const Duration(milliseconds: 20),
+      wifiInterval: interval,
     );
     addTearDown(proxy.dispose);
     await proxy.request('state');
@@ -116,62 +122,18 @@ void main() {
     () async {
       final saveGate = Completer<void>();
       final saveEntered = Completer<void>();
-      var blockSave = true;
-      final catalog = DesktopCatalog(
-        DesktopCatalog.empty(),
-        (_, _) async => {},
-        (_, _) => {},
-      );
-      catalog.putSource({
-        'id': 'source',
-        'name': 'source',
-        'format': 'source',
-        'status': 'ready',
-        'nodes': [
-          {'id': 'node', 'name': 'node', 'format': 'xrayProfile', 'config': {}},
-        ],
-      });
-      catalog.data['selectedNodeId'] = 'node';
-      catalog.data['connectionIntent'] = true;
-      catalog.data['settings'] = const TunnelSettings(
-        connectOnUntrustedWiFi: true,
-        trustedWiFiNetworks: ['Home'],
-      ).toMap();
-      final intents = <bool>[];
-      final proxy = DesktopProxy(
-        corePath: 'unused-core',
-        domainPath: 'unused-domain',
-        startProcess: noCore,
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {
-              'revision': '1',
-              'catalog': {'version': 1, 'committed': copyCatalog(catalog.data)},
-            };
-          }
-          if (method == 'saveCatalog') {
-            if (blockSave) {
-              blockSave = false;
-              saveEntered.complete();
-              await saveGate.future;
-            }
-            intents.add(
-              catalogMap(
-                    catalogMap(payload['catalog'])['committed'],
-                  )['connectionIntent'] ==
-                  true,
-            );
-          }
-          return {'revision': '2'};
-        },
-        platformIO: (_, _) async => {},
-        wifiNetwork: () async => (name: 'Cafe', denied: false),
+      final (:proxy, :intents) = await start(
+        () => (name: 'Cafe', denied: false),
+        intent: true,
         // 200ms interval: 12 skipped ticks would take 2.4s; retrying on the
         // very next tick completes well under 1s.
-        wifiInterval: const Duration(milliseconds: 200),
+        interval: const Duration(milliseconds: 200),
+        beforeSave: () async {
+          if (saveEntered.isCompleted) return;
+          saveEntered.complete();
+          await saveGate.future;
+        },
       );
-      addTearDown(proxy.dispose);
-      await proxy.request('state');
       // Hold _disconnecting/_operation busy across the first Wi-Fi tick on the
       // new network (when _wifiPath is still null).
       final stopOp = proxy.request('disconnect');

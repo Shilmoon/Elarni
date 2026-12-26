@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -22,16 +21,9 @@ const (
 	programStopTimeout  = 3 * time.Second
 )
 
-var programPath atomic.Pointer[string]
-
-// SetProgramPath names the client program. Without it the program is `elarni-shadowquic`
-// in the directory of the running executable.
-func SetProgramPath(path string) { programPath.Store(&path) }
-
-func clientProgram() (string, error) {
-	if path := programPath.Load(); path != nil {
-		return *path, nil
-	}
+// clientProgram names the client program, `elarni-shadowquic` in the directory of the running
+// executable; tests name the one they built.
+var clientProgram = func() (string, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return "", err

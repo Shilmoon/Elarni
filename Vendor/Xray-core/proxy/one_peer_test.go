@@ -12,10 +12,9 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // carried is a flow in CarryPeers whose first peer is web, with the ends that the app and the server have.
@@ -34,7 +33,7 @@ type carrier struct {
 	target    net.Destination
 	everyPeer bool
 	got       []string
-	link      *transport.Link
+	link      *buf.Link
 	fail      chan error
 	ended     bool
 }
@@ -58,7 +57,7 @@ func carry(t *testing.T) *carried {
 	f := &carried{t: t, uplink: up, replies: down}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: web}})
 	go func() {
-		f.result = proxy.CarryPeers(ctx, &transport.Link{Reader: uplink, Writer: replies}, func(ctx context.Context, link *transport.Link, everyPeer bool) error {
+		f.result = proxy.CarryPeers(ctx, &buf.Link{Reader: uplink, Writer: replies}, func(ctx context.Context, link *buf.Link, everyPeer bool) error {
 			outbounds := session.OutboundsFromContext(ctx)
 			c := &carrier{target: outbounds[len(outbounds)-1].Target, everyPeer: everyPeer, link: link, fail: make(chan error, 1)}
 			f.conns = append(f.conns, c)

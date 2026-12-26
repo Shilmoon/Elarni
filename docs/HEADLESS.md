@@ -59,7 +59,7 @@ elarni-cli call <method> [args.json]   # - reads a JSON object from stdin
 
 Responses are JSON: `{"success":true,"data":{...}}` or
 `{"success":false,"error":"code"}` (with optional allowlisted `diagnostics`,
-`impact`, or `budget` metadata when applicable); the exit status is 0 or 1.
+`impact`, `approval`, or `budget` metadata when applicable); the exit status is 0 or 1.
 Files and `-` (stdin) are read client-side by `elarni-cli`; local file paths
 are never sent to the daemon and arbitrary path keys (`files`, `path`,
 `filePath`, `destination` outside `exportRecording`, etc.) are rejected.
@@ -68,7 +68,10 @@ A daemon that cannot start prints the same form with its cause, for example
 `keyring_unavailable` or `socket_unavailable`. Pass credentials in files or
 stdin, not as arguments. A new subscription source returns `riskCodes`, the
 `destinations` it downloads from and a `challenge`; review them, then
-`refresh <id> <challenge>`.
+`refresh <id> <challenge>`. A geofile or list of a routing profile on a local
+or plain-HTTP address fails with `approval_required` and an `approval` that
+names the same; to approve it, repeat the refresh with that `approval`'s `url`
+and `chain` as `approved`.
 
 Daemons also emit policy repair notices on stderr (`notice: using_previous_config`,
 `notice: policy_repair_pending`, `notice: policy_identity_changed`,
@@ -202,8 +205,8 @@ your user. Nothing listens on the network.
 | `duplicateRoutingProfile`, `deleteRoutingProfile`, `resetRoutingProfile` | `id` |
 | `setRoutingProfileEnabled` | `id`, `enabled` (boolean) |
 | `assignRoutingProfile` | `subscriptionId`, `profileId` (null removes the assignment) |
-| `refreshRoutingGeofiles` | `id`, optional `file` (`geosite` or `geoip`) |
-| `refreshManagedLists` | `id`, optional `sourceId` |
+| `refreshRoutingGeofiles` | `id`, optional `file` (`geosite` or `geoip`), `approved` |
+| `refreshManagedLists` | `id`, optional `sourceId`, `approved` |
 | `policyCapabilities` | None; reports negotiated manifest, selection, reload, DNS, import capability versions, and `policyGroupsEnabled`. |
 | `policyGroups` | None (list all groups with `revision`), or optional `id` (single group; fails with `policy_reference_missing` if absent). |
 | `createPolicyGroup` | `expectedRevision` (required), `name`, `strategy` (`select`, `fallback`, `url-test`), `members`, optional `selectedMemberId` (or nested `group`); always generates a fresh unique group ID. |
@@ -225,7 +228,7 @@ your user. Nothing listens on the network.
 | `pingNode` | `nodeId`, `protocol`, `method`, `mode`, `timeout`, `url`, `expectedStatus`, `expectedBody`; same options as the GUI. An ICMP probe may stop and restore a system VPN. |
 | `shareClient` | `id`, optional `subscription:true`; returns export text and QR data subject to provider restrictions. |
 | `exportCatalogBackup` | `password`; returns encrypted backup in `data.text`, and in `data.excluded` the subscriptions it left out, each a `name` and a `reason`: `sharing_disabled` (the provider forbids backups) or `sharing_refresh_required` (never updated, so unknown). Fails with that reason only when nothing else is left to save. |
-| `restoreCatalogBackup` | `password`, `content` (the encrypted text returned above). Disconnect before restoring. |
+| `restoreCatalogBackup` | `password`, `content` (the encrypted text returned above). Disconnect before restoring: it answers `busy` until the connection is down. |
 | `storageStatus` | None. `code` (why the catalog did not load; null once it loads) and `resettable`. |
 | `resetStorage` | None. Only while `storageStatus` says `resettable`: sets the unreadable catalog aside and starts empty; returns `setAside`, `name` and `state`. |
 | `exportEvidence` | Optional `issueCodes` array; returns redacted diagnostics directly. |

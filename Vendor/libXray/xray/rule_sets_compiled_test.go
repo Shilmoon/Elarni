@@ -10,11 +10,10 @@ import (
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/router"
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // compiledRuleSets is what the compiler emits for servers that stand behind the selected one
@@ -139,7 +138,7 @@ func (c compiledConfig) outbound(t *testing.T, tag string, set map[string]any, d
 	return nil
 }
 
-func pickCompiled(t *testing.T, routes routing.Router, question compiledQuestion) string {
+func pickCompiled(t *testing.T, routes *router.Router, question compiledQuestion) string {
 	t.Helper()
 	route, err := routes.PickRoute(&routingsession.Context{
 		Inbound:  &session.Inbound{Tag: question.inbound},
@@ -179,7 +178,7 @@ func TestCompiledRuleSetsRouteAsEachServersOwnTunnel(t *testing.T) {
 		// As the Windows and Linux helpers start it: past the elevation boundary, which answers
 		// the TUN's DNS with an outbound of its own.
 		{"windows", func(config []byte) []byte {
-			converted, err := share.WindowsTunnelConfig(config, "Elarni")
+			converted, err := share.WindowsTunnelConfig(config, "Elarni", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -209,7 +208,7 @@ func TestCompiledRuleSetsRouteAsEachServersOwnTunnel(t *testing.T) {
 			if !running || len(status.Omitted) != 0 || !slices.Equal(status.Installed, names) || len(names) == 0 {
 				t.Fatalf("the core holds %v and left out %v of the rule sets %v", status.Installed, status.Omitted, names)
 			}
-			routes := runningCore().(*core.Instance).GetFeature(routing.RouterType()).(*router.Router)
+			routes := runningCore().(*core.Instance).Router
 			// The tag each question gets on each server, and what that outbound is.
 			tags := make([][]string, len(members))
 			answers := make([][]map[string]any, len(members))
@@ -252,7 +251,7 @@ func TestCompiledRuleSetsRouteAsEachServersOwnTunnel(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				own := server.GetFeature(routing.RouterType()).(routing.Router)
+				own := server.Router
 				first := alone.object["outbounds"].([]any)[0].(map[string]any)["tag"].(string)
 				toServer, elsewhere := 0, 0
 				for index, question := range questions {

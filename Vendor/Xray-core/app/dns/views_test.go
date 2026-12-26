@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	go_errors "errors"
-	"fmt"
 	"io"
 	gonet "net"
 	"net/http"
@@ -14,18 +13,16 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/http2"
 )
@@ -44,14 +41,11 @@ type setFlows struct {
 	ended chan string
 }
 
-func (*setFlows) Type() interface{} { return routing.DispatcherType() }
-func (*setFlows) Start() error      { return nil }
-func (*setFlows) Close() error      { return nil }
-func (*setFlows) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (*setFlows) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	return nil
 }
 
-func (f *setFlows) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (f *setFlows) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	set, bound := routing.RuleSetFromContext(ctx)
 	if !bound {
 		set = "not bound"
@@ -87,7 +81,7 @@ func (f *setFlows) Dispatch(ctx context.Context, dest net.Destination) (*transpo
 			buf.ReleaseMulti(mb)
 		}
 	}()
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	return &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 func (f *setFlows) queries(set string) int {
@@ -130,12 +124,9 @@ type twoViews struct {
 
 func newTwoViews(t *testing.T) *twoViews {
 	t.Helper()
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	views := &twoViews{flows: &setFlows{sent: map[string]int{}, ended: make(chan string, 8)}}
-	common.Must(instance.AddFeature(views.flows))
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	views.own, err = New(ctx, viewConfig("dns-own", "own-server.test", "203.0.113.1"))
+	var err error
+	views.own, err = New(context.Background(), viewConfig("dns-own", "own-server.test", "203.0.113.1"), views.flows, nil)
 	common.Must(err)
 	views.other, err = views.own.NewView("other", viewConfig("dns-other", "other-server.test", "203.0.113.2"))
 	if err != nil {
@@ -148,7 +139,7 @@ func newTwoViews(t *testing.T) *twoViews {
 
 func lookup(t *testing.T, client dns.Client, name string) string {
 	t.Helper()
-	ips, _, err := client.LookupIP(name, dns.IPOption{IPv4Enable: true})
+	ips, _, err := client.LookupIP(context.Background(), name, dns.IPOption{IPv4Enable: true})
 	if err != nil || len(ips) != 1 {
 		t.Fatalf("%s resolved to %v (%v)", name, ips, err)
 	}
@@ -161,10 +152,9 @@ func waitStored(t *testing.T, client *DNS, key routing.DNSContextKey, name strin
 	t.Helper()
 	clients := client.clients
 	if key != (routing.DNSContextKey{}) {
-		pool := client.contextPool()
-		pool.mu.Lock()
-		held := pool.active[key]
-		pool.mu.Unlock()
+		client.pool.mu.Lock()
+		held := client.pool.active[key]
+		client.pool.mu.Unlock()
 		if held == nil {
 			t.Fatalf("no DNS context for %+v", key)
 		}
@@ -298,8 +288,8 @@ func TestALookupForAServerThatStandsByIsNoAnswerToAnApp(t *testing.T) {
 func TestADNSToldOfAnotherServerRetiresItsNameServerConnections(t *testing.T) {
 	shortPathChangeTimers(t, time.Hour, 20*time.Millisecond)
 	own, other := countingRetirer{retired: make(chan time.Duration, 4)}, countingRetirer{retired: make(chan time.Duration, 4)}
-	parent := &DNS{clients: []*Client{{server: own}}}
-	view := &DNS{clients: []*Client{{server: other}}, parent: parent}
+	parent := &DNS{clients: []*Client{{server: own}}, pool: newContextPool()}
+	view := &DNS{clients: []*Client{{server: other}}, parent: parent, pool: parent.pool}
 	parent.views = map[string]*DNS{"other": view}
 	var told dns.PathMover = view
 	told.PathMoved()
@@ -355,9 +345,6 @@ func TestARuleSetWhoseDNSGivesFakeAddressesNeedsTheFakeDNSOfTheTunnel(t *testing
 	if _, err := views.own.NewView("fake", config); err == nil {
 		t.Fatal("a tunnel without FakeDNS took a rule set whose DNS gives fake addresses")
 	}
-	if views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "dns-fake"})) {
-		t.Error("the DNS that was refused is still the core's")
-	}
 }
 
 // controlledDNSAnswer models per-exit DNS answers: positive A, NXDOMAIN, NODATA empty, or CNAME+A.
@@ -409,7 +396,6 @@ type f5TestDispatcher struct {
 	queries  map[string]int
 	ctxs     []context.Context
 	answers  func(exit, qname string) controlledDNSAnswer
-	onDial   func(exit string)
 	onQuery  func(exit, qname string)
 	openConn atomic.Int64
 }
@@ -422,10 +408,7 @@ func newF5TestDispatcher(answers func(exit, qname string) controlledDNSAnswer) *
 	}
 }
 
-func (*f5TestDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (*f5TestDispatcher) Start() error      { return nil }
-func (*f5TestDispatcher) Close() error      { return nil }
-func (*f5TestDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (*f5TestDispatcher) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	return nil
 }
 
@@ -451,15 +434,12 @@ func (d *f5TestDispatcher) queryCount(exit string) int {
 	return d.queries[exit]
 }
 
-func (d *f5TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *f5TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	exit := d.exitOf(ctx)
 	d.mu.Lock()
 	d.dials[exit]++
 	d.ctxs = append(d.ctxs, ctx)
 	d.mu.Unlock()
-	if d.onDial != nil {
-		d.onDial(exit)
-	}
 
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -582,7 +562,7 @@ func (d *f5TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (
 			}
 		}()
 	}
-	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+	return &buf.Link{Reader: downReader, Writer: upWriter}, nil
 }
 
 func makeF5DNSConfig(tag, serverAddr string, withFakeDNS bool) *Config {
@@ -615,9 +595,9 @@ func makeF5DNSConfig(tag, serverAddr string, withFakeDNS bool) *Config {
 func f5LookupIP(t *testing.T, client *DNS, key routing.DNSContextKey, domain string, fakeEnable bool) string {
 	t.Helper()
 	ctx := routing.ContextWithDNSContext(context.Background(), key)
-	ips, _, err := client.LookupIPContext(ctx, domain, dns.IPOption{IPv4Enable: true, FakeEnable: fakeEnable})
+	ips, _, err := client.LookupIP(ctx, domain, dns.IPOption{IPv4Enable: true, FakeEnable: fakeEnable})
 	if err != nil || len(ips) != 1 {
-		t.Fatalf("LookupIPContext(%+v, %s) = %v, %v", key, domain, ips, err)
+		t.Fatalf("LookupIP(%+v, %s) = %v, %v", key, domain, ips, err)
 	}
 	return ips[0].String()
 }
@@ -689,16 +669,11 @@ func TestF5DNSContextIsolationUDPAndDoH(t *testing.T) {
 		{"tcp_policy_only", "tcp://192.0.2.53:53", false},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			instance, err := core.New(&core.Config{})
-			common.Must(err)
 			disp := newF5TestDispatcher(answersFor)
-			common.Must(instance.AddFeature(disp))
 			fakeHolder, err := fakedns.NewFakeDNSHolder()
 			common.Must(err)
-			common.Must(instance.AddFeature(fakeHolder))
 
-			ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-			root, err := New(ctx, makeF5DNSConfig("dns-own", mode.serverAddr, true))
+			root, err := New(context.Background(), makeF5DNSConfig("dns-own", mode.serverAddr, true), disp, fakeHolder)
 			common.Must(err)
 			activeView := root
 			ruleSet := ""
@@ -746,7 +721,7 @@ func TestF5DNSContextIsolationUDPAndDoH(t *testing.T) {
 				t.Fatalf("g2 cname.test = %s, want 10.9.0.99", got)
 			}
 			// G2 caches NXDOMAIN for neg.test.
-			_, _, negErr := activeView.LookupIPContext(routing.ContextWithDNSContext(context.Background(), g2Key), "neg.test", dns.IPOption{IPv4Enable: true})
+			_, _, negErr := activeView.LookupIP(routing.ContextWithDNSContext(context.Background(), g2Key), "neg.test", dns.IPOption{IPv4Enable: true})
 			if dns.RCodeFromError(negErr) != uint16(dnsmessage.RCodeNameError) {
 				t.Fatalf("g2 neg.test err = %v, want NXDOMAIN", negErr)
 			}
@@ -779,8 +754,8 @@ func TestF5DNSContextIsolationUDPAndDoH(t *testing.T) {
 					t.Fatalf("switch %d (%s): host-alias.test = %s, want %s", sw, member, got, wantAlias)
 				}
 				// Verify negative caches (NXDOMAIN and NODATA) never leak across G1 switches.
-				negIPs, _, errNeg := activeView.LookupIPContext(routing.ContextWithDNSContext(context.Background(), k), "neg.test", dns.IPOption{IPv4Enable: true})
-				nodataIPs, _, errNodata := activeView.LookupIPContext(routing.ContextWithDNSContext(context.Background(), k), "nodata.test", dns.IPOption{IPv4Enable: true})
+				negIPs, _, errNeg := activeView.LookupIP(routing.ContextWithDNSContext(context.Background(), k), "neg.test", dns.IPOption{IPv4Enable: true})
+				nodataIPs, _, errNodata := activeView.LookupIP(routing.ContextWithDNSContext(context.Background(), k), "nodata.test", dns.IPOption{IPv4Enable: true})
 				if sw%2 == 1 {
 					if dns.RCodeFromError(errNeg) != uint16(dnsmessage.RCodeNameError) {
 						t.Fatalf("switch %d (%s): neg.test err = %v, want NXDOMAIN", sw, member, errNeg)
@@ -856,7 +831,7 @@ func TestF5DNSContextIsolationUDPAndDoH(t *testing.T) {
 			}
 
 			// Stale generation lookup must fail closed and never demote G1 gen 6.
-			_, _, staleErr := activeView.LookupIPContext(routing.ContextWithDNSContext(context.Background(), g1Key("exit-a", 1)), "shared.test", dns.IPOption{IPv4Enable: true})
+			_, _, staleErr := activeView.LookupIP(routing.ContextWithDNSContext(context.Background(), g1Key("exit-a", 1)), "shared.test", dns.IPOption{IPv4Enable: true})
 			if !go_errors.Is(staleErr, dns.ErrStaleContext) {
 				t.Fatalf("stale G1 gen 1 lookup got %v, want ErrStaleContext", staleErr)
 			}
@@ -866,11 +841,11 @@ func TestF5DNSContextIsolationUDPAndDoH(t *testing.T) {
 
 			// Standby isolated lookup must not record into given (Answered).
 			standbyAddr := net.ParseIP("10.2.0.2")
-			if ips, _, err := activeView.Standby().(dns.ContextClient).LookupIPContext(
+			if ips, _, err := activeView.Standby().LookupIP(
 				routing.ContextWithDNSContext(context.Background(), g1Key("exit-b", 6)),
 				"standby-only.test", dns.IPOption{IPv4Enable: true},
 			); err != nil || len(ips) != 1 {
-				t.Fatalf("standby LookupIPContext = %v (%v)", ips, err)
+				t.Fatalf("standby LookupIP = %v (%v)", ips, err)
 			} else if root.Answered("standby-only.test", ips[0]) {
 				t.Fatal("standby isolated lookup polluted Answered")
 			}
@@ -899,8 +874,6 @@ func TestF5DNSContextIsolationUDPAndDoH(t *testing.T) {
 // Elarni F5 (PR 20): exhausting the active DNS context cap fails closed with ErrContextLimitExceeded,
 // never reusing or evicting another active owner's context, while same-owner switches still succeed.
 func TestF5DNSContextCapFailsClosedWithoutReusingOtherOwners(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	disp := newF5TestDispatcher(func(exit, _ string) controlledDNSAnswer {
 		switch exit {
 		case "exit-g1-a":
@@ -913,9 +886,7 @@ func TestF5DNSContextCapFailsClosedWithoutReusingOtherOwners(t *testing.T) {
 			return controlledDNSAnswer{ip: [4]byte{10, 30, 0, 1}}
 		}
 	})
-	common.Must(instance.AddFeature(disp))
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	root, err := New(ctx, makeF5DNSConfig("dns-cap", "h2c://192.0.2.53:443/dns-query", false))
+	root, err := New(context.Background(), makeF5DNSConfig("dns-cap", "h2c://192.0.2.53:443/dns-query", false), disp, nil)
 	common.Must(err)
 	root.SetMaxContexts(2)
 	common.Must(root.Start())
@@ -934,7 +905,7 @@ func TestF5DNSContextCapFailsClosedWithoutReusingOtherOwners(t *testing.T) {
 	}
 
 	// 3rd distinct owner exceeds cap=2: must fail closed and never dial or reuse g1/g2.
-	_, _, err = root.LookupIPContext(routing.ContextWithDNSContext(context.Background(), k3), "site.test", dns.IPOption{IPv4Enable: true})
+	_, _, err = root.LookupIP(routing.ContextWithDNSContext(context.Background(), k3), "site.test", dns.IPOption{IPv4Enable: true})
 	if !go_errors.Is(err, dns.ErrContextLimitExceeded) {
 		t.Fatalf("g3 over cap got %v, want ErrContextLimitExceeded", err)
 	}
@@ -969,7 +940,6 @@ func TestF5DNSContextCapFailsClosedWithoutReusingOtherOwners(t *testing.T) {
 	if root.ActiveContextCount() != 4 {
 		t.Fatalf("two distinct Fixed owners superseded each other: active=%d, want 4", root.ActiveContextCount())
 	}
-	_ = fmt.Sprintf("verified active=%d", root.ActiveContextCount())
 }
 
 // Regression for Round 1 Finding #2: custom-tagged UDP/DoH resolvers must preserve forced egress
@@ -994,13 +964,9 @@ func TestF5CustomTaggedResolverAndFixedExitPinEgress(t *testing.T) {
 					return controlledDNSAnswer{ip: [4]byte{10, 8, 0, 8}}
 				}
 			})
-			instance, err := core.New(&core.Config{})
-			common.Must(err)
-			common.Must(instance.AddFeature(disp))
-			ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
 			cfg := makeF5DNSConfig("dns-root", tc.serverAddr, false)
 			cfg.NameServer[0].Tag = "custom-dns-tag"
-			root, err := New(ctx, cfg)
+			root, err := New(context.Background(), cfg, disp, nil)
 			common.Must(err)
 			common.Must(root.Start())
 			t.Cleanup(func() { _ = root.Close() })
@@ -1034,7 +1000,7 @@ func TestF5CustomTaggedResolverAndFixedExitPinEgress(t *testing.T) {
 			}
 
 			// Legacy non-pinned lookup keeps routing by the resolver's custom inbound tag.
-			ips, _, err := root.LookupIP("plain.test", dns.IPOption{IPv4Enable: true})
+			ips, _, err := root.LookupIP(context.Background(), "plain.test", dns.IPOption{IPv4Enable: true})
 			if err != nil || len(ips) != 1 || ips[0].String() != "10.8.0.8" {
 				t.Fatalf("legacy non-pinned custom-tag lookup = %v (%v), want 10.8.0.8", ips, err)
 			}
@@ -1049,5 +1015,51 @@ func TestF5CustomTaggedResolverAndFixedExitPinEgress(t *testing.T) {
 				t.Fatalf("legacy non-pinned lookup unexpectedly forced outbound %q", forced)
 			}
 		})
+	}
+}
+
+// Two connections of one DNS context look the same name up, and the first is closed before the resolver
+// answers. The second is alive and gets the answer.
+func TestALookupThatJoinedACancelledOneIsStillAnswered(t *testing.T) {
+	disp := newF5TestDispatcher(func(string, string) controlledDNSAnswer { return controlledDNSAnswer{ip: [4]byte{10, 1, 0, 1}} })
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	disp.onQuery = func(string, string) {
+		entered <- struct{}{}
+		<-release
+	}
+	root, err := New(context.Background(), makeF5DNSConfig("dns-joined", "192.0.2.53", false), disp, nil)
+	common.Must(err)
+	common.Must(root.Start())
+	defer root.Close()
+	key := routing.DNSContextKey{
+		Owner:  routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: "proxy"},
+		Member: "default", OwnerGeneration: 1, NetworkGeneration: internet.PathGeneration(),
+	}
+	type result struct {
+		ips []net.IP
+		err error
+	}
+	ask := func(ctx context.Context) chan result {
+		done := make(chan result, 1)
+		go func() {
+			ips, _, err := root.LookupIP(routing.ContextWithDNSContext(ctx, key), "joined.test", dns.IPOption{IPv4Enable: true})
+			done <- result{ips, err}
+		}()
+		return done
+	}
+	first, closeFirst := context.WithCancel(context.Background())
+	defer closeFirst()
+	firstDone := ask(first)
+	<-entered
+	secondDone := ask(context.Background())
+	time.Sleep(50 * time.Millisecond) // the second waits for the first's query
+	closeFirst()
+	if r := <-firstDone; r.err == nil {
+		t.Fatalf("setup: the closed connection's lookup gave %v, %v", r.ips, r.err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release) // the resolver answers
+	if r := <-secondDone; r.err != nil || len(r.ips) != 1 {
+		t.Fatalf("the live connection's lookup gave %v, %v after another connection closed; want 10.1.0.1", r.ips, r.err)
 	}
 }

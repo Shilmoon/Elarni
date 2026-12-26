@@ -17,11 +17,34 @@ import time
 
 
 @contextmanager
-def android_tuic_peer(root, tcp_port=None, udp_port=None, *, listen_host='127.0.0.1', listen_port=0, log_path=None):
-    """Start the peer; log_path keeps its log after the peer stops, for a caller that prints it when a test fails."""
+def running_sing_box(root, config_path, log_path):
+    """Run the pinned sing-box test binary on this configuration."""
     binary = Path(os.environ.get('ELARNI_TUIC_SERVER', root / '.build/tuic/tools/sing-box'))
     if not binary.is_file():
         raise RuntimeError('Build the pinned sing-box TUIC fixture described in docs/TESTING.md first.')
+    with Path(log_path).open('w+') as log:
+        process = subprocess.Popen([str(binary), 'run', '-c', str(config_path)], stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 5
+            while True:
+                log.seek(0)
+                if 'sing-box started' in log.read():
+                    break
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f'sing-box did not start with {Path(config_path).name}.')
+                time.sleep(0.02)
+            yield
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait(timeout=3)
+
+
+@contextmanager
+def android_tuic_peer(root, tcp_port=None, udp_port=None, *, listen_host='127.0.0.1', listen_port=0, log_path=None):
+    """Start the peer; log_path keeps its log after the peer stops, for a caller that prints it when a test fails."""
     with tempfile.TemporaryDirectory(prefix='elarni-tuic-') as temporary:
         directory = Path(temporary)
         cert, key = directory / 'certificate.pem', directory / 'key.pem'
@@ -45,21 +68,5 @@ def android_tuic_peer(root, tcp_port=None, udp_port=None, *, listen_host='127.0.
                                 for network, target in [('tcp', tcp_port), ('udp', udp_port)] if target is not None]}}
         path = directory / 'server.json'
         path.write_text(json.dumps(config)); path.chmod(0o600)
-        with Path(log_path or directory / 'server.log').open('w+') as log:
-            process = subprocess.Popen([str(binary), 'run', '-c', str(path)], stdout=log, stderr=log)
-            try:
-                deadline = time.monotonic() + 5
-                while True:
-                    log.seek(0)
-                    if 'sing-box started' in log.read():
-                        break
-                    if process.poll() is not None or time.monotonic() >= deadline:
-                        raise RuntimeError('Disposable TUIC peer did not start.')
-                    time.sleep(0.02)
-                yield port, base64.b64encode(cert.read_bytes()).decode('ascii')
-            finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill(); process.wait(timeout=3)
+        with running_sing_box(root, path, log_path or directory / 'server.log'):
+            yield port, base64.b64encode(cert.read_bytes()).decode('ascii')

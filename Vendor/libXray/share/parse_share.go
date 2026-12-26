@@ -405,7 +405,7 @@ func (proxy xrayShareLink) vmessOutbound() (*conf.OutboundDetourConfig, error) {
 	setOutboundName(outbound, proxy.link.Fragment)
 	query := proxy.link.Query()
 
-	settings := conf.VMessOutboundConfig{}
+	settings := &conf.VMessOutboundConfig{}
 	settings.Address = parseAddress(proxy.link.Hostname())
 	port, err := clientPort(proxy.link)
 	if err != nil {

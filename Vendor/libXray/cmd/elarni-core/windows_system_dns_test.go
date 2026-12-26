@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	features_dns "github.com/xtls/xray-core/features/dns"
+	features_dns "github.com/xtls/xray-core/app/dns/types"
 	"golang.org/x/net/dns/dnsmessage"
 )
 

@@ -24,25 +24,25 @@ use crate::model::{
     FailoverBudget, FailoverCandidate, PolicyRoutingRuntime, PreferredIp, RouteModel, RouteModelV2,
 };
 use crate::outbound_registry::{
-    EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
-    OutboundRegistryError, OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason,
-    RetainedOutbound, RuleReferenceOwnership, classify_rule_object_ownership,
-    placed_endpoints_for_outbound, sanitized_outbound_hash,
+    EffectiveOutboundConfig, HelperOwnerKind, OutboundRegistry, OutboundRegistryError,
+    OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason, RetainedOutbound,
+    RuleReferenceOwnership, classify_rule_object_ownership, physical_endpoints,
+    sanitized_outbound_hash,
 };
 use crate::policy_budget::{
     BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
 };
 use crate::policy_manifest::{
-    EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifestDraft, PolicyManifestError, fold_key,
-    has_duplicate_folded_keys, has_policy_prefix_fold, is_valid_managed_balancer_object,
+    EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifestDraft, PolicyManifestError,
+    has_policy_prefix_fold, is_valid_managed_balancer_object,
 };
 use crate::profile::{
     DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, POLICY_HOSTS_KEY,
     POLICY_STRATEGIES_KEY, ProfileEndpoint, ProfileFailover, ProfileFailoverMember, ServerIdentity,
     Tunnel, add_missing_hosts, apply_group_selections_with_version, bootstrap_addresses,
     chooses_among_servers_with_imported, host_answers, lead_to_balancer, outbound_dependencies,
-    outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules, profile_endpoints,
-    replace_hosts, server_profile, standing_outbound, uses_fake_dns,
+    outbound_dependency_paths, outbound_dns_view, outbound_index_from_path, own_hosts, own_rules,
+    profile_endpoints, replace_hosts, server_profile, standing_outbound, uses_fake_dns,
 };
 use crate::server_use::uses_no_server;
 
@@ -210,9 +210,7 @@ where
 /// (the checks of `Combined::with` that depend on the server alone).
 pub(crate) fn can_stand_in(server: &Value, policy_group_import_version: u32) -> bool {
     let mut chosen = server_profile(server);
-    if crate::compiler::reject_ambiguous_keys(&chosen).is_err()
-        || apply_group_selections_with_version(&mut chosen, policy_group_import_version).is_err()
-    {
+    if apply_group_selections_with_version(&mut chosen, policy_group_import_version).is_err() {
         return false;
     }
     if standing_outbound(&mut chosen).is_none() {
@@ -276,9 +274,6 @@ impl Combined {
         }
         let profile = server_profile(&candidate.server);
         let mut chosen = profile.clone();
-        if crate::compiler::reject_ambiguous_keys(&chosen).is_err() {
-            return Err("invalid");
-        }
         let Ok(imported_plan) =
             apply_group_selections_with_version(&mut chosen, own.policy_group_import_version)
         else {
@@ -321,7 +316,6 @@ impl Combined {
             | CompileError::PolicyTargetUnsupportedProtocol
             | CompileError::PolicyTargetMalformed
             | CompileError::PolicyReferenceMissing
-            | CompileError::PolicyGroupUnsupported
             | CompileError::PolicyGroupCycle
             | CompileError::PolicyDnsConflict(_)
             | CompileError::InvalidPolicy(_) => "policy",
@@ -350,8 +344,7 @@ impl Combined {
             return Err("geofiles");
         }
         if own.policy_draft.is_some()
-            && (has_duplicate_folded_keys(&its.config)
-                || crate::compiler::reject_ambiguous_keys(&its.config).is_err())
+            && crate::compiler::reject_ambiguous_keys(&its.config).is_err()
         {
             return Err("invalid");
         }
@@ -402,19 +395,11 @@ impl Combined {
             // Xray's router (`app/router/router.go:241`) rejects duplicate non-empty ruleTags;
             // reject offending backup candidates here so a required rule set can never fail to
             // install at core startup.
-            let mut rule_tag_keys = 0usize;
-            for (key, val) in rule.iter() {
-                if fold_key(key) == "ruletag" {
-                    rule_tag_keys += 1;
-                    if rule_tag_keys > 1 {
-                        return Err("invalid");
-                    }
-                    if let Some(rule_tag) = val.as_str().filter(|tag| !tag.is_empty())
-                        && !seen_rule_tags.insert(rule_tag.to_owned())
-                    {
-                        return Err("invalid");
-                    }
-                }
+            if let Some(rule_tag) = rule.get("ruleTag").and_then(Value::as_str)
+                && !rule_tag.is_empty()
+                && !seen_rule_tags.insert(rule_tag.to_owned())
+            {
+                return Err("invalid");
             }
             // Only admit declared managed policy group balancers; untrusted provider balancers
             // stay refused (`chooses_among_servers`), and undeclared balancers are rejected.
@@ -492,17 +477,10 @@ impl Combined {
             member_bootstrap,
         )
         .map_err(|_| "invalid")?;
-        let member_placed_eps =
-            placed_endpoints_for_outbound(&its_endpoints, 0, Some(placed.outbounds.len()));
         let member_request = PlacementRequest::new(
             OwnershipDomain::Recovery,
             member_effective,
-            LogicalOwner::RecoveryMember {
-                server_index: None,
-                candidate_index: Some(place),
-                rule_set: None,
-            },
-            member_placed_eps,
+            physical_endpoints(&its_endpoints, 0),
         )
         .with_naming_hash(sanitized_outbound_hash(&identity.0));
         let tag = placed
@@ -533,25 +511,20 @@ impl Combined {
             ..
         } = placed;
 
-        if !policy_hosts.is_empty() {
-            let root = next.config.as_object_mut().ok_or("invalid")?;
-            let entry = root
-                .entry(POLICY_HOSTS_KEY)
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or("invalid")?;
-            for (k, v) in policy_hosts {
-                entry.entry(k).or_insert(v);
+        for (key, held) in [
+            (POLICY_HOSTS_KEY, policy_hosts),
+            (POLICY_STRATEGIES_KEY, policy_strategies),
+        ] {
+            if held.is_empty() {
+                continue;
             }
-        }
-        if !policy_strategies.is_empty() {
             let root = next.config.as_object_mut().ok_or("invalid")?;
             let entry = root
-                .entry(POLICY_STRATEGIES_KEY)
+                .entry(key)
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or("invalid")?;
-            for (k, v) in policy_strategies {
+            for (k, v) in held {
                 entry.entry(k).or_insert(v);
             }
         }
@@ -663,7 +636,6 @@ impl Combined {
             sets["sets"].as_array_mut().ok_or("invalid")?.push(new_set);
             Some(name)
         };
-        next.registry.set_recovery_rule_set(&tag, set.clone());
         let after = profile_endpoints(&next.config).map_err(|_| "invalid")?;
         next.failover
             .as_mut()
@@ -684,14 +656,7 @@ impl Combined {
         let dials_its_own = after
             .iter()
             .filter(|endpoint| endpoint.physical)
-            .filter_map(|endpoint| {
-                endpoint
-                    .address_path
-                    .split('/')
-                    .nth(2)?
-                    .parse::<usize>()
-                    .ok()
-            })
+            .filter_map(|endpoint| outbound_index_from_path(&endpoint.address_path).ok())
             .any(|index| {
                 outbounds[index]["tag"]
                     .as_str()
@@ -703,11 +668,7 @@ impl Combined {
         check_failover_config_budget(&next.config, outbounds.len(), budget)
             .map_err(|_| "budget")?;
         if let Some(limits) = policy_limits {
-            let summary = next.registry.budget_summary().map_err(|_| "budget")?;
-            let policy_servers = summary
-                .policy_fixed_outbounds
-                .checked_add(summary.policy_group_outbounds)
-                .ok_or("budget")?;
+            let policy_servers = next.registry.budget_summary().policy_servers;
             if policy_servers > limits.additional_unique_policy_servers {
                 return Err("budget");
             }
@@ -718,19 +679,13 @@ impl Combined {
         // Validate strict folded-key uniqueness and the staged policy manifest BEFORE admitting
         // this optional candidate so no optional backup can ever abort primary finalization.
         if let Some(draft) = own.policy_draft {
-            if has_duplicate_folded_keys(&next.config)
-                || crate::compiler::reject_ambiguous_keys(&next.config).is_err()
-            {
+            if crate::compiler::reject_ambiguous_keys(&next.config).is_err() {
                 return Err("invalid");
             }
-            let summary = next.registry.budget_summary().map_err(|_| "budget")?;
-            let staged_policy_servers = summary
-                .policy_fixed_outbounds
-                .saturating_add(summary.policy_group_outbounds);
             let staged_bytes = serde_json::to_vec(&next.config).map_err(|_| "invalid")?;
             draft
                 .clone()
-                .finalize(&staged_bytes, &next.config, staged_policy_servers)
+                .finalize(&staged_bytes, &next.config)
                 .map_err(|err| match err {
                     PolicyManifestError::InvalidJson => "invalid",
                     _ => "policy",
@@ -824,7 +779,7 @@ fn validate_candidate_policy_compatibility(
     if same_routes {
         let collect_fixed_rules = |config: &Value,
                                    registry: &OutboundRegistry|
-         -> Result<BTreeMap<String, String>, &'static str> {
+         -> Result<BTreeMap<String, _>, &'static str> {
             let rules = config
                 .pointer("/routing/rules")
                 .and_then(Value::as_array)
@@ -841,9 +796,9 @@ fn validate_candidate_policy_compatibility(
                 else {
                     continue;
                 };
-                if registry
+                if let Some(entry) = registry
                     .entry(out_tag)
-                    .is_some_and(|e| e.domain == OwnershipDomain::PolicyFixed)
+                    .filter(|entry| entry.domain == OwnershipDomain::PolicyFixed)
                 {
                     let rule_tag = obj
                         .get("ruleTag")
@@ -851,7 +806,7 @@ fn validate_candidate_policy_compatibility(
                         .filter(|t| !t.is_empty())
                         .ok_or("policy")?;
                     if fixed
-                        .insert(rule_tag.to_owned(), out_tag.to_owned())
+                        .insert(rule_tag.to_owned(), entry.effective.clone())
                         .is_some()
                     {
                         return Err("invalid");
@@ -862,25 +817,8 @@ fn validate_candidate_policy_compatibility(
         };
         let primary_fixed = collect_fixed_rules(primary_config, primary_registry)?;
         let its_fixed = collect_fixed_rules(&its.config, &its.registry)?;
-        if primary_fixed.len() != its_fixed.len() {
+        if primary_fixed != its_fixed {
             return Err("policy");
-        }
-        for (rule_tag, primary_tag) in &primary_fixed {
-            let Some(its_tag) = its_fixed.get(rule_tag) else {
-                return Err("policy");
-            };
-            let Some(p_entry) = primary_registry.entry(primary_tag) else {
-                return Err("policy");
-            };
-            let Some(i_entry) = its.registry.entry(its_tag) else {
-                return Err("policy");
-            };
-            if p_entry.domain != OwnershipDomain::PolicyFixed
-                || i_entry.domain != OwnershipDomain::PolicyFixed
-                || p_entry.effective != i_entry.effective
-            {
-                return Err("policy");
-            }
         }
     }
 
@@ -1151,10 +1089,8 @@ impl Placed<'_> {
         // the candidate's provider namespace forced a suffixed block tag in `its`.
         let is_policy_block = self
             .its_registry
-            .owners_of(tag)
-            .contains(&LogicalOwner::Helper {
-                kind: HelperOwnerKind::PolicyBlock,
-            });
+            .entry(tag)
+            .is_some_and(|entry| entry.helper == HelperOwnerKind::PolicyBlock);
         if is_policy_block
             && let Some(primary_block) = self.primary_block_tag
             && self
@@ -1207,13 +1143,6 @@ impl Placed<'_> {
                         | OwnershipDomain::ProviderPolicyGroup
                 ) || self.same_helper_endpoints(held_index, its_index))
             {
-                if source_domain == OwnershipDomain::PolicyFixed {
-                    for owner in self.its_registry.owners_of(tag) {
-                        if owner.domain() == OwnershipDomain::PolicyFixed {
-                            self.registry.attach_owner(tag, owner.clone());
-                        }
-                    }
-                }
                 self.renamed.insert(tag.to_owned(), tag.to_owned());
                 return Ok(tag.to_owned());
             }
@@ -1222,96 +1151,13 @@ impl Placed<'_> {
             return Err("dnsOutbound");
         }
 
-        let placed_eps = placed_endpoints_for_outbound(
-            self.its_endpoints,
-            its_index,
-            Some(self.outbounds.len()),
-        );
+        let physical = physical_endpoints(self.its_endpoints, its_index);
         let name = match source_domain {
-            OwnershipDomain::PerApp => {
-                let req = PlacementRequest::new(
-                    OwnershipDomain::PerApp,
-                    its_effective,
-                    LogicalOwner::PerApp {
-                        process: format!("rule-set:{tag}"),
-                    },
-                    placed_eps,
-                );
-                self.registry
-                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
-                    .map_err(registry_error_to_reason)?
-                    .into_iter()
-                    .next()
-                    .ok_or("invalid")?
-            }
-            OwnershipDomain::PolicyFixed => {
-                let mut fixed_owners: Vec<LogicalOwner> = self
-                    .its_registry
-                    .owners_of(tag)
-                    .iter()
-                    .filter(|owner| owner.domain() == OwnershipDomain::PolicyFixed)
-                    .cloned()
-                    .collect();
-                if fixed_owners.is_empty() {
-                    fixed_owners.push(LogicalOwner::PolicyFixed {
-                        rule_id: format!("rule-set:{tag}"),
-                        server_slot: 0,
-                    });
-                }
-                let requests: Vec<PlacementRequest> = fixed_owners
-                    .into_iter()
-                    .map(|owner| {
-                        PlacementRequest::new(
-                            OwnershipDomain::PolicyFixed,
-                            its_effective.clone(),
-                            owner,
-                            placed_eps.clone(),
-                        )
-                    })
-                    .collect();
-                self.registry
-                    .reconcile_retained_step(&requests, self.retained, self.restart_reasons)
-                    .map_err(registry_error_to_reason)?
-                    .into_iter()
-                    .next()
-                    .ok_or("invalid")?
-            }
-            OwnershipDomain::PolicyGroup => {
-                let req = PlacementRequest::new(
-                    OwnershipDomain::PolicyGroup,
-                    its_effective,
-                    LogicalOwner::PolicyGroupMember {
-                        group_slot: 0,
-                        member_slot: 0,
-                        server_slot: 0,
-                    },
-                    placed_eps,
-                );
-                self.registry
-                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
-                    .map_err(registry_error_to_reason)?
-                    .into_iter()
-                    .next()
-                    .ok_or("invalid")?
-            }
-            OwnershipDomain::ProviderPolicyGroup => {
-                let owner = self
-                    .its_registry
-                    .owners_of(tag)
-                    .iter()
-                    .find(|owner| owner.domain() == OwnershipDomain::ProviderPolicyGroup)
-                    .cloned()
-                    .unwrap_or_else(|| LogicalOwner::ProviderPolicyGroupMember {
-                        group_slot: 0,
-                        member_slot: 0,
-                        provider_group_name: tag.to_owned(),
-                    });
-                let req = PlacementRequest::new(
-                    OwnershipDomain::ProviderPolicyGroup,
-                    its_effective,
-                    owner,
-                    placed_eps,
-                );
+            OwnershipDomain::PerApp
+            | OwnershipDomain::PolicyFixed
+            | OwnershipDomain::PolicyGroup
+            | OwnershipDomain::ProviderPolicyGroup => {
+                let req = PlacementRequest::new(source_domain, its_effective, physical);
                 self.registry
                     .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
                     .map_err(registry_error_to_reason)?
@@ -1324,7 +1170,7 @@ impl Placed<'_> {
             | OwnershipDomain::DefaultPrimary
             | OwnershipDomain::Recovery => self
                 .registry
-                .place_rule_set_helper(its_effective, placed_eps)
+                .place_rule_set_helper(its_effective, physical)
                 .map_err(registry_error_to_reason)?,
         };
         let already_materialized = self
