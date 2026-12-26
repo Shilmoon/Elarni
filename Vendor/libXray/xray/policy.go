@@ -1630,9 +1630,13 @@ func intPtrEqual(a, b *int) bool {
 }
 
 // policyManifestsEqual reports whether a and b describe the exact same PolicyManifest aside from
-// ConfigDigest, which validatePolicyGraph holds to each one's own configuration.
+// ConfigDigest, which validatePolicyGraph holds to each one's own configuration. A manifest may leave
+// RequiredRuleSets out or send it empty; both say the same.
 func policyManifestsEqual(a, b PolicyManifest) bool {
 	a.ConfigDigest = b.ConfigDigest
+	if len(a.RequiredRuleSets) == 0 && len(b.RequiredRuleSets) == 0 {
+		a.RequiredRuleSets = b.RequiredRuleSets
+	}
 	return reflect.DeepEqual(a, b)
 }
 
