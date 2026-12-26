@@ -64,6 +64,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   gRPC or HTTPUpgrade. It used to fail every time.
 - mKCP and XDNS: a connection no longer closes by itself, very rarely and mostly on a busy device, when a packet arrives at the wrong
   moment.
+- A server test that you cancel, or that runs out of time, is no longer reported, very rarely, as one the server failed.
 - iPhone, iPad, Mac: a device backup no longer shows the names of your servers and subscriptions, or your routing rules. Elarni
   now encrypts the files that hold them with a key that never leaves the device; saved ones are encrypted at the first start.
   On a new device restored from a backup the server list starts empty: the servers' own keys never came along either. An

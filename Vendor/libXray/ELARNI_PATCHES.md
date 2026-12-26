@@ -345,7 +345,9 @@ and a path that ends with `/` for the whole folder.
   a configuration uses environment and asset readers of the whole process. A probe core that does
   not close in time is kept in quarantine until it does. Results hold only a stage and a status,
   never an endpoint. DNS controls belong to one probe. On Android the readers of the running core
-  are restored before the requests run. Test: `xray/probe_test.go`, `probe_assets_android_test.go`.
+  are restored before the requests run. A probe that was cancelled or ran out of time reports that,
+  not the connection the core closed then. Test: `xray/probe_test.go`,
+  `probe_assets_android_test.go`.
 - `probe_assets_android.go`, `android_data.go`, `invoke.go`: a probe holds the geofiles of its route
   from before it waits for its start until 6 s after it ends, so a batch reads them and builds their
   matchers once instead of once for each server while the timeouts run. Routes with equal geofiles
