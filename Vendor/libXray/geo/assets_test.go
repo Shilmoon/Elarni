@@ -618,21 +618,23 @@ func TestPrepareSyncFailureOnCountJSONRemovesStage(t *testing.T) {
 }
 
 // The index repeats a category's code for each of its attributes. The first file, of under 1 MB, asks for an
-// index of 1.8 GB and must be refused before it takes that memory; the second repeats one attribute.
+// index of 1.8 GB and must be refused before it takes that memory.
 func TestPrepareBoundsTheCountJSON(t *testing.T) {
 	for name, tc := range map[string]struct {
-		code string
-		key  func(int) string
-		want error
+		code  string
+		count int
+		key   func(int) string
+		want  error
 	}{
-		"distinct attributes": {strings.Repeat("A", 60000), func(i int) string { return fmt.Sprintf("k%d", i) }, errInvalid},
-		"repeated attribute":  {strings.Repeat("A", 60000), func(int) string { return "k" }, nil},
-		"escaped code":        {strings.Repeat("\x01", MaxFileBytes/6), func(int) string { return "k" }, errInvalid},
+		"distinct attributes": {strings.Repeat("A", 60000), 30000, func(i int) string { return fmt.Sprintf("k%d", i) }, errInvalid},
+		"short names":         {"A", 3 << 20, func(i int) string { return fmt.Sprintf("k%d", i) }, errInvalid},
+		"repeated attribute":  {strings.Repeat("A", 60000), 30000, func(int) string { return "k" }, nil},
+		"escaped code":        {strings.Repeat("\x01", MaxFileBytes/6), 1, func(int) string { return "k" }, errInvalid},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			site := testSiteEntry(tc.code, "example.com")
-			for i := range 30000 {
+			for i := range tc.count {
 				site.Domain[0].Attribute = append(site.Domain[0].Attribute, &geodata.Domain_Attribute{Key: tc.key(i)})
 			}
 			original := testSite(site)

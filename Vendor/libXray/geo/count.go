@@ -91,15 +91,18 @@ func countGeoFile(datDir, name, kind string) error {
 			return err
 		}
 		code, _ := recordCode(record)
-		keys := map[string]int{}
-		rules, ok := validRecord(kind, record, false, func(key string) { keys[key]++ })
-		if !ok || !fits(len(code)) {
+		keys, over := map[string]int{}, !fits(len(code))
+		rules, ok := validRecord(kind, record, false, func(key string) {
+			if keys[key] == 0 && (over || !fits(len(code)+len("@")+len(key))) {
+				over = true
+				return
+			}
+			keys[key]++
+		})
+		if !ok || over {
 			return errInvalid
 		}
 		for _, key := range slices.Sorted(maps.Keys(keys)) {
-			if !fits(len(code) + len("@") + len(key)) {
-				return errInvalid
-			}
 			attr := code + "@" + key
 			if attributes[attr] == nil {
 				attributes[attr] = &geoCountryCode{Code: attr}
