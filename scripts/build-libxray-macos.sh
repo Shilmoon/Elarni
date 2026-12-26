@@ -38,14 +38,23 @@ fi
 
 mkdir -p "$BUILD"
 LOCK="$ROOT/.build/.libxray-macos.lock"
-if ! mkdir "$LOCK"; then
-  printf '%s\n' "development Go build is already running" >&2
+# The pid in the lock tells a running build from one that was killed. The system frees the guard, held while the pid is
+# checked and replaced, so that builds that find a dead owner together cannot both take the lock.
+exec 9> "$LOCK.guard"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+if kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+  printf '%s\n' "development Go build is already running (lock: $LOCK)" >&2
   exit 2
 fi
+rm -rf "$LOCK"
+mkdir "$LOCK"
+printf '%s\n' "$$" > "$LOCK/pid"
+exec 9>&-
 STAGING=""
 cleanup() {
   [ -z "$STAGING" ] || rm -rf "$STAGING"
-  rmdir "$LOCK" 2>/dev/null || true
+  # Renamed first, so that the next build's lock is not the one deleted.
+  { mv "$LOCK" "$LOCK.$$" && rm -rf "$LOCK.$$"; } || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT

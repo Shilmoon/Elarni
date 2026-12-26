@@ -5593,6 +5593,12 @@ void main() {
             ],
           });
           expect(proxyBatch['requiresResolution'], isTrue);
+          await expectLater(
+            proxy.request('routingPolicy', {'id': 'missing'}),
+            throwsA(
+              isA<PlatformException>().having((e) => e.code, 'code', 'not_found'),
+            ),
+          );
           final proxyFb = catalogList(proxyBatch['affectedGroups']).singleWhere(
             (g) => g['groupId'] == fbGroup['id'],
           );

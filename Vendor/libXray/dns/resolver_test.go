@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1268,6 +1269,52 @@ func TestResolverReusesAnswersForTheirTTL(t *testing.T) {
 		if again := server.count(name, dnsmessage.TypeA); once == 0 || again != 2*once {
 			t.Fatalf("%s was reused: asked %d then %d times", name, once, again)
 		}
+	}
+}
+
+// Every record of a cached reply loses the reply's age, down to 1, but the flags in an OPT record's
+// TTL field stay, as do the stored bytes.
+func TestResolverCacheLowersTheTTLsOfItsReplies(t *testing.T) {
+	clock := setClock(t, time.Unix(1_700_000_000, 0))
+	cache := newAnswerCache()
+	name := dnsmessage.MustNewName("a.ok.test.")
+	q := question{name.String(), dnsmessage.TypeA, dnsmessage.ClassINET, ""}
+	record := func(kind dnsmessage.Type, ttl uint32, body dnsmessage.ResourceBody) dnsmessage.Resource {
+		return dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: name, Type: kind, Class: dnsmessage.ClassINET, TTL: ttl}, Body: body}
+	}
+	const do = 0x8000
+	reply, err := (&dnsmessage.Message{
+		Header:      dnsmessage.Header{ID: 7, Response: true},
+		Questions:   []dnsmessage.Question{{Name: name, Type: q.qtype, Class: q.class}},
+		Answers:     []dnsmessage.Resource{record(dnsmessage.TypeA, 60, &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}})},
+		Authorities: []dnsmessage.Resource{record(dnsmessage.TypeNS, 90, &dnsmessage.NSResource{NS: name})},
+		Additionals: []dnsmessage.Resource{
+			record(dnsmessage.TypeA, 5, &dnsmessage.AResource{A: [4]byte{127, 0, 0, 2}}),
+			record(dnsmessage.TypeA, 0, &dnsmessage.AResource{A: [4]byte{127, 0, 0, 3}}),
+			record(dnsmessage.TypeOPT, do, &dnsmessage.OPTResource{}),
+		},
+	}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.store(q, 7, reply)
+	*clock = clock.Add(50 * time.Second)
+	udp, _ := cache.lookup(q, "")
+	for transport, got := range map[string][]byte{"UDP": udp, "TCP": cache.lookupTCP(q)} {
+		var msg dnsmessage.Message
+		if err := msg.Unpack(got); err != nil {
+			t.Fatal(transport, err)
+		}
+		var ttls []uint32
+		for _, r := range slices.Concat(msg.Answers, msg.Authorities, msg.Additionals) {
+			ttls = append(ttls, r.Header.TTL)
+		}
+		if want := []uint32{10, 40, 1, 0, do}; !slices.Equal(ttls, want) {
+			t.Errorf("%s: TTLs %v, want %v", transport, ttls, want)
+		}
+	}
+	if !slices.Equal(cache.answers[q].reply, reply) {
+		t.Error("the stored reply changed")
 	}
 }
 

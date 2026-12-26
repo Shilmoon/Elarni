@@ -37,12 +37,13 @@ enum DiagnosticLog {
 
   private static func coreRecordingAvailable() -> Bool {
     if let cached = lock.withLock({ recordingBuildEnabled }) { return cached }
-    let enabled = (try? ProbeProcess.invokeEnvelopeSync(
+    let status = (try? ProbeProcess.invokeEnvelopeSync(
       method: "diagnostics",
       payload: ["action": "status"],
       timeout: 5
     ))?["data"] as? [String: Any]
-    let available = enabled?["enabled"] as? Bool == true
+    // A helper that did not answer says nothing about this build: the next start asks again.
+    guard let available = status?["enabled"] as? Bool else { return false }
     lock.withLock { recordingBuildEnabled = available }
     return available
   }

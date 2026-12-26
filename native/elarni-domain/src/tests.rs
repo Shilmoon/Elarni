@@ -1961,7 +1961,7 @@ fn rejects_regexp_rules_go_cannot_compile() {
     }
 }
 
-// Each verdict is Go's regexp.Compile on the pattern (Go 1.26). `\\p{Nope}` is left out: any
+// Each verdict is Go's regexp.Compile on the pattern (Go 1.27). `\\p{Nope}` is left out: any
 // Unicode class name passes (compiler.rs shortcut).
 #[test]
 fn regexp_validation_matches_go() {
@@ -1984,6 +1984,36 @@ fn regexp_validation_matches_go() {
         ("a{1001}", false),
         ("a{1000}", true),
         ("a{2}{3}", false),
+        ("([a-z]{1,63}\\.){1,15}example", true),
+        ("([a-z]{1,63}\\.){1,16}example", false),
+        ("((a{100}){10})", true),
+        ("((a{100}){11})", false),
+        ("(?:(?:a{10}){10}){10}", true),
+        ("(?:(?:a{10}){10}){11}", false),
+        ("(a{500,}){2}", true),
+        ("(a{501,}){2}", false),
+        ("(a{2}){500,}", true),
+        ("(a{2}){501,}", false),
+        ("(a{0,501}){2}", false),
+        ("(a{0,}){1000}", true),
+        ("(a{1000}){0,}", true),
+        ("(a{1000}){0,1}", true),
+        ("(a{1000}){1,2}", false),
+        ("((a{1000}){0}){1000}", true),
+        ("((a{1000})*){2}", false),
+        ("(a{1000}|b)", true),
+        ("(a{501}|b){2}", false),
+        ("(a|b{501}c){2}", false),
+        ("a{1000}b{1000}", true),
+        ("(a{600}){0}(b{600}c){1}", true),
+        ("(a{600})b{2}", true),
+        ("(a{600})[b]{2}", true),
+        ("(a{600})\\d{2}", true),
+        ("(a{600})\\Qbc\\E{2}", true),
+        ("(a{600})\\Q\\E{2}", false),
+        ("(a{600}){{2}", true),
+        ("(a{600})(?i)b{2}", true),
+        ("(a{600})|b{2}", true),
         ("x{", true),
         ("x{a}", true),
         ("{2}", false),

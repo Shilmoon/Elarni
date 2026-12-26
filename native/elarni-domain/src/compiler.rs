@@ -2633,8 +2633,17 @@ enum Last {
 
 // Some(()) when Go compiles the pattern.
 fn go_regexp_valid(chars: &[char]) -> Option<()> {
-    let (mut depth, mut last, mut i) = (0usize, Last::Nothing, 0usize);
+    let (mut last, mut i) = (Last::Nothing, 0usize);
+    // The most copies nested counts make of anything in the last operand, in the open group before
+    // it, and in the groups around that one.
+    let (mut operand, mut group, mut outer) = (1u32, 1u32, Vec::new());
     while i < chars.len() {
+        // Go drops an empty \Q\E, so a repeat after it still counts the operand before it.
+        if !matches!(chars[i], '*' | '+' | '?' | '{')
+            && !chars[i..].starts_with(&['\\', 'Q', '\\', 'E'])
+        {
+            (operand, group) = (1, group.max(operand));
+        }
         match chars[i] {
             '\\' if chars.get(i + 1) == Some(&'Q') => {
                 // \Q...\E, or \Q to the end, is literal text.
@@ -2659,35 +2668,45 @@ fn go_regexp_valid(chars: &[char]) -> Option<()> {
                 continue;
             }
             '(' if chars.get(i + 1) == Some(&'?') => {
-                let (next, group) = group_flags(chars, i + 2)?;
-                depth += usize::from(group);
+                let (next, opens) = group_flags(chars, i + 2)?;
+                if opens {
+                    outer.push(std::mem::replace(&mut group, 1));
+                }
                 last = Last::Nothing;
                 i = next;
                 continue;
             }
             '(' => {
-                depth += 1;
+                outer.push(std::mem::replace(&mut group, 1));
                 last = Last::Nothing;
             }
             ')' => {
-                depth = depth.checked_sub(1)?;
+                (operand, group) = (group, outer.pop()?);
                 last = Last::Operand;
             }
             '|' => last = Last::Nothing,
             '*' | '+' | '?' => last = repeat(last, chars[i] == '?')?,
             '{' => match counted(chars, i + 1).ok()? {
-                Some(next) => {
+                Some((next, count)) => {
                     last = repeat(last, false)?;
+                    // {0} removes its operand, so Go does not look inside it.
+                    operand = (operand * count).max(1);
+                    if operand > 1000 {
+                        return None;
+                    }
                     i = next;
                     continue;
                 }
-                None => last = Last::Operand,
+                None => {
+                    (operand, group) = (1, group.max(operand));
+                    last = Last::Operand;
+                }
             },
             _ => last = Last::Operand,
         }
         i += 1;
     }
-    (depth == 0).then_some(())
+    outer.is_empty().then_some(())
 }
 
 fn repeat(last: Last, question: bool) -> Option<Last> {
@@ -2698,9 +2717,10 @@ fn repeat(last: Last, question: bool) -> Option<Last> {
     }
 }
 
-// After "{": the index past {n}, {n,} or {n,m}; None when it isn't a repeat (a literal '{'
-// then); an error for counts Go refuses (over 1000, or max below min).
-fn counted(chars: &[char], mut i: usize) -> Result<Option<usize>, ()> {
+// After "{": the index past {n}, {n,} or {n,m} and the copies it makes at most ({n,} counts as n, {0,}
+// as one); None when it isn't a repeat (a literal '{' then); an error for counts Go refuses (over
+// 1000, or max below min).
+fn counted(chars: &[char], mut i: usize) -> Result<Option<(usize, u32)>, ()> {
     let number = |i: &mut usize| {
         let start = *i;
         while chars.get(*i).is_some_and(char::is_ascii_digit) {
@@ -2736,7 +2756,7 @@ fn counted(chars: &[char], mut i: usize) -> Result<Option<usize>, ()> {
     if min > 1000 || max.is_some_and(|max| max > 1000 || max < min) {
         return Err(());
     }
-    Ok(Some(i + 1))
+    Ok(Some((i + 1, max.unwrap_or(min.max(1)))))
 }
 
 // After "(?": flags, "P<name>" or "<name>". The index past the header and whether it opens a group.

@@ -113,8 +113,9 @@ func createKernelTun(localAddresses, dnsServers []netip.Addr, mtu int) (tdev tun
 
 	ipv6TableIndex := allocateIPv6TableIndex()
 	if v6 != nil {
-		r := &netlink.Route{Table: ipv6TableIndex}
+		r := &netlink.Route{}
 		for {
+			r.Table = ipv6TableIndex
 			routeList, fErr := netlink.RouteListFiltered(netlink.FAMILY_V6, r, netlink.RT_FILTER_TABLE)
 			if len(routeList) == 0 || fErr != nil {
 				break

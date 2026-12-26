@@ -967,6 +967,7 @@ class PolicyRoutingTest {
         cat.applyPolicyRemoval(setOf("sub-a" to "n1"), resolution = "repair")
         fun blockedReason() = cat.policyGroup("g1").string("blockedReason")
         assertEquals("missing", blockedReason())
+        assertEquals("One group to review", 1, PolicyRouting.summarizePolicyHealth(cat).affectedCount)
         PolicyRouting.validateCatalogV2(cat)
 
         // It stays when the last rule that names it is gone too.

@@ -1115,6 +1115,10 @@ class AndroidE2E {
                 try { call("refreshManaged", obj("id" to id)); "completed" } catch (error: AppFailure) { error.code }
             }
             ui.waitUntil(10_000) { slow.requests.get() > requests }
+            // A subscription update's Cancel is not for it: a start of the connection waits for such a download too.
+            repo.cancelUpdate()
+            val ended = try { refresh.get(1, java.util.concurrent.TimeUnit.SECONDS) } catch (_: java.util.concurrent.TimeoutException) { "running" }
+            assertEquals("After the Cancel of a subscription update", "running", ended)
             repo.cancel()
             assertEquals("fetch_cancelled", refresh.get(15, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals(otherRequests, other.requests.get())
@@ -1940,8 +1944,10 @@ class AndroidE2E {
             .addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)) }
         try {
             ui.waitUntil(5000) { ui.activity.intent.dataString == "elarni://connect" }
-            val deadline = android.os.SystemClock.elapsedRealtime() + 5000
-            while (android.os.SystemClock.elapsedRealtime() < deadline) { assertEquals("disconnected", repo.state.value.connection); Thread.sleep(100) }
+            ui.waitForIdle()
+            assertFalse(ui.activity.interaction.linkConnect)
+            ui.onNodeWithText("A link asks Elarni to connect.").assertDoesNotExist()
+            assertEquals("disconnected", repo.state.value.connection)
         } finally { ui.runOnUiThread { ui.activity.intent = launchIntent } }
     }
     @Test fun e_assignedRouteKeepsItsSkippedCodes() {

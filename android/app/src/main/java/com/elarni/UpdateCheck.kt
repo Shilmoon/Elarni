@@ -52,6 +52,7 @@ object UpdateCheck {
     const val CHECK_INTERVAL_MS = 86_400_000L
     const val RETRY_INTERVAL_MS = 3_600_000L
     const val QUIET = "quiet"
+    const val VERSION = "version"
     private const val RECONNECT = "reconnectAfterUpdate"
     private const val CHECKED = "updateChecked"
     private const val FAILED = "failedUpdate"
@@ -179,7 +180,7 @@ object UpdateCheck {
         val last = prefs(app).getLong(CHECKED, 0)
         if (checked == null && !waiting && System.currentTimeMillis() - last in 0..CHECK_INTERVAL_MS) return
         refresh(feed)
-        if (checked?.third == true) prefs(app).edit().putLong(CHECKED, System.currentTimeMillis()).apply()
+        checked?.let { (_, at, read) -> if (read) prefs(app).edit().putLong(CHECKED, at).apply() }
         prepare(app, true)
     }
 
@@ -257,9 +258,9 @@ object UpdateCheck {
 
     private fun prefs(context: Context) = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
 
-    /** Android refused the APK, and would again: that release is left to its page. */
-    fun failed(context: Context) {
-        prefs(context).edit().remove(RECONNECT).putString(FAILED, available.value?.first ?: "").apply()
+    /** Android refused the APK of [version], and would again: that release is left to its page. */
+    fun failed(context: Context, version: String = available.value?.first ?: "") {
+        prefs(context).edit().remove(RECONNECT).putString(FAILED, version).apply()
         installable.value = false; stage.value = "failed"
     }
 
@@ -325,8 +326,9 @@ object UpdateCheck {
         val id = installer.createSession(params)
         installer.openSession(id).use { session ->
             session.openWrite("elarni.apk", 0, apk.length()).use { output -> apk.inputStream().use { it.copyTo(output) }; session.fsync(output) }
-            // Android adds the outcome to the intent, so it is mutable; it names this app's receiver only.
-            val answer = Intent(context, UpdateReceiver::class.java).putExtra(QUIET, quiet)
+            // Android adds the outcome to the intent, so it is mutable; it names this app's receiver only. The version is in
+            // it because the answer may come to a later process.
+            val answer = Intent(context, UpdateReceiver::class.java).putExtra(QUIET, quiet).putExtra(VERSION, available.value?.first)
             session.commit(PendingIntent.getBroadcast(context, id, answer, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE).intentSender)
         }
     }
@@ -382,7 +384,7 @@ class UpdateReceiver : BroadcastReceiver() {
                 UpdateCheck.waiting(context, asked)
             }
             PackageInstaller.STATUS_FAILURE_ABORTED -> UpdateCheck.waiting(context, false)
-            else -> UpdateCheck.failed(context)
+            else -> UpdateCheck.failed(context, intent.getStringExtra(UpdateCheck.VERSION).orEmpty())
         }
     }
 }

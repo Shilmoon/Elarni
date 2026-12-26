@@ -2340,6 +2340,27 @@ void main() {
     expect((stepOp('other'), stepOp('rules') < 1), (1, true));
   });
 
+  testWidgets('an app that follows the rules has no answer before they are read', (tester) async {
+    final gate = Completer<void>();
+    await pump(
+      tester,
+      settle: false,
+      settings: _vpn.copyWith(
+        perAppMode: 'proxyOnly',
+        perAppProcesses: ['/Applications/Telegram.app/'],
+        perAppTargets: {'/Applications/Telegram.app/': 'routing'},
+      ),
+      explainGate: (op, _) => op == 'routingOverview' ? gate.future : Future.value(),
+    );
+    await tester.enterText(find.byKey(const Key('routing-check')), 'telegram');
+    await tester.pump();
+    expect(find.descendant(of: find.byKey(const Key('routing-check-box')), matching: find.text(l10n.checkReading)), findsOneWidget);
+    expect(find.textContaining('Stops at step'), findsNothing);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Matching rule in step 3:'), findsOneWidget);
+  });
+
   testWidgets('unreadable or unavailable explain degrades gracefully while steps 1-2 and picker render', (tester) async {
     final step4 = find.byKey(const Key('routing-step-other'));
     for (final code in ['invalid_routing', 'native_unavailable']) {
@@ -2717,6 +2738,76 @@ void main() {
       'runtime': {'revision': 42, 'policySequence': 7, 'usingPreviousConfig': false},
       'cacheKey': 'chk-1',
     };
+
+    testWidgets('a word finds the custom rule that has it in its name', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1300, 1600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      blockedBy = null;
+      final explainControl = NativeTunnelControl(
+        invoke: (method, args) async => switch (method) {
+          'routePlan' => liveDomain('routePlan', args ?? const {}),
+          'routingOverview' => samplePolicyOverview(),
+          'routingCheck' => samplePolicyCheck(),
+          _ => throw MissingPluginException(method),
+        },
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: RoutingOverview(
+                explain: RoutingExplainClient(explainControl),
+                checkSettle: Duration.zero,
+                settings: _vpn,
+                desktopCore: true,
+                profiles: [policyProfile],
+                assignedId: policyProfile.id,
+                subscriptionName: 'My provider',
+                servers: servers,
+                enabled: true,
+                connected: true,
+                policyGroups: const [mediaGroup, autoGroup],
+                policyRevision: 45,
+                livePolicyGroups: freshLive(),
+                onEditNetworkRoutes: () {},
+                onEditApps: () {},
+                onEditProfile: (_, {section = 0}) {},
+                onAssign: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // The rule is on the page, by its list's name.
+      expect(find.byKey(const ValueKey('routing-policy-rule:r1')), findsOneWidget);
+      expect(find.textContaining('YouTube'), findsWidgets);
+      await tester.enterText(find.byKey(const Key('routing-check')), 'youtube');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('routing-check-box')),
+          matching: find.textContaining('Matching rule in step 3:'),
+        ),
+        findsOneWidget,
+      );
+      // The other rule steps back, as for a site.
+      double opacity(String id) => tester
+          .widget<AnimatedOpacity>(
+            find.ancestor(
+              of: find.byKey(ValueKey('routing-policy-rule:$id')),
+              matching: find.byType(AnimatedOpacity),
+            ).first,
+          )
+          .opacity;
+      expect(opacity('r1'), 1);
+      expect(opacity('r2'), lessThan(1));
+      await tester.enterText(find.byKey(const Key('routing-check')), 'absent');
+      await tester.pumpAndSettle();
+      expect(find.text('No rule has “absent” in its name.'), findsOneWidget);
+    });
 
     testWidgets('policy overview, check a site, overlaps, DNS, and live manual/check controls work without reconnect', (tester) async {
       final seenExplainPayloads = <Map<String, Object?>>[];

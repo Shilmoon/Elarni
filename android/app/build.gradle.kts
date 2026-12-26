@@ -63,13 +63,10 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
             if (!host.resolve(library).isFile)
                 throw GradleException("No $library in $host. Run: python3 scripts/build-android-native --host")
     }
-    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/protection_and_wifi.json"))
-    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/recovery_decisions.json"))
-    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/recovery_lifecycle.json"))
-    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/update_and_url_checks.json"))
-    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/catalog_mutations.json"))
-    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/catalog_backup.json"))
-    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/routing_import.json"))
+    // The shared cases the tests replay.
+    for (cases in listOf("native/elarni-domain/tests/fixtures", "test/fixtures", "Vendor/libXray/share/testdata"))
+        inputs.dir(rootProject.file("../$cases"))
+    inputs.file(rootProject.file("../design/diagnostics_allowlists.json"))
 }
 kotlin { jvmToolchain(17) }
 dependencies {

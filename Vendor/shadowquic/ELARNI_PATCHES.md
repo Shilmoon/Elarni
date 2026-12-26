@@ -32,6 +32,10 @@ client or server works with a stock v0.4.12 peer.
   (`src/lib.rs`).
 - `SocksServer::bound_addr` publishes the address the SOCKS listener got, so that a
   program can bind port 0 and read the port (`src/socks/inbound.rs`).
+- The SOCKS inbound runs at most 64 handshakes at a time, each for at most 10 seconds
+  (`src/socks/inbound.rs`). It takes a place before it accepts a connection, so a burst waits in
+  the listen queue, and frees it when the handshake ends, not when a UDP association gets its
+  first datagram or the request is taken. Test: `native/elarni-shadowquic/tests/socks_burst.rs`.
 - `UdpSocketFactory::create_socket_with` takes the call that binds a socket to a device, so
   that `native/elarni-shadowquic/tests/device_bind.rs` can refuse the binding of the socket
   for both families, as Windows does on an adapter with IPv6 switched off, and check that

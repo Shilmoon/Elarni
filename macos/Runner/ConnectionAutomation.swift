@@ -12,7 +12,7 @@ struct AutomationConfiguration: Codable, Equatable {
       guard !id.isEmpty, id.count <= 64, url.utf8.count <= 4096,
             id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }),
             !url.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-            let parsed = URL(string: url), ["http", "https"].contains(parsed.scheme),
+            let parsed = URL(string: url), ["http", "https"].contains(parsed.scheme?.lowercased()),
             let host = parsed.host, !host.isEmpty,
             parsed.port.map({ (1...65_535).contains($0) }) ?? true,
             parsed.user == nil, parsed.password == nil, parsed.fragment == nil,

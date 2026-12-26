@@ -554,10 +554,10 @@ func (c *ipv6Check) effectiveMaxContextRoutesLocked() int {
 
 // deadOutboundContext returns the confirmed IPv6-dead outbound for (tag, key), starting a
 // context-scoped probe when unknown or stale. Switching one owner supersedes only that owner's
-// slot; other owners and default routes are never reset.
+// slot, whichever rule set it was in; other owners and default routes are never reset.
 func (c *ipv6Check) deadOutboundContext(tag string, key routing.DNSContextKey) string {
 	ck := ipv6ContextKey{inbound: tag, ctx: key}
-	sk := ipv6SlotKey{inbound: tag, slot: key.OwnerSlot()}
+	sk := ipv6SlotKey{inbound: tag, slot: upstreamSlotOf(key)}
 
 	c.mu.Lock()
 	if c.ctx.Err() != nil {
@@ -589,7 +589,7 @@ func (c *ipv6Check) deadOutboundContext(tag string, key routing.DNSContextKey) s
 				cancels = append(cancels, existingRoute.cancel)
 			}
 			delete(c.contextRoutes, existingKey)
-			existingSlot := ipv6SlotKey{inbound: existingKey.inbound, slot: existingKey.ctx.OwnerSlot()}
+			existingSlot := ipv6SlotKey{inbound: existingKey.inbound, slot: upstreamSlotOf(existingKey.ctx)}
 			if c.contextBySlot[existingSlot] == existingKey {
 				delete(c.contextBySlot, existingSlot)
 			}

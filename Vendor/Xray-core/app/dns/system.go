@@ -63,7 +63,7 @@ type systemCall struct {
 	ok   bool
 	// A forwarded call's query and the network's reply to it.
 	query, reply []byte
-	// The forwarded call ended because its caller went away, not at its time: the others ask again.
+	// The call ended because its caller went away, not at its time: the others ask again.
 	cancelled bool
 }
 
@@ -378,37 +378,40 @@ func (s *systemLookup) lookupFamilies(ctx context.Context, network systemNetwork
 }
 
 // addresses asks the network's resolver for the addresses of domain of qType, or waits for the
-// answer to the same question asked already.
+// answer to the same question asked already; it asks itself when that caller cancelled.
 func (s *systemLookup) addresses(ctx context.Context, network systemNetwork, domain string, qType dnsmessage.Type) ([]net.IP, uint32, bool) {
+	query, err := systemQuery(domain, qType)
+	if err != nil {
+		return nil, 0, false
+	}
 	key := systemKey{path: network.path, generation: network.generation, name: systemName(domain), qType: qType}
-	s.mu.Lock()
-	if call := s.calls[key]; call != nil {
+	for {
+		s.mu.Lock()
+		call := s.calls[key]
+		if call == nil {
+			call = &systemCall{done: make(chan struct{})}
+			s.calls[key] = call
+			s.mu.Unlock()
+			_, call.ips, call.ttl, call.ok = network.exchange(ctx, query, domain, qType)
+			call.cancelled = !call.ok && ctx.Err() == context.Canceled
+			s.mu.Lock()
+			delete(s.calls, key)
+			s.mu.Unlock()
+			close(call.done)
+			return call.ips, call.ttl, call.ok
+		}
 		s.mu.Unlock()
-
 		select {
 		case <-call.done:
-			return call.ips, call.ttl, call.ok
 		case <-network.path.Done():
 			return nil, 0, false
 		case <-ctx.Done():
 			return nil, 0, false
 		}
+		if !call.cancelled {
+			return call.ips, call.ttl, call.ok
+		}
 	}
-	call := &systemCall{done: make(chan struct{})}
-	s.calls[key] = call
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.calls, key)
-		s.mu.Unlock()
-		close(call.done)
-	}()
-	query, err := systemQuery(domain, qType)
-	if err != nil {
-		return nil, 0, false
-	}
-	_, call.ips, call.ttl, call.ok = network.exchange(ctx, query, domain, qType)
-	return call.ips, call.ttl, call.ok
 }
 
 // forwarded asks the network's resolver query, a forwarded question for domain of qType, or waits

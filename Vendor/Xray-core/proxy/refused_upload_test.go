@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	stdnet "net"
 	"strings"
 	"sync"
@@ -73,22 +74,32 @@ func answers(t *testing.T, given chan struct{}) string {
 	return listener.Addr().String()
 }
 
-func freePort(t *testing.T, network string) int {
+// givenPorts are the ports freePort returned: tests that run at once would share one that is given twice.
+var givenPorts sync.Map
+
+// freePort picks a port below the ephemeral ranges: one that the system handed out could go to another process
+// before the core listens on it.
+func freePort(t *testing.T) int {
 	t.Helper()
-	if network == "udp" {
-		conn, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
+	for range 64 {
+		port := 20000 + rand.IntN(12000)
+		address := fmt.Sprintf("127.0.0.1:%d", port)
+		tcp, err := stdnet.Listen("tcp4", address)
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		defer conn.Close()
-		return conn.LocalAddr().(*stdnet.UDPAddr).Port
+		udp, err := stdnet.ListenPacket("udp4", address)
+		tcp.Close()
+		if err != nil {
+			continue
+		}
+		udp.Close()
+		if _, given := givenPorts.LoadOrStore(port, true); !given {
+			return port
+		}
 	}
-	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	return listener.Addr().(*stdnet.TCPAddr).Port
+	t.Fatal("no free port")
+	return 0
 }
 
 // A proxy server closes the connection with the upload unread once the answer has gone through.
@@ -128,15 +139,12 @@ func TestARefusedUploadAndAWholeReply(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			inStream, outStream, network := "{}", "{}", "tcp"
+			inStream, outStream := "{}", "{}"
 			if test.stream != "" {
 				inStream, outStream = "{"+test.stream+serverTLS+"}", "{"+test.stream+clientTLS+"}"
 			}
-			if test.stream == quic {
-				network = "udp"
-			}
 			refusaltest.Run(t, func(t *testing.T, given chan struct{}) (net.Destination, func(context.Context, *transport.Link) error) {
-				port := freePort(t, network)
+				port := freePort(t)
 				startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0}}},
 				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s","settings":%s,"streamSettings":%s}],
 				"outbounds":[{"protocol":"freedom","settings":{"redirect":"%s","finalRules":[{"action":"allow"}]}}]}`,
@@ -189,7 +197,7 @@ func TestARefusedEndOfAnUploadStillHasItsReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer target.Close()
-	port := freePort(t, "tcp")
+	port := freePort(t)
 	startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vmess","settings":{"clients":[{"id":"%s"}]}}],
 		"outbounds":[{"protocol":"freedom","settings":{"redirect":"%s","finalRules":[{"action":"allow"}]}}]}`, port, id, target.Addr()))

@@ -282,6 +282,7 @@ typedef _Found = ({
   bool unreadable,
   bool siteErrorKept,
   ({RuleAction action, String rule})? named,
+  ({PolicyRuleHit hit, String name})? policyNamed,
   ({int step, RoutingCheckData check})? site,
   ({int step, PolicyCheckData check})? policySite,
   int? step,
@@ -933,6 +934,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       bool unreadable = false,
       bool siteErrorKept = false,
       ({RuleAction action, String rule})? named,
+      ({PolicyRuleHit hit, String name})? policyNamed,
       ({int step, RoutingCheckData check})? site,
       ({int step, PolicyCheckData check})? policySite,
       int? step,
@@ -943,6 +945,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       unreadable: unreadable,
       siteErrorKept: siteErrorKept,
       named: named,
+      policyNamed: policyNamed,
       site: site,
       policySite: policySite,
       step: step,
@@ -953,10 +956,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       return found(step: 2, siteErrorKept: _active != null && _hasOverviewError);
     }
     if (word) {
-      if (_active != null && _isOverviewPending) {
-        if (tun && app != null) return found(step: 2);
-        return found(pending: true);
-      }
+      if (_active != null && _isOverviewPending) return found(pending: true);
       if (_active != null && _hasOverviewError) {
         // Explicit Step-2 Per-App verdict (including apps set to follow rules
         // or unlisted apps in proxyOnly mode) stays visible alongside site error.
@@ -966,11 +966,17 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         }
         return found(unreadable: true);
       }
-      final named = _usePolicyExplain ? null : _namedRule(overview, text);
+      final named = _namedRule(overview, text);
+      final policyNamed = _namedPolicyRule(policyOverview, text);
+      final anyNamed = named != null || policyNamed != null;
       // Only listed apps use the VPN: other apps go directly.
       final otherApp =
-          tun && app == null && named == null && _appList && settings.perAppMode == 'proxyOnly';
-      return found(named: named, step: otherApp ? 2 : named != null ? 3 : null);
+          tun && app == null && !anyNamed && _appList && settings.perAppMode == 'proxyOnly';
+      return found(
+        named: named,
+        policyNamed: policyNamed,
+        step: otherApp ? 2 : anyNamed ? 3 : null,
+      );
     }
     if (_usePolicyExplain) {
       if (_policyCheckRequest.pending) return found(pending: true);
@@ -997,15 +1003,9 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   ) {
     if (overview == null) return null;
     final query = word.toLowerCase();
-    final prefix = RegExp(
-      r'^(geosite|geoip|domain|full|keyword|regexp|ext:[^:]*):',
-      caseSensitive: false,
-    );
     for (final group in overview.groups) {
       for (final rule in group.rules) {
-        if (!rule.inverted &&
-            (rule.text.replaceFirst(prefix, '').toLowerCase().contains(query) ||
-                ruleViewName(rule).toLowerCase().contains(query))) {
+        if (_isNamed(rule, query)) {
           return (action: group.action, rule: rule.text);
         }
       }
@@ -1014,6 +1014,59 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     for (final list in overview.managed) {
       if (managedListName(list.url).toLowerCase().contains(query)) {
         return (action: list.action, rule: list.url);
+      }
+    }
+    return null;
+  }
+
+  static final _rulePrefix = RegExp(
+    r'^(geosite|geoip|domain|full|keyword|regexp|ext:[^:]*):',
+    caseSensitive: false,
+  );
+
+  static bool _isNamed(RuleView rule, String query) =>
+      !rule.inverted &&
+      (rule.text.replaceFirst(_rulePrefix, '').toLowerCase().contains(query) ||
+          ruleViewName(rule).toLowerCase().contains(query));
+
+  /// [_namedRule] for a profile with per-rule targets, where the downloaded
+  /// lists have places of their own among the rules.
+  ({PolicyRuleHit hit, String name})? _namedPolicyRule(
+    PolicyOverviewData? overview,
+    String word,
+  ) {
+    if (overview == null) return null;
+    final query = word.toLowerCase();
+    for (final rule in overview.rules) {
+      for (final matcher in rule.matchers) {
+        final view = matcher.toRuleView();
+        if (_isNamed(view, query)) {
+          return (
+            hit: PolicyRuleHit(
+              ruleId: rule.id,
+              origin: rule.origin,
+              target: rule.target,
+              field: matcher.field,
+              matcher: matcher.text,
+              normalizedMatcher: matcher.normalized,
+            ),
+            name: ruleViewName(view),
+          );
+        }
+      }
+      if (rule.origin.url case final url?
+          when managedListName(url).toLowerCase().contains(query)) {
+        return (
+          hit: PolicyRuleHit(
+            ruleId: rule.id,
+            origin: rule.origin,
+            target: rule.target,
+            field: RuleField.sites,
+            matcher: url,
+            normalizedMatcher: url,
+          ),
+          name: managedListName(url),
+        );
       }
     }
     return null;
@@ -1106,9 +1159,20 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final check = stop?.check;
     final policyCheck = policyStop?.check;
     final tun = settings.xrayTunEnabled;
-    final namedOverlap = found?.named == null
+    // Whether earlier rules take all of the named rule, not some; null when
+    // they take none.
+    final policyNamed = found?.policyNamed?.hit;
+    final namedTaken = policyNamed != null
+        ? policyOverview
+              ?.overlapFor(
+                policyNamed.ruleId,
+                policyNamed.field,
+                policyNamed.normalizedMatcher,
+              )
+              ?.never
+        : found?.named == null
         ? null
-        : overview?.overlap(found!.named!.action, found.named!.rule);
+        : overview?.overlap(found!.named!.action, found.named!.rule)?.never;
     final hasCustomPerAppTargets =
         tun &&
         _appList &&
@@ -1131,9 +1195,9 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             color: ElarniPalette.danger.of(Theme.of(context).brightness),
           ),
         ),
-      if (namedOverlap != null)
+      if (namedTaken != null)
         Text(
-          namedOverlap.never
+          namedTaken
               ? l10n.checkNamedRuleOverridden
               : l10n.checkNamedRulePartial,
           style: subtle,
@@ -1176,7 +1240,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       ],
       if ((stop != null && stop.step != 1 ||
               policyStop != null && policyStop.step != 1 ||
-              found?.named != null && found?.app == null) &&
+              (found?.named ?? found?.policyNamed) != null &&
+                  found?.app == null) &&
           tun &&
           _appList) ...[
         if (settings.perAppMode == 'proxyOnly')
@@ -1310,6 +1375,14 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         3,
         _outcomeTag(named.action),
         '${overviewRuleName(overview, named.rule, action: named.action)}.',
+        lead: l10n.checkNamedRule(3),
+      );
+    }
+    if (found.policyNamed case (:final hit, :final name)) {
+      return stops(
+        3,
+        _explainTargetTag(context, hit.target),
+        '$name.',
         lead: l10n.checkNamedRule(3),
       );
     }
@@ -2245,7 +2318,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     if (policyOverview.rules.isEmpty) {
       return [Text(l10n.routingProfileEmpty, style: _subtle(context))];
     }
-    final hit = found?.policySite?.check.hit;
+    final hit = found?.policySite?.check.hit ?? found?.policyNamed?.hit;
     final brightness = Theme.of(context).brightness;
     final subtle = _subtle(context).copyWith(fontSize: 12);
     return [

@@ -798,10 +798,10 @@ func platformMetrics() (xray.RuntimeMetrics, error) {
 
 func platformMain() (bool, int) {
 	if len(os.Args) == 3 && os.Args[1] == "--install-update" {
-		if os.Geteuid() != 0 || installStagedUpdate(os.Args[2]) != nil {
+		if os.Geteuid() != 0 {
 			return true, 1
 		}
-		return true, 0
+		return true, updateExit(installStagedUpdate(os.Args[2]))
 	}
 	// Through pkexec: lists or unlists the approving account in the VPN service.
 	if len(os.Args) == 3 && os.Args[1] == "--vpn-service" {

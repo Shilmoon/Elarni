@@ -3720,6 +3720,26 @@ void main() {
     expect(control.stateListener, isNull);
   });
 
+  testWidgets('the tray still disconnects while a share dialog is open', (
+    tester,
+  ) async {
+    final statuses = <Map<Object?, Object?>>[];
+    final control = await pumpHidden(tester, statuses: statuses);
+    setLifecycle(tester, AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(statuses.last, containsPair('canDisconnect', true));
+    final menu = find.byKey(const ValueKey('server-menu:a')).first;
+    await tester.ensureVisible(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Share server'));
+    await tester.pumpAndSettle();
+    expect(control.sharedIDs, ['a']);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(statuses.last, containsPair('canDisconnect', true));
+  });
+
   testWidgets('stateChanged during an in-flight read runs a follow-up read', (
     tester,
   ) async {
@@ -5673,6 +5693,49 @@ void main() {
         .getSize(find.descendant(of: rows, matching: find.text(app)))
         .height;
     expect(nameHeight('Discord'), nameHeight('Steam'));
+  });
+
+  testWidgets('Favorites that a search hides are not said to be missing', (
+    tester,
+  ) async {
+    for (final favorite in [true, false]) {
+      final control = FakeTunnelControl()
+        ..snapshot = SubscriptionSnapshot(
+          selectedNodeId: null,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 'daily',
+              name: 'Daily',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'a',
+                  name: 'Alpha',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: false,
+                  favorite: favorite,
+                ),
+              ],
+            ),
+          ],
+        );
+      await tester.pumpWidget(
+        ElarniApp(key: ValueKey(favorite), tunnelControl: control),
+      );
+      await tester.pumpAndSettle();
+      final filter = find.byKey(const ValueKey('server-filter:favorites'));
+      await tester.ensureVisible(filter);
+      await tester.tap(filter);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('node-search')), 'zzz');
+      await tester.pumpAndSettle();
+      expect(
+        find.text(favorite ? 'No matching servers' : 'No favorite servers'),
+        findsOneWidget,
+      );
+    }
   });
 
   // "No matching servers" offered a Clear search that did nothing.

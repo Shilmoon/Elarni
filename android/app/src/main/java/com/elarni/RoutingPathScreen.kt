@@ -599,6 +599,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val foundApp = if (usePolicyExplain) foundPolicy?.app else foundLegacy?.app
     val markedLegacy = foundLegacy?.marked
     val fallback = if (overview == null || overview.proxyFallback) PathAction.Proxy else PathAction.Direct
+    val restKnown = active == null || overview != null || policyOverview != null
     // Whether the selected server's own rules, where they take what no step here does, send it Direct: a true answer under its key.
     val fallbackTarget = policyOverview?.fallback
     val serverTakesRest = if (usePolicyExplain) fallbackTarget is PolicyExplainTarget.Proxy && (serverRouting || fallbackTarget.defaultProxyKind == "providerProfile")
@@ -784,7 +785,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         }
         item(key = "other") {
             PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = if (step != null) step != 4 else profileInactive, trailing = {
-                if (serverRestDirect) {
+                if (!restKnown) {
+                    // As on the rules' step, a profile not read yet, or one that cannot be, says nothing.
+                } else if (serverRestDirect) {
                     Outcome(PathAction.Direct)
                 } else if (usePolicyExplain && policyOverview != null) {
                     ExplainTargetTag(policyOverview.fallback)
@@ -793,7 +796,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 } else {
                     Outcome(fallback)
                 }
-            }) { if (serverRestDirect) Subtle(tr(R.string.routing_server_rules)) }
+            }) { if (restKnown && serverRestDirect) Subtle(tr(R.string.routing_server_rules)) }
         }
         item(key = "dns") {
             val custom = settings.optString("profileDNSMode") == "custom"

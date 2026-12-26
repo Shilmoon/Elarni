@@ -84,7 +84,7 @@ object WiFiRule {
 
     /** Re-evaluates Wi-Fi trust when Android switches the default/best-matching physical network (e.g. Dual-STA promotion). */
     fun defaultChanged(app: ElarniApplication) {
-        if (synced == true) app.repository.scope.launch { arm(app) }
+        if (synced == true && "process" in reports) app.repository.scope.launch { arm(app) }
     }
 
     /** Handles the Wi-Fi network joined now, if any, and asks Android for the next change. */

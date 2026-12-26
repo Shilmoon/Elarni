@@ -639,7 +639,8 @@ extension _HomeEditors on _ElarniHomeState {
       try {
         Uri.parseIPv6Address(route);
         return '$route/128';
-      } on FormatException {
+      } on Object {
+        // Some malformed input such as 1:2:3:4:5:6:7::8 throws IndexError.
         // Saving reports the invalid entry.
         return route;
       }
@@ -1041,39 +1042,42 @@ extension _HomeEditors on _ElarniHomeState {
   /// to scan and text to copy.
   Future<void> _shareSubscription(String id, {bool subscription = true}) async {
     _set(() => _busy = true);
+    final String text;
+    final Uint8List? png;
     try {
       final shared = await widget.tunnelControl.shareClient(
         id,
         subscription: subscription,
       );
-      final text = shared['text'] as String;
-      final png = shared['png'] is String
+      text = shared['text'] as String;
+      png = shared['png'] is String
           ? base64Decode(shared['png']! as String)
           : null;
-      if (!mounted) return;
-      await _showShared(
-        subscription ? l10n.shareSubscription : l10n.shareServer,
-        text,
-        [
-          if (png != null)
-            Image.memory(
-              png,
-              width: 384,
-              height: 384,
-              semanticLabel: l10n.connectionQrCode,
-            )
-          else
-            Text(l10n.configTooLargeForQr),
-          const SizedBox(height: 12),
-          Text(l10n.anyoneCanUseDetails),
-        ],
-        png: png,
-      );
     } on Object {
       if (mounted) _set(() => _message = l10n.sharingUnavailable);
+      return;
     } finally {
       if (mounted) _set(() => _busy = false);
     }
+    if (!mounted) return;
+    await _showShared(
+      subscription ? l10n.shareSubscription : l10n.shareServer,
+      text,
+      [
+        if (png != null)
+          Image.memory(
+            png,
+            width: 384,
+            height: 384,
+            semanticLabel: l10n.connectionQrCode,
+          )
+        else
+          Text(l10n.configTooLargeForQr),
+        const SizedBox(height: 12),
+        Text(l10n.anyoneCanUseDetails),
+      ],
+      png: png,
+    );
   }
 
   /// Shows a routing profile's JSON to copy, the text Android and iOS share,
@@ -2236,6 +2240,7 @@ extension _HomeEditors on _ElarniHomeState {
     required List<String> perAppNodeIds,
     Set<ServerRef> excludedServers = const {},
     String? excludedGroupId,
+    bool rethrowErrors = false,
   }) async {
     final control = _policyControl;
     if (control == null || _policyUnsupported || mutations.isEmpty) return null;
@@ -2249,6 +2254,7 @@ extension _HomeEditors on _ElarniHomeState {
         _markPolicyUnsupported();
         return null;
       }
+      if (rethrowErrors) rethrow;
       if (mounted) _set(() => _message = policyErrorMessage(error));
       return (proceed: false, policyResolution: null, expectedRevision: null);
     }
@@ -2967,9 +2973,11 @@ extension _HomeEditors on _ElarniHomeState {
             .firstOrNull;
         return (revision: reply.revision, group: updated);
       },
-      onDelete: () => _deletePolicyGroup(
+      onDelete: (expectedRevision, name) => _deletePolicyGroup(
         currentGroup,
-        expectedRevision: groupRevision,
+        name: name,
+        expectedRevision: expectedRevision,
+        rethrowErrors: true,
       ),
     );
     if (result != null) {
@@ -2978,9 +2986,12 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
+  /// [name]: the group's, when it was read again since [group].
   Future<bool> _deletePolicyGroup(
     PolicyGroup group, {
+    String? name,
     int? expectedRevision,
+    bool rethrowErrors = false,
   }) async {
     final control = _policyControl;
     if (control == null || _policyUnsupported) {
@@ -2991,20 +3002,21 @@ extension _HomeEditors on _ElarniHomeState {
     final shownRevision = expectedRevision ?? _effectivePolicyRevision;
     final impactResult = await _confirmPolicyDeleteImpact(
       title: l10n.delete,
-      question: l10n.deleteNamedQuestion(group.name),
+      question: l10n.deleteNamedQuestion(name ?? group.name),
       confirmLabel: l10n.delete,
       mutations: [
         {'kind': 'deleteGroup', 'groupId': group.id},
       ],
       perAppNodeIds: const [],
       excludedGroupId: group.id,
+      rethrowErrors: rethrowErrors,
     );
     if (!mounted) return false;
     if (impactResult != null && !impactResult.proceed) return false;
     if (impactResult == null) {
       final ok = await _confirmRouting(
         l10n.delete,
-        l10n.deleteNamedQuestion(group.name),
+        l10n.deleteNamedQuestion(name ?? group.name),
         l10n.delete,
       );
       if (!ok || !mounted) return false;
@@ -3029,6 +3041,7 @@ extension _HomeEditors on _ElarniHomeState {
       return true;
     } on Object catch (error) {
       if (_isPolicyUnsupported(error)) _markPolicyUnsupported();
+      if (rethrowErrors) rethrow;
       if (mounted) _set(() => _message = policyErrorMessage(error));
       return false;
     }

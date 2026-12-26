@@ -10396,6 +10396,100 @@ mod backup_v2_tests {
     }
 
     #[test]
+    fn a_routing_profile_the_import_accepts_can_be_backed_up() {
+        let f = load_fixture();
+        let mut refused = Vec::new();
+        for (name, dns) in [
+            (
+                "no DNS name",
+                json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "8.8.8.8"}),
+            ),
+            (
+                "a host name beside DoU",
+                json!({"RemoteDNSType": "DoU", "RemoteDNSDomain": "dns.google", "RemoteDNSIP": "8.8.8.8"}),
+            ),
+            (
+                "a legacy name beside an address",
+                json!({"RemoteDNSType": "DoU", "RemoteDns": "dns.google", "RemoteDNSIP": "8.8.8.8"}),
+            ),
+            (
+                "a type without its value",
+                json!({"DomesticDNSType": "DoH", "DomesticDns": "192.0.2.53"}),
+            ),
+            (
+                "a URL beside a DoU resolver",
+                json!({"DnsLookups": {"Version": 1, "Resolvers": [
+                    {"Type": "DoU", "IP": "8.8.8.8", "Url": "dns.google"},
+                    {"Type": "DoU", "IP": "8.8.4.4", "Domains": [], "Lists": ["managed-dns"]},
+                ]}, "ManagedSources": f.export_input["routes"][0]["profile"]["ManagedSources"]}),
+            ),
+        ] {
+            let mut catalog = f.export_input.clone();
+            let profile = catalog["routes"][0]["profile"].as_object_mut().unwrap();
+            profile.extend(dns.as_object().unwrap().clone());
+            let (status, body) = ffi_call_raw(
+                &serde_json::to_vec(&json!({"schemaVersion": 1, "operation": "decodeRouting",
+                    "payload": {"content": dns.to_string()}}))
+                .unwrap(),
+            );
+            assert_eq!(
+                status, ELARNI_STATUS_OK,
+                "setup: {name} is not imported: {body}"
+            );
+            if let Err(code) = sanitize(&serde_json::to_vec(&catalog).unwrap()) {
+                refused.push((name, code));
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "imported, but no backup can be made: {refused:?}"
+        );
+
+        // What the import refuses is refused here too.
+        for dns in [
+            json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "dns.google"}),
+            json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "dns.google"}),
+            json!({"DomesticDNSType": "DoH", "DomesticDNSDomain": "http://dns.invalid/dns-query"}),
+        ] {
+            let mut catalog = f.export_input.clone();
+            let profile = catalog["routes"][0]["profile"].as_object_mut().unwrap();
+            profile.extend(dns.as_object().unwrap().clone());
+            assert!(crate::routing::decode_routing(&dns.to_string()).is_err());
+            assert!(
+                sanitize(&serde_json::to_vec(&catalog).unwrap()).is_err(),
+                "{dns}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_the_subscription_settings_accept_can_be_backed_up() {
+        for (host, valid) in [
+            ("[2001:db8:0:0:0:0:0:1]", true),
+            ("Mirror.Example", true),
+            ("mirror.example:443", false),
+            ("2001:db8::1", false),
+        ] {
+            for fields in [
+                json!({"fallbackHosts": [host]}),
+                json!({"fetchOptions": {"connectAddress": host}}),
+                json!({"fetchOptions": {"httpHost": host}}),
+            ] {
+                let mut sub = json!({"id": "s1", "name": "S", "url": "https://eligible.invalid/feed", "nodes": []});
+                sub.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                let catalog = json!({"version": 2, "subscriptions": [sub], "routes": [], "assignments": {}, "policyGroups": []});
+                assert_eq!(
+                    validate(&serde_json::to_vec(&catalog).unwrap(), 0).is_ok(),
+                    valid,
+                    "{fields}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn capability_gating_oversized_and_ffi_contracts() {
         let socks = json!({"tag": "one", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}});
         let auto_cfg = json!({

@@ -3004,6 +3004,22 @@ final class ElarniTests: XCTestCase {
     })
   }
 
+  /// A settings change whose stop reports an error still took the tunnel down, without its On Demand rule: the tunnel
+  /// comes back on the settings it had.
+  func testSettingsChangeWhoseStopFailsReconnectsOnTheOldSettings() async throws {
+    let model = IOSAppModel()
+    let (_, _, tunnel, _) = try await crashedCoreFixture(model, "FailedStop") { 1_000 }
+    let previous = model.settings
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]; tunnel.isOnDemandEnabled = true
+    tunnel.failNextSave = true
+    let starts = tunnel.session.starts
+    var next = previous; next.muxEnabled.toggle()
+    do { try await model.saveSettings(next); XCTFail("a settings change whose stop failed was accepted") } catch IOSAppError.providerUnavailable {}
+    XCTAssertEqual(model.settings, previous)
+    XCTAssertEqual(tunnel.session.starts, starts + 1, "the tunnel stayed down")
+    XCTAssertTrue(model.vpn.connected)
+  }
+
   // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
   // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
   func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
@@ -6326,6 +6342,42 @@ final class ElarniTests: XCTestCase {
     await first.value
     XCTAssertFalse(model.refreshingAll)
     model.reload()
+    for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
+  }
+
+  // Cancel, Disconnect and leaving the app end the whole pass, not only the download it is at.
+  func testAnInterruptedRefreshAllStopsAtTheSubscriptionItIsAt() async throws {
+    let feed = try await serveFeed()
+    defer { feed.stop() }
+    let model = IOSAppModel()
+    await model.start()
+    let existing = Set(model.subscriptions.map(\.id))
+    defer { model.approval = nil }
+    for name in ["first", "second"] {
+      try await model.importInput("http://127.0.0.1:\(feed.port)/flaky/\(name)")
+      for _ in 0..<2 {
+        guard let warning = model.approval else { break }
+        try await model.refresh(warning.subscriptionID, challenge: warning.challenge)
+      }
+    }
+    model.reload()
+    XCTAssertEqual(model.subscriptions.filter { !existing.contains($0.id) }.count, 2)
+    feed.fail()
+    let refused = { model.recentIssues.contains { $0.message.contains("reported an error") } }
+    let interruptions: [(String, @MainActor () async -> Void)] = [
+      ("Cancel", { model.cancelOperations() }),
+      ("leaving the app", { model.setForeground(false) }),
+      ("Disconnect", { await model.disconnect() }),
+    ]
+    for (name, interrupt) in interruptions {
+      let pass = Task { await model.refreshAll() }
+      while !model.refreshingAll { await Task.yield() }
+      await interrupt()
+      await pass.value
+      XCTAssertFalse(refused(), "\(name) left the pass running")
+    }
+    await model.refreshAll()
+    XCTAssertTrue(refused(), "the next pass did not run")
     for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
   }
 
@@ -10356,7 +10408,6 @@ final class ElarniTests: XCTestCase {
     // R2 #9: Production resolver classifiers distinguish explicit DNS denials (SDK constants) from transient failures.
     for (domain, code) in [
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(HOST_NOT_FOUND)),
-      (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NONAME)),
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(NO_DATA)),
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NODATA)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_NoSuchName)),
@@ -10372,6 +10423,8 @@ final class ElarniTests: XCTestCase {
     }
     for (domain, code) in [
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(TRY_AGAIN)),
+      // CFHost gives this one too when it reaches no resolver.
+      (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NONAME)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_Timeout)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_DefunctConnection)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_NameConflict)),
@@ -11203,6 +11256,72 @@ final class ElarniTests: XCTestCase {
       XCTAssertLessThan(completedIdx, finalStopIdx,
                         "retry native startup finished AFTER final core stop: events=\(events)")
     }
+  }
+
+  /// A path that moves or goes away, or a path refresh that holds the lifecycle, only delays an endpoint retry.
+  @MainActor
+  func testEndpointRetryOutlivesPathChanges() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-path-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
+    let secrets = PR30MockSecretStore(items: [
+      "srv.primary": Data("{\"outbounds\":[]}".utf8),
+      "srv.opt": Data("{\"outbounds\":[]}".utf8),
+    ])
+    let missing = ["/outbounds/4/settings/vnext/0/address"]
+    let prepared = PreparedXray(config: "running", addresses: ["198.51.100.1"], memoryLimitBytes: 0, source: Data([1]),
+                                preparationDigest: "dig", retryableOptionalPaths: missing)
+    final class Lookup: @unchecked Sendable {
+      let lock = NSLock()
+      var during: (@Sendable () -> Void)?
+    }
+    let lookup = Lookup()
+    let harness = PR30ProviderHarness(
+      secretStore: secrets,
+      xray: PR30MockXrayCore(onPrepare: {
+        lookup.lock.withLock { lookup.during }?()
+        return prepared
+      }),
+      endpointRetry: EndpointRetryCoordinator(backoffSeconds: [60]), routingContainer: { tmpDir }, applySettings: { _ in }
+    )
+    harness.simulatePathChange(signature: "wifi-A", satisfied: true)
+    try await harness.start(plan: plan, digest: planDigest)
+    // The attempts below are made by hand.
+    _ = harness.engine.captureAndCancelRetries()
+    guard case .running(let generation) = harness.lifecycle.state else { return XCTFail("not running") }
+    func context(session: UInt64 = 0) -> EndpointRetryCoordinator.Context {
+      .init(generation: generation.rawValue, session: session, planDigest: planDigest.base64EncodedString(),
+            pathToken: harness.lock.withLock { harness.pathTracker.token().version })
+    }
+
+    // The network moves during the lookup, and the path refresh starts before it ends.
+    var asked = context()
+    lookup.lock.withLock {
+      lookup.during = { [weak harness] in
+        harness?.simulatePathChange(signature: "cell-B", satisfied: true)
+        _ = harness?.lifecycle.beginSwitch()
+      }
+    }
+    var outcome = try await harness.engine.runEndpointRetry(expectedContext: asked)
+    XCTAssertNotEqual(context(), asked)
+    XCTAssertEqual(outcome, .stillUnresolved(context(), missing), "moved during the lookup")
+    lookup.lock.withLock { lookup.during = nil }
+
+    // The timer fires during the refresh.
+    outcome = try await harness.engine.runEndpointRetry(expectedContext: context())
+    XCTAssertEqual(outcome, .stillUnresolved(context(), missing), "path refresh in progress")
+    XCTAssertTrue(harness.lifecycle.finishSwitch(generation, restored: true))
+
+    // The timer fires without a network.
+    asked = context()
+    harness.simulatePathChange(signature: "", satisfied: false)
+    outcome = try await harness.engine.runEndpointRetry(expectedContext: asked)
+    XCTAssertEqual(outcome, .stillUnresolved(context(), missing), "no network")
+
+    // Another core ran since.
+    outcome = try await harness.engine.runEndpointRetry(expectedContext: context(session: 7))
+    XCTAssertEqual(outcome, .stale)
+    await harness.stopAndWait()
   }
 
   @MainActor
@@ -14954,6 +15073,14 @@ final class ElarniTests: XCTestCase {
     }
     XCTAssertEqual(capReplies.count, 3)
     let establishedSessionCapReply = capReplies[2]
+    // A refresh before the answer asks this session a second time.
+    try await capModel.vpn.refreshProvider()
+    yieldCount = 0
+    while capReplies.count < 4 && yieldCount < 100 {
+      await Task.yield()
+      yieldCount += 1
+    }
+    XCTAssertEqual(capReplies.count, 4)
     // 1) Delivering the older `nil`-session reply (`clashGroupImport: 1`) must NOT overwrite the established session!
     nilSessionCapReply(["schemaVersion": 1, "code": "ok", "capabilities": ["manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 1]])
     for _ in 0..<20 { await Task.yield() }
@@ -14967,6 +15094,14 @@ final class ElarniTests: XCTestCase {
     nilSessionLateFailureReply(nil)
     for _ in 0..<20 { await Task.yield() }
     XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "delayed nil-session failure must not clobber established session capability")
+    capReplies[3](nil)
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "a second request that failed took the session's answer back")
+    // The session has answered: later refreshes do not ask it again.
+    try await capModel.vpn.refreshProvider()
+    await capModel.readLivePolicy()
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capReplies.count, 4, "an answered session was asked for its capabilities again")
   }
 
   /// Defect 1: v2 `TunnelPlanEnvelope` accepts `failover.reserve` alongside all merged v2 + wave-2026-12-16 fields,
@@ -15586,10 +15721,16 @@ final class ElarniTests: XCTestCase {
       withJSONObject: makePR30VlessProfile(host: "entry.example.invalid", uuid: "11111111-1111-4000-8000-000000000020"),
       options: [.sortedKeys]
     )
-    let standbyData = try JSONSerialization.data(
-      withJSONObject: makePR30VlessProfile(host: "standby.example.invalid", uuid: "11111111-1111-4000-8000-000000000021"),
-      options: [.sortedKeys]
-    )
+    // The WebSocket path has a slash: written again by Foundation the same configuration has other bytes.
+    var standby = makePR30VlessProfile(host: "standby.example.invalid", uuid: "11111111-1111-4000-8000-000000000021")
+    var standbyOutbounds = try XCTUnwrap(standby["outbounds"] as? [[String: Any]])
+    standbyOutbounds[0]["streamSettings"] = [
+      "network": "ws", "security": "tls",
+      "tlsSettings": ["serverName": "standby.example.invalid"],
+      "wsSettings": ["path": "/ws"],
+    ]
+    standby["outbounds"] = standbyOutbounds
+    let standbyData = try JSONSerialization.data(withJSONObject: standby, options: [.sortedKeys])
     let reserveData = try JSONSerialization.data(
       withJSONObject: makePR30VlessProfile(host: "reserve.example.invalid", uuid: "11111111-1111-4000-8000-000000000022"),
       options: [.sortedKeys]
@@ -15781,6 +15922,8 @@ final class ElarniTests: XCTestCase {
     let expectedDigest = SHA256.hash(data: Data(restoredCore.config.utf8)).map { String(format: "%02x", $0) }.joined()
     XCTAssertEqual(restoredManifest["configDigest"] as? String, expectedDigest,
                    "PreparedXray.restoring must rebind policyManifest.configDigest to SHA256(config)")
+    XCTAssertTrue(restoredCore.preparationMatches(candidate),
+                  "the next path change restarts a core that already runs what was prepared")
 
     // Also verify PreparedXray.restoring drops restored tag paths from retryableOptionalPaths while keeping others.
     let missingOutcome = try XCTUnwrap(oldCore.pathOutcomes.first { $0.outboundTag == missingTag })

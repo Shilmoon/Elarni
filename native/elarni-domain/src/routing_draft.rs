@@ -561,7 +561,21 @@ pub fn match_pending(
         false,
         same_scope_and_lists,
     );
-    // Pass 2: exact scope match (same-index first, then reordered).
+    // Pass 2, when a removed row comes back: exact scope, and the row that has the previous row's first
+    // list. The removed row's lists went to the end of another row, so the first one is the row's own.
+    if next.len() > previous.len() {
+        match_pass(
+            previous,
+            next,
+            &mut matches,
+            &mut available,
+            false,
+            |old, row| {
+                same_scope(old, row) && old.lists.first().is_some_and(|id| row.lists.contains(id))
+            },
+        );
+    }
+    // Pass 3: exact scope match (same-index first, then reordered).
     match_pass(
         previous,
         next,
@@ -570,7 +584,7 @@ pub fn match_pending(
         false,
         same_scope,
     );
-    // Pass 3: same endpoint (same-index first, then unique remaining candidate only).
+    // Pass 4: same endpoint (same-index first, then unique remaining candidate only).
     match_pass(
         previous,
         next,

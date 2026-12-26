@@ -779,10 +779,7 @@ func platformMain() (bool, int) {
 		if err != nil || pid == 0 {
 			return true, 1
 		}
-		if installStagedUpdate(os.Args[2], uint32(pid)) != nil {
-			return true, 1
-		}
-		return true, 0
+		return true, updateExit(installStagedUpdate(os.Args[2], uint32(pid)))
 	}
 	if len(os.Args) == 5 && os.Args[1] == "--apply-update" {
 		app, err := strconv.ParseUint(os.Args[3], 10, 32)

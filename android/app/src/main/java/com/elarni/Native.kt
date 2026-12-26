@@ -75,6 +75,7 @@ object NativeBindings {
 
 /** All native error messages are replaced by bounded codes before reaching UI. */
 object Native {
+    /** The method of each running operation by its ID. */
     private val operations = ConcurrentHashMap<String, String>()
     val runtimeLock = Any()
     fun domain(operation: String, payload: JSONObject): JSONObject =
@@ -187,11 +188,11 @@ object Native {
     fun releaseProbeStart(request: JSONObject): JSONObject = call("releaseProbeStart", request)
 
     fun cancellable(method: String, payload: JSONObject): JSONObject {
-        val kind = if (method == "ping") "Probe" else "Fetch"
+        val kind = kind(method)
         val id = UUID.randomUUID().toString()
         val request = payload.copy().put("operationId", id)
         call("prepare$kind", request)
-        operations[id] = kind
+        operations[id] = method
         try { return call(method, request) }
         finally {
             operations.remove(id)
@@ -199,8 +200,13 @@ object Native {
         }
     }
 
-    fun cancelOperations(kind: String? = null) {
-        operations.forEach { (id, running) -> if (kind == null || running == kind) runCatching { call("cancel$running", obj("operationId" to id)) } }
+    private fun kind(method: String) = if (method == "ping") "Probe" else "Fetch"
+
+    /** Ends the running operations: all of them, those of one [kind], or the calls of one [method]. */
+    fun cancelOperations(kind: String? = null, method: String? = null) {
+        operations.forEach { (id, running) ->
+            if ((kind == null || kind(running) == kind) && (method == null || running == method)) runCatching { call("cancel${kind(running)}", obj("operationId" to id)) }
+        }
     }
 
     fun qr(bytes: ByteArray): String = try { LibXray.decodeAndroidQRImage(bytes) }

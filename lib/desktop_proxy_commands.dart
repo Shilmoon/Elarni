@@ -525,6 +525,9 @@ extension _ProxyCommands on DesktopProxy {
       case 'routingPolicy':
         final id = args['id'] ?? args['profileId'];
         if (id is! String || id.isEmpty) throw desktopError('policy_invalid');
+        if (!_catalog!.routes.any((route) => route['id'] == id)) {
+          throw desktopError('not_found');
+        }
         final route = _catalog!.route(id);
         return {
           'id': route['id'],
@@ -1066,6 +1069,8 @@ extension _ProxyCommands on DesktopProxy {
       CatalogMap? policyMutationResult;
       final policyResolution = args['policyResolution'] is Map
           ? catalogMap(args['policyResolution'])
+          : args['approvedImpact'] == true && method != 'deletePolicyGroup'
+          ? <String, Object?>{'action': 'repair'}
           : null;
       switch (method) {
         case 'importClientProfiles':

@@ -25,6 +25,22 @@ import (
 // instead of installing it again at every start.
 const failedUpdate = "failed"
 
+// errUpdateBusy: another installation held this one back. The download stays for the next try.
+var errUpdateBusy = errors.New("update_busy")
+
+// updateBusyExit is how --install-update tells errUpdateBusy to the process that waits for it.
+const updateBusyExit = 75
+
+func updateExit(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errUpdateBusy):
+		return updateBusyExit
+	}
+	return 1
+}
+
 func updateDirectory() (string, error) {
 	root, err := os.UserCacheDir()
 	if err != nil {

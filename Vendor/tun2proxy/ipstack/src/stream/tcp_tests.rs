@@ -310,6 +310,49 @@ async fn a_lost_last_segment_is_retransmitted_without_client_traffic() {
     );
 }
 
+// The retransmission timer was not armed by a write made while nothing was in flight and the client was silent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_segment_written_to_a_silent_client_is_resent() {
+    let (mut peer, mut stream) = connect(65535, &[]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await; // the handshake is over, nothing is in flight
+    stream.write_all(&[2u8; 500]).await.unwrap();
+    let mut seen = 0;
+    let sent = peer
+        .collect_until(Duration::from_secs(5), |s| {
+            seen += usize::from(s.len == 500);
+            seen == 2
+        })
+        .await;
+    assert_eq!(seen, 2, "{sent:?}");
+}
+
+// The client reads again after a stall in which every segment was resent to the limit. The segment it has not
+// acknowledged yet still has its last timeout to run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ack_after_the_last_retransmission_does_not_reset_the_connection() {
+    let mut tcp = TcpConfig::default();
+    tcp.rto = Duration::from_millis(50); // the last timeout runs 50 ms * 2^5 = 1.6 s
+    let transmissions = tcp.max_retransmit_count + 1;
+    let (mut peer, mut stream) = connect_with(tcp, 65535, &[]).await;
+    stream.write_all(&[2u8; 2 * MSS]).await.unwrap();
+    let second = peer.server_seq.wrapping_add(MSS as u32);
+    peer.collect_until(Duration::from_secs(1), |s| s.seq == second && s.len > 0).await;
+    let mut seen = 1;
+    let stalled = peer
+        .collect_until(Duration::from_secs(5), |s| {
+            seen += usize::from(s.seq == second && s.len > 0);
+            seen == transmissions
+        })
+        .await;
+    assert!(seen == transmissions && !stalled.iter().any(|(_, s)| s.rst), "setup: {stalled:?}");
+    peer.send(0, second, Flags::default(), 65535, &[]); // the first segment arrived
+    let after = peer.collect_until(Duration::from_millis(800), |s| s.rst).await;
+    assert!(
+        !after.iter().any(|(_, s)| s.rst),
+        "the connection was reset right after an ACK, 1.6 s before its last timeout ends: {after:?}"
+    );
+}
+
 // The stack ACKed every upload byte into an unbounded queue while the app did not read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unread_upload_closes_the_window_and_reopens_it_on_read() {
@@ -346,6 +389,85 @@ async fn an_unread_upload_closes_the_window_and_reopens_it_on_read() {
         update.iter().any(|(_, s)| s.window > 0),
         "no window update after the read: {update:?}"
     );
+}
+
+/// The client takes the 1000 bytes its window allows and closes the window. Returns the sequence number after them.
+async fn close_window(peer: &mut Peer) -> u32 {
+    let end = peer.server_seq.wrapping_add(1000);
+    let sent = peer
+        .collect_until(Duration::from_secs(1), |s| s.seq.wrapping_add(s.len as u32) == end)
+        .await;
+    assert_eq!(sent.iter().map(|(_, s)| s.len).sum::<usize>(), 1000, "setup: {sent:?}");
+    peer.send(0, end, Flags::default(), 0, &[]);
+    end
+}
+
+// The update that opened a closed window again was lost, and nothing asked for the window (RFC 9293, 3.8.6.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_window_is_probed_while_data_waits() {
+    let mut tcp = TcpConfig::default();
+    tcp.rto = Duration::from_millis(50);
+    let (mut peer, mut stream) = connect_with(tcp, 1000, &[]).await;
+    tokio::spawn(async move { stream.write_all(&[2u8; 3000]).await.map(|_| stream) });
+    let end = close_window(&mut peer).await;
+    let is_probe = |s: &Segment| s.len == 0 && s.acked && !s.rst && s.seq == end.wrapping_sub(1);
+    let mut count = 0;
+    let mut probes = peer
+        .collect_until(Duration::from_secs(5), |s| {
+            count += usize::from(is_probe(s));
+            count == 4
+        })
+        .await;
+    assert_eq!(count, 4, "{probes:?}");
+    probes.retain(|(_, s)| is_probe(s));
+    assert!(probes[3].0 >= Duration::from_millis(650), "no backoff: {probes:?}"); // 50 + 100 + 200 + 400 ms
+
+    peer.send(0, end, Flags::default(), 1000, &[]);
+    let end = end.wrapping_add(1000);
+    let rest = peer
+        .collect_until(Duration::from_secs(1), |s| s.seq.wrapping_add(s.len as u32) == end)
+        .await;
+    assert!(
+        rest.last().is_some_and(|(_, s)| s.len > 0),
+        "no data after a window update: {rest:?}"
+    );
+    peer.send(0, end, Flags::default(), 0, &[]);
+    let again = peer
+        .collect_until(Duration::from_millis(600), |s| s.seq == end.wrapping_sub(1))
+        .await;
+    assert!(!again.is_empty(), "the open window did not reset the backoff");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn window_probes_and_their_answers_do_not_extend_the_idle_timeout() {
+    let mut tcp = TcpConfig::default();
+    tcp.rto = Duration::from_millis(50);
+    tcp.timeout = Duration::from_secs(1);
+    let (mut peer, stream) = connect_with(tcp, 1000, &[]).await;
+    // One task reads and writes, as tun2proxy's relay does: a wake for either half polls both.
+    tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut buffer = [0u8; 16];
+        tokio::select! {
+            biased; // a poll of the write restarts the timeout, also when the timeout itself woke the task
+            _ = reader.read(&mut buffer) => {}
+            _ = writer.write_all(&[2u8; 2000]) => {}
+        }
+    });
+    let end = close_window(&mut peer).await;
+    let (start, mut probes) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(3) {
+        let sent = peer.collect_until(Duration::from_secs(5), |_| true).await;
+        let (_, segment) = sent.last().expect("neither a probe nor the reset");
+        if segment.rst {
+            break;
+        }
+        probes += 1;
+        peer.send(0, end, Flags::default(), 0, &[]);
+    }
+    assert!(probes >= 2, "{probes} probes");
+    // An answer to the probe after 750 ms would move the timeout to 1.75 s, and the next one further.
+    assert!(start.elapsed() < Duration::from_millis(1600), "{:?}", start.elapsed());
 }
 
 // A client FIN never reached the app, so the proxy side never saw the request end.

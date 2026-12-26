@@ -575,6 +575,37 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "matchPending: undo restoring a removed identical endpoint leaves the text with the row whose own list came first",
+            json!({
+                "op": "matchPending",
+                "previous": [
+                    resolver_row(Some("DoU"), "1.1.1.1", "", None, &[]),
+                    resolver_row(Some("DoU"), "127.0.0.2", "", Some(&[]), &["l2", "l3", "l1"])
+                ],
+                "next": [
+                    resolver_row(Some("DoU"), "1.1.1.1", "", None, &[]),
+                    resolver_row(Some("DoU"), "127.0.0.2", "", Some(&[]), &["l1"]),
+                    resolver_row(Some("DoU"), "127.0.0.2", "", Some(&[]), &["l2", "l3"])
+                ]
+            }),
+        ),
+        (
+            "matchPending: undo of a list moved between identical endpoints leaves each text with its row",
+            json!({
+                "op": "matchPending",
+                "previous": [
+                    resolver_row(Some("DoU"), "1.1.1.1", "", None, &[]),
+                    resolver_row(Some("DoU"), "127.0.0.2", "", Some(&["full:one.example"]), &["l2"]),
+                    resolver_row(Some("DoU"), "127.0.0.2", "", Some(&[]), &["l1"])
+                ],
+                "next": [
+                    resolver_row(Some("DoU"), "1.1.1.1", "", None, &[]),
+                    resolver_row(Some("DoU"), "127.0.0.2", "", Some(&[]), &["l1", "l2"]),
+                    resolver_row(Some("DoU"), "127.0.0.2", "", Some(&[]), &[])
+                ]
+            }),
+        ),
+        (
             "matchPending: undo restoring removed identical endpoint does not clone pending text",
             json!({
                 "op": "matchPending",

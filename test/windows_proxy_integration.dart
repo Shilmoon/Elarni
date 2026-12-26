@@ -6672,9 +6672,10 @@ if tunnel: note('closed')
           }
           await backend.control.disconnect();
           await health.close(force: true);
-          // A held value pauses the iterator; closing would wait for it.
+          // A held value pauses the iterator; closing would wait for it. Not
+          // awaited: an iterator that never listened leaves it pending.
           await arrivals.cancel();
-          await requests.close();
+          unawaited(requests.close());
         }
       },
       timeout: const Timeout(Duration(seconds: 90)),

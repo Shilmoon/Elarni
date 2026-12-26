@@ -284,6 +284,14 @@ class Repository(private val app: ElarniApplication) {
          *  running without a tunnel or recovery policy. */
         fun shouldFinishAfterFailure(wantsRecovery: Boolean, engineRunning: Boolean, sleeping: Boolean = false): Boolean =
             !wantsRecovery && !engineRunning && !sleeping
+        /** The state a cancelled restart leaves the connection in; null when a Stop or a newer Connect ([superseded])
+         *  cancelled it, which sets the state itself. */
+        fun afterCancelledRestart(superseded: Boolean, engineRunning: Boolean, wantsRecovery: Boolean): String? = when {
+            superseded -> null
+            engineRunning -> "connected"
+            wantsRecovery -> "failed"
+            else -> "disconnected"
+        }
         /** What the state says once the tunnel was built again for lockdown turned [on] or off. Off, Only listed apps with none
          *  of its apps installed ([noListedAppInstalled]) says that, as [packagesChanged] does for that tunnel. */
         fun lockdownNotice(on: Boolean, noListedAppInstalled: Boolean) = when {
@@ -1289,7 +1297,7 @@ class Repository(private val app: ElarniApplication) {
         runCatching { assets.retire(catalog.routes.flatMap { listOf(it.string("assetRevision"), it.string("originalAssetRevision")) }.toSet()) }
     }
     suspend fun awaitReady() = ready.await()
-    private fun check(generation: Long) { if (generation != epoch.get()) throw AppFailure("cancelled") }
+    private fun check(generation: Long, ended: () -> Boolean = { false }) { if (generation != epoch.get() || ended()) throw AppFailure("cancelled") }
     private fun code(error: Exception): String = when {
         error is AppFailure -> error.code
         else -> "operation_failed"
@@ -1629,8 +1637,9 @@ class Repository(private val app: ElarniApplication) {
     }
     fun cancel(): Long { val generation = epoch.incrementAndGet(); Native.cancelOperations(); return generation }
     private val updateEnds = AtomicLong()
-    /** The Cancel of a subscription update: it ends the update and the download it is in. */
-    fun cancelUpdate() { updateEnds.incrementAndGet(); cancel() }
+    /** The Cancel of a subscription update: it ends the update and the subscription it downloads, but not a start or
+     *  restart of the connection, nor the routing files that waits for. */
+    fun cancelUpdate() { updateEnds.incrementAndGet(); Native.cancelOperations(method = "fetchSubscription") }
     /** Runs [work] as one subscription update, which the state shows from this call until [work] ends. [work] gets a
      *  check that says whether its Cancel has ended the update since. A Connect or a Stop from elsewhere (the tile,
      *  an automation) interrupts only the download in progress, as [cancel] does for any command. */
@@ -1639,7 +1648,9 @@ class Repository(private val app: ElarniApplication) {
         mutable.update { it.copy(updates = it.updates + 1) }
         return scope.launch { work { generation != updateEnds.get() } }.also { job -> job.invokeOnCompletion { mutable.update { it.copy(updates = it.updates - 1) } } }
     }
-    fun beginConnectionRequest(): Long { stopRequested.set(false); return cancel() }
+    private val connectRequests = AtomicLong()
+    // Counted first: a restart this cancels must see the newer Connect ([settleCancelled]).
+    fun beginConnectionRequest(): Long { connectRequests.incrementAndGet(); stopRequested.set(false); return cancel() }
     fun isCurrentRequest(generation: Long) = generation == epoch.get() && !stopRequested.get()
     fun requestStop(owner: ElarniVpnService? = null, startId: Int? = null) {
         stopRequested.set(true)
@@ -1734,7 +1745,7 @@ class Repository(private val app: ElarniApplication) {
         state("connected")
     }
     /** A start by boot or always-on that waits for the network, in [owner]'s service, which stays in the foreground meanwhile.
-     *  Stop finishes that service and a newer Connect starts in it; a Cancel elsewhere, such as an update's, leaves it waiting. */
+     *  Stop finishes that service and a newer Connect starts in it; a Cancel elsewhere, such as a server test's, leaves it waiting. */
     private class WaitingStart(val owner: ElarniVpnService, val startId: Int) {
         /** Its next try is looking the server's names up, outside the lock. */
         var lookingUp = false
@@ -1746,7 +1757,11 @@ class Repository(private val app: ElarniApplication) {
      *  Wi-Fi or mobile data works, and nothing else would try again. */
     private fun startFailed(owner: ElarniVpnService, error: Exception, generation: Long, startId: Int, untilOnline: Boolean) {
         runCatching { engine.stop(releaseTunnel = !wantsRecovery()) }
-        if (generation != epoch.get()) { waiting = null; startRetry.reset(); state("disconnected"); return }
+        if (generation != epoch.get()) {
+            waiting = null; startRetry.reset(); state("disconnected")
+            if (!wantsRecovery()) owner.finish(startId)
+            return
+        }
         if (startWaits(untilOnline, catalog.providerGroup() != null, wantsRecovery(), StartRetry.retryable(error, offline = engine.physical() == null)) &&
             startRetry.failed(Automation.clock())) {
             waiting = WaitingStart(owner, startId); state("connecting"); return
@@ -1836,12 +1851,13 @@ class Repository(private val app: ElarniApplication) {
     /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
      *  or hide that only gave the apps routed through its servers the routing rules ([targetsMoved]). Such a change restarts
      *  the tunnel only when the compiled tunnel changes: not for a target of an app not listed, or with Per-app routing off.
-     *  [decision]: as for [start], for failover's switch. */
+     *  [decision]: as for [start], for failover's switch. [ended]: whether the Cancel of the update this refresh belongs to
+     *  came, which holds until the change is stored or restarts the tunnel. */
     private fun apply(candidate: Catalog, generation: Long, refresh: Boolean = false, targetsMoved: Boolean = false,
         requireListedApp: Boolean = !refresh && !targetsMoved, decision: PathDecision? = null,
         kind: PolicyRouting.TransactionKind = if (refresh) PolicyRouting.TransactionKind.MANUAL_REFRESH else PolicyRouting.TransactionKind.MUTATION,
-        expectedRevision: Long? = null, sourceId: String? = null): JSONObject {
-        check(generation)
+        expectedRevision: Long? = null, sourceId: String? = null, ended: () -> Boolean = { false }): JSONObject {
+        check(generation, ended)
         val before = catalog
         advanceRevision(before, candidate, expectedRevision)
         candidate.reconcileSelection()
@@ -1851,7 +1867,7 @@ class Repository(private val app: ElarniApplication) {
         }
         // Compiling validates every server; Stop cancels the epoch and interrupts a large catalog.
         // OutOfMemoryError is no Exception; the process must outlive a catalog too large for the heap.
-        try { candidate.validateNodes { check(generation) } } catch (_: OutOfMemoryError) { throw AppFailure("input_too_large") }
+        try { candidate.validateNodes { check(generation, ended) } } catch (_: OutOfMemoryError) { throw AppFailure("input_too_large") }
         val wasRunning = engine.running
         // A delete or hide gives the apps routed through its servers the routing rules in the same change, and a restore
         // those whose server the backup lacks, so only a refresh leaves an app's target without its server. The refresh
@@ -1897,6 +1913,7 @@ class Repository(private val app: ElarniApplication) {
         val stageJournal = runtimeChanged || kind != PolicyRouting.TransactionKind.MUTATION || candidate.isV2 || before.isV2
         var started = false
         var liveReloaded = false
+        check(generation, ended)
         commitStagedTransaction(
             stageJournal = stageJournal,
             runtimeChanged = runtimeChanged,
@@ -2038,7 +2055,7 @@ class Repository(private val app: ElarniApplication) {
             mutable.update { it.copy(working = true) }
             // Every save counts here, a failed one too: a command that failed with it unchanged committed nothing.
             val saves = edits
-            try { dispatch(command, args, generation).also { mutable.update { succeeded(it) } } }
+            try { dispatch(command, args, generation, ended = unless).also { mutable.update { succeeded(it) } } }
             catch (error: Exception) {
                 val code = code(error)
                 val source = (error as? AppFailure)?.source
@@ -2061,13 +2078,14 @@ class Repository(private val app: ElarniApplication) {
         }
         return obj("results" to results)
     }
-    /** [manual]: the user started [command], not the background pass; a manual refresh that fails starts the short retries again. */
-    private fun dispatch(command: String, args: JSONObject, generation: Long, manual: Boolean = true): JSONObject = try {
-        dispatchUnchecked(command, args, generation, manual)
+    /** [manual]: the user started [command], not the background pass; a manual refresh that fails starts the short retries again.
+     *  [ended]: as for [apply]. */
+    private fun dispatch(command: String, args: JSONObject, generation: Long, manual: Boolean = true, ended: () -> Boolean = { false }): JSONObject = try {
+        dispatchUnchecked(command, args, generation, manual, ended)
     } catch (review: ResourceReview) {
         check(generation); challengeResource(review, command, args)
     }
-    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long, manual: Boolean): JSONObject {
+    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long, manual: Boolean, ended: () -> Boolean): JSONObject {
         val id = args.string("id")
         when (command) {
             "read" -> return catalog.data.copy()
@@ -2322,7 +2340,7 @@ class Repository(private val app: ElarniApplication) {
             }
             "refresh" -> {
                 val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
-                return publishRefresh(id, candidate, generation, manual) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty), policyGroupImportVersion = negotiatedGroupImport) }
+                return publishRefresh(id, candidate, generation, manual, ended = ended) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty), policyGroupImportVersion = negotiatedGroupImport) }
             }
             "approveSource" -> {
                 // A subscription's review runs its refresh again on the catalog as it is now, so the refreshes of other
@@ -2363,7 +2381,7 @@ class Repository(private val app: ElarniApplication) {
                 val requested = args.string("name").trim()
                 if (requested.isEmpty() && source.has("url")) {
                     source.remove("manualName")
-                    source.put("name", source.string("providerName", source.string("importedName", java.net.URI(source.getString("url")).host)))
+                    source.put("name", source.string("providerName", source.string("importedName", Catalog.host(source.getString("url")).orEmpty())))
                 } else source.put("manualName", name(requested)).put("name", name(requested))
             }
             "pinSource" -> candidate.source(id).put("pinned", args.getBoolean("value"))
@@ -2524,18 +2542,21 @@ class Repository(private val app: ElarniApplication) {
     }
     /** Publishes the refresh of [id] that [refresh] makes in [candidate]: it applies, or the warning it returns waits for the
      *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,
-     *  is recorded ([recordingFailure]); [added] is the subscription an import is adding, as it added it. */
-    private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, added: JSONObject? = null, refresh: () -> JSONObject?): JSONObject {
+     *  is recorded ([recordingFailure]); [added] is the subscription an import is adding, as it added it. Nothing is
+     *  published or recorded once the refresh's update [ended]. */
+    private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, added: JSONObject? = null,
+        ended: () -> Boolean = { false }, refresh: () -> JSONObject?): JSONObject {
         val baseRevision = revision
         val kind = if (manual) PolicyRouting.TransactionKind.MANUAL_REFRESH else PolicyRouting.TransactionKind.SCHEDULED_REFRESH
-        val warning = recordingFailure(id, generation, manual, added) {
+        val warning = recordingFailure(id, generation, manual, added, ended) {
             refresh() ?: run {
                 checkRefreshGuard(generation, epoch.get(), baseRevision, revision, domain = candidate.domain)
-                return replacing { apply(candidate, generation, refresh = true, kind = kind, sourceId = id) }
+                return replacing { apply(candidate, generation, refresh = true, kind = kind, sourceId = id, ended = ended) }
             }
         }
-        awaitApproval(id, warning, generation)
-        check(generation)
+        check(generation, ended)
+        awaitApproval(id, warning, generation, ended)
+        check(generation, ended)
         // A background refresh records its own wait above without replacing an active challenge already shown
         // to the user (for example a pending new import whose only copy lives in approval).
         if (preservesActiveApproval(manual, approval != null)) return obj("warning" to warning)
@@ -2546,11 +2567,11 @@ class Repository(private val app: ElarniApplication) {
      *  import is adding has no stored state: [added], as the import added it, stays with its failed first download and its
      *  link alone ([Catalog.keepFailedImport]), so Download options and Refresh reach it, and the failure names it. A cancelled
      *  download or command, or an F7 disabled-capability refusal, writes nothing to the catalog. */
-    private inline fun <T> recordingFailure(id: String, generation: Long, manual: Boolean, added: JSONObject?, refresh: () -> T): T = try { refresh() } catch (error: Exception) {
+    private inline fun <T> recordingFailure(id: String, generation: Long, manual: Boolean, added: JSONObject?, noinline ended: () -> Boolean = { false }, refresh: () -> T): T = try { refresh() } catch (error: Exception) {
         if (error is ResourceReview) throw error
         // A download that a network change cancelled did not fail; F7 disabled-capability refusals write nothing.
-        check(generation); if (!shouldRecordRefreshFailure(error, code(error))) throw error
-        if (recordRefreshFailureToCatalog(catalog, id, code(error), manual, added) { failed, refresh -> apply(failed, generation, refresh = refresh) }) {
+        check(generation, ended); if (!shouldRecordRefreshFailure(error, code(error))) throw error
+        if (recordRefreshFailureToCatalog(catalog, id, code(error), manual, added) { failed, refresh -> apply(failed, generation, refresh = refresh, ended = ended) }) {
             throw AppFailure(code(error), error, source = id)
         }
         throw error
@@ -2558,11 +2579,11 @@ class Repository(private val app: ElarniApplication) {
     /** A subscription whose refresh needs the user's approval waits for it in the applied catalog too, a restart included: its
      *  next attempt is at most two hours ahead, and it holds back no other subscription (D-2). One an import is adding is not
      *  stored yet. */
-    private fun awaitApproval(id: String, warning: JSONObject?, generation: Long) {
+    private fun awaitApproval(id: String, warning: JSONObject?, generation: Long, ended: () -> Boolean = { false }) {
         if (warning == null || catalog.sources.none { it.string("id") == id }) return
-        check(generation)
+        check(generation, ended)
         val waiting = catalog.copy(); waiting.awaitApproval(id, warning.optJSONArray("riskCodes"))
-        apply(waiting, generation, refresh = true)
+        apply(waiting, generation, refresh = true, ended = ended)
     }
     private fun challenge(candidate: Catalog, warning: JSONObject, explicitImport: Boolean = false): JSONObject {
         val token = newId(); warning.put("token", token)
@@ -2898,6 +2919,16 @@ class Repository(private val app: ElarniApplication) {
         runCatching { retireAssets() }
     }
     private enum class RestartOutcome { RESTARTED, DROPPED, CANCELLED, FAILED }
+    /** Ends a cancelled restart that began at [connects] Connect requests: the Cancel of another command leaves nothing
+     *  else to set the state, retry the start or release a tunnel without a core. */
+    private fun settleCancelled(connects: Long) {
+        val superseded = stopRequested.get() || connectRequests.get() != connects
+        val settled = afterCancelledRestart(superseded, engine.running, wantsRecovery()) ?: return
+        if (settled == "disconnected") runCatching { engine.stop() }
+        state(settled)
+        if (settled == "failed") automation.schedule(Automation.clock())
+        if (settled == "disconnected") engine.service?.finish()
+    }
     /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns the outcome;
      *  failures are reported. A per-app server target that a refresh took fails the start before it stops the old core,
      *  which then carries traffic as before: the state stays Connected and says why, as after a change that fails so
@@ -2905,6 +2936,7 @@ class Repository(private val app: ElarniApplication) {
      *  drops is no failure either and leaves the running core's state and checks intact. [value]: the catalog to build from. */
     private fun restart(generation: Long, decision: PathDecision? = null, value: Catalog = catalog): RestartOutcome {
         val editsBefore = edits
+        val connects = connectRequests.get()
         try {
             if (decision == null) state("connecting")
             start(value, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
@@ -2913,7 +2945,7 @@ class Repository(private val app: ElarniApplication) {
             automation.healthy(Automation.clock()); state("connected"); return RestartOutcome.RESTARTED
         } catch (error: Exception) {
             if (dropped(error)) return RestartOutcome.DROPPED
-            if (code(error) == "cancelled") return RestartOutcome.CANCELLED
+            if (code(error) == "cancelled") { settleCancelled(connects); return RestartOutcome.CANCELLED }
             if (keptAfter(error)) state("connected")
             else {
                 state("failed")
@@ -2963,6 +2995,7 @@ class Repository(private val app: ElarniApplication) {
      *  went stays Connected, as for [restart], as does the core a [decision] that a newer path dropped did not stop. */
     private fun restartInTunnel(generation: Long, decision: PathDecision? = null) {
         val editsBefore = edits
+        val connects = connectRequests.get()
         try {
             if (decision == null) state("connecting")
             start(catalog, generation, keepTunnel = true, decision = decision, beforeStop = { if (decision != null) state("connecting") })
@@ -2971,7 +3004,7 @@ class Repository(private val app: ElarniApplication) {
             automation.healthy(Automation.clock()); state("connected")
         } catch (error: Exception) {
             if (dropped(error)) return
-            if (code(error) == "cancelled") return
+            if (code(error) == "cancelled") { settleCancelled(connects); return }
             if (keptAfter(error)) { state("connected"); report(error); return }
             val recovery = wantsRecovery()
             if (!recovery) runCatching { engine.stop() }

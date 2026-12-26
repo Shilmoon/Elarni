@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 
@@ -13,10 +14,10 @@ PUBLIC_ROOT_FILES = {
     '.gitignore', '.metadata', 'Cargo.toml', 'Cargo.lock', 'pubspec.yaml', 'pubspec.lock',
     'go.work', 'go.work.sum', 'rust-toolchain.toml', 'mise.toml', 'ffigen.yaml', 'l10n.yaml', '.gitattributes',
     'package.json', 'package-lock.json', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES',
-    'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md', 'design/url_schemes.json',
+    'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md',
 }
 PUBLIC_DIRECTORIES = {'.github', 'Vendor', 'android', 'docs', 'ios', 'bin', 'include', 'lib', 'linux', 'macos', 'windows',
-                      'native', 'scripts', 'test', 'third_party', 'assets'}
+                      'native', 'scripts', 'test', 'third_party', 'assets', 'design'}
 EXCLUDED_PARTS = {'.git', '.build', '.toolchains', '.dart_tool', 'build', 'target',
                   'Evidence', 'artifacts', 'ephemeral', '__pycache__', 'node_modules', '.gradle', '.kotlin'}
 # A version as Vendor/libXray/update/feed.go reads it: three numbers of at most nine ASCII digits.
@@ -131,7 +132,8 @@ def write_manifest(output, artifacts, platform, distribution, root=ROOT):
         except (OSError, subprocess.CalledProcessError):
             toolchains[name] = None
     try:
-        info = json.loads(subprocess.check_output([str(flutter) if flutter.exists() else 'flutter',
+        # which: by the bare name, Windows starts only flutter.exe, and Flutter ships flutter.bat.
+        info = json.loads(subprocess.check_output([str(flutter) if flutter.exists() else shutil.which('flutter') or 'flutter',
                                                   '--version', '--machine'], text=True))
         toolchains['flutter'] = {key: info.get(key) for key in
                                 ('frameworkVersion', 'frameworkRevision', 'engineRevision', 'dartSdkVersion')}

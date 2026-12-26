@@ -1198,7 +1198,16 @@ final class DesktopIntegration extends ChangeNotifier {
 
     updateStage = UpdateStage.installing;
     notifyListeners();
-    if (reconnect) await _store(reconnectAfterUpdate: true);
+    // The Windows helper ends this app, so only the next start sees that the install did not go
+    // through. That start must not end the app once more to try it again.
+    final attempted = user && updateSupport?.kind == 'msi'
+        ? updateVersion
+        : null;
+    if (reconnect || attempted != null)
+      await _store(
+        reconnectAfterUpdate: reconnect ? true : null,
+        updateAttempted: attempted,
+      );
     if (_closed) {
       await releaseReservation();
       return;
@@ -1237,10 +1246,12 @@ final class DesktopIntegration extends ChangeNotifier {
     if (_discardPending || generation != _feedGeneration) {
       return discardInvalidated();
     }
-    final denied =
-        failure is PlatformException && failure.code == 'elevation_denied';
-    updateStage = denied ? UpdateStage.ready : UpdateStage.failed;
-    if (!denied && updateVersion != null) _refusedUpdates.add(updateVersion!);
+    // Nothing is wrong with the release: Install stays.
+    final retry =
+        failure is PlatformException &&
+        const {'elevation_denied', 'update_busy'}.contains(failure.code);
+    updateStage = retry ? UpdateStage.ready : UpdateStage.failed;
+    if (!retry && updateVersion != null) _refusedUpdates.add(updateVersion!);
     notifyListeners();
     if (reconnectAfterUpdate) await _store(reconnectAfterUpdate: false);
   }

@@ -133,7 +133,7 @@ func applyUpdateWith(directory string, readStaged func(string) (update.Package, 
 	}
 	if err == nil {
 		update.Discard(directory)
-	} else if staged.Version != "" && !errors.Is(err, errElevationDenied) && err.Error() != "vpn_service_busy" {
+	} else if staged.Version != "" && !errors.Is(err, errElevationDenied) && !errors.Is(err, errUpdateBusy) && err.Error() != "vpn_service_busy" {
 		markFailedUpdate(directory, staged.Version)
 	}
 	return err
@@ -175,10 +175,16 @@ func elevateUpdate(directory string) error {
 		return errors.New("update_failed")
 	}
 	var code uint32
-	if windows.GetExitCodeProcess(process, &code) != nil || code != 0 {
+	if windows.GetExitCodeProcess(process, &code) != nil {
 		return errors.New("update_failed")
 	}
-	return nil
+	switch code {
+	case 0:
+		return nil
+	case updateBusyExit:
+		return errUpdateBusy
+	}
+	return errors.New("update_failed")
 }
 
 // startUpdateChild runs this helper's --install-update for the service, as SYSTEM.
@@ -359,9 +365,13 @@ func installStagedUpdate(directory string, caller uint32) error {
 		select {
 		case err := <-done:
 			var exit *exec.ExitError
-			// 3010: installed, and a restart finishes replacing a file that was in use.
-			if errors.As(err, &exit) && exit.ExitCode() == 3010 {
-				return nil
+			if errors.As(err, &exit) {
+				switch exit.ExitCode() {
+				case int(windows.ERROR_SUCCESS_REBOOT_REQUIRED): // a restart finishes replacing a file that was in use
+					return nil
+				case int(windows.ERROR_INSTALL_ALREADY_RUNNING):
+					return errUpdateBusy
+				}
 			}
 			return err
 		case <-time.After(updateInstallTimeout - time.Minute):

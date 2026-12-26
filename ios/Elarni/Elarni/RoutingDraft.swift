@@ -740,7 +740,7 @@ struct RoutingDraft {
   private var originalDNS: [String: Any] = [:]
   /// The resolvers and System DNS names, composed via Rust `dnsDraft` / `dnsCompose`.
   private(set) var dns = DNSLookupsDraft(rows: [])
-  var hosts: [DNSHostDraft] = []
+  private var hostRows: [DNSHostDraft] = []
   private var importedHosts = Set<String>()
   private var hasLoaded = false
   /// True when editing Settings › DNS › Custom DNS (`dnsCompose(customDns: true)`).
@@ -753,6 +753,8 @@ struct RoutingDraft {
   private(set) var policy: RoutingPolicyDocument?
   private var undoStack: [UndoEntry] = []
   private var redoStack: [UndoEntry] = []
+  /// The newest undo point is where the current visit to a text field started typing.
+  private var typing = false
 
   init(_ profile: RoutingProfile?, customDNS: Bool = false, policy: RoutingPolicyDocument? = nil) {
     self.customDNS = customDNS
@@ -767,20 +769,26 @@ struct RoutingDraft {
   var canRedo: Bool { !redoStack.isEmpty }
   var hasLocalPolicyBindings: Bool { policy != nil }
 
-  /// Captures the current draft state on the undo stack before a mutation.
-  mutating func recordUndoPoint() {
-    undoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hosts, policy: policy))
+  /// Captures the current draft state on the undo stack before a mutation; `typing` shares one point per visit to a field.
+  mutating func recordUndoPoint(typing: Bool = false) {
+    if typing && self.typing { return }
+    self.typing = typing
+    undoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hostRows, policy: policy))
     if undoStack.count > Self.maxUndoDepth { undoStack.removeFirst(undoStack.count - Self.maxUndoDepth) }
     redoStack.removeAll()
   }
 
+  /// A text field took the focus: what is typed next has an undo point of its own.
+  mutating func beginTyping() { typing = false }
+
   /// Restores the previous undo snapshot; returns `false` when nothing can be undone.
   @discardableResult mutating func undo() -> Bool {
     guard let entry = undoStack.popLast() else { return false }
-    redoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hosts, policy: policy))
+    typing = false
+    redoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hostRows, policy: policy))
     profile = entry.profile
     dns = entry.dns
-    hosts = entry.hosts
+    hostRows = entry.hosts
     policy = entry.policy
     return true
   }
@@ -788,16 +796,18 @@ struct RoutingDraft {
   /// Re-applies the last undone snapshot; returns `false` when nothing can be redone.
   @discardableResult mutating func redo() -> Bool {
     guard let entry = redoStack.popLast() else { return false }
-    undoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hosts, policy: policy))
+    typing = false
+    undoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hostRows, policy: policy))
     profile = entry.profile
     dns = entry.dns
-    hosts = entry.hosts
+    hostRows = entry.hosts
     policy = entry.policy
     return true
   }
 
   /// Clears undo/redo history (for example after an explicit Reload or Save).
   mutating func clearHistory() {
+    typing = false
     undoStack.removeAll()
     redoStack.removeAll()
   }
@@ -891,7 +901,7 @@ struct RoutingDraft {
         row.id.hasPrefix("r") ? Int(row.id.dropFirst()) : nil
       }.max() ?? -1
       nextRowID = max(nextRowID, maxExisting + 1, nextRows.count)
-      hosts = response.hosts.map { DNSHostDraft(host: $0.host, address: $0.address) }
+      hostRows = response.hosts.map { DNSHostDraft(host: $0.host, address: $0.address) }
     } catch {
       dnsBridgeFailed = true
       if firstLoad {
@@ -899,15 +909,19 @@ struct RoutingDraft {
         hasLoaded = true
       }
       dns = DNSLookupsDraft(rows: [], system: nil, domesticDomainsAbsent: false, implicitOwnerID: nil, unsupported: true)
-      hosts = []
+      hostRows = []
     }
   }
 
   // MARK: Fields
 
-  subscript(key: String) -> Any? {
+  subscript(key: String, typing typing: Bool = false) -> Any? {
     get { profile[key] }
-    set { profile[key] = newValue }
+    set {
+      guard profile[key] as? NSObject != newValue as? NSObject else { return }
+      recordUndoPoint(typing: typing)
+      profile[key] = newValue
+    }
   }
 
   func string(_ key: String, default fallback: String = "") -> String { profile[key] as? String ?? fallback }
@@ -1166,15 +1180,9 @@ struct RoutingDraft {
     var current = materializePolicyIfNeeded()
     let id = UUID().uuidString.lowercased()
     let rule = PolicyRule.custom(id: id, domains: cleanDomains, ips: cleanIPs, target: target)
-    let insertAt: Int
-    if let index {
-      insertAt = min(max(index, 0), current.rules.count)
-    } else if let blockPos = current.rules.firstIndex(where: { if case .builtin("block") = $0 { return true }; return false }) {
-      insertAt = min(blockPos + 1, current.rules.count)
-    } else {
-      insertAt = 0
-    }
-    current.rules.insert(rule, at: insertAt)
+    // Below a downloaded list, the list would take its sites first.
+    let insertAt = index ?? current.rules.firstIndex { if case .managed = $0 { true } else { false } } ?? current.rules.count
+    current.rules.insert(rule, at: min(max(insertAt, 0), current.rules.count))
     policy = current
     syncProfileWithPolicy()
     return id
@@ -1272,7 +1280,11 @@ struct RoutingDraft {
 
   var proxyFallback: Bool {
     get { (try? RoutingDraftDomain.normalize(profile).proxyFallback) ?? true }
-    set { profile["GlobalProxy"] = newValue }
+    set {
+      guard newValue != proxyFallback else { return }
+      recordUndoPoint()
+      profile["GlobalProxy"] = newValue
+    }
   }
 
   // MARK: Downloaded lists
@@ -1353,6 +1365,13 @@ struct RoutingDraft {
     syncProfileWithPolicy()
   }
 
+  /// Writes a text field of a downloaded list.
+  mutating func setSource(at index: Int, _ key: String, _ text: String) {
+    guard sources.indices.contains(index), sources[index][key] as? String ?? "" != text else { return }
+    recordUndoPoint(typing: key == "url")
+    sources[index][key] = text
+  }
+
   /// Moves a downloaded list from `from` to `to`, keeping the other lists in order.
   mutating func moveSource(from: Int, to: Int) {
     var items = sources
@@ -1409,15 +1428,35 @@ struct RoutingDraft {
   /// The names the network's own resolver is asked for first; nil turns System DNS off.
   var system: [String]? {
     get { dns.system }
-    set { dns.system = newValue }
+    set {
+      guard newValue != dns.system else { return }
+      recordUndoPoint()
+      dns.system = newValue
+    }
+  }
+
+  /// The fixed addresses, one per row.
+  var hosts: [DNSHostDraft] {
+    get { hostRows }
+    set {
+      guard newValue != hostRows else { return }
+      recordUndoPoint(typing: newValue.map(\.id) == hostRows.map(\.id))
+      hostRows = newValue
+    }
   }
 
   /// Resolver `index`'s type or addresses, its sites as stored.
   func dnsField(_ index: Int, _ key: WritableKeyPath<DNSRow, String>) -> String { dns.rows.indices.contains(index) ? dns.rows[index][keyPath: key] : "" }
   mutating func setDNSField(_ index: Int, _ key: WritableKeyPath<DNSRow, String>, _ value: String) {
-    if dns.rows.indices.contains(index) { dns.rows[index][keyPath: key] = value }
+    guard dns.rows.indices.contains(index), dns.rows[index][keyPath: key] != value else { return }
+    recordUndoPoint(typing: true)
+    dns.rows[index][keyPath: key] = value
   }
-  mutating func setDNSType(_ index: Int, _ type: String) { if dns.rows.indices.contains(index) { dns.rows[index].type = type } }
+  mutating func setDNSType(_ index: Int, _ type: String) {
+    guard dns.rows.indices.contains(index), dns.rows[index].type != type else { return }
+    recordUndoPoint()
+    dns.rows[index].type = type
+  }
 
   /// `change` made to the resolvers as shown: a second resolver that answers the DNS lists' sites because the profile
   /// names none for it keeps them once the resolvers change around it.
@@ -1430,6 +1469,7 @@ struct RoutingDraft {
   /// One more resolver (DoU, no address yet), asked after the others; false when no more fit.
   @discardableResult mutating func addDNSRow() -> Bool {
     guard dns.rows.count < Self.maxDNSRows else { return false }
+    recordUndoPoint()
     let id = "r\(nextRowID)"
     nextRowID += 1
     editRows { $0.append(DNSRow(id: id, type: "DoU")) }
@@ -1439,12 +1479,14 @@ struct RoutingDraft {
   /// Removes resolver `index`; its DNS lists go to the first resolver left with sites of its own.
   mutating func removeDNSRow(_ index: Int) {
     guard dns.rows.indices.contains(index), dns.rows.count > 1 else { return }
+    recordUndoPoint()
     editRows { $0.remove(at: index) }
   }
 
   /// Moves resolver `index` by `step`: up is -1.
   mutating func moveDNSRow(_ index: Int, by step: Int) {
     guard dns.rows.indices.contains(index), dns.rows.indices.contains(index + step), step != 0 else { return }
+    recordUndoPoint()
     editRows { $0.insert($0.remove(at: index), at: index + step) }
   }
 
@@ -1453,6 +1495,7 @@ struct RoutingDraft {
   mutating func setDNSScope(_ index: Int, _ on: Bool) {
     var rows = dnsRows
     guard rows.indices.contains(index), on == rows[index].general else { return }
+    recordUndoPoint()
     dns.domesticDomainsAbsent = false
     dns.implicitOwnerID = nil
     if on {
@@ -1467,9 +1510,23 @@ struct RoutingDraft {
 
   mutating func setDNSSites(_ index: Int, _ sites: [String]) {
     var rows = dnsRows
-    guard rows.indices.contains(index), !rows[index].general else { return }
+    guard rows.indices.contains(index), !rows[index].general, rows[index].domains != sites else { return }
+    recordUndoPoint()
     rows[index].domains = sites
     rows[index].stash = sites
+    dns.rows = rows
+  }
+
+  /// Adds the sites typed into resolver `index`'s field, each once, and empties the field.
+  mutating func addPendingSites(_ index: Int) {
+    var rows = dnsRows
+    guard rows.indices.contains(index), let sites = rows[index].domains, !rows[index].pending.isEmpty else { return }
+    recordUndoPoint()
+    var seen = Set(sites)
+    let added = rows[index].pending.split(whereSeparator: \.isWhitespace).map(String.init).filter { seen.insert($0).inserted }
+    rows[index].domains = sites + added
+    rows[index].stash = sites + added
+    rows[index].pending = ""
     dns.rows = rows
   }
 
@@ -1477,6 +1534,7 @@ struct RoutingDraft {
   mutating func moveDNSList(_ id: String, to: Int) {
     var rows = dnsRows
     guard rows.indices.contains(to), !rows[to].general else { return }
+    recordUndoPoint()
     for index in rows.indices { rows[index].lists.removeAll { $0 == id } }
     rows[to].lists.append(id)
     dns.rows = rows
@@ -1503,7 +1561,7 @@ struct RoutingDraft {
     guard let normalized = response.normalizedSystem else {
       return IOSAppError.nativeFailure.localizedDescription
     }
-    dns.system = normalized
+    system = normalized
     return nil
   }
 

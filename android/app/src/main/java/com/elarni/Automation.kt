@@ -857,7 +857,7 @@ class Automation(
                 require(Catalog.safeURL(url) != null && url.toByteArray().size <= 4096 && url.none { c -> c.code <= 32 || c.code == 127 })
                 require(uri.port == -1 || uri.port in 1..65535)
                 require(it.getInt("expectedStatus") in 200..299 && it.getString("expectedBody").toByteArray().size <= 4096)
-                require(hosts.add(uri.host.lowercase().trimEnd('.')))
+                require(hosts.add(Catalog.host(url)!!.lowercase().trimEnd('.')))
             }
         }
         fun validate(value: JSONObject, catalog: Catalog) {

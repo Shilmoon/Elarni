@@ -78,8 +78,9 @@ func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*Cli
 		return nil, fmt.Errorf("invalid Clash profile")
 	}
 	// Global mode sends everything through what the GLOBAL group selects: the file's rules do not apply.
-	global := source.Mode == "global"
-	if source.Mode != "" && source.Mode != "rule" && !global {
+	mode := strings.ToLower(source.Mode)
+	global := mode == "global"
+	if mode != "" && mode != "rule" && !global {
 		return nil, fmt.Errorf("unsupported Clash mode")
 	}
 	var (

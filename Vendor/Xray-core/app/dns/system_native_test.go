@@ -387,3 +387,49 @@ func TestAnAnswerOfAReplacedResolverIsDropped(t *testing.T) {
 		t.Fatalf("the name servers were asked %v", got)
 	}
 }
+
+// As TestSystemExchangeOfACancelledCallerDoesNotFailTheOthers, for an address lookup: the one still
+// alive asks the network itself, and no name server learns the name.
+func TestSystemAddressLookupOfACancelledCallerDoesNotFailTheOthers(t *testing.T) {
+	var calls atomic.Int32
+	network := onNetwork(t, func(ctx context.Context, query []byte) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return reply(query, dnsmessage.RCodeSuccess, "10.1.0.1"), nil
+	})
+	d, asked := systemDNS(t, []string{"*.internal.lan"}, func(query []byte) []byte {
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7")
+	})
+	d.system.timeout = 5 * time.Second
+	first, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	firstDone := make(chan error, 1)
+	go func() { // as LookupIPContext does with the context of a connection
+		_, _, err := d.lookupIPWith(first, d.clients, "git.internal.lan", ipv4Only, true)
+		firstDone <- err
+	}()
+	for len(network.questions()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	type result struct {
+		ips []string
+		err error
+	}
+	secondDone := make(chan result, 1)
+	go func() {
+		ips, _, err := d.lookupIPWith(d.ctx, d.clients, "git.internal.lan", ipv4Only, true)
+		secondDone <- result{addresses(ips), err}
+	}()
+	time.Sleep(50 * time.Millisecond) // the second waits for the first's exchange
+	cancel()
+	if err := <-firstDone; !go_errors.Is(err, context.Canceled) {
+		t.Fatalf("setup: the cancelled lookup ended with %v", err)
+	}
+	r := <-secondDone
+	if servers := askedTypes(asked); r.err != nil || !slices.Equal(r.ips, []string{"10.1.0.1"}) || len(servers) != 0 {
+		t.Fatalf("the live lookup gave %v, %v; the network was asked %d times and the remote name server %v; want the network's 10.1.0.1 and no remote query",
+			r.ips, r.err, len(network.questions()), servers)
+	}
+}

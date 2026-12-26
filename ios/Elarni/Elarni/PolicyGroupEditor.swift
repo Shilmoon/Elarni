@@ -552,7 +552,9 @@ struct PolicyDestinationPickerSheet: View {
 
         Section {
           if filteredGroups.isEmpty {
-            Text(snapshot.policyGroupsEnabled
+            Text(snapshot.policyGroups.contains { !excludedGroupIDs.contains($0.id) }
+              ? String(localized: "No matching groups.")
+              : snapshot.policyGroupsEnabled
               ? String(localized: "No shared server groups yet. Create one to share a manual, fallback, or fastest-available pool across rules.")
               : String(localized: "Server groups are not enabled in this build. Choose a single server below without creating a group."))
               .font(.footnote).foregroundStyle(AppPalette.secondary)

@@ -15,6 +15,9 @@ pub(super) const RTO: std::time::Duration = std::time::Duration::from_millis(200
 /// Maximum count of retransmissions before resetting the connection
 pub(super) const MAX_RETRANSMIT_COUNT: usize = 5;
 
+/// The longest wait between two probes of a closed window
+const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub(crate) enum TcpState {
     // Init, /* Since we always act as a server, it starts from `Listen`, so we don't use states Init & SynSent. */
@@ -73,6 +76,8 @@ pub(crate) struct Tcb {
     fin_requested: bool,
     /// A segment ran out of retransmissions, so the stream can no longer be delivered.
     retransmit_exhausted: bool,
+    /// When the next probe of the client's closed window is due, and the wait that ends then.
+    window_probe: Option<(std::time::Instant, Duration)>,
     /// The ACK and window last sent, to repeat that window in duplicate ACKs.
     advertised: std::cell::Cell<(SeqNum, u16)>,
 }
@@ -112,6 +117,7 @@ impl Tcb {
             unread: 0,
             fin_requested: false,
             retransmit_exhausted: false,
+            window_probe: None,
             advertised: std::cell::Cell::new((ack, 0)),
         }
     }
@@ -286,6 +292,32 @@ impl Tcb {
     pub(super) fn next_retransmit_deadline(&self) -> Option<std::time::Instant> {
         self.inflight_packets.values().map(|p| p.send_time + p.retransmit_timeout).min()
     }
+    pub(super) fn has_inflight_packets(&self) -> bool {
+        !self.inflight_packets.is_empty()
+    }
+    /// The client's window is closed and no ACK is due that could open it.
+    pub(super) fn is_window_closed(&self) -> bool {
+        self.send_window == 0 && self.inflight_packets.is_empty()
+    }
+    /// When to ask the client for its closed window, while a write waits for it.
+    pub(super) fn next_window_probe(&mut self, write_waits: bool) -> Option<std::time::Instant> {
+        if !write_waits || !self.is_window_closed() || !matches!(self.state, TcpState::Established | TcpState::CloseWait) {
+            self.window_probe = None;
+            return None;
+        }
+        let first = (std::time::Instant::now() + self.rto, self.rto);
+        Some(self.window_probe.get_or_insert(first).0)
+    }
+    /// Whether a window probe is due now; the next one waits twice as long.
+    pub(super) fn take_due_window_probe(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let Some((due, wait)) = self.window_probe.as_mut().filter(|(due, _)| *due <= now) else {
+            return false;
+        };
+        *wait = (*wait * 2).min(MAX_PROBE_INTERVAL);
+        *due = now + *wait;
+        true
+    }
     // #[inline(always)]
     // pub(super) fn buffer_size(&self, payload_len: u16) -> u16 {
     //     match MAX_UNACK - self.inflight_packets.len() as u32 {
@@ -385,12 +417,12 @@ impl Tcb {
 
         let mut exhausted = false;
         self.inflight_packets.retain(|_, packet| {
-            if packet.retransmit_count >= self.max_retransmit_count {
-                log::warn!("Packet with seq {:?} reached max retransmit count, dropping packet", packet.seq);
-                exhausted = true;
-                return false; // remove this packet
-            }
             if packet.is_timed_out() {
+                if packet.retransmit_count >= self.max_retransmit_count {
+                    log::warn!("Packet with seq {:?} reached max retransmit count, dropping packet", packet.seq);
+                    exhausted = true;
+                    return false; // remove this packet
+                }
                 packet.retransmit_count += 1;
                 packet.retransmit_timeout *= 2; // increase timeout exponentially
                 packet.send_time = std::time::Instant::now();
@@ -588,13 +620,14 @@ mod tests {
 
     #[test]
     fn test_retransmit_with_exponential_backoff() {
+        let rto = Duration::from_millis(20);
         let mut tcb = Tcb::new(
             SeqNum(1000),
             1500,
             MAX_UNACK,
             READ_BUFFER_SIZE,
             MAX_COUNT_FOR_DUP_ACK,
-            RTO,
+            rto,
             MAX_RETRANSMIT_COUNT,
         );
 
@@ -603,7 +636,7 @@ mod tests {
         // Simulate retransmission timeouts
         for i in 0..MAX_RETRANSMIT_COUNT {
             // Simulate a timeout for the first packet
-            let timeout = tcb.inflight_packets.values().next().unwrap().retransmit_timeout + std::time::Duration::from_millis(100);
+            let timeout = tcb.inflight_packets.values().next().unwrap().retransmit_timeout + std::time::Duration::from_millis(10);
             println!("timeout: {timeout:?}");
             std::thread::sleep(timeout);
 
@@ -611,11 +644,15 @@ mod tests {
             assert_eq!(packets.len(), 1);
             let packet = &packets[0];
             assert_eq!(packet.retransmit_count, i + 1);
-            assert!(packet.retransmit_timeout > RTO);
+            assert!(packet.retransmit_timeout > rto);
         }
 
-        let packets = tcb.collect_timed_out_inflight_packets();
-        assert!(packets.is_empty());
-        assert!(tcb.inflight_packets.is_empty());
+        // The last retransmission has its timeout too.
+        assert!(tcb.collect_timed_out_inflight_packets().is_empty());
+        assert!(!tcb.is_retransmit_exhausted() && tcb.inflight_packets.len() == 1);
+        std::thread::sleep(tcb.inflight_packets.values().next().unwrap().retransmit_timeout);
+
+        assert!(tcb.collect_timed_out_inflight_packets().is_empty());
+        assert!(tcb.is_retransmit_exhausted() && tcb.inflight_packets.is_empty());
     }
 }

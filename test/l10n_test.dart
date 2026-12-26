@@ -236,6 +236,42 @@ void main() {
       }
     });
 
+    test('every text in the sources is in the catalog of its target', () {
+      final text = RegExp(
+        r'(?:\bString\(\s*localized:|\b(?:Text|Button|AppActionRow|confirmationDialog)\()\s*"((?:[^"\\\n]|\\.)*)"',
+      );
+      final missing = <String>[];
+      for (final target in [
+        'ios/Elarni/Elarni',
+        'ios/Elarni/ElarniWidgets',
+        'ios/Elarni/ElarniPacketTunnel',
+        'macos/Runner',
+      ]) {
+        final strings =
+            (jsonDecode(
+                      File('$target/Localizable.xcstrings').readAsStringSync(),
+                    )
+                    as Map)['strings']
+                as Map<String, Object?>;
+        // Shared sources are links into the folders of the other targets.
+        for (final file in Directory(target).listSync(recursive: true)) {
+          if (file is! File || !file.path.endsWith('.swift')) continue;
+          // The tunnel only stores the widget's state; the app and the widget word it.
+          if (target.endsWith('PacketTunnel') &&
+              file.path.endsWith('ConnectionWidgetStatus.swift'))
+            continue;
+          for (final match in text.allMatches(file.readAsStringSync())) {
+            if (match[1]!.contains(r'\(')) continue;
+            final key = match[1]!
+                .replaceAll(r'\"', '"')
+                .replaceAll(r'\n', '\n');
+            if (!strings.containsKey(key)) missing.add('${file.path}: $key');
+          }
+        }
+      }
+      expect(missing, isEmpty);
+    });
+
     test('the macOS main menu has Russian for every titled item', () {
       final xib = File(
         'macos/Runner/Base.lproj/MainMenu.xib',

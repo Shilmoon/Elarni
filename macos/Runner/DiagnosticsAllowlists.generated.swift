@@ -21,7 +21,12 @@ enum DiagnosticsAllowlists {
     "disconnect_unconfirmed", "cancelled", "operation_failed", "export_failed",
     "settings_busy_connecting", "per_app_target_missing", "per_app_target_chained",
     "policy_session_changed", "policy_revision_conflict", "policy_member_unavailable",
-    "policy_strategy_unsupported", "policy_runtime_unsupported", "policy_invalid",
+    "policy_strategy_unsupported", "policy_runtime_unsupported", "policy_invalid", "busy",
+    "storage_unavailable", "missing_geodata", "route_model_too_large", "per_app_proxy_own_port",
+    "invalid_route_enforcement", "policy_reference_missing", "policy_identity_changed",
+    "policy_target_chained", "policy_target_ambiguous", "policy_group_cycle",
+    "policy_group_empty", "policy_group_in_use", "policy_budget_exceeded",
+    "policy_assets_missing", "policy_dns_conflict", "routing_export_not_representable",
   ]
   static let policyReasonCodes: Set<String> = [
     "higher_priority_unavailable", "empty_group", "member_unavailable", "no_available_members",

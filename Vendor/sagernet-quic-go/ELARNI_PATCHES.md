@@ -51,6 +51,9 @@ taken on top (below), without the commits between them.
   such error closes the connection with it, as before, so a connection whose network does not
   come back ends within seconds instead of at the idle timeout. Loss recovery resends a dropped
   packet. As in `Vendor/quic-go`. Test: `send_queue_transient_test.go`.
+- `connection.go` (`Ping`, `PingSent`, `retryPings`): as in `Vendor/quic-go`, for the checks of a TUIC
+  connection after a network change. A PING the socket refused is queued again after 50 ms
+  (`pingRetryDelay`), not at once. Tests: `ping_sent_test.go`, `ping_tracking_test.go`.
 - `send_stream.go` (`write`): quic-go/quic-go 254a5393 (issue #6136). A Write blocked when the
   peer sent STOP_SENDING (or the stream was canceled) put its data into a new frame that was
   never sent, so the stream never completed and its MAX_STREAMS credit never came back. Test:

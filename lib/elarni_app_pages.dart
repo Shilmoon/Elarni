@@ -2687,7 +2687,10 @@ extension _HomePages on _ElarniHomeState {
             child: Column(
               children: [
                 Text(
-                  _nodeFilter == 'favorites'
+                  _nodeFilter == 'favorites' &&
+                          !_subscriptions.subscriptions.any(
+                            (group) => group.nodes.any((node) => node.favorite),
+                          )
                       ? l10n.noFavoriteServers
                       : l10n.noMatchingServers,
                 ),

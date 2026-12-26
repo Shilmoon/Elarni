@@ -2,7 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import io
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -142,6 +145,70 @@ class BuildsStartedTogether(unittest.TestCase):
             self.assertFalse(self.build('echo variant > other', output='other', variant='-live-checks'))
             self.assertTrue(self.build('echo plain > library'))
             self.assertTrue(self.build('echo variant > other', output='other', variant='-live-checks'))
+
+
+@unittest.skipIf(native_build is None, 'the Mac build scripts need a POSIX shell')
+class MacBuildLock(unittest.TestCase):
+    """The real build scripts up to the first tool each starts with the lock held; a stand-in for it ends them with 7."""
+    LOCKS = {'build-rust-macos.sh': '.build/.rust-macos-dev.lock', 'build-libxray-macos.sh': '.build/.libxray-macos.lock'}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='elarni-mac-lock-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        for name in ('scripts', 'include', '.toolchains/cbindgen/bin'):
+            (self.root / name).mkdir(parents=True)
+        for script in self.LOCKS:
+            shutil.copy(Path(__file__).with_name(script), self.root / 'scripts')
+        for tool in ('cbindgen', 'xcrun'):
+            path = self.root / '.toolchains/cbindgen/bin' / tool
+            path.write_text(f'#!/bin/sh\ncd "{self.root}"\nmkdir building || touch overlap\nsleep .5\nrmdir building\nexit 7\n')
+            path.chmod(0o755)
+        ended = subprocess.Popen(['true'])
+        ended.wait()
+        self.dead = str(ended.pid)
+
+    def hold(self, script, pid):
+        lock = self.root / self.LOCKS[script]
+        lock.mkdir(parents=True)
+        if pid:
+            (lock / 'pid').write_text(pid + '\n')
+        return lock
+
+    def start(self, script):
+        environment = dict(os.environ, PATH=f"{self.root / '.toolchains/cbindgen/bin'}{os.pathsep}{os.environ['PATH']}")
+        return subprocess.Popen(['sh', str(self.root / 'scripts' / script), '--dev'], env=environment, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def test_a_build_takes_over_the_lock_of_a_dead_one_and_gives_it_back(self):
+        for script in self.LOCKS:
+            for pid in (self.dead, ''):  # a lock without a pid: left by a build killed while it took the lock
+                with self.subTest(script=script, pid=pid):
+                    lock = self.hold(script, pid)
+                    build = self.start(script)
+                    output, _ = build.communicate(timeout=30)
+                    self.assertEqual(build.returncode, 7, output)
+                    self.assertFalse(lock.exists())
+
+    def test_the_lock_of_a_running_build_is_kept_and_named(self):
+        for script in self.LOCKS:
+            with self.subTest(script=script):
+                lock = self.hold(script, str(os.getpid()))
+                build = self.start(script)
+                output, _ = build.communicate(timeout=30)
+                self.assertEqual(build.returncode, 2, output)
+                self.assertIn(str(lock), output)
+                self.assertEqual((lock / 'pid').read_text(), f'{os.getpid()}\n')
+
+    def test_builds_that_find_a_dead_lock_together_never_run_together(self):
+        for script in self.LOCKS:
+            with self.subTest(script=script):
+                self.hold(script, self.dead)
+                builds = [self.start(script) for _ in range(12)]
+                output = ''.join(build.communicate(timeout=30)[0] for build in builds)
+                codes = [build.returncode for build in builds]
+                self.assertEqual(set(codes), {2, 7}, output)
+                self.assertFalse((self.root / 'overlap').exists())
 
 
 class BuildAndroidNativeGoToolchain(unittest.TestCase):

@@ -1051,3 +1051,52 @@ func TestF5CustomTaggedResolverAndFixedExitPinEgress(t *testing.T) {
 		})
 	}
 }
+
+// Two connections of one DNS context look the same name up, and the first is closed before the resolver
+// answers. The second is alive and gets the answer.
+func TestALookupThatJoinedACancelledOneIsStillAnswered(t *testing.T) {
+	disp := newF5TestDispatcher(func(string, string) controlledDNSAnswer { return controlledDNSAnswer{ip: [4]byte{10, 1, 0, 1}} })
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	disp.onQuery = func(string, string) {
+		entered <- struct{}{}
+		<-release
+	}
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	common.Must(instance.AddFeature(disp))
+	root, err := New(context.WithValue(context.Background(), core.XrayKey(1), instance), makeF5DNSConfig("dns-joined", "192.0.2.53", false))
+	common.Must(err)
+	common.Must(root.Start())
+	defer root.Close()
+	key := routing.DNSContextKey{
+		Owner:  routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: "proxy"},
+		Member: "default", OwnerGeneration: 1, NetworkGeneration: internet.PathGeneration(),
+	}
+	type result struct {
+		ips []net.IP
+		err error
+	}
+	ask := func(ctx context.Context) chan result {
+		done := make(chan result, 1)
+		go func() {
+			ips, _, err := root.LookupIPContext(routing.ContextWithDNSContext(ctx, key), "joined.test", dns.IPOption{IPv4Enable: true})
+			done <- result{ips, err}
+		}()
+		return done
+	}
+	first, closeFirst := context.WithCancel(context.Background())
+	defer closeFirst()
+	firstDone := ask(first)
+	<-entered
+	secondDone := ask(context.Background())
+	time.Sleep(50 * time.Millisecond) // the second waits for the first's query
+	closeFirst()
+	if r := <-firstDone; r.err == nil {
+		t.Fatalf("setup: the closed connection's lookup gave %v, %v", r.ips, r.err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release) // the resolver answers
+	if r := <-secondDone; r.err != nil || len(r.ips) != 1 {
+		t.Fatalf("the live connection's lookup gave %v, %v after another connection closed; want 10.1.0.1", r.ips, r.err)
+	}
+}

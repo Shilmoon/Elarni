@@ -8,7 +8,8 @@ PACKET_HEADER_TMP=""
 cleanup() {
   [ -z "$DOMAIN_HEADER_TMP" ] || rm -f "$DOMAIN_HEADER_TMP"
   [ -z "$PACKET_HEADER_TMP" ] || rm -f "$PACKET_HEADER_TMP"
-  [ -z "$BUILD_LOCK" ] || rmdir "$BUILD_LOCK" 2>/dev/null || true
+  # Renamed first, so that the next build's lock is not the one deleted.
+  [ -z "$BUILD_LOCK" ] || { mv "$BUILD_LOCK" "$BUILD_LOCK.$$" && rm -rf "$BUILD_LOCK.$$"; } || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -41,10 +42,18 @@ fi
 
 BUILD_LOCK_PATH="$ROOT/.build/.rust-macos-dev.lock"
 mkdir -p "$ROOT/.build"
-if ! mkdir "$BUILD_LOCK_PATH"; then
-  printf '%s\n' "Rust build is already running" >&2
+# The pid in the lock tells a running build from one that was killed. The system frees the guard, held while the pid is
+# checked and replaced, so that builds that find a dead owner together cannot both take the lock.
+exec 9> "$BUILD_LOCK_PATH.guard"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+if kill -0 "$(cat "$BUILD_LOCK_PATH/pid" 2>/dev/null)" 2>/dev/null; then
+  printf '%s\n' "Rust build is already running (lock: $BUILD_LOCK_PATH)" >&2
   exit 2
 fi
+rm -rf "$BUILD_LOCK_PATH"
+mkdir "$BUILD_LOCK_PATH"
+printf '%s\n' "$$" > "$BUILD_LOCK_PATH/pid"
+exec 9>&-
 BUILD_LOCK="$BUILD_LOCK_PATH"
 
 if [ "$DEV_MODE" -eq 0 ] && { [ -e "$DOMAIN_OUTPUT" ] || [ -e "$PACKET_OUTPUT" ]; }; then

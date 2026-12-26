@@ -790,6 +790,91 @@ final class RoutingDraftTests: XCTestCase {
     }) == true)
   }
 
+  func testANewCustomRuleGoesBeforeTheFirstDownloadedList() throws {
+    func rules(_ draft: RoutingDraft) -> [String] {
+      draft.effectiveSequence.map { rule in
+        switch rule {
+        case .builtin(let action): action
+        case .custom(_, let domains, _, _): domains.joined()
+        case .managed(let id, _): id
+        }
+      }
+    }
+    var draft = RoutingDraft(object: base)
+    draft.addCustomRule(domains: ["domain:a.example"], ips: [], target: .proxy)
+    XCTAssertEqual(rules(draft), ["block", "direct", "proxy", "domain:a.example"])
+    draft.addSource(url: "https://lists.example/one.txt", destination: "proxy")
+    draft.addSource(url: "https://lists.example/two.txt", destination: "block")
+    let lists = draft.sources.compactMap { $0["id"] as? String }
+    draft.addCustomRule(domains: ["domain:b.example"], ips: [], target: .direct)
+    XCTAssertEqual(rules(draft), ["block", "direct", "proxy", "domain:a.example", "domain:b.example"] + lists)
+  }
+
+  func testEveryEditHasAnUndoPointOfItsOwn() {
+    var initial = base
+    initial["ManagedSources"] = [["id": "src-1", "url": "https://lists.example/dns.txt", "destination": "dns", "matchMode": "exact"]]
+    var draft = RoutingDraft(object: initial)
+    let edits: [(String, (inout RoutingDraft) -> Void)] = [
+      ("site rule", { $0.add("domain:example.org", to: .direct, network: false) }),
+      ("resolver address", { $0.setDNSField(0, \.ip, "9.9.9.9") }),
+      ("resolver type", { $0.setDNSType(0, "DoH") }),
+      ("resolver URL", { $0.setDNSField(0, \.url, "https://dns.example/dns-query") }),
+      ("new resolver", { $0.addDNSRow() }),
+      ("its address", { $0.setDNSField(2, \.ip, "192.0.2.53") }),
+      ("resolver order", { $0.moveDNSRow(2, by: -1) }),
+      ("resolver scope", { $0.setDNSScope(1, true) }),
+      ("resolver sites", { $0.setDNSSites(1, ["domain:corp.example"]) }),
+      ("typed site", { $0.setDNSField(1, \.pending, "domain:lab.example") }),
+      ("typed site added", { $0.addPendingSites(1) }),
+      ("DNS list", { $0.moveDNSList("src-1", to: 1) }),
+      ("resolver removed", { $0.removeDNSRow(0) }),
+      ("System DNS", { $0.system = ["nas.lan"] }),
+      ("System DNS name", { _ = $0.addSystemNames("*.internal.lan") }),
+      ("host", { $0.hosts.append(DNSHostDraft(host: "router.lan", address: "192.0.2.1")) }),
+      ("host address", { $0.hosts[0].address = "192.0.2.2" }),
+      ("host removed", { $0.hosts.removeAll() }),
+      ("Fake DNS", { $0["FakeDNS"] = true }),
+      ("network lists", { $0["DomainStrategy"] = "AsIs" }),
+      ("name", { $0["Name", typing: true] = "Renamed" }),
+      ("list file", { $0["Geositeurl", typing: true] = "https://lists.example/geosite.dat" }),
+      ("everything else", { $0.proxyFallback = false }),
+      ("list URL", { $0.setSource(at: 0, "url", "https://lists.example/other.txt") }),
+      ("list match", { $0.setSource(at: 0, "matchMode", "subdomains") }),
+    ]
+    func state(_ draft: RoutingDraft) -> NSDictionary {
+      ["profile": draft.composed(), "pending": draft.dns.rows.map(\.pending)]
+    }
+    var states: [NSDictionary] = []
+    for (name, edit) in edits {
+      states.append(state(draft))
+      draft.beginTyping()
+      edit(&draft)
+      XCTAssertNotEqual(state(draft), states.last, "\(name) changed nothing")
+    }
+    let last = state(draft)
+    for (index, edit) in edits.enumerated().reversed() {
+      XCTAssertTrue(draft.undo(), edit.0)
+      XCTAssertEqual(state(draft), states[index], "Undo of \(edit.0)")
+    }
+    XCTAssertFalse(draft.canUndo)
+    while draft.redo() {}
+    XCTAssertEqual(state(draft), last)
+  }
+
+  func testTypingSharesOneUndoPointPerVisitToAField() {
+    var draft = RoutingDraft(object: base)
+    func type(_ text: String) { draft["Name", typing: true] = text }
+    draft.beginTyping()
+    type("A"); type("AB")
+    draft.beginTyping()
+    type("ABC"); type("ABCD")
+    draft["FakeDNS"] = true
+    type("ABCDE")
+    var undone: [String] = []
+    while draft.undo() { undone.append(draft.string("Name") + (draft.flag("FakeDNS") ? " fake" : "")) }
+    XCTAssertEqual(undone, ["ABCD fake", "ABCD", "AB", "Draft"])
+  }
+
   func testPolicyDraftUndoRedoAndSingleChangeRevertWithoutDoubleReporting() throws {
     let refA = PolicyServerRef(subscriptionId: "sub-1", nodeId: "node-a")
     var initial = base

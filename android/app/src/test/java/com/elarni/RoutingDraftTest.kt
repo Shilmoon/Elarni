@@ -290,15 +290,8 @@ class RoutingDraftTest {
         assertEquals(listOf("l2", "l3"), capturedPayload!!.getJSONArray("previous").getJSONObject(1).strings("lists"))
         assertEquals(listOf("l1"), capturedPayload.getJSONArray("next").getJSONObject(1).strings("lists"))
 
-        // Undo restoring a removed identical endpoint returns [0, null, 1]: pending text is not cloned. The library answers
-        // [0, 1, null] for this input (the restored row takes the text), so this reply stays injected until that is decided.
-        val removed = draft.removeDnsRow(1)
-        val noCloneDomain: (String, JSONObject) -> JSONObject = { op, payload ->
-            if (op == "routingDraft" && payload.getString("op") == "matchPending") {
-                obj("schemaVersion" to 1, "matches" to JSONArray(listOf(0, JSONObject.NULL, 1)))
-            } else Native.domain(op, payload)
-        }
-        val restored = RoutingDraft.load(draft.compose(), removed, noCloneDomain)
+        // Undo restoring a removed identical endpoint: the text stays with the row it was typed in, and is not cloned.
+        val restored = RoutingDraft.load(draft.compose(), draft.removeDnsRow(1))
         assertEquals(listOf("", "", "second.lan"), restored.dnsRows.map(DnsRow::pending))
     }
 
@@ -729,6 +722,9 @@ class RoutingDraftTest {
         assertEquals(listOf("builtin", "builtin", "builtin", "custom", "managed"), rules1.map { it.string("kind") })
         assertTrue("DNS list must never enter policy rules", rules1.none { it.string("sourceId") == "m-dns" })
         assertEquals("block-direct-proxy", d1.compose().string("RouteOrder"))
+        // A later rule goes before the first list too, which would take its sites otherwise.
+        assertEquals(listOf("r-office", "r-later", ""), d1.addCustomRule(listOf("domain:later.example"), emptyList(), office, id = "r-later")
+            .composePolicy(strict = true)!!.objects("rules").drop(3).map { it.string("id") })
 
         // Target-only edit on managed list binds it to Media group, sets base Happ destination to "block",
         // and preserves id/url/matchMode untouched.
@@ -753,7 +749,9 @@ class RoutingDraftTest {
         val chipMoved = base.moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, office, customRuleId = "r-yt")
         assertTrue(chipMoved.hasPolicy)
         assertFalse("geosite:youtube" in chipMoved.rules(PathAction.Proxy))
-        val ytRule = chipMoved.composePolicy(strict = true)!!.objects("rules").single { it.string("id") == "r-yt" }
+        val chipRules = chipMoved.composePolicy(strict = true)!!.objects("rules")
+        val ytRule = chipRules.single { it.string("id") == "r-yt" }
+        assertEquals("The section left behind must not take the site first", "proxy", chipRules[chipRules.indexOf(ytRule) + 1].string("action"))
         assertEquals(listOf("geosite:youtube"), ytRule.strings("domains"))
         assertEquals("server", ytRule.getJSONObject("target").string("kind"))
 

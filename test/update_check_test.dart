@@ -645,6 +645,27 @@ void main() {
       },
     );
 
+    // The Windows helper cannot tell the app it ended for the install that another installer was
+    // running. The app it starts again finds the package still there.
+    test('an Install that did not go through is not repeated by itself', () async {
+      control
+        ..phase = 'connected'
+        ..updateStatusValue = {'kind': 'msi', 'silent': true, 'ready': '0.7.0'}
+        ..installUpdateValue = const {'exit': true};
+      final before = await start();
+      control.phase = 'disconnected';
+      await before.installUpdate(reconnect: false);
+      expect(control.installRelaunches, [true]);
+      expect(quits, [false]);
+
+      final after = await start();
+      expect(control.installRelaunches, [true]);
+      expect(quits, [false]);
+      expect(after.updateStage, UpdateStage.ready);
+      await after.installUpdate(reconnect: false);
+      expect(control.installRelaunches, [true, true]);
+    });
+
     // N3-69: Not now hid the notice, and the next start installed the release.
     test(
       'Not now keeps a downloaded release from installing by itself',
@@ -1091,7 +1112,7 @@ void main() {
     );
 
     test(
-      'a cancelled approval waits for Install again; a failed install stops',
+      'a cancelled approval or a busy installer waits for Install again; a failed install stops',
       () async {
         control
           ..updateStatusValue = {'kind': 'msi', 'silent': false}
@@ -1102,9 +1123,16 @@ void main() {
         expect(desktop.updateStage, UpdateStage.ready);
         expect(desktop.reconnectAfterUpdate, isFalse);
         expect(saved()['reconnectAfterUpdate'], isFalse);
+        control.installUpdateError = PlatformException(
+          code: desktopFailureCode('update_busy', runtime: false),
+        );
+        await desktop.installUpdate(reconnect: true);
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(desktop.updateInstallable, isTrue);
+        expect(saved()['reconnectAfterUpdate'], isFalse);
         control.installUpdateError = PlatformException(code: 'update_failed');
         await desktop.installUpdate(reconnect: true);
-        expect(control.installRelaunches, [true, true]);
+        expect(control.installRelaunches, [true, true, true]);
         expect(desktop.updateStage, UpdateStage.failed);
         expect(desktop.updateInstallable, isFalse);
         expect(saved()['reconnectAfterUpdate'], isFalse);

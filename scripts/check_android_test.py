@@ -16,7 +16,8 @@ TEST = 'com.elarni.AndroidUIE2E#slowButton'
 # "pass", "flaky" (fails once, then passes), "failed" (fails every time) or "short" (fails once, passes alone,
 # but its suite ran fewer tests than it has). With FAKE_FULL_SHARD_METHODS it runs each piece's share of numbered tests
 # and appends what it ran to state/ran-*.txt; there FAKE_LAST=<serial> keeps that emulator's first piece running until
-# every other piece has started, and FAKE_DIES=<serials> kills check-android's child in that emulator's first piece.
+# every other piece has started, and FAKE_DIES=<serials> kills check-android's child in that emulator's first piece, for
+# which the other emulators wait.
 FAKE_ADB = r'''#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
@@ -79,9 +80,13 @@ elif 'am instrument' in text:
             shards_log = Path(os.environ['FAKE_ADB_STATE']) / 'ran-shards.txt'
             with open(shards_log, 'a') as logf:
                 logf.write(f'{serial} {cls} {shard_idx}/{num_shards}\n')
-            if serial in os.environ.get('FAKE_DIES', '').split(','):
+            dying = set(filter(None, os.environ.get('FAKE_DIES', '').split(',')))
+            if serial in dying:
                 os.kill(os.getppid(), 9)
                 sys.exit()
+            while not dying <= {line.split()[0] for line in shards_log.read_text().splitlines()}:
+                import time
+                time.sleep(0.02)
             if serial == os.environ.get('FAKE_LAST'):
                 import time
                 while len(shards_log.read_text().splitlines()) < num_shards:

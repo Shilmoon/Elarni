@@ -1268,7 +1268,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (!running) throw AppFailure("restart_needed")
         val nextRev = if (policy.policyManaged) maxOf(catalog.revision, policy.activeRevision + 1L) else null
         val backups = catalog.coreBackups()
-        val prepared = prepareTunnel(catalog, catalog.selected, sessionAuth, emptyMap(), backups, revisionOverride = nextRev)
+        val prepared = prepareTunnel(catalog, catalog.selected, sessionAuth, emptyMap(), backups, revisionOverride = nextRev,
+            link = physical()?.let { runCatching { link(it) }.getOrNull() })
         valid()
         val snap = policy.reloadRouting(
             configUtf8 = prepared.configUtf8,
@@ -1349,7 +1350,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                         }
                     }
                 }
-                val prepared = prepareTunnel(liveCatalog, ctx.selectedId, ctx.auth, answers, ctx.backups, revisionOverride = nextRevision)
+                val prepared = prepareTunnel(liveCatalog, ctx.selectedId, ctx.auth, answers, ctx.backups, revisionOverride = nextRevision,
+                    link = physical()?.let { runCatching { link(it) }.getOrNull() })
                 RepreparedRecovery(
                     config = prepared.config,
                     configUtf8 = prepared.configUtf8,

@@ -600,6 +600,9 @@ class AndroidUIE2E {
             ui.waitUntil(5000) { ui.onAllNodesWithText("Android did not install the update. Download it from the release page.").fetchSemanticsNodes().isNotEmpty() }
             ui.onNode(hasText("Download") and hasClickAction()).assertExists()
             assertEquals("998.0.0", prefs.getString("failedUpdate", ""))
+            // The answer names its release itself: it may come to a later process, which has read no feed yet.
+            UpdateReceiver().onReceive(app, Intent().putExtra(UpdateCheck.VERSION, "998.5.0"))
+            assertEquals("998.5.0", prefs.getString("failedUpdate", ""))
             // A release the core refuses is downloaded once, on an unmetered network by itself, clears installable, and keeps the link.
             UpdateCheck.foreground = true; UpdateCheck.unmetered = { true }; version.set("999.5.0")
             call("settings", obj("settings" to obj("updateFeedURL" to "https://mirror.example/other.json")))
@@ -2635,7 +2638,9 @@ class AndroidUIE2E {
         assertTrue("Direct chips out of order: $direct", direct.zipWithNext().all { (a, b) -> a.top < b.top || a.top == b.top && a.left < b.left })
         // Everything else goes to the server, as GlobalProxy says.
         scroll("routing-step-other")
-        ui.onNode(hasText("Proxy") and hasAnyAncestor(hasTestTag("routing-step-other")), useUnmergedTree = true).assertExists()
+        // The step names no destination before the profile is read.
+        val rest = hasText("Proxy") and hasAnyAncestor(hasTestTag("routing-step-other"))
+        ui.waitUntil(10_000) { ui.onAllNodes(rest, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         assertFalse(steps.any(::dimmed))
         // Bypass selected sends Settings directly: every other app goes on to the rules. The app names load off the main thread.
         scroll("routing-apps-fork")

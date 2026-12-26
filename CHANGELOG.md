@@ -43,6 +43,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   other modes. The VPN used to show as connected while the listed apps had no server. It still starts when no listed app uses the server.
 - Mac: the help for the **Standard** kill switch no longer says that the VPN server's own address stays outside the tunnel: since
   0.8.0 other apps reach it through the tunnel, except with **Enforce tunnel routes**.
+- Windows: when the VPN's network adapter was disabled or removed, the VPN's helper process could crash, and the reconnect then failed.
 - Windows: a ping or a connect no longer fails, very rarely and mostly on a busy computer, because Elarni's core ended by itself while it
   started.
 - iPhone, iPad, Mac: a device backup no longer shows the names of your servers and subscriptions, or your routing rules. Elarni
@@ -55,6 +56,80 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - macOS: a routing profile's JSON inside an import link is imported instead of refused.
 - For contributors: `scripts/check-extension --build-only` builds with `xcodebuild` on every Mac. `xcodebuildmcp` kept another copy of each
   test build, about 0.5 GB, for three days: 68 GB on the owner's Mac.
+- Closing one connection no longer breaks another one that was looking up the same site at that moment, and no longer sends a name
+  listed for System DNS to a remote DNS server.
+- WireGuard and AmneziaWG: a connection that is closed while the server does not answer DNS ends at once, instead of up to 40 seconds
+  later.
+- XHTTP with REALITY: when someone intercepts the connection and the cover site answers instead of your server, Elarni goes on like a
+  browser visiting that site, as it already did with RAW and gRPC. It used to drop the connection at once, which made it easier to
+  recognise.
+- Hysteria2, TUIC and XHTTP over HTTP/3: while the network is gone, the check of a connection no longer sends its test packet over a
+  thousand times in a fraction of a second, which could delay the recovery once the network was back.
+- ShadowQUIC: connections no longer fail when very many are opened at the same moment.
+- A site rule with nested repeats that the core cannot read, such as `regexp:([a-z]{1,63}\.){1,20}example`, is refused when it is saved
+  or imported. It used to be accepted, and then every connection with that profile failed.
+- A Clash subscription or file that writes its mode with a capital letter, such as `mode: Rule`, is imported instead of refused.
+- A server named "Bonaire, Sint Eustatius and Saba" shows its flag and country.
+- Windows, Linux: an update no longer counts as failed when the system is installing something else at that moment. On Linux it waits
+  up to two minutes; if the other installation is still running, Install stays available.
+- Windows: an address looked up through System DNS is no longer used for up to five minutes after it should have expired.
+- Windows: after the main display's scale changes, the tray icon keeps showing the current state, and closing the window still hides
+  Elarni to the tray instead of quitting and ending the VPN.
+- Windows, Linux, macOS: Undo in the routing editor takes back exactly the last change, also on the DNS and Advanced tabs and in text
+  fields, and lists added together by link go back in one step. Undoing a DNS change no longer moves site text you typed but did not
+  add to another resolver.
+- Windows, Linux, macOS: the tray can disconnect while the window that shares a server or subscription is open.
+- Windows, Linux, macOS: Save in the network routes says that a mistyped IPv6 address such as `1:2:3:4:5:6:7::8` is wrong; it did
+  nothing.
+- Windows, Linux, macOS: a search that hides your favorite servers says "No matching servers" instead of "No favorite servers".
+- iPhone, iPad, Mac: a download no longer breaks off when the app starts to receive again after the tunnel stood still for several
+  seconds, no longer hangs when its last data was lost inside the tunnel, and continues when the message that the app is ready again
+  was lost.
+- iPhone, iPad, Mac: changing the server right after the network changed, for example from Wi-Fi to mobile data, no longer fails.
+- iPhone, iPad, Mac: a backup or per-app server whose address could not be found is looked up again after the network was lost or
+  changed, and after a short DNS failure. Elarni could stop trying until the next reconnect.
+- iPhone, iPad, Mac: after a server of a subscription's reserve group came back, the next network change no longer restarts the
+  connection for nothing.
+- iPhone, iPad: on mobile data, the names listed under System DNS are looked up at the carrier's own DNS. They used to go to the
+  profile's DNS servers.
+- iPhone, macOS: when the VPN takes too long to stop for a settings change, Elarni connects again with the old settings instead of
+  staying disconnected. On macOS this also covers the ICMP test, automatic restarts, and switching or deleting servers.
+- iPhone, macOS: exported diagnostics name the cause, such as a routing profile that is too large, instead of "operation failed", and a
+  check page address may start with `HTTPS://` in capital letters.
+- iPhone: Cancel, Disconnect and leaving the app end the update of all subscriptions. Only the current download stopped, and the next
+  subscription was fetched, after a Disconnect outside the VPN.
+- iPhone: Undo in the routing editor takes back one change at a time, including DNS, fixed addresses, the name, list links and
+  Everything else, and the editor says on every tab why a profile cannot be saved.
+- iPhone: the Routing tab no longer stays on a spinner when you leave it while it loads and come back, or when a profile you opened
+  earlier finishes loading late.
+- iPhone, Android: the Routing page no longer names a destination for all other traffic before it has read the profile, or when it
+  cannot read it.
+- iPhone, macOS: messages that were in English on a Russian device are in Russian, such as the question before a connect link and those
+  about saved data that cannot be read.
+- macOS: restoring a backup from the command line while connected is refused as `busy` instead of disconnecting first.
+- macOS: a subscription update is no longer thrown away because another subscription changed at the same moment, and updating several
+  lists of one routing profile at once updates all of them.
+- macOS: a connection recording is no longer unavailable until restart after one failed check of the helper.
+- Command line: an unknown routing profile, server or subscription answers `not_found` on macOS; `routingPolicy` answers it on Windows
+  and Linux too.
+- Android: cancelling a subscription update no longer interrupts a connection that is starting or restarting, which could leave the app
+  on Connecting without a working VPN.
+- Android: resetting your own routing profile to its original keeps its System DNS names.
+- Android: subscriptions whose address is written in Cyrillic or other non-Latin letters can be added and restored from a backup.
+- Android: "Select unreachable" no longer ticks servers whose test never ran because too many tests were waiting.
+- Android: an update that Android refused is not offered again after Elarni's process was closed in between, and the daily update check
+  no longer comes up to a day late.
+- Android: refreshing one domain list, or connecting while one is missing, no longer hides the warning that another list of the
+  profile failed.
+- Android: the QR scanner shows its camera message when another app takes the camera, instead of freezing.
+- Android: the licence notices name the Kotlin version the app is built with.
+- Builds with per-rule routing, which ordinary builds leave off: a new custom rule goes above the downloaded lists; a rule that is both
+  a site and a network rule keeps both parts when it moves; custom rules keep a `regexp:` pattern and an `ext:` file name as typed; the
+  routing check finds custom rules and lists by name; Delete in the group editor says why it failed; backups with full IPv6 addresses
+  or unused DNS fields restore; "Discard local rules" saves on macOS; and the notice about the previous configuration goes away once
+  the current one runs.
+- For contributors: a development build that was killed no longer blocks the next one, `scripts/check-mac` cannot start two runs at
+  once, and source packages contain `design/`.
 
 ## 0.8.0 - 2026-12-24
 

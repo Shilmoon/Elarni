@@ -231,7 +231,7 @@ func hostName(name string) bool {
 }
 
 // physicalInterfaceIndex is the interface of the first default route that is no tunnel's: the
-// network the device is on, Wi-Fi, Ethernet or cellular.
+// network the device is on, Wi-Fi, Ethernet or, without those, cellular.
 func physicalInterfaceIndex() (int, error) {
 	rib, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
 	if err != nil {
@@ -241,31 +241,40 @@ func physicalInterfaceIndex() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	ipv6 := 0
+	return defaultInterface(messages, net.InterfaceByIndex)
+}
+
+func defaultInterface(messages []route.Message, byIndex func(int) (*net.Interface, error)) (int, error) {
+	index, best := 0, 4
 	for _, message := range messages {
 		m, ok := message.(*route.RouteMessage)
-		if !ok || m.Flags&unix.RTF_UP == 0 || m.Flags&unix.RTF_GATEWAY == 0 || len(m.Addrs) <= unix.RTAX_NETMASK {
+		if !ok || m.Flags&unix.RTF_UP == 0 || len(m.Addrs) <= unix.RTAX_NETMASK {
 			continue
 		}
 		v4, v6 := defaultRoute(m.Addrs[unix.RTAX_DST], m.Addrs[unix.RTAX_NETMASK])
 		if !v4 && !v6 {
 			continue
 		}
-		iface, err := net.InterfaceByIndex(m.Index)
-		if err != nil || !physicalInterface(iface) {
+		iface, err := byIndex(m.Index)
+		if err != nil || !physicalInterface(iface) || m.Flags&unix.RTF_GATEWAY == 0 && !cellular(iface.Name) {
 			continue
 		}
-		if v4 {
-			return iface.Index, nil
+		rank := 0
+		if v6 {
+			rank = 1
 		}
-		if ipv6 == 0 {
-			ipv6 = iface.Index
+		// iOS can keep a cellular default route while the device is on Wi-Fi.
+		if cellular(iface.Name) {
+			rank += 2
+		}
+		if rank < best {
+			index, best = iface.Index, rank
 		}
 	}
-	if ipv6 != 0 {
-		return ipv6, nil
+	if index == 0 {
+		return 0, errNoPhysicalInterface
 	}
-	return 0, errNoPhysicalInterface
+	return index, nil
 }
 
 func defaultRoute(destination, mask route.Addr) (v4, v6 bool) {
@@ -281,10 +290,17 @@ func defaultRoute(destination, mask route.Addr) (v4, v6 bool) {
 	return false, false
 }
 
+// cellular: pdp_ip<N>, a point-to-point link whose default route has no gateway.
+func cellular(name string) bool {
+	number, ok := strings.CutPrefix(name, "pdp_ip")
+	return ok && number != "" && strings.Trim(number, "0123456789") == ""
+}
+
 // physicalInterface: up, and none of the tunnels (this one's or another VPN's), loopback, or the
 // links Apple keeps for itself (AirDrop, Wi-Fi Aware).
 func physicalInterface(iface *net.Interface) bool {
-	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
+	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 ||
+		iface.Flags&net.FlagPointToPoint != 0 && !cellular(iface.Name) {
 		return false
 	}
 	for _, prefix := range []string{"utun", "ipsec", "ppp", "gif", "stf", "awdl", "llw", "anpi", "ap", "bridge", "lo"} {

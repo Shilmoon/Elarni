@@ -1705,3 +1705,15 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 		t.Errorf("enabled import: %v", err)
 	}
 }
+
+// Clash reads the mode in any letter case.
+func TestClashModeInAnyLetterCase(t *testing.T) {
+	const file = "mode: %s\nproxies:\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1080}\nrules:\n  - MATCH,a\n"
+	for _, mode := range []string{"rule", "global", "Rule", "Global", "RULE"} {
+		t.Run(mode, func(t *testing.T) {
+			if result, err := ImportClientProfiles(fmt.Sprintf(file, mode)); err != nil || len(result.Profiles) == 0 {
+				t.Fatalf("mode: %s: no server was imported: %v", mode, err)
+			}
+		})
+	}
+}

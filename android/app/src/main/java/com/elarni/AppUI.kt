@@ -764,7 +764,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 if (!runs && waits == WaitStrip.WORDS) WaitingLine()
                                 else Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                                     LinearProgressIndicator(Modifier.weight(1f))
-                                    if (runs) TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
+                                    if (runs) TextButton({ if (state.refreshing) activity.repository.cancelUpdate() else activity.repository.cancel() }) { Text(tr(R.string.cancel)) }
                                 }
                             }
                         }
@@ -2185,9 +2185,9 @@ internal fun noticeParagraphs(text: String): List<String> = text.replace("\r\n",
 }
 fun pingFresh(node: JSONObject, result: JSONObject, time: Double) = result.string("configurationRevision") == node.string("configurationRevision", node.string("id")) && time - result.optDouble("timestamp", 0.0) in 0.0..300.0
 // Failures of a test that did not run against the server: another test or no connection, a test method or profile
-// it does not support, a cancel, and settings, asset and storage checks.
+// it does not support, a cancel, and settings, asset and storage checks. So is every "probe_" code, the core's scheduler's.
 private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "per_app_target_chained", "assets_unavailable",
-    "probe_busy", "probe_cancelled", "cancelled", "not_found", "input_too_large")
+    "cancelled", "not_found", "input_too_large")
 /** A failed test that no check could run for ([Engine.uncheckable]): the server's state is unknown, not failed. */
 internal fun pingUncheckable(result: JSONObject) = result.string("status") == "failed" && result.optBoolean("uncheckable")
 /** What an exit check's line says when it did not succeed: one refused because no check can verify the server
@@ -2202,7 +2202,7 @@ internal fun subscriptionMoves(catalog: Catalog) = catalog.sources.filter { it.o
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false
     val code = result.string("error")
-    return code !in pingNotRun && listOf("invalid_", "storage_", "policy_").none(code::startsWith)
+    return code !in pingNotRun && listOf("invalid_", "storage_", "policy_", "probe_").none(code::startsWith)
 }
 internal fun connectionStatusRes(connection: String): Int? = when (connection) {
     "connected" -> R.string.connected

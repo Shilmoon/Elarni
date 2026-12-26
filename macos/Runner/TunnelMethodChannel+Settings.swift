@@ -75,9 +75,9 @@ extension TunnelMethodChannel {
         if providerRestartDepth == 0 { scheduleAutomation(immediate: true) }
       }
     }
-    if reconnect, let selected { try await stopForRestart(selected) }
-    if settings.connectOnUntrustedWiFi && !previous.connectOnUntrustedWiFi { commands.armUntrustedWiFi() }
     do {
+      if reconnect, let selected { try await stopForRestart(selected) }
+      if settings.connectOnUntrustedWiFi && !previous.connectOnUntrustedWiFi { commands.armUntrustedWiFi() }
       if !policyOnly { try settings.checkListenerPorts() }
       try settingsStore.save(settings)
       writeLogLevel(settings.logLevel)
@@ -95,6 +95,7 @@ extension TunnelMethodChannel {
       }
       return settings.channelMap
     } catch {
+      if case RunnerTunnelError.disconnectTimedOut = error { try? await waitForLateDisconnect() }
       try Task.checkCancellation()
       try? settingsStore.save(previous)
       writeLogLevel(previous.logLevel)

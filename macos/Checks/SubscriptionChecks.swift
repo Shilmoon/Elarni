@@ -1165,6 +1165,33 @@ struct SubscriptionChecks {
       _ = try routes.setEnabled(id: profileID, enabled: false)
       try expect(routes.missingManagedSources(subscriptionID: "managed").isEmpty, "a profile that is off has missing lists")
     }
+    try await checkAsync("a refresh of a list runs after another list of the profile, once, unless a Stop came meanwhile") {
+      for stops in [false, true] {
+        let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-together-\(stops)"))
+        try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
+          subscriptionID: "managed")
+        var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+        var profiles = checkpoint["profiles"] as! [[String: Any]]
+        let profileID = profiles[0]["id"] as! String
+        // An address on this computer needs the user's approval, so each download ends without a request.
+        profiles[0]["managedSources"] = try ["a", "b"].map { id -> [String: Any] in
+          ["source": ["id": id, "url": "https://127.0.0.1:1/\(id).txt", "destination": "direct", "matchMode": "exact"],
+           "domains": [String](), "schedule": try persisted(clockNow) { _ in }]
+        }
+        checkpoint["profiles"] = profiles
+        try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+        let refreshes = ["a", "a", "b", "b"].map { id in
+          Task { @MainActor in try await routes.refreshManaged(id: profileID, sourceID: id) }
+        }
+        // Lets each refresh start: the first downloads, the others wait for it.
+        for _ in refreshes { await Task.yield() }
+        if stops { routes.cancelManagedRefreshes() }
+        for refresh in refreshes { _ = await refresh.result }
+        let tried = ((routes.snapshot()["profiles"] as! [[String: Any]])[0]["managedStatus"] as! [[String: Any]])
+          .filter { $0["error"] is String }.compactMap { $0["id"] as? String }
+        try expect(tried == (stops ? [] : ["a", "b"]), "\(stops ? "after a Stop" : "together") these lists were tried: \(tried)")
+      }
+    }
     // Pairing a refresh's servers with the stored ones is the shared merge's (subscription_merge.json): "exact duplicates:
     // the selected one first, then stored order (N-8)", "two incoming servers share the logical key: neither takes the
     // old ID", "stable ties pair a name that occurs once on each side first, not feed order", "stable ties in feed order

@@ -225,7 +225,7 @@ your user. Nothing listens on the network.
 | `pingNode` | `nodeId`, `protocol`, `method`, `mode`, `timeout`, `url`, `expectedStatus`, `expectedBody`; same options as the GUI. An ICMP probe may stop and restore a system VPN. |
 | `shareClient` | `id`, optional `subscription:true`; returns export text and QR data subject to provider restrictions. |
 | `exportCatalogBackup` | `password`; returns encrypted backup in `data.text`, and in `data.excluded` the subscriptions it left out, each a `name` and a `reason`: `sharing_disabled` (the provider forbids backups) or `sharing_refresh_required` (never updated, so unknown). Fails with that reason only when nothing else is left to save. |
-| `restoreCatalogBackup` | `password`, `content` (the encrypted text returned above). Disconnect before restoring. |
+| `restoreCatalogBackup` | `password`, `content` (the encrypted text returned above). Disconnect before restoring: it answers `busy` until the connection is down. |
 | `storageStatus` | None. `code` (why the catalog did not load; null once it loads) and `resettable`. |
 | `resetStorage` | None. Only while `storageStatus` says `resettable`: sets the unreadable catalog aside and starts empty; returns `setAside`, `name` and `state`. |
 | `exportEvidence` | Optional `issueCodes` array; returns redacted diagnostics directly. |

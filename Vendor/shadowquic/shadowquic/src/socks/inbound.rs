@@ -23,9 +23,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UdpSocket};
 
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
-use tracing::{Instrument, error, info, warn};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::{Instrument, error, info};
 
 use super::UdpSocksWrap;
 
@@ -295,6 +295,7 @@ async fn handle_tcp(
     users: Arc<Vec<AuthUser>>,
     stream: TcpStream,
     sender: Sender<ProxyRequest>,
+    handshake_permit: OwnedSemaphorePermit,
 ) -> SResult<()> {
     let local_addr = to_ipv4_mapped(stream.local_addr()?);
 
@@ -304,6 +305,7 @@ async fn handle_tcp(
     )
     .await
     .map_err(|_| SError::SocksError("socks handshake timed out".into()))??;
+    drop(handshake_permit);
     let stream_src_addr = s.peer_addr().ok().map(to_ipv4_mapped);
     let user_context = UserContext {
         stats: Some(StatsContext {
@@ -401,6 +403,14 @@ impl Inbound for SocksServer {
         let handshake_sem = Arc::new(Semaphore::new(SOCKS_MAX_INFLIGHT_HANDSHAKES));
         let fut = async move {
             loop {
+                // Taken before the connection, so that a burst waits in the listen queue.
+                let permit = tokio::select! {
+                    biased;
+                    _ = req_send.closed() => break,
+                    permit = handshake_sem.clone().acquire_owned() => {
+                        permit.expect("the semaphore is never closed")
+                    }
+                };
                 let (stream, addr) = tokio::select! {
                     biased;
                     _ = req_send.closed() => break,
@@ -413,14 +423,6 @@ impl Inbound for SocksServer {
                             continue;
                         }
                     }
-                };
-                let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
-                    warn!(
-                        event = "socks:handshake_limit_reached",
-                        %addr,
-                        "dropping socks connection: too many concurrent handshakes"
-                    );
-                    continue;
                 };
                 let req_id = fetch_add_req_cnt();
                 let span = tracing::info_span!("inbound",
@@ -449,9 +451,8 @@ impl Inbound for SocksServer {
                 let req_send = req_send.clone();
                 tokio::spawn(
                     async move {
-                        let _permit = permit;
                         REQ_ID
-                            .scope(req_id, handle_tcp(users, stream, req_send))
+                            .scope(req_id, handle_tcp(users, stream, req_send, permit))
                             .await
                             .map_err(|x| {
                                 error!(

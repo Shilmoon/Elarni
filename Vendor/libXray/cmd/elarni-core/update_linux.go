@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -75,6 +76,9 @@ func installUpdate(kind update.Kind, directory string, _ bool) (any, error) {
 		if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
 			return nil, errors.New("elevation_denied")
 		}
+		if exit != nil && exit.ExitCode() == updateBusyExit {
+			return nil, errUpdateBusy
+		}
 		if err != nil {
 			if staged, stagedErr := update.Staged(directory, kind, share.AppVersion()); stagedErr == nil {
 				markFailedUpdate(directory, staged.Version)
@@ -133,7 +137,7 @@ func installStagedUpdate(directory string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		// apt-get also installs what a new release starts to depend on; its sandbox user reads the file.
-		tool, arguments := linuxTool("apt-get"), []string{"install", "-y", "--no-install-recommends", path}
+		tool, arguments := linuxTool("apt-get"), []string{"-o", "DPkg::Lock::Timeout=120", "install", "-y", "--no-install-recommends", path}
 		if tool == "" {
 			tool, arguments = linuxTool("dpkg"), []string{"-i", path}
 		}
@@ -142,6 +146,26 @@ func installStagedUpdate(directory string) error {
 		}
 		command := exec.CommandContext(ctx, tool, arguments...)
 		command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"}
-		return command.Run()
+		return runPackageTool(command, filepath.Join(filepath.Dir(path), "errors"))
 	})
+}
+
+// apt's and dpkg's errors for a lock another process holds; their exit codes do not tell it.
+var packageLockBusy = regexp.MustCompile(`(?m)^(E: Could not get lock |E: .*, is another process using it\?|dpkg: error: .* locked by )`)
+
+// runPackageTool keeps the errors in a new file: a service the package starts could hold a pipe open.
+func runPackageTool(command *exec.Cmd, log string) error {
+	output, err := os.OpenFile(log, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer output.Close()
+	command.Stderr = output
+	err = command.Run()
+	if err != nil {
+		if said, readErr := os.ReadFile(log); readErr == nil && packageLockBusy.Match(said) {
+			return errUpdateBusy
+		}
+	}
+	return err
 }

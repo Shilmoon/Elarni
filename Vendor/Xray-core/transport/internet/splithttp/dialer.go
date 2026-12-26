@@ -384,10 +384,10 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				<-canceled
 			}
 		})
-		succeeded := false
+		keep := false
 		defer func() {
 			stopCancellation()
-			if !succeeded {
+			if !keep {
 				rawConn.Close()
 			}
 		}()
@@ -397,6 +397,9 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			secured, err := reality.UClient(conn, realityConfig, ctxInner, dest)
 			probe.Emit(ctxInner, "reality_done", err, 0)
 			if err != nil {
+				// Elarni: UClient closed the socket, unless its crawl of the cover site goes on over it.
+				keep = true
+				rawConn.SetDeadline(time.Time{})
 				return nil, err
 			}
 			conn = secured
@@ -424,7 +427,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		if err := rawConn.SetDeadline(time.Time{}); err != nil {
 			return nil, err
 		}
-		succeeded = true
+		keep = true
 		return conn, nil
 	}
 

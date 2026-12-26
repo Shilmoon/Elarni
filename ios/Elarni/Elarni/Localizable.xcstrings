@@ -4441,6 +4441,16 @@
     "Elarni" : {
       "shouldTranslate" : false
     },
+    "Elarni could not read its saved data on this device. Reopen the app or check available storage, then try again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elarni не удалось прочитать сохранённые данные на этом устройстве. Откройте приложение заново или проверьте свободное место и повторите."
+          }
+        }
+      }
+    },
     "Elarni VPN" : {
       "shouldTranslate" : false
     },
@@ -4504,12 +4514,52 @@
         }
       }
     },
+    "Elarni was reset. Restore a backup or add a subscription." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elarni сброшен. Восстановите копию или добавьте подписку."
+          }
+        }
+      }
+    },
     "Elarni was updated" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elarni был обновлён"
+          }
+        }
+      }
+    },
+    "Elarni’s saved data on this device can no longer be read. Reset Elarni in Settings › Backup and repair, then restore a backup or add your subscriptions again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранённые данные Elarni на этом устройстве не удаётся прочитать. Сбросьте Elarni в разделе «Настройки › Копия и восстановление», затем восстановите копию или снова добавьте подписки."
+          }
+        }
+      }
+    },
+    "Elarni’s saved data on this device can no longer be read. Reset keeps the unreadable file and starts empty: subscriptions, servers and settings must be restored from a backup or added again. Providers that count devices may see this device as a new device." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранённые данные Elarni на этом устройстве не удаётся прочитать. Сброс сохранит нечитаемый файл и начнёт с пустого списка: подписки, серверы и настройки придётся восстановить из копии или добавить заново. Провайдеры, которые считают устройства, могут увидеть это устройство как новое."
+          }
+        }
+      }
+    },
+    "Elarni’s saved data was written by a newer version of Elarni. Update Elarni before opening this catalog; do not reset storage." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранённые данные Elarni записаны более новой версией Elarni. Обновите Elarni, чтобы их открыть; не сбрасывайте хранилище."
           }
         }
       }
@@ -5753,6 +5803,16 @@
         }
       }
     },
+    "Keeps the unreadable file under a new name and starts empty. Restore a backup or add your subscriptions again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохраняет нечитаемый файл под новым именем и начинает с пустого списка. Восстановите копию или снова добавьте подписки."
+          }
+        }
+      }
+    },
     "Looks like “%@” but is a different address." : {
       "localizations" : {
         "ru" : {
@@ -6971,6 +7031,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Записей пока нет. Ядро пишет их во время работы."
+          }
+        }
+      }
+    },
+    "No matching groups." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет подходящих групп."
           }
         }
       }
@@ -8928,6 +8998,36 @@
         }
       }
     },
+    "Reset Elarni" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сбросить Elarni"
+          }
+        }
+      }
+    },
+    "Reset Elarni to keep the unreadable file under a new name and start empty, or open Settings › Backup and repair." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сбросьте Elarni, чтобы сохранить нечитаемый файл под новым именем и начать с пустого списка, или откройте «Настройки › Копия и восстановление»."
+          }
+        }
+      }
+    },
+    "Reset Elarni?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сбросить Elarni?"
+          }
+        }
+      }
+    },
     "Reset to subscription version" : {
       "localizations" : {
         "ru" : {
@@ -9260,12 +9360,42 @@
         }
       }
     },
+    "Running in Simulator. VPN traffic and device permissions require a signed iPhone build." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Запущено в симуляторе. Для трафика VPN и разрешений устройства нужна подписанная сборка на iPhone."
+          }
+        }
+      }
+    },
     "Russian sites direct" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Российские сайты напрямую"
+          }
+        }
+      }
+    },
+    "Saved data can no longer be read" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранённые данные не удаётся прочитать"
+          }
+        }
+      }
+    },
+    "Saved data is unavailable" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранённые данные недоступны"
           }
         }
       }
@@ -10165,6 +10295,16 @@
         }
       }
     },
+    "Some routing policy targets changed or became unavailable. The connection keeps its previous configuration until you review and repair those targets." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Некоторые назначения в правилах маршрутизации изменились или стали недоступны. Подключение сохраняет предыдущую конфигурацию, пока вы не проверите и не исправите их."
+          }
+        }
+      }
+    },
     "Standard" : {
       "localizations" : {
         "ru" : {
@@ -10287,6 +10427,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Останавливается на шаге %lld:"
+          }
+        }
+      }
+    },
+    "Storage repair" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Исправление хранилища"
           }
         }
       }
@@ -10557,6 +10707,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сеансы TCP"
+          }
+        }
+      }
+    },
+    "The VPN packet bridge stopped. Disconnect and reconnect to restore the connection." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Пакетный мост VPN остановился. Отключитесь и подключитесь снова, чтобы восстановить подключение."
+          }
+        }
+      }
+    },
+    "This profile uses a newer DNS lookups format that this version of Elarni cannot edit." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль использует более новый формат DNS-запросов, который эта версия Elarni не может изменить."
           }
         }
       }

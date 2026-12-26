@@ -1487,11 +1487,14 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp, colors = actionIconColors()) {
-                            RouteIcon("collapse", tr(R.string.move_group_up), iconSize = 18.dp)
-                        }
-                        IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown, colors = actionIconColors()) {
-                            RouteIcon("expand", tr(R.string.move_group_down), iconSize = 18.dp)
+                        // With a policy, the order of its rules decides, and each list has its arrows there.
+                        if (!draft.hasPolicy) {
+                            IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp, colors = actionIconColors()) {
+                                RouteIcon("collapse", tr(R.string.move_group_up), iconSize = 18.dp)
+                            }
+                            IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown, colors = actionIconColors()) {
+                                RouteIcon("expand", tr(R.string.move_group_down), iconSize = 18.dp)
+                            }
                         }
                         IconButton({ update(draft.sources(sources.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-source-remove:$index"), enabled = !busy, colors = actionIconColors()) {
                             RouteIcon("close", tr(R.string.remove_list), iconSize = 18.dp)
