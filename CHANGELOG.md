@@ -55,6 +55,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   to approve, and takes the approval with the next refresh.
 - Per-app routing with **Only listed**: when the server's address cannot be found, connecting now fails and a backup server is tried, as in the
   other modes. The VPN used to show as connected while the listed apps had no server. It still starts when no listed app uses the server.
+- Mac: with **On Demand** or **Connect on untrusted Wi-Fi**, logging out no longer leaves the Mac's other accounts without internet
+  until Elarni is opened there. Elarni, if it is running, takes the rule away at the log out and puts it back when it next starts
+  in your account. A kill switch, **Standard** too, keeps blocking the other accounts.
 - Mac: the help for the **Standard** kill switch no longer says that the VPN server's own address stays outside the tunnel: since
   0.8.0 other apps reach it through the tunnel, except with **Enforce tunnel routes**.
 - Windows: when the VPN's network adapter was disabled or removed, the VPN's helper process could crash, and the reconnect then failed.
