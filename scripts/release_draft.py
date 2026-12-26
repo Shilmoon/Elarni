@@ -24,6 +24,8 @@ import sys
 import tempfile
 import zipfile
 
+from release_support import digest as sha256, version
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = '.github/workflows/release.yml'
 # The artifact of that workflow's build stage holding the unsigned APK.
@@ -41,20 +43,11 @@ SIGNATURE = re.compile(r'META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))')
 # Must stay in lockstep with Vendor/libXray/update/update.go.
 SIGNED_FOR = b'elarni-update-v1\n'
 MAX_SUMS_BYTES = 64 * 1024
-UPDATE_PUBLIC_KEYS = (
-    'cX8DIk4pLsEYHDd41RHWqeUQcjglqxmLgpfTp/9aAgg=',
-)
 UPDATER_PATTERNS = {
     'msi': re.compile(r'^Elarni-(\d+\.\d+\.\d+)-(\d+)-windows-x64(?:-UNSIGNED)?\.msi$'),
     'deb': re.compile(r'^elarni_(\d+\.\d+\.\d+)-(\d+)_amd64\.deb$'),
     'appimage': re.compile(r'^Elarni-(\d+\.\d+\.\d+)-(\d+)-x86_64\.AppImage$'),
     'apk': re.compile(r'^Elarni-(\d+\.\d+\.\d+)-(\d+)-android-arm64\.apk$'),
-}
-UPDATER_SUBJECT_GLOBS = {
-    'msi': '*.msi',
-    'deb': '*_amd64.deb',
-    'appimage': '*.AppImage',
-    'apk': '*.apk',
 }
 
 # Pure-Python RFC 8032 Ed25519 verification constants (matching Go crypto/ed25519).
@@ -149,16 +142,10 @@ def ed25519_verify(public_key, message, signature):
                      _ed_add(point_r, _ed_scalarmult(point_a, scalar_k)))
 
 
-def load_update_public_keys(update_go=None):
+def load_update_public_keys(path=ROOT / 'Vendor/libXray/update/update.go'):
     """Load pinned base64 Ed25519 release public keys from Vendor/libXray/update/update.go."""
-    if update_go is not None:
-        path = Path(update_go)
-        if not path.is_file():
-            raise DraftError(f'update public-key source does not exist: {path}')
-    else:
-        path = ROOT / 'Vendor/libXray/update/update.go'
-        if not path.is_file():
-            return UPDATE_PUBLIC_KEYS
+    if not path.is_file():
+        raise DraftError(f'update public-key source does not exist: {path}')
     text = path.read_text(encoding='utf-8')
     block = re.search(r'var\s+keys\s*=\s*publicKeys\s*\((.*?)\)', text, re.S)
     if not block:
@@ -178,7 +165,7 @@ def load_update_public_keys(update_go=None):
     return tuple(valid)
 
 
-def verify_sums_signature(sums_bytes, sig_bytes, public_keys=None):
+def verify_sums_signature(sums_bytes, sig_bytes, public_keys):
     """Raise DraftError unless sig_bytes is a valid pinned-key Ed25519 signature of sums_bytes."""
     if not sums_bytes or len(sums_bytes) > MAX_SUMS_BYTES:
         raise DraftError(f'SHA256SUMS size {len(sums_bytes)} is outside 1..{MAX_SUMS_BYTES} bytes')
@@ -189,11 +176,10 @@ def verify_sums_signature(sums_bytes, sig_bytes, public_keys=None):
         raise DraftError('SHA256SUMS.sig is not valid base64') from None
     if len(raw_sig) != 64:
         raise DraftError(f'SHA256SUMS.sig decoded to {len(raw_sig)} bytes, expected 64')
-    keys = UPDATE_PUBLIC_KEYS if public_keys is None else tuple(public_keys)
-    if not keys:
+    if not public_keys:
         raise DraftError('no pinned Ed25519 public keys configured')
     message = SIGNED_FOR + sums_bytes
-    for key in keys:
+    for key in public_keys:
         raw_key = base64.b64decode(key, validate=True) if isinstance(key, str) else bytes(key)
         if len(raw_key) == 32 and ed25519_verify(raw_key, message, raw_sig):
             return
@@ -242,7 +228,7 @@ def _find_android_tool(*names):
     return None
 
 
-def parse_apksigner_output(output, expected_cert_sha256=None, *, allow_unpinned=False):
+def parse_apksigner_output(output, expected_cert_sha256):
     """Validate `apksigner verify --verbose --print-certs` output and return the signer cert SHA-256."""
     if not re.search(r'^Verified using v[23](?:\.\d+)? scheme\b.*:\s*true\s*$', output, re.M):
         raise DraftError('signed APK does not verify under APK Signature Scheme v2 or v3')
@@ -260,21 +246,15 @@ def parse_apksigner_output(output, expected_cert_sha256=None, *, allow_unpinned=
     if not unique_certs or (not signers and len(certs) != 1) or len(unique_certs) != 1:
         raise DraftError(f'signed APK must report exactly one signing certificate digest, found {len(certs)}')
     actual = unique_certs[0]
-    if not allow_unpinned:
-        expected = normalize_cert_sha256(expected_cert_sha256)
-        if actual != expected:
-            raise DraftError(f'signed APK certificate SHA-256 {actual} does not match pinned {expected}')
-    elif expected_cert_sha256 is not None and str(expected_cert_sha256).strip():
-        expected = normalize_cert_sha256(expected_cert_sha256)
-        if actual != expected:
-            raise DraftError(f'signed APK certificate SHA-256 {actual} does not match pinned {expected}')
+    expected = normalize_cert_sha256(expected_cert_sha256)
+    if actual != expected:
+        raise DraftError(f'signed APK certificate SHA-256 {actual} does not match pinned {expected}')
     return actual
 
 
-def verify_apk_signature(apk_path, expected_cert_sha256=None, *, allow_unpinned=False):
+def verify_apk_signature(apk_path, expected_cert_sha256):
     """Run `apksigner verify --verbose --print-certs` and verify scheme + required cert fingerprint."""
-    if not allow_unpinned:
-        normalize_cert_sha256(expected_cert_sha256)
+    normalize_cert_sha256(expected_cert_sha256)
     tool = _find_android_tool('apksigner')
     if not tool:
         raise DraftError('apksigner not found on PATH or in Android SDK build-tools')
@@ -283,7 +263,7 @@ def verify_apk_signature(apk_path, expected_cert_sha256=None, *, allow_unpinned=
     combined = (result.stdout or '') + '\n' + (result.stderr or '')
     if result.returncode != 0:
         raise DraftError(f'apksigner verify failed for {Path(apk_path).name}: {combined.strip()}')
-    return parse_apksigner_output(combined, expected_cert_sha256=expected_cert_sha256, allow_unpinned=allow_unpinned)
+    return parse_apksigner_output(combined, expected_cert_sha256=expected_cert_sha256)
 
 
 def parse_aapt_badging(output, expected_version, expected_build):
@@ -315,14 +295,6 @@ def verify_apk_version(apk_path, expected_version, expected_build):
     if result.returncode != 0:
         raise DraftError(f'{Path(tool).name} dump badging failed for {Path(apk_path).name}: {result.stderr.strip()}')
     return parse_aapt_badging(result.stdout, expected_version, expected_build)
-
-
-def pubspec_version(pubspec_path):
-    text = Path(pubspec_path).read_text(encoding='utf-8')
-    match = re.search(r'^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$', text, re.M)
-    if not match:
-        raise DraftError(f'unsupported app version in {pubspec_path}')
-    return match[1], match[2]
 
 
 def parse_detached_provenance_bundle(bundle_path, *, expected_run, expected_commit, expected_workflow, expected_subjects):
@@ -396,14 +368,6 @@ def parse_detached_provenance_bundle(bundle_path, *, expected_run, expected_comm
     return statement
 
 
-def sha256(path):
-    digest = hashlib.sha256()
-    with open(path, 'rb') as file:
-        for block in iter(lambda: file.read(1 << 20), b''):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def run_sort_key(run_uri):
     """Order GitHub Actions runInvocationURI values numerically by (run_id, attempt)."""
     match = re.search(r'/actions/runs/(\d+)(?:/attempts/(\d+))?$', run_uri)
@@ -413,8 +377,7 @@ def run_sort_key(run_uri):
 
 
 def check_draft(directory, tag, commit, verify, unsigned_apk, *,
-                public_keys=None, verify_bundle=None, verify_apk=None, verify_apk_meta=None,
-                expected_apk_cert_sha256=None, allow_unpinned_apk_cert=False):
+                public_keys, verify_bundle, verify_apk, verify_apk_meta, expected_apk_cert_sha256):
     """Raise DraftError unless the files in `directory` are one build's release.
 
     verify(path) returns, for each provenance attestation of the file from the release workflow at `commit`,
@@ -424,14 +387,12 @@ def check_draft(directory, tag, commit, verify, unsigned_apk, *,
     against GitHub Sigstore provenance and returns verified entries [{'run', 'commit', 'subjects'}].
     verify_apk(path) verifies the signed APK's signature and returns its certificate SHA-256.
     verify_apk_meta(path, version, build) verifies the signed APK's package/versionName/versionCode.
-    expected_apk_cert_sha256 is required unless allow_unpinned_apk_cert is explicitly True.
+    expected_apk_cert_sha256 is the pinned certificate: a blank one is refused.
     """
     directory = Path(directory)
     if not re.fullmatch(r'[0-9a-f]{40}', commit):
         raise DraftError(f"the draft's target is {commit!r}, not the commit that was built")
-    pinned_cert = None if allow_unpinned_apk_cert else normalize_cert_sha256(expected_apk_cert_sha256)
-    if allow_unpinned_apk_cert and expected_apk_cert_sha256 is not None and str(expected_apk_cert_sha256).strip():
-        pinned_cert = normalize_cert_sha256(expected_apk_cert_sha256)
+    pinned_cert = normalize_cert_sha256(expected_apk_cert_sha256)
 
     files = sorted(path.name for path in directory.iterdir() if path.is_file() and path.name != PUBLISHED)
     for name in UNLISTED:
@@ -507,7 +468,6 @@ def check_draft(directory, tag, commit, verify, unsigned_apk, *,
     version, build = package[1], package[2]
 
     # Verify updater-expected filenames (matching Vendor/libXray/update/update.go) and exact version/build.
-    deb_draft_name = None
     for kind_name, pattern in UPDATER_PATTERNS.items():
         matched = [(name, pattern.fullmatch(name)) for name in digests if pattern.fullmatch(name)]
         if len(matched) != 1:
@@ -516,15 +476,6 @@ def check_draft(directory, tag, commit, verify, unsigned_apk, *,
         if (match[1], match[2]) != (version, build):
             raise DraftError(
                 f'updater {kind_name} package {draft_name!r} names version {match[1]}-{match[2]}, expected {version}-{build}')
-        if kind_name == 'apk':
-            if draft_name != apks[0]:
-                raise DraftError(f'APK {apks[0]!r} does not match updater filename {draft_name!r}')
-        else:
-            subject_name = fnmatch.filter(subjects, UPDATER_SUBJECT_GLOBS[kind_name])[0]
-            if digests[draft_name] != subjects[subject_name]:
-                raise DraftError(f'updater {kind_name} package {draft_name!r} does not match attested {subject_name!r}')
-            if kind_name == 'deb':
-                deb_draft_name = draft_name
 
     # Verify detached `.intoto.jsonl` bundle structurally AND cryptographically against exact attempt/workflow/commit/subjects.
     expected_provenance = f'Elarni-{version}-{build}.intoto.jsonl'
@@ -538,9 +489,7 @@ def check_draft(directory, tag, commit, verify, unsigned_apk, *,
         expected_workflow=WORKFLOW,
         expected_subjects=subjects,
     )
-    if verify_bundle is None:
-        raise DraftError('detached provenance bundle cryptographic verifier is required')
-    verified_bundles = verify_bundle(bundle_path, directory / deb_draft_name)
+    verified_bundles = verify_bundle(bundle_path, directory / next(name for name in digests if name.endswith('_amd64.deb')))
     if len(verified_bundles) != 1:
         raise DraftError(f'{expected_provenance} did not verify as a single Sigstore provenance bundle (got {len(verified_bundles)})')
     bundle_entry = verified_bundles[0]
@@ -559,17 +508,11 @@ def check_draft(directory, tag, commit, verify, unsigned_apk, *,
     signed_apk_path = directory / apks[0]
     compare_apks(unsigned, signed_apk_path)
 
-    if verify_apk is None:
-        cert_sha256 = verify_apk_signature(
-            signed_apk_path, expected_cert_sha256=pinned_cert, allow_unpinned=allow_unpinned_apk_cert)
-    else:
-        cert_sha256 = verify_apk(signed_apk_path)
-    actual_cert = normalize_cert_sha256(cert_sha256)
-    if pinned_cert is not None and actual_cert != pinned_cert:
+    actual_cert = normalize_cert_sha256(verify_apk(signed_apk_path))
+    if actual_cert != pinned_cert:
         raise DraftError(f'signed APK certificate SHA-256 {actual_cert} does not match pinned {pinned_cert}')
 
-    meta_verifier = verify_apk_version if verify_apk_meta is None else verify_apk_meta
-    meta_verifier(signed_apk_path, version, build)
+    verify_apk_meta(signed_apk_path, version, build)
 
     return {'run': run, 'version': version, 'build': build, 'files': len(files), 'apk_cert_sha256': actual_cert}
 
@@ -614,9 +557,10 @@ def _parse_gh_attestations(stdout, commit):
 
 
 def attestations(repository, commit):
-    def verify(path):
+    """Verify a file's provenance: GitHub's own attestations, or a detached `.intoto.jsonl` bundle."""
+    def verify(path, bundle=None):
         result = subprocess.run(
-            ['gh', 'attestation', 'verify', str(path), '--repo', repository,
+            ['gh', 'attestation', 'verify', str(path), *(['--bundle', str(bundle)] if bundle else []), '--repo', repository,
              '--signer-workflow', f'{repository}/{WORKFLOW}', '--source-digest', commit,
              '--deny-self-hosted-runners', '--format', 'json'], capture_output=True, text=True)
         if result.returncode:
@@ -624,21 +568,6 @@ def attestations(repository, commit):
             return []
         return _parse_gh_attestations(result.stdout, commit)
     return verify
-
-
-def attestation_bundle(repository, commit):
-    """Verify a detached `.intoto.jsonl` bundle cryptographically via `gh attestation verify --bundle`."""
-    def verify_bundle(bundle_path, sample_path):
-        result = subprocess.run(
-            ['gh', 'attestation', 'verify', str(sample_path), '--bundle', str(bundle_path),
-             '--repo', repository, '--signer-workflow', f'{repository}/{WORKFLOW}',
-             '--source-digest', commit, '--deny-self-hosted-runners', '--format', 'json'],
-            capture_output=True, text=True)
-        if result.returncode:
-            print(result.stderr.strip(), file=sys.stderr)
-            return []
-        return _parse_gh_attestations(result.stdout, commit)
-    return verify_bundle
 
 
 def _run_id(run):
@@ -668,24 +597,18 @@ def main(argv=None):
     parser.add_argument('--commit', help="the draft's target commit")
     parser.add_argument('--apk-cert-sha256', default=os.environ.get('ELARNI_APK_CERT_SHA256', ''),
                         help='required SHA-256 fingerprint of the trusted Android release signing certificate')
-    parser.add_argument('--allow-unpinned-apk-cert', action='store_true',
-                        help='dry-run opt-out only; never use in release publication')
-    parser.add_argument('--update-go', type=Path, default=None,
-                        help='path to Vendor/libXray/update/update.go containing pinned Ed25519 keys')
     parser.add_argument('--check-apk-version', type=Path,
                         help='verify a built APK matches pubspec.yaml versionName and versionCode, then exit')
-    parser.add_argument('--pubspec', type=Path, default=ROOT / 'pubspec.yaml',
-                        help='pubspec.yaml path for --check-apk-version')
     arguments = parser.parse_args(argv)
 
     if arguments.check_apk_version is not None:
         try:
-            ver, bld = pubspec_version(arguments.pubspec)
+            ver, bld = version().split('+')
             meta = verify_apk_version(arguments.check_apk_version, ver, bld)
-        except DraftError as error:
+        except (DraftError, ValueError) as error:
             print(f'REFUSED: {error}', file=sys.stderr)
             return 1
-        print(f"APK {arguments.check_apk_version.name}: {meta['package']} {meta['version']}+{meta['build']} matches {arguments.pubspec}")
+        print(f"APK {arguments.check_apk_version.name}: {meta['package']} {meta['version']}+{meta['build']} matches pubspec.yaml")
         return 0
 
     if not (arguments.directory and arguments.repo and arguments.tag and arguments.commit):
@@ -693,21 +616,18 @@ def main(argv=None):
 
     with tempfile.TemporaryDirectory(prefix='elarni-unsigned-') as scratch:
         try:
-            keys = load_update_public_keys(arguments.update_go)
-            expected_cert = None if arguments.allow_unpinned_apk_cert else normalize_cert_sha256(arguments.apk_cert_sha256)
-            if arguments.allow_unpinned_apk_cert and arguments.apk_cert_sha256.strip():
-                expected_cert = normalize_cert_sha256(arguments.apk_cert_sha256)
+            keys = load_update_public_keys()
+            expected_cert = normalize_cert_sha256(arguments.apk_cert_sha256)
+            verify = attestations(arguments.repo, arguments.commit)
             build = check_draft(
                 arguments.directory, arguments.tag, arguments.commit,
-                attestations(arguments.repo, arguments.commit),
+                verify,
                 run_artifact(arguments.repo, scratch),
                 public_keys=keys,
-                verify_bundle=attestation_bundle(arguments.repo, arguments.commit),
-                verify_apk=lambda path: verify_apk_signature(
-                    path, expected_cert_sha256=expected_cert, allow_unpinned=arguments.allow_unpinned_apk_cert),
+                verify_bundle=lambda bundle, sample: verify(sample, bundle),
+                verify_apk=lambda path: verify_apk_signature(path, expected_cert),
                 verify_apk_meta=verify_apk_version,
                 expected_apk_cert_sha256=expected_cert,
-                allow_unpinned_apk_cert=arguments.allow_unpinned_apk_cert,
             )
         except DraftError as error:
             print(f'REFUSED: {error}', file=sys.stderr)

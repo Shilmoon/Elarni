@@ -279,26 +279,12 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
 
     let ok = issues.is_empty();
     let effective_system = normalized_system.as_deref().or(system.as_deref());
-    let (set, remove) = if ok {
-        build_patch(
-            orig,
-            &placed,
-            &ids,
-            effective_system,
-            hosts_map.take(),
-            req.domestic_domains_absent,
-            req.fake_dns,
-            req.custom_dns,
-        )
-    } else {
-        (Map::new(), Vec::new())
-    };
     let mut response = json!({
         "schemaVersion": 1, "ok": ok, "issues": issues,
-        "placedRows": placed, "set": set, "remove": remove,
+        "placedRows": placed, "set": {}, "remove": [],
     });
-    if !ok && req.preview_patch && !unsup && !placed.is_empty() {
-        let (preview_set, preview_remove) = build_patch(
+    if ok || (req.preview_patch && !unsup && !placed.is_empty()) {
+        let (set, remove) = build_patch(
             orig,
             &placed,
             &ids,
@@ -308,8 +294,13 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
             req.fake_dns,
             req.custom_dns,
         );
-        response["previewSet"] = Value::Object(preview_set);
-        response["previewRemove"] = json!(preview_remove);
+        let (set_key, remove_key) = if ok {
+            ("set", "remove")
+        } else {
+            ("previewSet", "previewRemove")
+        };
+        response[set_key] = Value::Object(set);
+        response[remove_key] = json!(remove);
     }
     if let Some(normalized) = normalized_system {
         response["normalizedSystem"] = json!(normalized);

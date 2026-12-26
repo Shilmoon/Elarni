@@ -12,5 +12,5 @@ func SetDNS(server string, protect protectSocket) error {
 // network (network_system.go).
 func ResetDNS() {
 	resetDNS()
-	resetSystemDNSNetwork()
+	SetSystemDNSNetwork(nil)
 }

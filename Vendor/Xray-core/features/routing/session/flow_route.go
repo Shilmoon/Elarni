@@ -41,18 +41,9 @@ func (f *FlowRoute) Read(copy func() *Context) {
 	}
 }
 
-// Settle notes the outbound the connection ended at. The connection's inbound calls End when the
-// connection is over, which settles one that was never routed.
-func (f *FlowRoute) Settle(outbound string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !f.done {
-		f.done, f.outbound = true, outbound
-		close(f.settled)
-	}
-}
-
-// SettleWithOwnership notes the terminal outbound and its pinned logical ownership.
+// SettleWithOwnership notes the terminal outbound and its pinned logical ownership. The
+// connection's inbound calls End when the connection is over, which settles one that was never
+// routed.
 func (f *FlowRoute) SettleWithOwnership(outbound string, ownership routing.FlowOwnership) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -72,22 +63,13 @@ func (f *FlowRoute) End() {
 	}
 }
 
-// Wait returns the first decision and the outbound once the connection is routed; ok is false for
-// a connection that ended before it was.
-func (f *FlowRoute) Wait() (link *Context, outbound string, ok bool) {
-	<-f.settled
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.link, f.outbound, f.link != nil
-}
-
 // WaitOwnership waits until the connection is routed and returns its first decision, terminal
-// outbound tag, and pinned logical ownership (when recorded via SettleWithOwnership).
-func (f *FlowRoute) WaitOwnership() (link *Context, outbound string, ownership routing.FlowOwnership, hasOwner, ok bool) {
+// outbound tag, and pinned logical ownership; ok is false for a connection that ended before it was.
+func (f *FlowRoute) WaitOwnership() (link *Context, outbound string, ownership routing.FlowOwnership, ok bool) {
 	<-f.settled
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.link, f.outbound, f.ownership, f.hasOwner, f.link != nil
+	return f.link, f.outbound, f.ownership, f.link != nil
 }
 
 // Ownership returns the settled logical ownership if the flow settled with ownership metadata.

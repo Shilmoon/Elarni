@@ -116,46 +116,9 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		delete(fetchOperations.items, request.OperationID)
 	}()
 	if method == LibXrayMethodPrepareRoutingAssets {
-		for key := range request.ApprovedChains {
-			if key != "geoip" && key != "geosite" {
-				return encodeInvokeResponse(nil, errors.New("invalid_assets"))
-			}
-		}
-		var warning map[string]any
-		errWarning := errors.New("approval_required")
-		fetch := func(ctx context.Context, name, url string, stored geo.Validators, destination string) (bool, geo.Validators, error) {
-			result, err := share.FetchResourceToFile(ctx, share.SubscriptionFetchRequest{
-				URL: url, ApprovedChain: request.ApprovedChains[name],
-				ETag: stored.ETag, LastModified: stored.LastModified, Proxy: request.Proxy,
-			}, geo.MaxSourceBytes, 180*time.Second, destination)
-			if err != nil {
-				return false, geo.Validators{}, err
-			}
-			value := result.(map[string]any)
-			if w := value["warning"]; w != nil {
-				warning = map[string]any{"warning": w, "file": name}
-				return false, geo.Validators{}, errWarning
-			}
-			if value["notModified"] == true {
-				return false, stored, nil
-			}
-			etag, _ := value["etag"].(string)
-			modified, _ := value["lastModified"].(string)
-			return true, geo.Validators{ETag: etag, LastModified: modified}, nil
-		}
-		prepared, err := geo.Prepare(op.ctx, request.Root, request.PrepareRequest, fetch)
+		data, err := PrepareRoutingAssets(op.ctx, request.Root, request.PrepareRequest, request.ApprovedChains, request.Proxy)
 		debug.FreeOSMemory()
-		if errors.Is(err, errWarning) && warning != nil {
-			return encodeInvokeResponse(warning, nil)
-		}
-		var missing geo.MissingError
-		if errors.As(err, &missing) {
-			return encodeInvokeResponse(map[string]any{"missing": []string(missing)}, missing)
-		}
-		if err != nil {
-			return encodeInvokeResponse(nil, err)
-		}
-		return encodeInvokeResponse(prepared, nil)
+		return encodeInvokeResponse(data, err)
 	}
 	if method == LibXrayMethodCheckUpdate {
 		return encodeInvokeResponse(share.CheckUpdate(op.ctx, request.URL, request.Held, request.Proxy))
@@ -182,6 +145,50 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 	}
 	result, err := share.FetchSubscription(op.ctx, request.SubscriptionFetchRequest)
 	return encodeInvokeResponse(result, err)
+}
+
+// PrepareRoutingAssets downloads and prepares the geofiles for prepareRoutingAssets. A source
+// that needs approval is a reply of its own; a missing category comes with its error.
+func PrepareRoutingAssets(ctx context.Context, root string, request geo.PrepareRequest, approvedChains map[string][]string, proxy string) (any, error) {
+	for key := range approvedChains {
+		if key != "geoip" && key != "geosite" {
+			return nil, errors.New("invalid_assets")
+		}
+	}
+	var warning map[string]any
+	errWarning := errors.New("approval_required")
+	fetch := func(ctx context.Context, name, url string, stored geo.Validators, destination string) (bool, geo.Validators, error) {
+		result, err := share.FetchResourceToFile(ctx, share.SubscriptionFetchRequest{
+			URL: url, ApprovedChain: approvedChains[name],
+			ETag: stored.ETag, LastModified: stored.LastModified, Proxy: proxy,
+		}, geo.MaxSourceBytes, 180*time.Second, destination)
+		if err != nil {
+			return false, geo.Validators{}, err
+		}
+		value := result.(map[string]any)
+		if w := value["warning"]; w != nil {
+			warning = map[string]any{"warning": w, "file": name}
+			return false, geo.Validators{}, errWarning
+		}
+		if value["notModified"] == true {
+			return false, stored, nil
+		}
+		etag, _ := value["etag"].(string)
+		modified, _ := value["lastModified"].(string)
+		return true, geo.Validators{ETag: etag, LastModified: modified}, nil
+	}
+	prepared, err := geo.Prepare(ctx, root, request, fetch)
+	if errors.Is(err, errWarning) && warning != nil {
+		return warning, nil
+	}
+	var missing geo.MissingError
+	if errors.As(err, &missing) {
+		return map[string]any{"missing": []string(missing)}, missing
+	}
+	if err != nil {
+		return nil, err
+	}
+	return prepared, nil
 }
 
 func invokeRetireRoutingAssets(payload json.RawMessage) string {

@@ -233,9 +233,8 @@ type ProbeRequest struct {
 
 // ProbeAdmission carries admission timing metadata and dial-start hooks for an admitted probe.
 type ProbeAdmission struct {
-	AdmittedAt        time.Time
-	QueueWait         time.Duration
-	NetworkGeneration uint64
+	AdmittedAt time.Time
+	QueueWait  time.Duration
 
 	scheduler *ProbeScheduler
 	slot      *activeProbeSlot
@@ -254,7 +253,6 @@ func (a ProbeAdmission) DialObserver() session.ProbeDialObserver {
 type ProbeRunResult struct {
 	Outcome         ProbeOutcome
 	TransferVerdict string
-	TransferBytes   int64
 	Err             error
 }
 
@@ -266,7 +264,6 @@ type ProbeResult struct {
 	AdmittedAt      time.Time
 	CompletedAt     time.Time
 	TransferVerdict string
-	TransferBytes   int64
 	Coalesced       bool
 	ReusedSample    bool
 	Err             error
@@ -281,8 +278,6 @@ type ProbeSchedulerOptions struct {
 	AllowZeroSpacing         bool
 	DefaultNetworkTimeout    time.Duration
 	DefaultMaxQueueWait      time.Duration
-	FreshSampleTTL           time.Duration
-	UrgentBurstLimit         int
 	MaxQueueDepth            int
 	MaxCachedSamples         int
 	InitialNetworkGeneration uint64
@@ -473,7 +468,6 @@ type ProbeScheduler struct {
 	descMu      sync.RWMutex
 	descVersion uint64
 	descConfig  string
-	primaryTag  string
 	// By outbound tag; the default outbound is under "" when it has none.
 	descriptors map[string]OutboundProbeDescriptor
 }
@@ -487,8 +481,6 @@ func NewProbeScheduler(opts ProbeSchedulerOptions) *ProbeScheduler {
 	}
 	opts.DefaultNetworkTimeout = cmp.Or(opts.DefaultNetworkTimeout, DefaultProbeNetworkTimeout)
 	opts.DefaultMaxQueueWait = cmp.Or(opts.DefaultMaxQueueWait, DefaultProbeMaxQueueWait)
-	opts.FreshSampleTTL = cmp.Or(opts.FreshSampleTTL, DefaultProbeFreshSampleTTL)
-	opts.UrgentBurstLimit = cmp.Or(opts.UrgentBurstLimit, DefaultProbeUrgentBurstLimit)
 	opts.MaxQueueDepth = cmp.Or(opts.MaxQueueDepth, DefaultProbeMaxQueueDepth)
 	opts.MaxCachedSamples = cmp.Or(opts.MaxCachedSamples, DefaultProbeMaxCachedSamples)
 	if opts.Clock == nil {
@@ -903,7 +895,6 @@ func buildProbeResult(baseCtx, probeCtx context.Context, adm ProbeAdmission, com
 		AdmittedAt:      adm.AdmittedAt,
 		CompletedAt:     completedAt,
 		TransferVerdict: run.TransferVerdict,
-		TransferBytes:   run.TransferBytes,
 		Err:             err,
 	}
 }
@@ -917,7 +908,7 @@ func (s *ProbeScheduler) storeSampleLocked(compat ProbeCompatibility, res ProbeR
 		}
 		s.sampleOrder = append(s.sampleOrder, compat)
 	}
-	s.samples[compat] = cachedProbeSample{result: res, expiresAt: res.CompletedAt.Add(s.opts.FreshSampleTTL)}
+	s.samples[compat] = cachedProbeSample{result: res, expiresAt: res.CompletedAt.Add(DefaultProbeFreshSampleTTL)}
 }
 
 func (s *ProbeScheduler) pruneSamplesLocked(now time.Time) {
@@ -1331,7 +1322,7 @@ func (s *ProbeScheduler) dispatchLocked(now time.Time) {
 		}
 		// Grant a fairness slot to any lower-priority queue that has been bypassed UrgentBurstLimit times.
 		for p := range chosen {
-			if eligible[p] != nil && s.starveCount[p] >= s.opts.UrgentBurstLimit {
+			if eligible[p] != nil && s.starveCount[p] >= DefaultProbeUrgentBurstLimit {
 				chosen = p
 				break
 			}
@@ -1350,11 +1341,10 @@ func (s *ProbeScheduler) dispatchLocked(now time.Time) {
 
 func (s *ProbeScheduler) admitWaiterLocked(w *probeWaiter, now time.Time) {
 	adm := ProbeAdmission{
-		AdmittedAt:        now,
-		QueueWait:         max(now.Sub(w.enqueuedAt), 0),
-		NetworkGeneration: s.netGen,
-		scheduler:         s,
-		slot:              s.acquireSlotsLocked(w, now),
+		AdmittedAt: now,
+		QueueWait:  max(now.Sub(w.enqueuedAt), 0),
+		scheduler:  s,
+		slot:       s.acquireSlotsLocked(w, now),
 	}
 	if w.flight != nil {
 		s.wg.Go(func() { s.executeFlight(w.flight, adm) })
@@ -1671,15 +1661,7 @@ func (s *ProbeScheduler) UpdateConfigDescriptorsVersioned(configJSON string, ver
 		return
 	}
 	s.descVersion, s.descConfig = version, configJSON
-	s.descriptors, s.primaryTag = extractOutboundProbeDescriptors(configJSON)
-}
-
-// PrimaryOutboundTag returns the first outbound's tag extracted from the active config (empty when
-// the default outbound is untagged).
-func (s *ProbeScheduler) PrimaryOutboundTag() string {
-	s.descMu.RLock()
-	defer s.descMu.RUnlock()
-	return s.primaryTag
+	s.descriptors = extractOutboundProbeDescriptors(configJSON)
 }
 
 // staticDescriptorKeys returns the keys the outbound's configuration names, nil when it is unknown.
@@ -1714,20 +1696,17 @@ func (s *ProbeScheduler) OutboundDescriptor(tag string) (OutboundProbeDescriptor
 
 // extractOutboundProbeDescriptors describes every tagged outbound of a configuration and, under "",
 // a default one without a tag; primaryTag is the tag of the default one.
-func extractOutboundProbeDescriptors(configJSON string) (descriptors map[string]OutboundProbeDescriptor, primaryTag string) {
+func extractOutboundProbeDescriptors(configJSON string) (descriptors map[string]OutboundProbeDescriptor) {
 	descriptors = make(map[string]OutboundProbeDescriptor)
 	var root map[string]any
 	if json.Unmarshal([]byte(configJSON), &root) != nil {
-		return descriptors, ""
+		return descriptors
 	}
 	outbounds, _ := foldedValue(root, "outbounds").([]any)
 	byTag := make(map[string]map[string]any, len(outbounds))
 	for _, item := range outbounds {
 		if ob, ok := item.(map[string]any); ok {
 			tag, _ := foldedString(ob, "tag")
-			if len(byTag) == 0 {
-				primaryTag = tag
-			}
 			if tag != "" || len(byTag) == 0 {
 				byTag[tag] = ob
 			}
@@ -1739,7 +1718,7 @@ func extractOutboundProbeDescriptors(configJSON string) (descriptors map[string]
 	for tag, ob := range byTag {
 		descriptors[tag] = buildOutboundProbeDescriptor(tag, ob, byTag, globalHosts, perTagHosts)
 	}
-	return descriptors, primaryTag
+	return descriptors
 }
 
 func foldedObject(obj map[string]any, want string) map[string]any {

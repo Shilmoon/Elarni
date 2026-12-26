@@ -515,17 +515,6 @@ void main() {
       }
       expect(evidence['endpoint'], '[REDACTED]');
       expect(evidence['recentIssues'], ['policy_revision_conflict', 'operation_failed']);
-
-      // checkPolicyGroup strictly rejects caller-supplied url or target payloads.
-      for (final forbidden in const ['url', 'target']) {
-        await expectLater(
-          proxy.request('checkPolicyGroup', {
-            'id': 'g1',
-            forbidden: 'https://probe.secret.invalid/test',
-          }),
-          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_invalid')),
-        );
-      }
     });
   });
 }

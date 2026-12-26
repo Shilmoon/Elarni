@@ -2,14 +2,8 @@ package http
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"io"
-	"math/big"
 	stdnet "net"
 	"net/http"
 	"sync/atomic"
@@ -21,6 +15,7 @@ import (
 	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -58,6 +53,17 @@ func TestLoopbackServerIsTheServerOnThisDevice(t *testing.T) {
 type h2TestDialer struct {
 	tlsConfig *tls.Config
 	dials     atomic.Int32
+	last      *closeTrackingConn // the raw connection of the last dial
+}
+
+type closeTrackingConn struct {
+	stdnet.Conn
+	closed atomic.Bool
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
 }
 
 func (d *h2TestDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
@@ -66,19 +72,40 @@ func (d *h2TestDialer) Dial(ctx context.Context, dest net.Destination) (stat.Con
 	if err != nil {
 		return nil, err
 	}
+	tracked := &closeTrackingConn{Conn: raw}
+	d.last = tracked
 	// Mirror outbound.Health.watch: probe connections close when their context ends.
 	if session.IsProbe(ctx) {
-		stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		stop := context.AfterFunc(ctx, func() { _ = tracked.Close() })
 		return &stat.CounterConnection{
-			Connection: xtls.Client(raw, d.tlsConfig),
+			Connection: xtls.Client(tracked, d.tlsConfig),
 			Closed:     func() { stop() },
 		}, nil
 	}
-	return xtls.Client(raw, d.tlsConfig), nil
+	return xtls.Client(tracked, d.tlsConfig), nil
 }
 
 func (d *h2TestDialer) DestIpAddress() net.IP { return nil }
 func (d *h2TestDialer) SetOutboundGateway(ctx context.Context, ob *session.Outbound) {
+}
+
+func testCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	made, _ := cert.MustGenerate(nil)
+	pair, err := tls.X509KeyPair(made.ToPEM())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pair
+}
+
+// echoConnect answers a CONNECT and echoes its stream.
+func echoConnect(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	_, _ = io.Copy(flushWriter{w}, r.Body)
 }
 
 // Re-review P1 #2: Failover probes over an HTTP/2 proxy use a dedicated physical connection
@@ -86,65 +113,24 @@ func (d *h2TestDialer) SetOutboundGateway(ctx context.Context, ob *session.Outbo
 // must not close an active app H2 connection, and a stalled probe CONNECT must still cancel
 // even when cachedH2Conns holds a live app H2 connection.
 func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	stallStarted := make(chan struct{}, 1)
 	stallRelease := make(chan struct{})
 	defer close(stallRelease)
 
-	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Host == "stall.test:443" {
-				select {
-				case stallStarted <- struct{}{}:
-				default:
-				}
-				select {
-				case <-r.Context().Done():
-				case <-stallRelease:
-				}
-				return
+	dest := startTestH2ProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "stall.test:443" {
+			select {
+			case stallStarted <- struct{}{}:
+			default:
 			}
-			w.WriteHeader(http.StatusOK)
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+			select {
+			case <-r.Context().Done():
+			case <-stallRelease:
 			}
-			_, _ = io.Copy(flushWriter{w}, r.Body)
-		}),
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{serverCert},
-			NextProtos:   []string{"h2"},
-			MinVersion:   tls.VersionTLS13,
-		},
-	}
-	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
-		t.Fatal(err)
-	}
-	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	go func() { _ = srv.ServeTLS(listener, "", "") }()
-
-	addr := listener.Addr().(*stdnet.TCPAddr)
-	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+			return
+		}
+		echoConnect(w, r)
+	})
 	client := &Client{server: protocol.NewServerSpec(dest, nil)}
 	t.Cleanup(func() { _ = client.Close() })
 	dialer := &h2TestDialer{
@@ -228,30 +214,12 @@ func (f flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func startTestH2ProxyServer(t *testing.T, handler http.HandlerFunc) (net.Destination, *http.Server) {
+func startTestH2ProxyServer(t *testing.T, handler http.HandlerFunc) net.Destination {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	srv := &http.Server{
 		Handler: handler,
 		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{serverCert},
+			Certificates: []tls.Certificate{testCertificate(t)},
 			NextProtos:   []string{"h2"},
 			MinVersion:   tls.VersionTLS13,
 		},
@@ -266,23 +234,19 @@ func startTestH2ProxyServer(t *testing.T, handler http.HandlerFunc) (net.Destina
 	t.Cleanup(func() { _ = srv.Close() })
 	go func() { _ = srv.ServeTLS(listener, "", "") }()
 	addr := listener.Addr().(*stdnet.TCPAddr)
-	return net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port)), srv
+	return net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
 }
 
 // Elarni (1.11 + Fable P1): H2 connection cache is isolated per Client, evicts broken connections
 // on connectHTTP2 failure, retires on socket path change, and closes on Client.Close().
 func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 	var failFirst atomic.Bool
-	dest, _ := startTestH2ProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+	dest := startTestH2ProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "fail.test:443" && failFirst.CompareAndSwap(true, false) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
-		}
-		_, _ = io.Copy(flushWriter{w}, r.Body)
+		echoConnect(w, r)
 	})
 
 	dialerA := &h2TestDialer{tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}}
@@ -376,13 +340,7 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 // Elarni: G1 and G2 sharing one HTTP/2 proxy outbound handler must keep partitioned cached H2
 // carriers so owner-scoped idle/stalled health reaping of G1 never closes G2's live streams.
 func TestHTTP2OwnerIsolationOnOwnerScopedHealthReap(t *testing.T) {
-	dest, _ := startTestH2ProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
-		}
-		_, _ = io.Copy(flushWriter{w}, r.Body)
-	})
+	dest := startTestH2ProxyServer(t, echoConnect)
 
 	instance, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
@@ -484,55 +442,10 @@ func TestHTTP2OwnerIsolationOnOwnerScopedHealthReap(t *testing.T) {
 	}
 }
 
-type closeTrackingConn struct {
-	stdnet.Conn
-	closed atomic.Bool
-}
-
-func (c *closeTrackingConn) Close() error {
-	c.closed.Store(true)
-	return c.Conn.Close()
-}
-
-type trackingDialer struct {
-	tlsConfig *tls.Config
-	last      *closeTrackingConn
-}
-
-func (d *trackingDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
-	raw, err := (&stdnet.Dialer{}).DialContext(ctx, "tcp", dest.NetAddr())
-	if err != nil {
-		return nil, err
-	}
-	tracked := &closeTrackingConn{Conn: raw}
-	d.last = tracked
-	return xtls.Client(tracked, d.tlsConfig), nil
-}
-
-func (d *trackingDialer) DestIpAddress() net.IP                                     { return nil }
-func (d *trackingDialer) SetOutboundGateway(_ context.Context, _ *session.Outbound) {}
-
 // Elarni (1.11): negotiating an unsupported ALPN protocol closes the underlying connection.
 func TestHTTPClientClosesConnOnUnsupportedALPN(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		Certificates: []tls.Certificate{testCertificate(t)},
 		NextProtos:   []string{"spdy/3"},
 		MinVersion:   tls.VersionTLS13,
 	})
@@ -554,7 +467,7 @@ func TestHTTPClientClosesConnOnUnsupportedALPN(t *testing.T) {
 	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
 	client := &Client{server: protocol.NewServerSpec(dest, nil)}
 	t.Cleanup(func() { _ = client.Close() })
-	dialer := &trackingDialer{
+	dialer := &h2TestDialer{
 		tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"spdy/3"}},
 	}
 
@@ -570,54 +483,13 @@ func TestHTTPClientClosesConnOnUnsupportedALPN(t *testing.T) {
 // Elarni: a per-stream HTTP/2 RST_STREAM error must not evict a healthy shared cached H2
 // connection; subsequent CONNECT streams reuse the existing TLS/H2 connection.
 func TestHTTP2StreamErrorDoesNotEvictCachedConn(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(3),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Host == "reset.test:443" {
-				// Aborting the handler sends RST_STREAM on this stream only, keeping the H2 connection alive.
-				panic(http.ErrAbortHandler)
-			}
-			w.WriteHeader(http.StatusOK)
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
-			}
-			_, _ = io.Copy(flushWriter{w}, r.Body)
-		}),
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{serverCert},
-			NextProtos:   []string{"h2"},
-			MinVersion:   tls.VersionTLS13,
-		},
-	}
-	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	go func() { _ = srv.ServeTLS(ln, "", "") }()
-
-	addr := ln.Addr().(*stdnet.TCPAddr)
-	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	dest := startTestH2ProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "reset.test:443" {
+			// Aborting the handler sends RST_STREAM on this stream only, keeping the H2 connection alive.
+			panic(http.ErrAbortHandler)
+		}
+		echoConnect(w, r)
+	})
 	client := &Client{server: protocol.NewServerSpec(dest, nil)}
 	t.Cleanup(func() { _ = client.Close() })
 	dialer := &h2TestDialer{

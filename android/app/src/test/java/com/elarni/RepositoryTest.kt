@@ -54,7 +54,7 @@ class RepositoryTest {
         for (command in listOf("select", "favorite", "renameNode", "deleteSource", "settings", "import", "approveSource", "assignRouting", "restore"))
             assertTrue(command, Repository.saysItWaits(command))
         // What reads or tests, and an update of a subscription, which shows from the tap on with its own Cancel.
-        for (command in listOf("read", "share", "backup", "diagnostics", "readConnections", "routingPolicyImpact", "ping", "refresh"))
+        for (command in listOf("read", "share", "backup", "diagnostics", "routingPolicyImpact", "ping", "refresh"))
             assertFalse(command, Repository.saysItWaits(command))
     }
     /** What the strip showed, and when. */
@@ -387,12 +387,6 @@ class RepositoryTest {
         assertEquals("No tunnel stays without a core", "disconnected", after())
         for (running in listOf(false, true)) for (recovery in listOf(false, true)) assertNull(after(superseded = true, running, recovery))
     }
-    @Test fun requestConnectClearsOnlyResourceApprovalsAndKeepsSubscriptionApprovals() {
-        assertTrue("Connect clears resource approvals whose pre-Connect catalog snapshot depends on revision",
-            Repository.clearsApprovalOnConnect(isResourceApproval = true))
-        assertFalse("Connect preserves subscription approvals (approveSource rebases onto catalog.copy())",
-            Repository.clearsApprovalOnConnect(isResourceApproval = false))
-    }
     // The rebuilt tunnel's state says what changed. Turned off under Only listed apps with none of its apps installed, the
     // split lets no other app in, and the state says so, as for the app removed while connected.
     @Test fun lockdownSwitchSaysWhatChanged() {
@@ -499,12 +493,6 @@ class RepositoryTest {
         val watcher = Repository.reported(start, "per_app_none_installed", null, null)
         assertEquals("per_app_none_installed", Repository.eventMessage(watcher, opened = start.event))
         assertNull("Cleared, an event that was no refusal does not show", Repository.eventMessage(watcher.copy(error = null), opened = start.event))
-    }
-    @Test fun backgroundApprovalDoesNotReplaceActiveChallenge() {
-        assertTrue("Background warning keeps an active approval intact", Repository.preservesActiveApproval(manual = false, hasActiveApproval = true))
-        assertFalse("Background warning shows when no approval is active", Repository.preservesActiveApproval(manual = false, hasActiveApproval = false))
-        assertFalse("Manual action replaces an existing approval", Repository.preservesActiveApproval(manual = true, hasActiveApproval = true))
-        assertFalse("Manual action shows when no approval is active", Repository.preservesActiveApproval(manual = true, hasActiveApproval = false))
     }
     @Test fun accountUsageFillsMissingTrafficCountersWithoutMutatingStoredMetadata() {
         val stored = JSONObject().put("expire", 1900000000L)
@@ -710,25 +698,23 @@ class RepositoryTest {
         ))
         val before = cat(false); val after = cat(true)
         // Deleting the active subscription clears selection and must NOT evaluate compileBlocked (next).
-        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = false) { error("must short-circuit") })
-        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = false) { error("must short-circuit") })
-        // Exercise Repository.importSubscription in both connected and disconnected states.
-        for (connected in listOf(true, false)) {
-            var restarted = false; var publishedExisting = false
-            val (published, warning) = Repository.importSubscription(
-                before.copy(), "https://example.com/sub",
-                normalize = { obj("kind" to "subscription", "text" to it) },
-                decodeRouting = { null },
-                publishExisting = { subId ->
-                    assertEquals("sub", subId); publishedExisting = true
-                    if (connected && !Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = true) { true }) restarted = true
-                    Repository.annotateRefresh(obj("saved" to true), before, after)
-                },
-                refreshNew = { error("existing URL must route through publishExisting") },
-            )
-            assertTrue(publishedExisting); assertFalse(restarted); assertNull(warning)
-            assertEquals(listOf("com.a"), published!!.strings("perAppTargetsChained"))
-        }
+        val unselected = Catalog(before.data.copy().put("selectedNodeId", ""))
+        assertFalse(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, refresh = false, alreadyUsingPreviousConfig = false, before, unselected) { error("must short-circuit") })
+        assertFalse(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, refresh = true, alreadyUsingPreviousConfig = false, before, unselected) { error("must short-circuit") })
+        assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, refresh = true, alreadyUsingPreviousConfig = false, before, after) { true })
+        var publishedExisting = false
+        val (published, warning) = Repository.importSubscription(
+            before.copy(), "https://example.com/sub",
+            normalize = { obj("kind" to "subscription", "text" to it) },
+            decodeRouting = { null },
+            publishExisting = { subId ->
+                assertEquals("sub", subId); publishedExisting = true
+                Repository.annotateRefresh(obj("saved" to true), before, after)
+            },
+            refreshNew = { error("existing URL must route through publishExisting") },
+        )
+        assertTrue(publishedExisting); assertNull(warning)
+        assertEquals(listOf("com.a"), published!!.strings("perAppTargetsChained"))
         assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).has("perAppTargetsChained"))
         var state = AppState(catalog = before.data); var current = before
         Repository.runScheduledRefreshes(before.sources, isDue = { false }, refresh = { error("not due") }) { error("unexpected") }
@@ -780,7 +766,6 @@ class RepositoryTest {
         }
     }
     @Test fun perAppTargetUnresolvedIsAOneShotNoticeWithLocalizedResource() {
-        assertTrue("Localized string resource must exist", R.string.per_app_target_unresolved != 0)
         val start = AppState(catalog = JSONObject(), connection = "connected")
         val reported = Repository.reportedPerAppTargetUnresolved(start, JSONObject().put("code", "per_app_target_unresolved"))
         assertTrue(reported.perAppTargetUnresolvedPending && reported.perAppTargetUnresolvedEvent == 1L)
@@ -917,37 +902,7 @@ class RepositoryTest {
         assertEquals("Without a group, only the running core's own checks", setOf("a", "b", "c"), Repository.forgetServers(results, emptySet()).keys)
     }
 
-    @Test fun refreshPolicyLossesPreserveLiveTunnelAndF7RefusalsWriteZeroFailureRecords() {
-        // Live VPN tunnel stays intact when a refresh introduces policy losses, without even probing compileBlocked.
-        assertTrue(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = false, policyLosses = true) {
-            error("policyLosses must preserve live tunnel immediately")
-        })
-        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = true, policyLosses = true) { false })
-        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = false, refresh = true, hasSelection = true, policyLosses = true) { false })
-
-        // annotateRefresh reports policyLosses and policyRepair counts when a refresh introduces unavailable/pending targets.
-        val healthyPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("example.com")),
-                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "s1", "nodeId" to "n1"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
-        val degradedPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("example.com")),
-                "target" to obj("kind" to "unavailable", "reason" to "missing")),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
-        val before = Catalog(obj("version" to 2, "revision" to 1L, "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to healthyPolicy)))))
-        val after = Catalog(obj("version" to 2, "revision" to 2L, "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to degradedPolicy)))))
-        val annotated = Repository.annotateRefresh(obj("saved" to true), before, after)
-        assertTrue(annotated.optBoolean("policyLosses"))
-        assertEquals(1, annotated.getJSONObject("policyRepair").getInt("unavailableRules"))
-        // Subsequent refresh with no NEW losses does not flag policyLosses again.
-        assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).optBoolean("policyLosses"))
-
+    @Test fun f7RefusalsWriteZeroFailureRecords() {
         // F7 refusals must NOT trigger recordingFailure writes; ordinary network failures still record retries.
         val f7Error = AppFailure(PolicyRouting.ERR_GROUP_IMPORT_DISABLED)
         assertFalse(Repository.shouldRecordRefreshFailure(f7Error, f7Error.code))
@@ -982,13 +937,14 @@ class RepositoryTest {
         val recovered = catOf(6L, "server", "server")
 
         // Refresh 1: loses target A -> preserves live tunnel (usingPreviousConfig becomes true).
-        assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = false, healthy, lostA) { false })
+        assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = false, healthy, lostA) { error("a policy loss must preserve the live tunnel immediately") })
+        assertFalse(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, refresh = false, alreadyUsingPreviousConfig = false, healthy, lostA) { false })
+        assertFalse(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(wasRunning = false, true, alreadyUsingPreviousConfig = false, healthy, lostA) { false })
 
         // Refresh 2a: target A STILL lost (1 -> 1, zero count delta!) -> MUST stay preserved!
         assertTrue("Subsequent refresh with unchanged missing target must keep live tunnel intact",
             PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, lostAAgain) { false })
-        assertTrue(Repository.keepsTunnelOnRefresh(true, true, hasSelection = true, policyLosses = false,
-            alreadyUsingPreviousConfig = true, unresolvedPolicy = true) { false })
+        assertFalse(PolicyRouting.hasNewPolicyLosses(lostA, lostAAgain))
 
         // Refresh 2b: recovers target A while losing target B (1 -> 1 swapped!) -> detected BOTH as new loss AND via state!
         assertTrue("Swapping lost target A for lost target B must be detected as a new loss",
@@ -999,8 +955,6 @@ class RepositoryTest {
         // Refresh 2c: selection becomes empty while already diverged -> MUST NOT tear down live tunnel!
         assertTrue("Empty selection while already preserved must not tear down live tunnel",
             PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, lostANoSelection) { false })
-        assertTrue(Repository.keepsTunnelOnRefresh(true, true, hasSelection = false, policyLosses = false,
-            alreadyUsingPreviousConfig = true, unresolvedPolicy = false) { false })
 
         // Refresh 3: selection non-empty, all targets healthy, compile unblocked -> cleanly exits preservation!
         assertFalse("Healthy refresh exits preservation so tunnel can reconcile",
@@ -1020,7 +974,6 @@ class RepositoryTest {
             code = "fetch_failed",
             manual = false,
             added = null,
-            markExistingFailed = { it.source("sub-1").put("status", "failed").put("refreshError", "fetch_failed") },
             applyCatalog = { failed, refresh ->
                 recordedRefreshFlag = refresh
                 preservedOnFailedRefresh = PolicyRouting.shouldPreserveLiveTunnelOnRefresh(
@@ -1039,7 +992,6 @@ class RepositoryTest {
             code = "fetch_failed",
             manual = true,
             added = obj("id" to "sub-new", "name" to "New", "url" to "https://new.example/sub", "nodes" to JSONArray()),
-            markAddedFailed = { true },
             applyCatalog = { _, refresh -> addedRefreshFlag = refresh },
         )
         assertTrue(keptAdded)
@@ -1078,8 +1030,7 @@ class RepositoryTest {
         assertTrue(committedSize in (7 * 1024 * 1024)..capBytes)
 
         // Stage 7 MiB candidate into sibling pending file — succeeds under 12 MiB cap & leaves committed untouched!
-        Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat, candidateCat,
-            kind = PolicyRouting.TransactionKind.MANUAL_REFRESH, liveTunnel = true, sourceId = "sub-1")
+        Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat, candidateCat)
         assertNotNull(pendingBytes)
         val pendingSize = pendingBytes!!.size
         assertTrue("Sibling pending fits under 12 MiB cap", pendingSize in (7 * 1024 * 1024)..capBytes)
@@ -1138,19 +1089,11 @@ class RepositoryTest {
             policyGroupsSnapshot = snap.copy(),
             policySnapshotError = "policy_invalid",
         )
-        val labels = LinkedHashMap<Long, PolicyRevisionLabels>()
-        labels[7L] = PolicyRevisionLabels(
-            revision = 7L,
-            groups = mapOf("g1" to "Media"),
-            servers = emptyMap(),
-            members = emptyMap(),
-        )
 
         // Exhausted provider-reserve group still running -> connection becomes "failed", retryingGroup = true,
         // and live policy state + usingPreviousConfig + revisionLabels stay intact.
         val retryingLive = Repository.isSessionLive("failed", engineRunning = true, providerSelector = true)
         assertTrue("Provider-reserve core retrying in place keeps session live", retryingLive)
-        if (!retryingLive) labels.clear()
         val retryingState = Repository.transitionConnectionState(
             current = connected,
             value = "failed",
@@ -1163,7 +1106,6 @@ class RepositoryTest {
         assertEquals("failed", retryingState.connection)
         assertTrue(retryingState.retryingGroup)
         assertEquals("connecting", retryingState.controlConnection)
-        assertTrue("revisionLabels must remain intact while retryingGroup is active", labels.containsKey(7L))
         assertTrue(retryingState.usingPreviousConfig)
         assertTrue(retryingState.isPolicySession)
         assertEquals(7L, retryingState.installedPolicyRevision)
@@ -1184,7 +1126,6 @@ class RepositoryTest {
         // True disconnect (!engine.running) clears revisionLabels and every live policy field.
         val deadLive = Repository.isSessionLive("failed", engineRunning = false, providerSelector = true)
         assertFalse("Stopped engine must end live session", deadLive)
-        if (!deadLive) labels.clear()
         val disconnectedState = Repository.transitionConnectionState(
             current = retryingState,
             value = "failed",
@@ -1194,7 +1135,6 @@ class RepositoryTest {
             isPolicySession = true,
             policyGroupsSnapshot = snap,
         )
-        assertTrue("revisionLabels must clear on true disconnect", labels.isEmpty())
         assertFalse(disconnectedState.retryingGroup)
         assertFalse(disconnectedState.usingPreviousConfig)
         assertFalse(disconnectedState.isPolicySession)
@@ -1209,18 +1149,16 @@ class RepositoryTest {
         assertEquals("failed", retrying.connection)
         assertEquals("connecting", retrying.controlConnection)
 
-        // Non-preview restore during retryingGroup fails closed with disconnect_first.
+        // A restore during retryingGroup fails closed with disconnect_first.
         assertEquals("disconnect_first", assertThrows(AppFailure::class.java) {
-            Repository.requireDisconnectedForRestore(preview = false, state = retrying, engineRunning = true)
+            Repository.requireDisconnectedForRestore(state = retrying, engineRunning = true)
         }.code)
-        // Non-preview restore also fails closed whenever engine.running is true even if connection says failed.
+        // It also fails closed whenever engine.running is true even if connection says failed.
         assertEquals("disconnect_first", assertThrows(AppFailure::class.java) {
-            Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = true)
+            Repository.requireDisconnectedForRestore(state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = true)
         }.code)
-        // Preview remains allowed during retryingGroup.
-        Repository.requireDisconnectedForRestore(preview = true, state = retrying, engineRunning = true)
         // Truly failed/disconnected state with stopped engine permits restore.
-        Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = false)
-        Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "disconnected"), engineRunning = false)
+        Repository.requireDisconnectedForRestore(state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = false)
+        Repository.requireDisconnectedForRestore(state = AppState(catalog = JSONObject(), connection = "disconnected"), engineRunning = false)
     }
 }

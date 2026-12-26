@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -16,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xtls/libxray/update"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -126,9 +126,6 @@ func (l *serviceLimiter) reserve(slot *serviceChildSlot, exitWait time.Duration)
 				return nil, nil, false
 			}
 			waitMs := uint32(exitWait.Milliseconds())
-			if waitMs == 0 {
-				waitMs = 1
-			}
 			_, _ = windows.WaitForSingleObject(watch, waitMs)
 			windows.CloseHandle(watch)
 			l.mu.Lock()
@@ -388,13 +385,11 @@ func awaitServiceClient(handle, event, stop windows.Handle) (bool, error) {
 func rejectBusyServiceClient(handle windows.Handle, track func(*os.File) (func(), bool)) {
 	pipe := os.NewFile(uintptr(handle), "elarni-vpn-service")
 	defer pipe.Close()
-	if track != nil {
-		untrack, ok := track(pipe)
-		if !ok {
-			return
-		}
-		defer untrack()
+	untrack, ok := track(pipe)
+	if !ok {
+		return
 	}
+	defer untrack()
 	if pipe.SetDeadline(time.Now().Add(500*time.Millisecond)) != nil {
 		return
 	}
@@ -416,13 +411,11 @@ func rejectBusyServiceClient(handle windows.Handle, track func(*os.File) (func()
 func answerServiceClient(handle windows.Handle, users []string, hooks vpnServiceHooks, limiter *serviceLimiter, track func(*os.File) (func(), bool)) {
 	pipe := os.NewFile(uintptr(handle), "elarni-vpn-service")
 	defer pipe.Close()
-	if track != nil {
-		untrack, ok := track(pipe)
-		if !ok {
-			return
-		}
-		defer untrack()
+	untrack, ok := track(pipe)
+	if !ok {
+		return
 	}
+	defer untrack()
 	// A stalled broker holds up its worker slot only briefly.
 	if pipe.SetDeadline(time.Now().Add(5*time.Second)) != nil {
 		return
@@ -521,7 +514,7 @@ func answerServiceRequest(handle windows.Handle, users []string, hooks vpnServic
 		return reply, child, release
 	case "update":
 		// The helper trusts nothing in the directory but the release key's signature.
-		if hooks.update == nil || !updateArgument(request.Directory) {
+		if hooks.update == nil || !update.ValidLocalDirectory(request.Directory) {
 			return rejected, 0, nil
 		}
 		commit, release, ok := limiter.reserveUpdate()
@@ -755,9 +748,7 @@ func setVPNService(payload json.RawMessage) (any, error) {
 	var request struct {
 		Enabled bool `json:"enabled"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil {
+	if decodeStrictJSON(payload, &request) != nil {
 		return nil, errors.New("invalid_vpn_request")
 	}
 	account, err := currentAccount()

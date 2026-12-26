@@ -36,6 +36,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   it again or hide the notice.
 - When a Trojan server with Mux on passes no traffic, Home says that Mux may be the cause and offers to turn it off: Xray
   servers from 26.12.22 refuse such connections.
+- A server imported as a complete Xray configuration connects without its `api`, `metrics`, `version` and `geodata` sections: the core no
+  longer contains these parts.
+- For contributors: the repository is about 100,000 lines smaller. Upstream code that Elarni never runs (among it the XDRIVE transport) is
+  not copied into `Vendor/` any more, and duplicated or unneeded code, tests and helpers of our own are gone.
 
 ### Fixed
 
@@ -130,6 +134,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the current one runs.
 - For contributors: a development build that was killed no longer blocks the next one, `scripts/check-mac` cannot start two runs at
   once, and source packages contain `design/`.
+- All platforms: a specially made geofile of under 1 MB can no longer make Elarni use gigabytes of memory while it lists the
+  file's categories; the file is refused.
 
 ## 0.8.0 - 2026-12-24
 

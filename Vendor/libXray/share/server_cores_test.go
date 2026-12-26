@@ -211,15 +211,7 @@ func TestImportedClientsReachUpstreamServerCores(t *testing.T) {
 					}
 					clientPort = mlkemOnlyGate(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 				}
-				imported, err := ImportClientProfiles(fixture.client(clientPort))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var profile object
-				if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-					t.Fatal(err)
-				}
-				profile["log"] = object{"loglevel": "none"}
+				profile := importedTrafficProfile(t, fixture.client(clientPort))
 				client, _ := startTrafficCore(t, profile)
 				for _, address := range []string{"127.0.0.1", "::1"} {
 					trafficRoundTrip(t, client, "tcp", address)

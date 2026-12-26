@@ -99,11 +99,11 @@ var systemNetwork struct {
 
 // SetSystemDNSNetwork makes network what System DNS asks, nil none. Every call is a new resolver
 // generation: the core takes no answer a replaced network gives, and that network's questions end
-// at once. The returned function removes network, unless another took its place.
+// at once.
 //
 // The replaced network's questions are cancelled after the lock is let go: a platform may hold its
 // own lock while it answers (Android's DnsResolver does), and its answer needs this one.
-func SetSystemDNSNetwork(network SystemDNSNetwork) (remove func()) {
+func SetSystemDNSNetwork(network SystemDNSNetwork) {
 	systemNetwork.Lock()
 	previous := systemNetwork.resolver
 	systemNetwork.resolver = nil
@@ -116,26 +116,11 @@ func SetSystemDNSNetwork(network SystemDNSNetwork) (remove func()) {
 		systemNetwork.resolver = &networkResolver{network: network, pending: map[int64]chan []byte{}}
 		systemNetwork.remove = features_dns.SetSystemResolver(systemNetwork.resolver)
 	}
-	current := systemNetwork.resolver
 	systemNetwork.Unlock()
 	if previous != nil {
 		previous.close()
 	}
-	return func() {
-		systemNetwork.Lock()
-		if current == nil || systemNetwork.resolver != current {
-			systemNetwork.Unlock()
-			return
-		}
-		systemNetwork.resolver = nil
-		systemNetwork.remove()
-		systemNetwork.remove = nil
-		systemNetwork.Unlock()
-		current.close()
-	}
 }
-
-func resetSystemDNSNetwork() { SetSystemDNSNetwork(nil) }
 
 func currentNetworkResolver() *networkResolver {
 	systemNetwork.Lock()

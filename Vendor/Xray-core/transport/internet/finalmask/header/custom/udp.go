@@ -110,9 +110,6 @@ func (c *udpCustomClientConn) ReadFrom(p []byte) (n int, addr net.Addr, err erro
 			continue
 		}
 
-		if n < c.header.read {
-			continue
-		}
 		copied := copy(p, b[c.header.read:n])
 		return copied, addr, nil
 	}
@@ -251,9 +248,6 @@ func (c *udpCustomServerConn) ReadFrom(p []byte) (n int, addr net.Addr, err erro
 			continue
 		}
 
-		if n < c.header.read {
-			continue
-		}
 		copied := copy(p, b[c.header.read:n])
 		return copied, addr, nil
 	}
@@ -368,7 +362,6 @@ type udpCustomStandaloneClientConn struct {
 type udpStandalonePacket struct {
 	data []byte
 	addr net.Addr
-	err  error
 }
 
 type udpStandaloneWaiter struct {
@@ -430,13 +423,7 @@ func (c *udpCustomStandaloneClientConn) ReadFrom(p []byte) (n int, addr net.Addr
 			c.mu.Lock()
 			readerErr := c.readerErr
 			c.mu.Unlock()
-			if readerErr != nil {
-				return 0, nil, readerErr
-			}
-			return 0, nil, net.ErrClosed
-		}
-		if packet.err != nil {
-			return 0, packet.addr, packet.err
+			return 0, nil, readerErr
 		}
 		if len(packet.data) > len(p) {
 			copy(p, packet.data[:len(p)])
@@ -570,10 +557,6 @@ func (c *udpCustomStandaloneClientConn) readerLoop(queue chan udpStandalonePacke
 		n, addr, err := c.PacketConn.ReadFrom(buf)
 		if err != nil {
 			c.finishReader(err)
-			select {
-			case queue <- udpStandalonePacket{addr: addr, err: err}:
-			default:
-			}
 			close(queue)
 			return
 		}
@@ -626,9 +609,6 @@ func (c *udpCustomStandaloneClientConn) tryCompleteHandshake(addr net.Addr, data
 }
 
 func (c *udpCustomStandaloneClientConn) finishReader(err error) {
-	if err == nil {
-		err = net.ErrClosed
-	}
 	c.mu.Lock()
 	if c.readerErr == nil {
 		c.readerErr = err

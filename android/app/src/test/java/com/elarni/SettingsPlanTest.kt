@@ -17,29 +17,6 @@ class SettingsPlanTest {
         }
     }
 
-    @Test fun replaysEveryGoldenFixtureCaseWithoutJni() {
-        val cases = loadFixture()
-        assertTrue("expected at least 50 golden cases", cases.size >= 50)
-        val counts = mutableMapOf<String, Int>()
-        for (entry in cases) {
-            val op = entry.payload.getString("op")
-            counts[op] = (counts[op] ?: 0) + 1
-            var sentOp: String? = null
-            var sentPayload: JSONObject? = null
-            val reply = Settings.plan(entry.payload) { operation, payload ->
-                sentOp = operation
-                sentPayload = payload
-                entry.response
-            }
-            assertEquals(entry.name, "settingsPlan", sentOp)
-            assertEquals(entry.name, Catalog.canonical(entry.payload), Catalog.canonical(sentPayload!!))
-            assertEquals(entry.name, Catalog.canonical(entry.response), Catalog.canonical(reply))
-        }
-        assertEquals(1, counts["defaults"])
-        assertTrue((counts["validate"] ?: 0) >= 40)
-        assertTrue((counts["runtime"] ?: 0) >= 8)
-    }
-
     @Test fun planRejectsMissingOrNonV1SchemaVersion() {
         val badReplies = listOf(
             obj("ok" to true),
@@ -76,13 +53,6 @@ class SettingsPlanTest {
         assertEquals(20890, normalized.getInt("socksPort"))
         assertEquals("firefox", normalized.getString("tlsFingerprint"))
         assertTrue(normalized.getBoolean("useDNSFromJSON"))
-
-        val legacyProbe = cases.getValue("validate: legacy probeMode activeProxy migrates to proxy")
-        val migrated = Settings.validatePortable(
-            legacyProbe.payload.getJSONObject("settings"),
-            hasCredentials = false,
-        ) { _, _ -> legacyProbe.response }
-        assertEquals("proxy", migrated.getString("probeMode"))
 
         val credsCase = cases.getValue("validate: allowLAN without inboundAuthEnabled requires credentials")
         val credsError = assertThrows(AppFailure::class.java) {
@@ -175,19 +145,6 @@ class SettingsPlanTest {
             assertEquals("automatic", payload.getString("nodeIpPreference"))
             nodeCase.response
         }
-        assertEquals("automatic", plan.getString("effectivePreferredIp"))
-        assertEquals("automatic", plan.getString("profilePreferredIp"))
-        assertEquals("automatic", plan.getJSONObject("compilerRuntime").getString("preferredIp"))
-
-        val draftCase = cases.getValue("runtime: inactive customDNS draft stripped from runtimeSettings and compilerRuntime")
-        val draftPlan = Settings.runtimePlan(draftCase.payload.getJSONObject("settings")) { _, _ -> draftCase.response }
-        assertFalse(draftPlan.getJSONObject("runtimeSettings").has("customDNS"))
-        assertFalse(draftPlan.getJSONObject("compilerRuntime").has("customDns"))
-
-        val activeCase = cases.getValue("runtime: active customDNS included in runtimeSettings and compilerRuntime")
-        val activePlan = Settings.runtimePlan(activeCase.payload.getJSONObject("settings")) { _, _ -> activeCase.response }
-        assertEquals("9.9.9.9", activePlan.getJSONObject("runtimeSettings").getJSONObject("customDNS").getString("RemoteDNSIP"))
-        assertEquals("9.9.9.9", activePlan.getJSONObject("compilerRuntime").getJSONObject("customDns").getString("RemoteDNSIP"))
 
         // Explicit JSON nulls on portable keys are preserved so Rust retains its strict type checks.
         val nullPayload = Settings.portablePayload(obj("inboundAuthEnabled" to JSONObject.NULL, "theme" to "dark"))

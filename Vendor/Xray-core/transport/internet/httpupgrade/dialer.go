@@ -40,7 +40,6 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
 		if err != nil {
 			c.handshakeErr = err
-			c.First = false
 			c.mu.Unlock()
 			return 0, err
 		}
@@ -48,7 +47,6 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
 			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
 			c.handshakeErr = errors.New("unrecognized reply")
-			c.First = false
 			c.mu.Unlock()
 			return 0, c.handshakeErr
 		}
@@ -62,20 +60,12 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 		}
 	}
 	if c.reader != nil {
-		if len(b) == 0 {
-			c.mu.Unlock()
-			return 0, nil
+		n, err := c.reader.Read(b[:min(c.reader.Buffered(), len(b))])
+		if c.reader.Buffered() == 0 {
+			c.reader = nil
 		}
-		avail := c.reader.Buffered()
-		if avail > 0 {
-			n, err := c.reader.Read(b[:min(avail, len(b))])
-			if c.reader.Buffered() == 0 {
-				c.reader = nil
-			}
-			c.mu.Unlock()
-			return n, err
-		}
-		c.reader = nil
+		c.mu.Unlock()
+		return n, err
 	}
 	c.mu.Unlock()
 	return c.Conn.Read(b)

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/netip"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +16,6 @@ import (
 	"unsafe"
 
 	libdns "github.com/xtls/libxray/dns"
-	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	features_dns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport/internet"
@@ -158,8 +156,7 @@ func boolValue(value bool) int64 {
 	return 0
 }
 
-// physicalDNSServers are the DNS servers of the interface with index, as readPhysicalDNSServers
-// filters them, and the interface's GUID.
+// physicalDNSServers are the DNS servers of the interface with index (adapterDNSServers) and the interface's GUID.
 func physicalDNSServers(index uint32) (*windows.GUID, []netip.Addr, error) {
 	adapters, err := winipcfg.GetAdaptersAddresses(windows.AF_UNSPEC, winipcfg.GAAFlagDefault)
 	if err != nil {
@@ -174,22 +171,7 @@ func physicalDNSServers(index uint32) (*windows.GUID, []netip.Addr, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		var servers []netip.Addr
-		for dns := adapter.FirstDNSServerAddress; dns != nil; dns = dns.Next {
-			address, ok := netip.AddrFromSlice(dns.Address.IP())
-			if !ok {
-				continue
-			}
-			address = address.Unmap()
-			if address.IsUnspecified() || address.IsMulticast() || siteLocal.Contains(address) || address.String() == share.TunDNS4 || address.String() == share.TunDNS6 {
-				continue
-			}
-			if address.Is6() && address.IsLinkLocalUnicast() {
-				address = address.WithZone(strconv.Itoa(int(adapter.IPv6IfIndex)))
-			}
-			servers = append(servers, address)
-		}
-		return &guid, servers, nil
+		return &guid, adapterDNSServers(adapter), nil
 	}
 	return nil, nil, errors.New("physical interface not found")
 }

@@ -65,10 +65,7 @@ func sweptAccount(l Limits) (*account, *testClock) {
 // A question counts as sent once a UDP socket took its write. One whose write failed counts apart, and only a
 // question that left can expire.
 func TestCountsTellUDPWritesFromFailedSends(t *testing.T) {
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	domain := testDomain(t)
 	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
 	on := func(conn net.PacketConn) Resolver {
 		r, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
@@ -101,10 +98,7 @@ func TestCountsTellUDPWritesFromFailedSends(t *testing.T) {
 // never took its turn is unsent: at Close, or at its deadline while its resolver held it. None of those
 // expires, and neither do the questions still unanswered at Close.
 func TestCountsTellRefusedDelayedAndUnsentQuestions(t *testing.T) {
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	domain := testDomain(t)
 	fake := func(gate chan struct{}) *fakeResolver {
 		return &fakeResolver{addr: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, gate: gate, answers: make(chan []byte), closeCh: make(chan struct{})}
 	}
@@ -134,12 +128,7 @@ func TestCountsTellRefusedDelayedAndUnsentQuestions(t *testing.T) {
 		return held.calls == 1
 	})
 	clock.advance(pendingTTL)
-	eventually(t, "the sweep kept the question past its deadline", func() bool {
-		table := &c.pending[0]
-		table.mu.Lock()
-		defer table.mu.Unlock()
-		return len(table.m) == 0
-	})
+	eventually(t, "the sweep kept the question past its deadline", func() bool { return waiting(c) == 0 })
 	close(held.gate)
 	countsAre(t, c.counts, Counters{Clients: 1, Unsent: 1})
 }
@@ -184,10 +173,7 @@ func (c *gatedPacketConn) Close() error {
 
 func newUDPLoopback(t *testing.T, sweepEvery time.Duration) *udpLoopback {
 	t.Helper()
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	domain := testDomain(t)
 	server, err := gonet.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -267,9 +253,9 @@ func (f *udpLoopback) send(b []byte) {
 	}
 }
 
-// waiting is the number of questions the resolver is still to answer.
-func (f *udpLoopback) waiting() int {
-	table := &f.c.pending[0]
+// waiting is the number of questions the first resolver of c is still to answer.
+func waiting(c *xdnsClient) int {
+	table := &c.pending[0]
 	table.mu.Lock()
 	defer table.mu.Unlock()
 	return len(table.m)
@@ -306,10 +292,7 @@ func TestCountsTellAnswersFromRejectedRepliesAndExpiries(t *testing.T) {
 // A question handed to a TCP or HTTPS worker may never leave: the worker's dial may fail, or a DoH cooldown
 // drop it. It counts as handed over and does not expire, as only a UDP write is known to leave (Elarni).
 func TestHandedOverQuestionsDoNotExpire(t *testing.T) {
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	domain := testDomain(t)
 	var dials atomic.Int32
 	tcp, err := newTCPResolver(&ResolverProto{Type: "tcp", Addr: "127.0.0.1:53", Worker: 1}, &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
 		dials.Add(1)
@@ -336,12 +319,7 @@ func TestHandedOverQuestionsDoNotExpire(t *testing.T) {
 			}
 			countsAre(t, c.counts, Counters{Clients: 1, HandedOver: 1})
 			clock.advance(pendingTTL)
-			eventually(t, "the sweep kept the question past its deadline", func() bool {
-				table := &c.pending[0]
-				table.mu.Lock()
-				defer table.mu.Unlock()
-				return len(table.m) == 0
-			})
+			eventually(t, "the sweep kept the question past its deadline", func() bool { return waiting(c) == 0 })
 			countsAre(t, c.counts, Counters{Clients: 1, HandedOver: 1})
 		})
 	}
@@ -363,7 +341,7 @@ func TestCountsTellAnExpiryWhileTheWriteReturns(t *testing.T) {
 	f.hold()
 	f.write("swept")
 	f.clock.advance(pendingTTL)
-	eventually(t, "the sweep kept the question past its deadline", func() bool { return f.waiting() == 0 })
+	eventually(t, "the sweep kept the question past its deadline", func() bool { return waiting(f.c) == 0 })
 	f.release()
 	countsAre(t, f.c.counts, Counters{Clients: 1, Sent: 2, Answered: 1, Expired: 1})
 	f.clock.advance(pendingTTL)
@@ -417,7 +395,7 @@ func TestErrorsAndLogsOfTheClientNameNoResolver(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resolver.Close()
-	if err := resolver.Send([]byte("query"), time.Time{}, atOnce); err != nil {
+	if err := resolver.Send([]byte("query"), farDeadline(), atOnce); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "the failed query was not logged", func() bool { return strings.Contains(logs(), "xdns: a query to a resolver failed") })

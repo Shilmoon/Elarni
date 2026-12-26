@@ -247,12 +247,7 @@ object UpdateCheck {
                 if (app != null) prefs(app).edit().remove(RECONNECT).apply()
                 staged = null
                 stage.value = "none"
-            } else if (app != null) {
-                failed(app)
-            } else {
-                installable.value = false
-                stage.value = "failed"
-            }
+            } else if (app != null) failed(app)
         }
     }
 
@@ -266,13 +261,6 @@ object UpdateCheck {
 
     /** Android asked its user, who has not answered or said no: Install stays on Home. */
     fun waiting(context: Context, asked: Boolean) { if (!asked) prefs(context).edit().remove(RECONNECT).apply(); if (stage.value == "installing") stage.value = "ready" }
-
-    /** Whether the build that replaced this one starts the tunnel again: its user tapped Install while connected, within the last ten minutes. */
-    fun reconnects(context: Context): Boolean {
-        val marked = prefs(context).getLong(RECONNECT, 0)
-        prefs(context).edit().remove(RECONNECT).apply()
-        return clock() - marked in 0..600_000
-    }
 
     /** Non-consuming check for a fresh post-update reconnect marker; clears expired markers without dropping live ones. */
     internal fun hasPendingReconnect(context: Context): Boolean {
@@ -341,33 +329,9 @@ class UpdateReceiver : BroadcastReceiver() {
             // Check without consuming so a durable handoff still sees the marker if goAsync() times out.
             if (!UpdateCheck.hasPendingReconnect(context)) return
             val app = context.applicationContext as ElarniApplication
-            val xrayTunEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
-            val hasSelection = java.util.concurrent.atomic.AtomicBoolean(false)
             // Android lets this broadcast start the VPN/local-proxy foreground service from the background.
-            dispatchAsync(
-                app.repository.scope,
-                handoff = {
-                    handoffConnectWork(
-                        app = app,
-                        action = ACTION_CONNECT,
-                        xrayTunEnabled = xrayTunEnabled.get(),
-                        hasSelection = hasSelection.get(),
-                        jobId = BroadcastWorkJobService.JOB_UPDATE_RECONNECT,
-                        workKind = BroadcastWorkJobService.WORK_UPDATE_RECONNECT
-                    )
-                },
-                prepare = {
-                    app.repository.awaitReady()
-                    if (!UpdateCheck.hasPendingReconnect(app)) {
-                        false
-                    } else {
-                        val catalog = Catalog(app.repository.state.value.catalog)
-                        xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
-                        hasSelection.set(catalog.selected.isNotEmpty())
-                        true
-                    }
-                }
-            ) {
+            dispatchConnect(app, BroadcastWorkJobService.JOB_UPDATE_RECONNECT, BroadcastWorkJobService.WORK_UPDATE_RECONNECT,
+                prepare = { _, _ -> ACTION_CONNECT.takeIf { UpdateCheck.hasPendingReconnect(app) } }) {
                 UpdateCheck.reconnectAfterUpdate(app)
             }
             return

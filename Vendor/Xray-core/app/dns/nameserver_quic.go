@@ -80,37 +80,31 @@ func (s *QUICNameServer) Name() string {
 // in-flight handshake from the previous generation after grace.
 func (s *QUICNameServer) retire(grace time.Duration) {
 	s.Lock()
+	if s.closed {
+		s.Unlock()
+		return
+	}
 	s.epoch++
 	old := s.connection
 	s.connection = nil
 	oldDialing := s.dialing
 	s.dialing = nil
 	oldDialCancel := s.dialCancel
-	if !s.closed {
-		s.dialCtx, s.dialCancel = context.WithCancel(s.ctx)
-	} else {
-		s.dialCancel = nil
-	}
+	s.dialCtx, s.dialCancel = context.WithCancel(s.ctx)
 	s.Unlock()
 	if oldDialing != nil {
 		close(oldDialing)
 	}
 	if old == nil && oldDialing == nil {
-		if oldDialCancel != nil {
-			oldDialCancel()
-		}
+		oldDialCancel()
 		return
 	}
-	if old != nil || oldDialCancel != nil {
-		s.retired.after(grace, func() {
-			if oldDialCancel != nil {
-				oldDialCancel()
-			}
-			if old != nil {
-				_ = old.CloseWithError(0, "")
-			}
-		})
-	}
+	s.retired.after(grace, func() {
+		oldDialCancel()
+		if old != nil {
+			_ = old.CloseWithError(0, "")
+		}
+	})
 }
 
 // Close implements common.Closable. Never blocks on an in-flight QUIC handshake.
@@ -126,19 +120,11 @@ func (s *QUICNameServer) Close() error {
 	s.connection = nil
 	oldDialing := s.dialing
 	s.dialing = nil
-	cancel := s.cancel
-	dialCancel := s.dialCancel
-	s.dialCancel = nil
 	s.Unlock()
 	if oldDialing != nil {
 		close(oldDialing)
 	}
-	if dialCancel != nil {
-		dialCancel()
-	}
-	if cancel != nil {
-		cancel()
-	}
+	s.cancel()
 	s.retired.closeNow()
 	if old != nil {
 		_ = old.CloseWithError(0, "")
@@ -369,12 +355,6 @@ func (s *QUICNameServer) getConnection(ctx context.Context) (*quic.Conn, error) 
 			}
 			continue
 		}
-		if s.connection != nil && isActive(s.connection) {
-			existing := s.connection
-			s.Unlock()
-			_ = conn.CloseWithError(0, "")
-			return existing, nil
-		}
 		s.connection = conn
 		s.Unlock()
 		return conn, nil
@@ -384,7 +364,7 @@ func (s *QUICNameServer) getConnection(ctx context.Context) (*quic.Conn, error) 
 func (s *QUICNameServer) dialConnection(reqCtx, srvCtx context.Context) (*quic.Conn, error) {
 	conn, err := s.openConnection(reqCtx, srvCtx)
 	if err != nil {
-		if (reqCtx != nil && reqCtx.Err() != nil) || srvCtx.Err() != nil {
+		if reqCtx.Err() != nil || srvCtx.Err() != nil {
 			return nil, err
 		}
 		// This does not look too nice, but QUIC (or maybe quic-go)
@@ -403,17 +383,12 @@ func (s *QUICNameServer) dialConnection(reqCtx, srvCtx context.Context) (*quic.C
 func (s *QUICNameServer) openConnection(reqCtx, srvCtx context.Context) (*quic.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(srvCtx, handshakeTimeout)
 	defer cancel()
-	if reqCtx != nil {
-		if deadline, ok := reqCtx.Deadline(); ok {
-			var dlCancel context.CancelFunc
-			dialCtx, dlCancel = context.WithDeadline(dialCtx, deadline)
-			defer dlCancel()
-		}
-		if reqCtx.Done() != nil {
-			stop := context.AfterFunc(reqCtx, cancel)
-			defer stop()
-		}
+	if deadline, ok := reqCtx.Deadline(); ok {
+		var dlCancel context.CancelFunc
+		dialCtx, dlCancel = context.WithDeadline(dialCtx, deadline)
+		defer dlCancel()
 	}
+	defer context.AfterFunc(reqCtx, cancel)()
 	tlsConfig := tls.Config{}
 	quicConfig := &quic.Config{
 		HandshakeIdleTimeout: handshakeTimeout,

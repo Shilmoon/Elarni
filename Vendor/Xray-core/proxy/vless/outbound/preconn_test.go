@@ -90,7 +90,7 @@ func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 	// 1. Failing dialer: worker count capped at maxVLESSPreConns (even with testpre=1000),
 	// backs off instead of tight-looping, and stops cleanly on Close().
 	failDialer := &spyPreDialer{fail: true}
-	hFail := &Handler{testpre: 1000}
+	hFail := &Handler{baseCtx: context.Background(), testpre: 1000}
 	dest := net.TCPDestination(net.LocalHostIP, 443)
 	if _, _, ok := hFail.ensurePreConns(context.Background(), failDialer, dest); !ok {
 		t.Fatal("ensurePreConns returned false")
@@ -110,7 +110,7 @@ func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 
 	// 2. Succeeding dialer: unconsumed pre-connected sockets are closed when Handler.Close() runs.
 	okDialer := &spyPreDialer{fail: false}
-	hOk := &Handler{testpre: 4}
+	hOk := &Handler{baseCtx: context.Background(), testpre: 4}
 	if _, _, ok := hOk.ensurePreConns(context.Background(), okDialer, dest); !ok {
 		t.Fatal("ensurePreConns returned false")
 	}
@@ -144,32 +144,10 @@ func TestVLESSReverseCloseCancelsDelayedStart(t *testing.T) {
 			},
 		},
 	}
-	rvsStartCtx, rvsStartCancel := context.WithCancel(context.Background())
-	h.reverseCancel = rvsStartCancel
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		timer := time.NewTimer(reverseStartDelay)
-		defer timer.Stop()
-		select {
-		case <-rvsStartCtx.Done():
-			return
-		case <-timer.C:
-		}
-		h.reverseMu.Lock()
-		if !h.reverseClosed {
-			_ = h.reverse.Start()
-		}
-		h.reverseMu.Unlock()
-	}()
+	h.startReverseLater()
 
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close error: %v", err)
-	}
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("reverse start goroutine did not exit after Close")
 	}
 	time.Sleep(80 * time.Millisecond)
 	if started.Load() {

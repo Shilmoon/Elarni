@@ -407,7 +407,7 @@ func TestACutEndsTheReplyThatASlowAppStillReads(t *testing.T) {
 			common.Must(rules.ReloadRules(&router.Config{Rule: []*router.RoutingRule{fromPort("elarni-per-app-listed-0", 40001, "block")}}, false))
 			s.CloseMovedPerAppConnections()
 		}},
-		{"a server change", switched, func() { s.CloseConnectionsThrough("other") }},
+		{"a server change", switched, func() { s.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{SelectedTag: "other"}) }},
 		{"the end of the TUN", stopped, func() { first.Close() }},
 		{"the end of the core", last, func() { s.DefaultDispatcher.Close() }},
 	} {

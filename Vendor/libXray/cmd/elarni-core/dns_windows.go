@@ -33,6 +33,27 @@ import (
 
 var siteLocal = netip.MustParsePrefix("fec0::/10")
 
+// adapterDNSServers are the adapter's own DNS servers: without the tunnel's, and a link-local one with its zone.
+func adapterDNSServers(adapter *winipcfg.IPAdapterAddresses) (servers []netip.Addr) {
+	for dns := adapter.FirstDNSServerAddress; dns != nil; dns = dns.Next {
+		address, ok := netip.AddrFromSlice(dns.Address.IP())
+		if !ok {
+			continue
+		}
+		address = address.Unmap()
+		// Windows lists deprecated site-local placeholders on interfaces without IPv6
+		// DNS; Go's own resolver skips fec0::/10 too.
+		if address.IsUnspecified() || address.IsMulticast() || siteLocal.Contains(address) || address.String() == share.TunDNS4 || address.String() == share.TunDNS6 {
+			continue
+		}
+		if address.Is6() && address.IsLinkLocalUnicast() {
+			address = address.WithZone(strconv.Itoa(int(adapter.IPv6IfIndex)))
+		}
+		servers = append(servers, address)
+	}
+	return servers
+}
+
 // Only the helper's system resolver changes. Windows applications still query
 // the TUN, and explicit profile DNS servers keep their configured routing.
 func readPhysicalDNSServers() ([]string, error) {
@@ -49,20 +70,7 @@ func readPhysicalDNSServers() ([]string, error) {
 		if adapter.OperStatus != winipcfg.IfOperStatusUp || isTunnelInterface(adapter.LUID, adapter.FriendlyName()) {
 			continue
 		}
-		for dns := adapter.FirstDNSServerAddress; dns != nil; dns = dns.Next {
-			address, ok := netip.AddrFromSlice(dns.Address.IP())
-			if !ok {
-				continue
-			}
-			address = address.Unmap()
-			// Windows lists deprecated site-local placeholders on interfaces without IPv6
-			// DNS; Go's own resolver skips fec0::/10 too.
-			if address.IsUnspecified() || address.IsMulticast() || siteLocal.Contains(address) || address.String() == share.TunDNS4 || address.String() == share.TunDNS6 {
-				continue
-			}
-			if address.Is6() && address.IsLinkLocalUnicast() {
-				address = address.WithZone(strconv.Itoa(int(adapter.IPv6IfIndex)))
-			}
+		for _, address := range adapterDNSServers(adapter) {
 			server := net.JoinHostPort(address.String(), "53")
 			if !seen[server] {
 				servers = append(servers, server)
@@ -255,8 +263,6 @@ func prepareGuardRoot(helperRoot string) (string, error) {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		return "", err
 	}
-	// Remove any legacy world-readable lock file left directly under helperRoot by older versions.
-	_ = os.Remove(filepath.Join(helperRoot, ".dns-guard-lock"))
 	return guardDir, nil
 }
 
@@ -509,33 +515,29 @@ func readGuardOwnerFallback() (string, error) {
 	return readGuardOwnerMarker(path)
 }
 
-func writeGuardOwnerFile(target, tmp, eventName string) error {
+// moveFile renames a file durably (os.Rename does not write through).
+func moveFile(from, to string, flags uint32) error {
+	source, err := windows.UTF16PtrFromString(from)
+	if err != nil {
+		return err
+	}
+	target, err := windows.UTF16PtrFromString(to)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFileEx(source, target, flags|windows.MOVEFILE_WRITE_THROUGH)
+}
+
+func writeGuardOwnerFile(target, eventName string) error {
+	tmp := target + ".tmp"
 	if err := os.WriteFile(tmp, []byte(eventName+"\n"), 0o600); err != nil {
 		return err
 	}
-	from, err := windows.UTF16PtrFromString(tmp)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	to, err := windows.UTF16PtrFromString(target)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+	if err := moveFile(tmp, target, windows.MOVEFILE_REPLACE_EXISTING); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
-}
-
-func writeGuardOwnerFallback(guardDir, eventName string) error {
-	return writeGuardOwnerFile(
-		filepath.Join(guardDir, ".dns-guard-owner"),
-		filepath.Join(guardDir, ".dns-guard-owner.tmp"),
-		eventName,
-	)
 }
 
 func writeGuardOwnerHint(eventName string) {
@@ -543,7 +545,7 @@ func writeGuardOwnerHint(eventName string) {
 	if err != nil {
 		return
 	}
-	_ = writeGuardOwnerFile(target, target+".tmp", eventName)
+	_ = writeGuardOwnerFile(target, eventName)
 }
 
 func lockGuardOwner() (string, func(), error) {
@@ -681,7 +683,7 @@ func claimGuard() (windows.Handle, error) {
 			}
 			return 0, fbErr
 		}
-		if writeErr := writeGuardOwnerFallback(guardDir, fallback); writeErr != nil {
+		if writeErr := writeGuardOwnerFile(filepath.Join(guardDir, ".dns-guard-owner"), fallback); writeErr != nil {
 			windows.CloseHandle(fallbackOwner)
 			return 0, writeErr
 		}
@@ -839,7 +841,6 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if err := addGuardFilters(engine, guardFilterKey, guardFilters(len(outside), len(others), protected), luid, others, outside); err != nil {
 		return err
 	}
-	runtime.KeepAlive(outside)
 	// Written first, so a crash right after the commit still leaves it for Repair. It keeps
 	// naming the fallback routes; without them it is empty, as before them.
 	if err := currentGuardMarker().write(named); err != nil {
@@ -951,10 +952,5 @@ func addGuardFilters(engine uintptr, key func(uint32) windows.GUID, filters []gu
 			return err
 		}
 	}
-	runtime.KeepAlive(outside)
-	runtime.KeepAlive(userSD)
-	runtime.KeepAlive(&userBlob)
-	runtime.KeepAlive(serviceSD)
-	runtime.KeepAlive(&serviceBlob)
 	return nil
 }

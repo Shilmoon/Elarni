@@ -886,13 +886,7 @@ func TestCloseCancelsHangingLocateAndKeepsServer(t *testing.T) {
 			return netip.AddrPort{}, binding{}, ctx.Err()
 		}
 
-		c := &Client{config: &ClientConfig{
-			Address:    xnet.NewIPOrDomain(xnet.DomainAddress("server.example.test")),
-			Port:       4433,
-			ServerName: "server.example.test",
-			Username:   "u",
-			Password:   "p",
-		}}
+		c := testClient(4433)
 
 		pickDone := make(chan error, 1)
 		go func() {
@@ -936,13 +930,8 @@ func TestCloseCancelsHangingLocateAndKeepsServer(t *testing.T) {
 			return nil, ctx.Err()
 		}
 
-		c := &Client{config: &ClientConfig{
-			Address:    xnet.NewIPOrDomain(xnet.DomainAddress("server.example.test")),
-			Port:       4433,
-			ServerName: "server.example.test",
-			Username:   "u",
-			Password:   "p",
-		}}
+		c := testClient(4433)
+		c.config.Address = xnet.NewIPOrDomain(xnet.DomainAddress("server.example.test"))
 
 		done := make(chan bool, 1)
 		go func() {

@@ -15,7 +15,7 @@ struct RoutingDetailView: View {
   @State private var resetting = false
   @State private var exporting = false
   private var profile: RoutingProfile? { model.routingProfiles.first { $0.id == profileID } }
-  private var resetMessage: String {
+  static func resetMessage(_ model: IOSAppModel, profileID: String) -> String {
     guard let preview = model.resetPreview(profileID: profileID), preview.hasPolicy,
           preview.removedCustomRules > 0 || preview.removedManagedBindings > 0 else {
       return String(localized: "Your edits to this profile will be replaced with the provider’s version.")
@@ -113,7 +113,7 @@ struct RoutingDetailView: View {
     }
     .confirmationDialog("Replace your edits with the provider’s version?", isPresented: $resetting, titleVisibility: .visible) {
       Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profileID) } } }
-    } message: { Text(resetMessage) }
+    } message: { Text(Self.resetMessage(model, profileID: profileID)) }
   }
 }
 
@@ -191,12 +191,7 @@ struct RoutingJSONEditor: View {
           }
         }
       }
-      .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
-        Button("Discard", role: .destructive) { dismiss() }
-        Button("Cancel", role: .cancel) {}
-      } message: {
-        Text("Changes to \(profileName) are not saved yet.")
-      }
+      .discardDialog($discarding, message: Text("Changes to \(profileName) are not saved yet.")) { dismiss() }
       .confirmationDialog("Remove bound downloaded list rules?", isPresented: $confirmingDiscardBoundLists, titleVisibility: .visible) {
         Button("Remove and save", role: .destructive) { save(discardRemovedPolicyRules: true) }
         Button("Cancel", role: .cancel) {}

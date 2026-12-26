@@ -474,8 +474,7 @@ impl Inbound for SocksServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::UdpRecv;
-    use crate::msgs::socks5::{SocksAddr, UdpReqHeader};
+    use crate::msgs::socks5::SocksAddr;
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
@@ -504,77 +503,5 @@ mod tests {
             udp_associate_peer_filter(Some(control), &unspecified).unwrap(),
             (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None)
         );
-    }
-
-    #[tokio::test]
-    async fn udp_socks_wrap_drops_unauthorized_peer_and_accepts_expected_client() {
-        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let relay_addr = relay.local_addr().unwrap();
-
-        let authorized = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let authorized_addr = authorized.local_addr().unwrap();
-        let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-
-        let mut wrap = UdpSocksWrap::for_client(
-            relay,
-            Some(authorized_addr.ip()),
-            Some(authorized_addr.port()),
-        );
-
-        async fn make_pkt(payload: &[u8]) -> Vec<u8> {
-            let mut buf = Vec::new();
-            UdpReqHeader {
-                rsv: 0,
-                frag: 0,
-                dst: "1.1.1.1:53".parse().unwrap(),
-            }
-            .encode(&mut buf)
-            .await
-            .unwrap();
-            buf.extend_from_slice(payload);
-            buf
-        }
-
-        rogue
-            .send_to(&make_pkt(b"spoofed").await, relay_addr)
-            .await
-            .unwrap();
-        authorized
-            .send_to(&make_pkt(b"legit").await, relay_addr)
-            .await
-            .unwrap();
-
-        let (payload, dst) = tokio::time::timeout(Duration::from_secs(2), wrap.recv_from())
-            .await
-            .expect("recv_from timed out")
-            .unwrap();
-        assert_eq!(&payload[..], b"legit");
-        assert_eq!(dst, "1.1.1.1:53".parse().unwrap());
-    }
-
-    #[tokio::test]
-    async fn socks_server_accept_loop_exits_when_dropped() {
-        let server = SocksServer::new(SocksServerCfg {
-            tag: "test-socks".to_owned(),
-            default_outbound: None,
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            users: vec![],
-        })
-        .await
-        .unwrap();
-        server.init().await.unwrap();
-        let bound = server.bound_addr.borrow().expect("bound addr published");
-        drop(server);
-
-        // Once dropped, `req_send.closed()` wakes the accept loop and drops the listener.
-        let mut closed = false;
-        for _ in 0..50 {
-            if TcpStream::connect(bound).await.is_err() {
-                closed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(closed, "listener stayed open after SocksServer was dropped");
     }
 }

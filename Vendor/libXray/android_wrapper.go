@@ -100,10 +100,6 @@ type SystemDNSNetwork interface {
 // leaves System DNS without one, so those names go to the profile's resolvers. Each call ends the
 // questions of the network it replaces, and the core takes none of their answers.
 func SetSystemDNSNetwork(network SystemDNSNetwork) {
-	if network == nil {
-		dns.SetSystemDNSNetwork(nil)
-		return
-	}
 	dns.SetSystemDNSNetwork(network)
 }
 

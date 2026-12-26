@@ -123,9 +123,6 @@ func (c *ClientSession) EncodeRequestBody(request *protocol.RequestHeader, write
 			NonceGenerator:          GenerateChunkNonce(c.requestBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
-		}
 		return crypto.NewAuthenticationWriter(auth, sizeParser, writer, request.Command.TransferType(), padding), nil
 	case protocol.SecurityType_CHACHA20_POLY1305:
 		aead, err := chacha20poly1305.New(GenerateChacha20Poly1305Key(c.requestBodyKey[:]))
@@ -135,9 +132,6 @@ func (c *ClientSession) EncodeRequestBody(request *protocol.RequestHeader, write
 			AEAD:                    aead,
 			NonceGenerator:          GenerateChunkNonce(c.requestBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationWriter(auth, sizeParser, writer, request.Command.TransferType(), padding), nil
 	default:
@@ -244,9 +238,6 @@ func (c *ClientSession) DecodeResponseBody(request *protocol.RequestHeader, read
 			NonceGenerator:          GenerateChunkNonce(c.responseBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
-		}
 		return crypto.NewAuthenticationReader(auth, sizeParser, reader, request.Command.TransferType(), padding), nil
 	case protocol.SecurityType_CHACHA20_POLY1305:
 		aead, _ := chacha20poly1305.New(GenerateChacha20Poly1305Key(c.responseBodyKey[:]))
@@ -255,9 +246,6 @@ func (c *ClientSession) DecodeResponseBody(request *protocol.RequestHeader, read
 			AEAD:                    aead,
 			NonceGenerator:          GenerateChunkNonce(c.responseBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationReader(auth, sizeParser, reader, request.Command.TransferType(), padding), nil
 	default:
@@ -269,9 +257,6 @@ func GenerateChunkNonce(nonce []byte, size uint32) crypto.BytesGenerator {
 	c := append([]byte(nil), nonce...)
 	count := uint16(0)
 	return func() []byte {
-		if len(c) < 2 || int(size) > len(c) {
-			return nil
-		}
 		binary.BigEndian.PutUint16(c, count)
 		count++
 		return c[:size]

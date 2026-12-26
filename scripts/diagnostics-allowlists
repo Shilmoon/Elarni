@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Generate diagnostics allowlist constants for Dart and Swift from design/diagnostics_allowlists.json.
 
-python3 scripts/diagnostics-allowlists          writes the generated files
-python3 scripts/diagnostics-allowlists --check  exits non-zero when one of them is out of date
+python3 scripts/diagnostics-allowlists  writes the generated files
 """
 import json
 from pathlib import Path
 import re
 import sys
+import textwrap
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / 'design/diagnostics_allowlists.json'
@@ -59,14 +59,8 @@ def load(source=SOURCE):
 
 
 def _wrap(items, quote, indent='    ', width=96):
-    lines, row = [], indent
-    for item in items:
-        token = f'{quote}{item}{quote},'
-        if row != indent and len(row) + 1 + len(token) > width:
-            lines.append(row); row = f'{indent}{token}'
-        else:
-            row = f'{row} {token}' if row != indent else f'{indent}{token}'
-    return lines + ([row] if row != indent else [])
+    return textwrap.wrap(' '.join(f'{quote}{item}{quote},' for item in items), width,
+                         initial_indent=indent, subsequent_indent=indent)
 
 def _dart_field(name, items, *, as_set):
     o, c = ('{', '}') if as_set else ('[', ']')
@@ -131,20 +125,13 @@ def outputs(source=SOURCE):
 
 
 def main(argv):
-    check = argv == ['--check']
-    if argv and not check:
+    if argv:
         raise SystemExit(__doc__)
-    stale = []
     for path, text in outputs().items():
         if path.is_file() and path.read_text(encoding='utf-8') == text:
             continue
-        if check:
-            stale.append(str(path.relative_to(ROOT)))
-        else:
-            path.write_text(text, encoding='utf-8', newline='\n')
-            print(f'wrote {path.relative_to(ROOT)}')
-    if stale:
-        raise SystemExit('Out of date (run python3 scripts/diagnostics-allowlists): ' + ', '.join(stale))
+        path.write_text(text, encoding='utf-8', newline='\n')
+        print(f'wrote {path.relative_to(ROOT)}')
 
 
 if __name__ == '__main__':

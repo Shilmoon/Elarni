@@ -6,11 +6,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeTest {
-    private fun failure(method: String, raw: String): String {
-        try { Native.decode(method, raw); fail("Expected AppFailure for $raw") }
-        catch (error: AppFailure) { return error.code }
-        throw AssertionError("Unreachable")
-    }
+    private fun failure(method: String, raw: String): String =
+        assertThrows("Expected AppFailure for $raw", AppFailure::class.java) { Native.decode(method, raw) }.code
 
     @Test fun assetErrorCodesPassThrough() {
         for (code in listOf("invalid_assets", "assets_unavailable", "input_too_large", "invalid_geodata", "missing_geodata", "fetch_cancelled")) {
@@ -60,11 +57,8 @@ class NativeTest {
         assertEquals("https://fixture.invalid/geosite.dat", review.url)
         assertEquals("geofile", review.kind)
         assertEquals(warning.toString(), review.warning.toString())
-        try {
+        assertEquals("invalid_assets", assertThrows(AppFailure::class.java) {
             Native.resourceReview(obj("warning" to warning, "file" to "unknown"), catalog, "r1", sources)
-            fail("Expected invalid_assets for unknown file")
-        } catch (error: AppFailure) {
-            assertEquals("invalid_assets", error.code)
-        }
+        }.code)
     }
 }

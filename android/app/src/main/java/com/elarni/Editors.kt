@@ -50,9 +50,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -250,6 +247,20 @@ private fun lines(value: String) = value.lines().map(String::trim).filter(String
     DisposableEffect(activity.interaction, dirty) {
         activity.interaction.leaveSave = if (dirty) { move -> latest(move) } else null
         onDispose { activity.interaction.leaveSave = null }
+    }
+}
+/** Leaving the page with unsaved edits to [name] (Back, another tab) asks to discard them first. */
+@Composable internal fun DiscardGuard(activity: MainActivity, dirty: Boolean, name: String) {
+    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
+    DisposableEffect(activity.interaction, dirty) {
+        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
+        onDispose { activity.interaction.leaveSave = null }
+    }
+    leaving?.let { move ->
+        AlertDialog({ leaving = null }, title = { Text(tr(R.string.discard_routing_changes)) }, text = { Text(tr(R.string.discard_routing_changes_message, name)) },
+            confirmButton = { TextButton({ leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard)) } },
+            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } })
     }
 }
 /** Returns what a switch calls when flipped: [apply] runs once the switches have been left alone for [autoApplyMillis]. */
@@ -580,13 +591,14 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     // The installed apps' read and the package and profile tools fail apart: a tool's message never hides the list's.
     var loadError by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    // What saving would refuse, said before the draft takes it.
-    fun listError(list: List<String>) = when (val problem = PerAppList.problem(list, activity.packageName)) {
+    fun problemText(problem: PerAppList.Problem?) = when (problem) {
         null -> null
         is PerAppList.NotAPackage -> tr(R.string.not_an_android_package_name, problem.entry.let { if (it.length > 80) it.take(80) + "…" else it })
         PerAppList.OwnApp -> tr(R.string.elarni_itself_cannot_be_listed, activity.packageName)
         PerAppList.TooMany -> tr(R.string.up_to_256_apps_can_be_listed)
     }
+    // What saving would refuse, said before the draft takes it.
+    fun listError(list: List<String>) = problemText(PerAppList.problem(list, activity.packageName))
     LaunchedEffect(sheetRequest) { if (sheetRequest == "connections") { addTab = "connections"; showAddSheet = true; clearSheetRequest() } }
     // True when the profile was loaded into the draft.
     fun loadProfile(text: String): Boolean {
@@ -898,12 +910,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                             activity.save(result.json, "elarni-android-apps.json")
                         }
                         is PerAppList.DraftExport.Refused -> {
-                            error = when (val problem = result.problem) {
-                                is PerAppList.NotAPackage -> tr(R.string.not_an_android_package_name, problem.entry.let { if (it.length > 80) it.take(80) + "…" else it })
-                                PerAppList.OwnApp -> tr(R.string.elarni_itself_cannot_be_listed, activity.packageName)
-                                PerAppList.TooMany -> tr(R.string.up_to_256_apps_can_be_listed)
-                                null -> tr(if (result.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
-                            }
+                            error = problemText(result.problem)
+                                ?: tr(if (result.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
                         }
                     }
                 }, enabled = !busy) { Text(tr(R.string.export_draft_profile)) }
@@ -1012,42 +1020,18 @@ internal fun formatHistoricalExit(exit: HistoricalExitView): String = when {
     val listed = remember(saved) { saved.strings("perAppProcesses") }
     val savedTargets = remember(saved) { targetMap(saved.optJSONObject("perAppTargets")) }
     val shown = remember(servers) { servers.mapTo(HashSet()) { it.id } }
-    val appState by activity.repository.state.collectAsState()
-    val catalog = remember(appState.catalog) { Catalog(appState.catalog) }
-    var epoch by remember { mutableLongStateOf(0L) }
-    var seq by remember { mutableLongStateOf(0L) }
-    var read by remember { mutableStateOf(false) }
-    var entries by remember { mutableStateOf(mapOf<Long, JSONObject>()) }
-    var exits by remember { mutableStateOf(mapOf<Long, HistoricalExitView>()) }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                val result = withContext(Dispatchers.IO) { runCatching { activity.repository.readConnectionsSnapshot(epoch, seq) }.getOrNull() }
-                if (result == null) {
-                    entries = emptyMap(); exits = emptyMap(); epoch = 0; seq = 0
-                } else {
-                    val (nextEpoch, nextEntries, nextExits) = ConnectionHistoryResolver.mergePage(
-                        epoch, entries, exits, result, activity.repository.revisionLabelsSnapshot(), catalog,
-                    )
-                    entries = nextEntries; exits = nextExits; epoch = nextEpoch; seq = result.optLong("seq")
-                }
-                read = true
-                delay(1000)
-            }
-        }
-    }
+    val recent = rememberRecentConnections(activity.repository)
     val byUid = apps.groupBy { it.optInt("uid").toString() }
     val clock = remember { java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM) }
     Column(modifier.fillMaxSize().padding(top = 12.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(tr(R.string.recent_connections_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (perAppOff) Text(tr(R.string.per_app_off_connections), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         when {
-            !read || loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
-            epoch == 0L -> Text(tr(R.string.connect_to_see_connections), Modifier.testTag("per-app-connections-disconnected"))
-            entries.isEmpty() -> Text(tr(R.string.no_connections_yet))
+            !recent.read || loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            recent.epoch == 0L -> Text(tr(R.string.connect_to_see_connections), Modifier.testTag("per-app-connections-disconnected"))
+            recent.entries.isEmpty() -> Text(tr(R.string.no_connections_yet))
             else -> LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("per-app-connections-list")) {
-                items(entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
+                items(recent.entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
                     val rules = entry.strings("rules")
                     // Each listed per-app rule is numbered, and one target can have several: elarni-per-app-listed-0, -1, ...
                     val listedRule = rules.any { it.startsWith("elarni-per-app-listed") }
@@ -1060,7 +1044,7 @@ internal fun formatHistoricalExit(exit: HistoricalExitView): String = when {
                     val host = entry.string("host").let { if (':' in it) "[$it]" else it }
                     val uidPackages = if (entry.string("owner") == "found") byUid[entry.string("name")].orEmpty().map { it.string("package") } else emptyList()
                     val key = entry.optLong("key")
-                    val historical = exits[key]
+                    val historical = recent.exits[key]
                     val route = listOfNotNull(when (entry.string("kind")) {
                         "direct" -> tr(R.string.direct); "block" -> tr(R.string.connection_blocked); "dns" -> tr(R.string.connection_dns)
                         "routing" -> tr(R.string.connection_routing)
@@ -1112,12 +1096,6 @@ internal fun formatHistoricalExit(exit: HistoricalExitView): String = when {
         }
         Checkbox(selected, null, enabled = enabled)
     }
-}
-
-/** The lines of [text], then each of [sites] it lacks, as the desktop adds a preset: the user's lines stay first. */
-fun withSites(text: String, sites: List<String>): String {
-    val current = text.lines().map(String::trim).filter(String::isNotEmpty)
-    return (current + sites.filter { it !in current }).joinToString("\n")
 }
 
 internal fun prettyJson(value: JSONObject): String =

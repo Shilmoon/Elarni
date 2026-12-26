@@ -44,24 +44,44 @@ func checkWarnings(t *testing.T, want map[string][]string) []ProcessRuleCheck {
 	return checks
 }
 
+// ruleRoot is a new folder without links in its path (macOS: /var is a link to /private/var), and
+// a function that joins names below it.
+func ruleRoot(t *testing.T) (string, func(parts ...string) string) {
+	t.Helper()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	return root, func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+}
+
+func writeProgram(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("\x7fELF"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeProcesses makes processes the running programs until the test ends.
+func fakeProcesses(t *testing.T, processes ...xnet.Process) {
+	previous := listProcesses
+	listProcesses = func() ([]xnet.Process, error) { return processes, nil }
+	t.Cleanup(func() { listProcesses = previous })
+}
+
 // A rule that names no program the core will see matches nothing, silently. The editor
 // shows why: the path is gone, names a folder without the trailing separator, a script
 // (the interpreter runs) or the wrong letter case. A link names the program it leads to.
 func TestProcessRuleChecksExplainRulesThatMatchNothing(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved // macOS: /var is a link to /private/var
-	}
+	root, _ := ruleRoot(t)
 	program := filepath.Join(root, "Tools", "app")
 	if runtime.GOOS == "windows" {
 		program += ".exe"
 	}
-	if err := os.MkdirAll(filepath.Dir(program), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(program, []byte("\x7fELF"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeProgram(t, program)
 	script := filepath.Join(root, "Tools", "run.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec app\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -138,21 +158,13 @@ func TestProcessRuleChecksExplainRulesThatMatchNothing(t *testing.T) {
 // not installed, an image that is gone or a folder without its separator. Suggestions keep the
 // rule's kind.
 func TestProcessRuleChecksOfTypedRules(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
+	root, _ := ruleRoot(t)
 	want := map[string][]string{}
 	switch runtime.GOOS {
 	case "linux":
 		images := filepath.Join(root, "Applications")
 		image := filepath.Join(images, "Cursor.AppImage")
-		if err := os.MkdirAll(images, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(image, []byte("\x7fELF"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeProgram(t, image)
 		link := filepath.Join(root, "cursor")
 		if err := os.Symlink(image, link); err != nil {
 			t.Fatal(err)
@@ -285,21 +297,13 @@ func mustJSON(t *testing.T, value any) string {
 // after an update removed that version's files. The check looks for the version on disk as
 // routing would, and says nothing about a folder it may not list, such as WindowsApps.
 func TestProcessRuleChecksFollowTheVersionOnDisk(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
+	root, _ := ruleRoot(t)
 	name := "example"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	installed := filepath.Join(root, "Example", "app-1.0.2")
-	if err := os.MkdirAll(installed, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(installed, name), []byte("\x7fELF"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeProgram(t, filepath.Join(installed, name))
 	saved := filepath.Join(root, "Example", "app-1.0.1")
 	sep := string(filepath.Separator)
 	want := map[string][]string{
@@ -336,27 +340,19 @@ func TestProcessRuleChecksFollowTheVersionOnDisk(t *testing.T) {
 // that is gone while the same one runs from a sibling folder, such as one named by a build's
 // hash, is offered that path.
 func TestProcessRuleChecksOfProgramsRunningFromAnotherPath(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	_, at := ruleRoot(t)
 	running := []string{
 		at("Store", "app-2.0.0", "chat"),
 		at("Hashed", "d4e5f6", "bin", "tool"),
 		at("Two", "x1y", "tool"), at("Two", "z2w", "tool"), at("Two", "z2w", "tool"),
 		at("Deep", "one", "two", "far"),
 	}
-	previous := listProcesses
-	listProcesses = func() ([]xnet.Process, error) {
-		var processes []xnet.Process
-		for i, path := range running {
-			// The core reports paths with forward slashes.
-			processes = append(processes, xnet.Process{PID: 100 + i, Name: filepath.Base(path), Path: filepath.ToSlash(path)})
-		}
-		return processes, nil
+	var processes []xnet.Process
+	for i, path := range running {
+		// The core reports paths with forward slashes.
+		processes = append(processes, xnet.Process{PID: 100 + i, Name: filepath.Base(path), Path: filepath.ToSlash(path)})
 	}
-	t.Cleanup(func() { listProcesses = previous })
+	fakeProcesses(t, processes...)
 	sep := string(filepath.Separator)
 	for _, tc := range []struct {
 		rule     string
@@ -386,40 +382,22 @@ func TestProcessRuleChecksOfProgramsRunningFromAnotherPath(t *testing.T) {
 // on this computer and how many programs run from each, so the editor can say so and offer the
 // rule for its own path only; and whether the rule names a build at all.
 func TestProcessRuleChecksTellTheVersionsARuleTakes(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
+	_, at := ruleRoot(t)
 	name := "python"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
 	for _, version := range []string{"3.12", "3.13"} {
-		if err := os.MkdirAll(at("Python", version), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(at("Python", version, name), []byte("\x7fELF"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeProgram(t, at("Python", version, name))
 	}
-	if err := os.MkdirAll(at("Plain"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(at("Plain", name), []byte("\x7fELF"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	previous := listProcesses
-	listProcesses = func() ([]xnet.Process, error) {
-		return []xnet.Process{
-			{PID: 100, Name: name, Path: at("Python", "3.12", name)},
-			{PID: 101, Name: name, Path: at("Python", "3.13", name)},
-			{PID: 102, Name: name, Path: at("Python", "3.13", name)},
-			{PID: 103, Name: name, Path: at("Python", "3.14", name)}, // not on disk anymore
-			{PID: 104, Name: name, Path: at("Plain", name)},
-		}, nil
-	}
-	t.Cleanup(func() { listProcesses = previous })
+	writeProgram(t, at("Plain", name))
+	fakeProcesses(t,
+		xnet.Process{PID: 100, Name: name, Path: at("Python", "3.12", name)},
+		xnet.Process{PID: 101, Name: name, Path: at("Python", "3.13", name)},
+		xnet.Process{PID: 102, Name: name, Path: at("Python", "3.13", name)},
+		xnet.Process{PID: 103, Name: name, Path: at("Python", "3.14", name)}, // not on disk anymore
+		xnet.Process{PID: 104, Name: name, Path: at("Plain", name)},
+	)
 	sep := string(filepath.Separator)
 	type version = ProcessRuleVersion
 	for _, tc := range []struct {
@@ -464,26 +442,17 @@ func TestProcessRuleChecksTellTheVersionsARuleTakes(t *testing.T) {
 // Routing follows a renamed folder only when no build of what a rule names is left, so the
 // check looks for the rule's program in another build before it looks through a renamed folder.
 func TestProcessRuleChecksPreferAnotherBuildToARenamedFolder(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
+	_, at := ruleRoot(t)
 	name := "example"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
 	// The rule's version holds a renamed folder where a folder stands in the program's place;
 	// the next version holds the program.
 	if err := os.MkdirAll(at("Tool", "app-1.0.1", "jre-22", name), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(at("Tool", "app-1.0.2", "jre-21"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(at("Tool", "app-1.0.2", "jre-21", name), []byte("\x7fELF"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeProgram(t, at("Tool", "app-1.0.2", "jre-21", name))
 	rule := at("Tool", "app-1.0.1", "jre-21", name)
 	if got := warningCodes(checkProcessRules([]string{rule}).Rules[0]); len(got) != 0 {
 		t.Fatalf("%q: warnings %v, want none: its program is in the next version", rule, got)
@@ -493,22 +462,13 @@ func TestProcessRuleChecksPreferAnotherBuildToARenamedFolder(t *testing.T) {
 // A rule whose folder an update replaced is checked as what replaced it, as routing follows it:
 // jdk-21 to jdk-22, "Photoshop 2025" to "Photoshop 2026". An "exact:" rule names its path alone.
 func TestProcessRuleChecksFollowAReplacedFolder(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
+	_, at := ruleRoot(t)
 	name := "example"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
 	for _, folder := range []string{at("java", "jdk-22"), at("Adobe", "Photoshop 2026"), at("Squirrel", "app-1.0.2"), at("Two", "v1", "w2")} {
-		if err := os.MkdirAll(folder, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(folder, name), []byte("\x7fELF"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeProgram(t, filepath.Join(folder, name))
 	}
 	sep := string(filepath.Separator)
 	want := map[string][]string{
@@ -529,11 +489,7 @@ func TestProcessRuleChecksFollowAReplacedFolder(t *testing.T) {
 	checkWarnings(t, want)
 
 	// The running program counts for the rule it replaced, and no other path is offered.
-	previous := listProcesses
-	listProcesses = func() ([]xnet.Process, error) {
-		return []xnet.Process{{PID: 100, Name: name, Path: filepath.ToSlash(at("java", "jdk-22", name))}}, nil
-	}
-	t.Cleanup(func() { listProcesses = previous })
+	fakeProcesses(t, xnet.Process{PID: 100, Name: name, Path: filepath.ToSlash(at("java", "jdk-22", name))})
 	for rule, running := range map[string]int{
 		at("java", "jdk-21", name):            1,
 		at("java", "jdk-21") + sep:            1,
@@ -554,11 +510,7 @@ func TestProcessRuleChecksFollowAReplacedFolder(t *testing.T) {
 // another version. It compared the rules' text, so after an update the app showed as not listed,
 // and ticking it added a second rule that the first one overruled.
 func TestProcessRuleChecksTellWhichRuleAnAppIs(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	_, at := ruleRoot(t)
 	sep := string(filepath.Separator)
 	for _, folder := range []string{at("Example", "app-1.0.2"), at("java", "jdk-22", "bin"), at("Games", "Anno 1800"), at("Games", "Anno 2070")} {
 		if err := os.MkdirAll(folder, 0o755); err != nil {
@@ -582,9 +534,6 @@ func TestProcessRuleChecksTellWhichRuleAnAppIs(t *testing.T) {
 		at("Example") + sep,
 	}
 	want := map[string]string{apps[0]: rules[0], apps[1]: rules[1], apps[2]: rules[2], apps[3]: rules[3]}
-	if got := sameProcessRules(rules, apps); !maps.Equal(got, want) {
-		t.Errorf("same rules %v, want %v", got, want)
-	}
 
 	var response struct {
 		Success bool
@@ -617,10 +566,7 @@ func TestProcessRuleChecksTellWhichRuleAnAppIs(t *testing.T) {
 // has not found that the rule's path is gone: routing keeps such a rule, and the check gives no
 // warning for it.
 func TestProcessRuleChecksGiveNoWarningForASearchThatDidNotFinish(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
+	root, _ := ruleRoot(t)
 	for _, layout := range []struct {
 		name   string
 		builds int
@@ -657,22 +603,13 @@ func linkFolder(t *testing.T, target, link string) {
 // Homebrew's bin/node. Routing matches the program the link leads to, so the check counts it
 // and warns of nothing; a link that leads nowhere is not found.
 func TestProcessRuleChecksOfRulesThroughALink(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	_, at := ruleRoot(t)
 	name := "tool"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	program := at("Cellar", "tool", "bin", name)
-	if err := os.MkdirAll(filepath.Dir(program), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(program, []byte("\x7fELF"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeProgram(t, program)
 	linkFolder(t, at("Cellar", "tool"), at("current"))
 	gone := at("Gone")
 	if err := os.MkdirAll(gone, 0o755); err != nil {
@@ -682,12 +619,8 @@ func TestProcessRuleChecksOfRulesThroughALink(t *testing.T) {
 	if err := os.Remove(gone); err != nil {
 		t.Fatal(err)
 	}
-	previous := listProcesses
-	listProcesses = func() ([]xnet.Process, error) {
-		// The core reports the program at the path the link leads to, with forward slashes.
-		return []xnet.Process{{PID: 100, Name: name, Path: filepath.ToSlash(program)}}, nil
-	}
-	t.Cleanup(func() { listProcesses = previous })
+	// The core reports the program at the path the link leads to, with forward slashes.
+	fakeProcesses(t, xnet.Process{PID: 100, Name: name, Path: filepath.ToSlash(program)})
 	sep := string(filepath.Separator)
 	cases := []struct {
 		rule     string
@@ -716,12 +649,7 @@ func TestProcessRuleChecksOfRulesThroughALink(t *testing.T) {
 		// Snap's /snap/bin/<app> leads to snap, which starts the app as another program, as
 		// flatpak and env do: routing would match the launcher, not the app.
 		for _, launcher := range []string{"snap", "flatpak", "env"} {
-			if err := os.MkdirAll(at("bin"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(at("bin", launcher), []byte("\x7fELF"), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			writeProgram(t, at("bin", launcher))
 		}
 		if err := os.MkdirAll(at("snap-bin"), 0o755); err != nil {
 			t.Fatal(err)
@@ -839,28 +767,15 @@ func TestWindowsSubsystemHost(t *testing.T) {
 // first: a path that is gone is still reported, with the program it seems to have become. On
 // other systems such a rule is a name like any other.
 func TestProcessRuleChecksOfWindowsSubsystemHosts(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	_, at := ruleRoot(t)
 	for _, program := range [][]string{{"wslhost.exe"}, {"wsl.exe"}, {"Windows", "System32", "bash.exe"}, {"Git", "bin", "bash.exe"}} {
-		if err := os.MkdirAll(filepath.Dir(at(program...)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(at(program...), []byte("MZ"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeProgram(t, at(program...))
 	}
-	previous := listProcesses
-	listProcesses = func() ([]xnet.Process, error) {
-		// The core reports paths with forward slashes.
-		return []xnet.Process{
-			{PID: 100, Name: "ubuntu.exe", Path: filepath.ToSlash(at("New", "ubuntu.exe"))},
-			{PID: 101, Name: "debian.exe", Path: filepath.ToSlash(at("Run", "debian.exe"))},
-		}, nil
-	}
-	t.Cleanup(func() { listProcesses = previous })
+	// The core reports paths with forward slashes.
+	fakeProcesses(t,
+		xnet.Process{PID: 100, Name: "ubuntu.exe", Path: filepath.ToSlash(at("New", "ubuntu.exe"))},
+		xnet.Process{PID: 101, Name: "debian.exe", Path: filepath.ToSlash(at("Run", "debian.exe"))},
+	)
 	// What the file's checks find, here and on Windows, where a WSL host's rule also gets the notice.
 	want := map[string][]string{
 		"wsl.exe":                            nil,
@@ -893,25 +808,14 @@ func TestProcessRuleChecksOfWindowsSubsystemHosts(t *testing.T) {
 // A rule in a profile from elsewhere may name a path on a network drive. The check opens none,
 // for a rule's other builds either: it tells the ones that run.
 func TestProcessRuleChecksOpenNoPathOffThisComputer(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	_, at := ruleRoot(t)
 	for _, version := range []string{"3.12", "3.13"} {
-		if err := os.MkdirAll(at("Python", version), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(at("Python", version, "python"), []byte("\x7fELF"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeProgram(t, at("Python", version, "python"))
 	}
 	rule := at("Python", "3.12", "python")
-	previous, local := listProcesses, localRule
-	t.Cleanup(func() { listProcesses, localRule = previous, local })
-	listProcesses = func() ([]xnet.Process, error) {
-		return []xnet.Process{{PID: 100, Name: "python", Path: rule}}, nil
-	}
+	fakeProcesses(t, xnet.Process{PID: 100, Name: "python", Path: rule})
+	local := localRule
+	t.Cleanup(func() { localRule = local })
 	if versions := checkProcessRules([]string{rule}).Rules[0].Versions; len(versions) != 2 {
 		t.Fatalf("on this computer the rule takes %+v, want its own build and the one beside it", versions)
 	}

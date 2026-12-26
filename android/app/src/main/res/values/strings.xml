@@ -187,11 +187,7 @@
     <string name="edit_json">Edit JSON</string>
     <string name="local_override">Local override</string>
     <string name="provider">Provider</string>
-    <string name="manual">Manual</string>
-    <string name="edited">Edited</string>
     <string name="not_assigned">Not assigned</string>
-    <string name="create_rules_for_direct_proxy_and">Create rules for direct, proxy, and blocked traffic, or import a provider’s routing profile.</string>
-    <string name="your_routing_your_choice">Your routing, your choice</string>
     <string name="hide_server_2">Hide server</string>
     <string name="delete_server_2">Delete server</string>
     <string name="delete_server">Delete server?</string>
@@ -435,7 +431,6 @@
     <string name="direct_icmp_2">Direct ICMP</string>
     <string name="test_all_servers">Test all servers</string>
     <string name="target_url">Target URL</string>
-    <string name="policy">Policy</string>
     <string name="restore_connection_automatically">Restore the connection automatically</string>
     <string name="stop_always_cancels_it">Stop always cancels it.</string>
     <string name="if_the_connection_drops">If the connection drops</string>
@@ -453,13 +448,6 @@
     <string name="second_check_added_automatically">Second check, added automatically: %1$s</string>
     <string name="second_check_host">Second check: %1$s</string>
     <string name="remove_backup">Remove</string>
-    <string name="fallback_hosts_one_per_line">Fallback hosts · one per line</string>
-    <string name="leave_empty_to_follow_the_provider">Leave empty to follow the provider (%1$s h). 1–168.</string>
-    <string name="leave_empty_to_follow_the_app">Leave empty to follow the app setting (%1$s h). 1–168.</string>
-    <string name="refresh_every_hours_override">Refresh every (hours) · override</string>
-    <string name="keep_selected_server">Keep selected server</string>
-    <string name="ordered_fallback">Ordered fallback</string>
-    <string name="enable_automatic_selection">Enable automatic selection</string>
     <string name="source_refresh_section">Refresh</string>
     <string name="provider_schedule">Provider\'s schedule</string>
     <string name="app_schedule">App\'s schedule</string>
@@ -539,7 +527,6 @@
     <string name="each_app_can_connect_directly_follow">Choose for each app: direct, your routing rules, blocked, a server or a local proxy.</string>
     <string name="apps_in_a_work_profile_or_private_space">Apps in a work profile or Private Space are outside this VPN: Android gives each profile its own.</string>
     <string name="follow_routing_rules">Follow routing rules</string>
-    <string name="other_apps">Other apps</string>
     <string name="all_other_apps">All other apps</string>
     <string name="local_proxy_2">Local proxy…</string>
     <string name="app_not_installed">Not installed on this device, so this rule matches nothing.</string>
@@ -785,10 +772,6 @@
     <plurals name="share_links">
         <item quantity="one">Share %d link</item>
         <item quantity="other">Share %d links</item>
-    </plurals>
-    <plurals name="assigned_subscriptions">
-        <item quantity="one">Assigned to %d subscription</item>
-        <item quantity="other">Assigned to %d subscriptions</item>
     </plurals>
     <plurals name="backup_saved_without_forbidden">
         <item quantity="one">Backup saved without %1$d subscription: %2$s. Its provider does not allow backups.</item>
@@ -1398,8 +1381,6 @@
     <string name="policy_state_unknown">Unknown</string>
     <string name="policy_member_state_active">Active</string>
     <string name="policy_member_state_available">Available</string>
-    <string name="policy_member_state_probing">Checking</string>
-    <string name="policy_member_state_blocked">Blocked</string>
     <string name="policy_reason_unresolved">Server address unresolved</string>
     <string name="policy_reason_not_prepared">Server not prepared for this session</string>
     <string name="policy_reason_stalled">Transfer check stalled</string>

@@ -15,7 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
@@ -357,36 +356,17 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			return nil, err
 		}
 		released := &releasableConn{Conn: conn}
-		// sync.Pool drops idle HTTP/1.1 upload sockets, which their finalizers then
-		// close; the release hook must not keep them reachable.
-		weakReleased := weak.Make(released)
 		released.stopRelease = context.AfterFunc(releaseCtx, func() {
-			if released := weakReleased.Value(); released != nil {
-				released.Conn.Close()
-			}
+			released.Conn.Close()
 		})
-		runtime.AddCleanup(released, func(stop func() bool) { stop() }, released.stopRelease)
 		conn = released
 		if flightrecorder.Enabled() {
 			conn = flightrecorder.TrackConn(conn, diagnosticID, uint32(xctx.IDFromContext(ctxInner)), "xhttp_socket")
 		}
 		probe.OwnConnection(ctxInner, conn)
 		rawConn := conn
-		deadline, _ := ctxInner.Deadline()
-		if err := rawConn.SetDeadline(deadline); err != nil {
-			rawConn.Close()
-			return nil, err
-		}
-		canceled := make(chan struct{})
-		stopCancel := context.AfterFunc(ctxInner, func() { rawConn.Close(); close(canceled) })
-		stopCancellation := sync.OnceFunc(func() {
-			if !stopCancel() {
-				<-canceled
-			}
-		})
 		keep := false
 		defer func() {
-			stopCancellation()
 			if !keep {
 				rawConn.Close()
 			}
@@ -399,7 +379,6 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			if err != nil {
 				// Elarni: UClient closed the socket, unless its crawl of the cover site goes on over it.
 				keep = true
-				rawConn.SetDeadline(time.Time{})
 				return nil, err
 			}
 			conn = secured
@@ -420,11 +399,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			}
 			probe.Emit(ctxInner, "tls_done", nil, 0)
 		}
-		stopCancellation()
 		if err := ctxInner.Err(); err != nil {
-			return nil, err
-		}
-		if err := rawConn.SetDeadline(time.Time{}); err != nil {
 			return nil, err
 		}
 		keep = true

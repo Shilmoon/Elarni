@@ -114,10 +114,7 @@ var heldClients = map[string]func(t *testing.T, a *account) (clients []*xdnsClie
 			}, func() { close(gate) }
 	},
 	"by a UDP redial": func(t *testing.T, a *account) ([]*xdnsClient, func() [3][]time.Time, func() bool, func()) {
-		domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		domain := testDomain(t)
 		dest := &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}
 		held := make(chan struct{})
 		release := sync.OnceFunc(func() { close(held) })
@@ -531,10 +528,7 @@ func TestStalledWriteSendsNoCatchUpBurst(t *testing.T) {
 			l.EndpointRate = 100
 			clock := &testClock{t: time.Now()}
 			a := newAccount(l, clock.now)
-			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+			domain := testDomain(t)
 			s := &stall{now: a.now, entered: make(chan struct{}), release: make(chan struct{})}
 			release := sync.OnceFunc(func() { close(s.release) })
 			t.Cleanup(release)

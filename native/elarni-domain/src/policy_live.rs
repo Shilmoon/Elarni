@@ -61,8 +61,6 @@ struct LiveGroup {
     active: Option<usize>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     active_member_id: Option<String>,
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    active_member_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     members: Vec<LiveMember>,
@@ -188,7 +186,6 @@ impl LiveGroup {
             ensure(active == (self.active == Some(slot)), "active")?;
             if active {
                 self.active_member_id = Some(installed.id.clone());
-                self.active_member_label.clone_from(&installed.label);
             }
             live.member_id = installed.id;
             live.label = installed.label;
@@ -264,7 +261,7 @@ mod tests {
                 {
                     "slot": 0, "groupId": "fast", "name": "Fast", "generation": 3,
                     "strategy": "url-test", "state": "ready", "active": 1,
-                    "activeMemberId": "b", "activeMemberLabel": "Oslo",
+                    "activeMemberId": "b",
                     "members": [
                         {
                             "slot": 0, "memberId": "a", "label": "Berlin", "state": "unavailable",

@@ -46,9 +46,6 @@ const routingFixture = RoutingSnapshot(
 );
 
 class EditableRoutingControl extends FakeTunnelControl {
-  EditableRoutingControl() {;
-  }
-
   String? savedRouting;
 
   @override
@@ -569,7 +566,6 @@ void main() {
         await tester.pumpAndSettle();
         // The same text Android and iOS share: the profile as JSON.
         expect(copied, [json]);
-        expect(jsonDecode(copied.single), isA<Map>());
         expect(dialog, findsNothing);
         expect(control.routingActions, isEmpty);
         expect(tester.takeException(), isNull);
@@ -780,7 +776,7 @@ void main() {
             RoutingProfile.fromMap({
               'id': 'route',
               'name': 'Everyday routing',
-              'source': 'provider',
+              'source': 'subscription',
               'edited': true,
               'enabled': true,
               'geofileStatus': 'ready',
@@ -795,53 +791,6 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
       await tester.pumpAndSettle();
       expect(find.text('Reset to subscription version'), findsOneWidget);
-    });
-
-    testWidgets('Duplicate shows the copy on the Routing page ($windows)', (
-      tester,
-    ) async {
-      final control = FakeTunnelControl()..routingSnapshot = routingFixture;
-      await mount(tester, control);
-      await openRoutingOverview(tester);
-      // The core answers with the copy added.
-      final original = routingFixture.profiles.single;
-      control.routingSnapshot = RoutingSnapshot(
-        profiles: [
-          original,
-          // A provider's profile that arrived meanwhile is not the copy.
-          RoutingProfile(
-            id: 'arrived',
-            name: 'Everyday routing',
-            source: 'subscription',
-            edited: false,
-            enabled: true,
-            geofileStatus: 'ready',
-            json: original.json,
-          ),
-          RoutingProfile(
-            id: 'copy',
-            name: 'Everyday routing copy',
-            source: 'custom',
-            edited: false,
-            enabled: true,
-            geofileStatus: 'ready',
-            json: original.json,
-          ),
-        ],
-        assignments: routingFixture.assignments,
-      );
-      await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Duplicate'));
-      await tester.pumpAndSettle();
-      expect(control.routingActions, ['duplicate:route']);
-      expect(
-        find.byKey(const ValueKey('routing-actions:copy')),
-        findsOneWidget,
-      );
-      // Shown, not given to the subscription.
-      expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
-      expect(tester.takeException(), isNull);
     });
 
     testWidgets(
@@ -881,10 +830,13 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Duplicate'));
         await tester.pumpAndSettle();
+        expect(control.routingActions, ['duplicate:route']);
         expect(
           find.byKey(const ValueKey('routing-actions:exact-copy')),
           findsOneWidget,
         );
+        // Shown, not given to the subscription.
+        expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1041,30 +993,6 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
-
-    test('macOS list errors read as the profile\'s managed error', () {
-      RoutingProfile read(Object? error) => RoutingProfile.fromMap({
-        'id': 'a',
-        'name': 'A',
-        'source': 'manual',
-        'edited': false,
-        'enabled': true,
-        'geofileStatus': 'ready',
-        'json': '{}',
-        'managedStatus': [
-          {'id': 'one', 'error': null},
-          {'id': 'two', 'error': error},
-        ],
-      });
-      expect(read(null).managedError, isNull);
-      expect(read('refresh').managedErrorCode, 'fetch_failed');
-      expect(read('authorization').managedErrorCode, 'approval_required');
-      expect(read('refresh').managedError, isNotEmpty);
-      expect(read('authorization').managedStatus, [
-        (id: 'one', lastSuccessfulFetch: null, error: null),
-        (id: 'two', lastSuccessfulFetch: null, error: 'authorization'),
-      ]);
-    });
 
     testWidgets('Edit DNS from Settings goes back to Settings ($windows)', (
       tester,

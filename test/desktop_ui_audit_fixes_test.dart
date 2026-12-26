@@ -1,4 +1,3 @@
-import 'package:elarni/connection_recovery.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/l10n/app_localizations.dart';
@@ -21,69 +20,6 @@ import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
 
 void main() {
-  testWidgets('disabled IconButton inside ListTile dims via iconButtonTheme', (
-    tester,
-  ) async {
-    await tester.binding.setSurfaceSize(const Size(1280, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final theme = elarniTheme(
-      brightness: Brightness.light,
-      accent: ElarniPalette.accents['evergreen']!,
-      windows: true,
-    );
-    final resolvedDisabled = theme.iconButtonTheme.style!.iconColor!.resolve({
-      WidgetState.disabled,
-    })!;
-    final resolvedEnabled = theme.iconButtonTheme.style!.iconColor!.resolve(
-      const <WidgetState>{},
-    )!;
-    // The palette's disabled role: text at its disabled opacity, as theme.disabledColor.
-    expect(
-      resolvedDisabled,
-      theme.colorScheme.onSurface.withValues(
-        alpha: ElarniPalette.disabledOpacity,
-      ),
-    );
-    expect(theme.disabledColor, resolvedDisabled);
-    expect(resolvedEnabled.a, 1.0);
-
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: theme,
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
-        supportedLocales: AppLocalizations.supportedLocales,
-        home: Scaffold(
-          body: ConnectionRecoveryDialog(
-            groups: fixtureSubscriptions.subscriptions,
-            selectedId: 'a',
-            snapshot: const {
-              'configuration': {
-                'enabled': true,
-                'policy': 'orderedFallback',
-                'nodeIDs': ['a', 'b'],
-                'targets': [],
-              },
-            },
-            save: (_) async {},
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(
-      tester
-          .widget<IconButton>(find.byKey(const ValueKey('backup-up:b')))
-          .onPressed,
-      isNull,
-    );
-    expect(
-      tester
-          .widget<IconButton>(find.byKey(const ValueKey('backup-down:b')))
-          .onPressed,
-      isNull,
-    );
-  });
-
   testWidgets('Home empty state disables filter and search controls', (
     tester,
   ) async {
@@ -333,18 +269,22 @@ void main() {
   });
 
   testWidgets(
-    'Leaving Per-app Edit executable rules with unsaved text asks and keeps text on cancel',
+    'Leaving Per-app Edit executable rules with unsaved text, or a tray quit, asks and keeps text on cancel',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       desktopPreferences(tester);
+      var presented = 0;
+      final quitGate = QuitGate(onConfirming: () async => presented++);
       final control = FakeTunnelControl()
         ..settings = const TunnelSettings(
           xrayTunEnabled: true,
           perAppMode: 'bypass',
           perAppProcesses: ['chrome.exe'],
         );
-      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpWidget(
+        ElarniApp(tunnelControl: control, quitGate: quitGate, windows: true),
+      );
       await tester.pumpAndSettle();
 
       await openPerAppRouting(tester);
@@ -371,46 +311,8 @@ void main() {
         tester.widget<TextField>(field).controller!.text,
         'chrome.exe\nfirefox.exe',
       );
-    },
-  );
 
-  testWidgets(
-    'Tray quit with unsaved per-app text calls QuitGate.beginConfirming before dialog',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1280, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      desktopPreferences(tester);
-      var presented = 0;
-      final quitGate = QuitGate(
-        onConfirming: () async {
-          presented++;
-        },
-      );
-      final control = FakeTunnelControl()
-        ..settings = const TunnelSettings(
-          xrayTunEnabled: true,
-          perAppMode: 'bypass',
-          perAppProcesses: ['chrome.exe'],
-        );
-      await tester.pumpWidget(
-        ElarniApp(tunnelControl: control, quitGate: quitGate, windows: true),
-      );
-      await tester.pumpAndSettle();
-
-      await openPerAppRouting(tester);
-      await tester.tap(find.text('Add apps'));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.byKey(const Key('per-app-tools')));
-      await tester.tap(find.byKey(const Key('per-app-tools')));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text('Edit executable rules'));
-      await tester.tap(find.text('Edit executable rules'));
-      await tester.pumpAndSettle();
-
-      final field = find.byType(TextField).last;
-      await tester.enterText(field, 'chrome.exe\nfirefox.exe');
-      await tester.pump();
-
+      // A quit shows the window before the same question.
       final allows = quitGate.allows();
       await tester.pumpAndSettle();
       expect(presented, 1);

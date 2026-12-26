@@ -510,7 +510,7 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
-            "runtime: explicit profilePreferredIP sets effectivePreferredIp and profilePreferredIp without altering outbound preferredIp",
+            "runtime: explicit profilePreferredIP sets profilePreferredIp without altering outbound preferredIp",
             json!({
                 "op": "runtime",
                 "platform": "ios",

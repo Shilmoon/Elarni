@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show InternetAddress, InternetAddressType;
 import 'dart:math';
 
 import 'package:flutter/cupertino.dart';
@@ -14,7 +15,6 @@ import 'desktop_integration.dart';
 import 'per_app_routing.dart';
 import 'routing_explain.dart'
     show
-        DirectCertainty,
         DirectSource,
         DirectSourceId,
         GeoFilePaths,
@@ -26,7 +26,11 @@ import 'routing_overview.dart'
 import 'policy_group_editor.dart';
 import 'routing_policy.dart';
 import 'routing_rule_text.dart'
-    show policyErrorMessage, policyGroupReasonText, systemDnsUnavailableText;
+    show
+        directSourceNames,
+        policyErrorMessage,
+        policyGroupReasonText,
+        systemDnsUnavailableText;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
@@ -244,11 +248,6 @@ class ElarniApp extends StatefulWidget {
   final TunnelControl? tunnelControl;
   final bool windows, linux;
   bool get desktopCore => windows || linux;
-  String get platformName => linux
-      ? 'Linux'
-      : windows
-      ? 'Windows'
-      : 'macOS';
   final Future<void> Function()? onDispose;
 
   /// Ends the app for an update; with restart, starts it again after it exited.
@@ -327,24 +326,6 @@ class _ElarniAppState extends State<ElarniApp> {
     );
   }
 }
-
-/// Names the places [sources] go Direct from, in their order.
-String directSourceNames(List<DirectSource> sources) => [
-  for (final source in sources)
-    switch ((
-      switch (source.id) {
-        DirectSourceId.rules => l10n.directSourceRules,
-        DirectSourceId.defaultRoute => l10n.directSourceDefaultRoute,
-        DirectSourceId.dns => 'DNS',
-        DirectSourceId.perApp => l10n.directSourcePerApp,
-        DirectSourceId.profileOwn => l10n.directSourceProfileOwn,
-      },
-      source.certainty,
-    )) {
-      (final name, DirectCertainty.possible) => l10n.directSourcePossibly(name),
-      (final name, DirectCertainty.certain) => name,
-    },
-].join(', ');
 
 /// Words a [TunnelSettings.routeEnforcementError] code.
 String routeEnforcementText(String code) => switch (code) {
@@ -444,13 +425,9 @@ PingFailure? pingFailureFor(
 bool pingUnreachable({
   required PingResult? result,
   required PingFailure? failure,
-  required String? revision,
   required DateTime now,
 }) {
-  if (result != null) {
-    return (result.status != 'success' || result.latencyMs < 0) &&
-        probeFresh(result, revision, now);
-  }
+  if (result != null) return false;
   if (failure == null || !failure.unreachable) return false;
   final age = now.difference(failure.at);
   return !age.isNegative && age < probeFreshness;
@@ -522,7 +499,6 @@ class _ElarniHomeState extends State<ElarniHome> {
   int? _livePolicyLastSequence;
   final PolicyRevisionLabelStore _policyRevisionLabels =
       PolicyRevisionLabelStore();
-  bool _policyUnsupported = false;
   AppLifecycleState? _lastLifecycleState;
   bool _refreshedOnReveal = false;
   bool _subscriptionsLoaded = false;
@@ -610,7 +586,6 @@ class _ElarniHomeState extends State<ElarniHome> {
   Future<bool>? _routeListSave;
   // Why the last route checkbox or list could not be saved as it is.
   String? _routesNotice;
-  // Bumped when a tab change is refused, so the tab bar shows the open tab again.
   TunnelState _state = TunnelState.disconnected;
   TunnelState? _lastKnownState;
   bool _connectFailed = false;
@@ -663,7 +638,6 @@ class _ElarniHomeState extends State<ElarniHome> {
   }
 
   bool get _pingControlsDisabled => _busy || _pinging || _pingCancelled;
-  bool get _profileEditsDisabled => _busy;
   String _search = '';
   // Each subscription's servers as shown, for the frame being built: several
   // parts of a page ask for the same list.
@@ -1157,15 +1131,13 @@ class _ElarniHomeState extends State<ElarniHome> {
       livePolicyGroups: _livePolicyGroups,
       runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,
       directSources: _directSources,
-      strictKillSwitch: _settings.killSwitchLevel == KillSwitchLevel.strict,
-      onSwitchToStandard: () => _saveKillSwitchLevel(KillSwitchLevel.standard),
-      onSelectPolicyMember: _policyControl == null || _policyUnsupported
+      onSelectPolicyMember: _policyControl == null
           ? null
           : _selectPolicyMemberLive,
-      onCheckPolicyGroup: _policyControl == null || _policyUnsupported
+      onCheckPolicyGroup: _policyControl == null
           ? null
           : _checkPolicyGroupLive,
-      onRefreshLiveGroups: _policyControl == null || _policyUnsupported
+      onRefreshLiveGroups: _policyControl == null
           ? null
           : _refreshLivePolicyGroups,
       onEditNetworkRoutes: () => unawaited(_openRoutingTab(2)),
@@ -1205,8 +1177,38 @@ class _ElarniHomeState extends State<ElarniHome> {
         }
       },
     );
-    Widget networkRoutes() {
+    Widget vpnModeNote(String text, Key key) {
       final warnTone = statusToneColors(context, StatusTone.warning);
+      return Container(
+        key: key,
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: warnTone.$2,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(text, style: TextStyle(color: warnTone.$1, fontSize: 13)),
+      );
+    }
+
+    Widget backButton(
+      String label,
+      VoidCallback onPressed, {
+      double start = 0,
+    }) => Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: Padding(
+        padding: EdgeInsetsDirectional.only(start: start),
+        child: TextButton.icon(
+          key: const Key('routing-back'),
+          onPressed: onPressed,
+          icon: const Icon(CupertinoIcons.chevron_left, size: 16),
+          label: Text(label),
+        ),
+      ),
+    );
+
+    Widget networkRoutes() {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1226,17 +1228,9 @@ class _ElarniHomeState extends State<ElarniHome> {
           ),
           if (routesInactive) ...[
             const SizedBox(height: 12),
-            Container(
-              key: const Key('network-routes-needs-vpn-mode'),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: warnTone.$2,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Text(
-                l10n.networkRoutesInMode(l10n.systemWideVpn),
-                style: TextStyle(color: warnTone.$1, fontSize: 13),
-              ),
+            vpnModeNote(
+              l10n.networkRoutesInMode(l10n.systemWideVpn),
+              const Key('network-routes-needs-vpn-mode'),
             ),
           ],
           const SizedBox(height: 8),
@@ -1411,23 +1405,12 @@ class _ElarniHomeState extends State<ElarniHome> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Align(
-                                    alignment: AlignmentDirectional.centerStart,
-                                    child: TextButton.icon(
-                                      key: const Key('routing-back'),
-                                      onPressed: () =>
-                                          unawaited(_leaveRoutingEditor()),
-                                      icon: const Icon(
-                                        CupertinoIcons.chevron_left,
-                                        size: 16,
-                                      ),
-                                      label: Text(
-                                        _routingEditing!.from ==
-                                                DesktopPage.settings
-                                            ? l10n.backToSettings
-                                            : l10n.backToRouting,
-                                      ),
-                                    ),
+                                  backButton(
+                                    _routingEditing!.from ==
+                                            DesktopPage.settings
+                                        ? l10n.backToSettings
+                                        : l10n.backToRouting,
+                                    () => unawaited(_leaveRoutingEditor()),
                                   ),
                                   const SizedBox(height: 4),
                                   Expanded(
@@ -1456,23 +1439,10 @@ class _ElarniHomeState extends State<ElarniHome> {
                               child: routingOverview(),
                             )
                           else if (!(_routingTab == 1 && _perAppSubView))
-                            Align(
-                              alignment: AlignmentDirectional.centerStart,
-                              child: Padding(
-                                padding: EdgeInsetsDirectional.only(
-                                  start: narrowPage ? 0 : 12,
-                                ),
-                                child: TextButton.icon(
-                                  key: const Key('routing-back'),
-                                  onPressed: () =>
-                                      unawaited(_openRoutingTab(null)),
-                                  icon: const Icon(
-                                    CupertinoIcons.chevron_left,
-                                    size: 16,
-                                  ),
-                                  label: Text(l10n.backToRouting),
-                                ),
-                              ),
+                            backButton(
+                              l10n.backToRouting,
+                              () => unawaited(_openRoutingTab(null)),
+                              start: narrowPage ? 0 : 12,
                             ),
                           if (_routingTab == 2)
                             Padding(
@@ -1502,42 +1472,15 @@ class _ElarniHomeState extends State<ElarniHome> {
                                   if (!_perAppSubView &&
                                       _settingsLoaded &&
                                       !_settings.xrayTunEnabled) ...[
-                                    Builder(
-                                      builder: (context) {
-                                        final warnTone = statusToneColors(
-                                          context,
-                                          StatusTone.warning,
-                                        );
-                                        return Container(
-                                          width: double.infinity,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 10,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: warnTone.$2,
-                                            borderRadius: BorderRadius.circular(
-                                              10,
-                                            ),
-                                          ),
-                                          child: Text(
-                                            // macOS has no connection mode, only the
-                                            // Xray TUN switch.
-                                            widget.desktopCore
-                                                ? l10n.perAppNeedsVpnMode(
-                                                    l10n.systemWideVpn,
-                                                  )
-                                                : l10n.perAppNeedsXrayTun,
-                                            key: const Key(
-                                              'per-app-needs-vpn-mode',
-                                            ),
-                                            style: TextStyle(
-                                              color: warnTone.$1,
-                                              fontSize: 13,
-                                            ),
-                                          ),
-                                        );
-                                      },
+                                    vpnModeNote(
+                                      // macOS has no connection mode, only the
+                                      // Xray TUN switch.
+                                      widget.desktopCore
+                                          ? l10n.perAppNeedsVpnMode(
+                                              l10n.systemWideVpn,
+                                            )
+                                          : l10n.perAppNeedsXrayTun,
+                                      const Key('per-app-needs-vpn-mode'),
                                     ),
                                     const SizedBox(height: 16),
                                   ],

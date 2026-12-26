@@ -398,7 +398,4 @@ func TestLinuxPathSubscriptionsOpenAndEnd(t *testing.T) {
 		cancel()
 		<-ended
 	}
-	if path := linuxPhysicalPath(0); path[0].link == 0 && path[1].link == 0 {
-		t.Log("this machine has no default route")
-	}
 }

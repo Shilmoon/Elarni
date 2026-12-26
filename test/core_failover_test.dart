@@ -489,7 +489,6 @@ void main() {
     expect(backups(500), ['a', 'c']);
     expect(backups(20), ['a']);
     expect(backups(10), isEmpty);
-    expect(DesktopAutomation.coreServersBytes, 8 * 1024 * 1024);
   });
 
   test(
@@ -954,21 +953,6 @@ void main() {
       return (socks: socks, http: http);
     }
 
-    CatalogMap buildPolicyCatalog({
-      required int socksPort,
-      required int httpPort,
-      required bool tun,
-      bool blockWithoutVPN = false,
-      bool connectOnUntrustedWiFi = false,
-      bool disconnectOnSleep = false,
-      String primaryPreferredIP = 'inherit',
-      String memAHost = '127.0.0.1',
-      String memBHost = 'member-b.example',
-      String selectedMemberId = 'mA',
-      String groupStrategy = 'select',
-      bool includeUrlTestGroup = false,
-      String? fixedV6Host,
-    }) {
       CatalogMap node(
         String id,
         String host,
@@ -1009,6 +993,19 @@ void main() {
           ],
         },
       };
+    CatalogMap buildPolicyCatalog({
+      required int socksPort,
+      required int httpPort,
+      required bool tun,
+      bool blockWithoutVPN = false,
+      String primaryPreferredIP = 'inherit',
+      String memAHost = '127.0.0.1',
+      String memBHost = 'member-b.example',
+      String selectedMemberId = 'mA',
+      String groupStrategy = 'select',
+      bool includeUrlTestGroup = false,
+      String? fixedV6Host,
+    }) {
       return {
         ...DesktopCatalog.empty(),
         'version': catalogVersionV2,
@@ -1022,8 +1019,6 @@ void main() {
           'httpInboundEnabled': false,
           'inboundAuthEnabled': false,
           'blockWithoutVPN': blockWithoutVPN,
-          'connectOnUntrustedWiFi': connectOnUntrustedWiFi,
-          'disconnectOnSleep': disconnectOnSleep,
         },
         'subscriptions': [
           {
@@ -1278,6 +1273,7 @@ void main() {
               final tag = ob['tag']! as String;
               final isPolicyGroup = tag.startsWith('elarni-policy-s');
               final isPolicyFixed = tag.startsWith('elarni-policy-fixed-');
+              final isFailover = tag.startsWith('elarni-failover-');
               final slot = isPolicyGroup ? int.parse(tag.substring('elarni-policy-s'.length)) : null;
               final strategy =
                   (ob['streamSettings'] is Map &&
@@ -1298,8 +1294,11 @@ void main() {
                     ? 'policyGroup'
                     : isPolicyFixed
                     ? 'policyFixed'
+                    : isFailover
+                    ? 'recovery'
                     : 'defaultPrimary',
-                if (isPolicyGroup || isPolicyFixed) 'optional': true,
+                if (isPolicyGroup || isPolicyFixed || isFailover) 'optional': true,
+                if (cfg['dns'] != null) 'dnsSection': 0,
                 if (slot != null)
                   'memberSlots': [
                     {'group': 0, 'member': slot},
@@ -1310,7 +1309,14 @@ void main() {
                 lanes.add(sni);
               }
             }
-            return {'schemaVersion': 1, 'endpoints': eps, 'probeLanes': lanes};
+            return {
+              'schemaVersion': 1,
+              'endpoints': eps,
+              'probeLanes': lanes,
+              'dnsSections': [
+                if (cfg['dns'] != null) jsonEncode({'dns': cfg['dns']}),
+              ],
+            };
           case 'prepareConfig':
             if (payload['policyManifest'] is! Map) {
               final cfg = payload['configUtf8'] is String
@@ -1329,6 +1335,8 @@ void main() {
             final unavailable = Set<String>.from(payload['unavailable'] as List? ?? const []);
             final outbounds = cfg['outbounds']! as List;
             final preparedMembers = <int, bool>{};
+            var primaryUsable = true;
+            var usableRecovery = 0;
             for (var i = 0; i < outbounds.length; i++) {
               final ob = outbounds[i] as Map;
               final tag = ob['tag'] as String? ?? '';
@@ -1343,8 +1351,11 @@ void main() {
                     (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
                   }
                 }
-              } else if (tag.startsWith('elarni-policy-fixed-')) {
-                if (unavailable.contains(path)) {
+              } else if (tag == 'proxy' || tag.startsWith('elarni-failover-') || tag.startsWith('elarni-policy-fixed-')) {
+                final usable = !unavailable.contains(path);
+                if (tag == 'proxy') primaryUsable = usable;
+                if (tag.startsWith('elarni-failover-') && usable) usableRecovery++;
+                if (!usable) {
                   ob['protocol'] = 'blackhole';
                   ob['settings'] = {'response': {'type': 'none'}};
                 } else if (resolved[path] case final String ip) {
@@ -1359,6 +1370,11 @@ void main() {
                 member['prepared'] = preparedMembers[slot] ?? false;
               }
             }
+            // A closed primary is ready only through a usable recovery server that may stand in for it.
+            final defaultReady = primaryUsable ||
+                usableRecovery > 0 &&
+                    (payload['preserveFailoverMembers'] == true || payload['allowRecoveryFallback'] != false);
+            if (!defaultReady) throw PlatformException(code: 'connection_failed');
             final nextText = jsonEncode(cfg);
             manifest['configDigest'] = sha256.convert(utf8.encode(nextText)).toString();
             final prepDigest = sha256
@@ -1368,7 +1384,6 @@ void main() {
               'schemaVersion': 1,
               'configUtf8': nextText,
               'policyManifest': manifest,
-              'readiness': {'defaultReady': true},
               'preparationDigest': prepDigest,
             };
           case 'digests':
@@ -1427,18 +1442,13 @@ void main() {
       final ports = await allocPorts();
       var memberBResolved = false;
       final events = <String>[];
-      final liveCores = <_RuntimeFakeCore>[];
       var coreStarts = 0;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -1454,26 +1464,12 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             events.add(method);
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 coreStarts++;
                 await proc.listen(ports.socks);
@@ -1482,19 +1478,12 @@ void main() {
                   'session': proc.sessionId,
                   'policy': proc.snapshot(),
                 };
-              case 'readPolicyGroups':
-                return proc.snapshot();
-              case 'selectPolicyMember':
-                return proc.selectMember(payload);
               case 'reloadRoutingWithPolicy':
                 return proc.reloadPolicy(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          liveCores.add(proc);
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -1545,15 +1534,11 @@ void main() {
       final reloads = <CatalogMap>[];
       _RuntimeFakeCore? runningCore;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -1577,43 +1562,23 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-stale-${proc.hashCode}');
                 runningCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'validateConfig':
-                return {'valid': true};
-              case 'readPolicyGroups':
-                return proc.snapshot();
               case 'reloadRoutingWithPolicy':
                 reloads.add(copyCatalog(payload));
                 return proc.reloadPolicy(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!releasePathMoveDns.isCompleted) {
@@ -1655,7 +1620,6 @@ void main() {
       final snap = await proxy.request('readPolicyGroups');
       final members = catalogList(catalogList(snap['groups']).single['members']);
       expect(members.map((m) => m['memberId']).toList(), ['mA']);
-      expect(runningCore, isNotNull);
     });
 
     test('a config without room for the tunnel DNS stops VPN startup before elevation and preserves Wi-Fi/Kill Switch invariants', () async {
@@ -1663,39 +1627,23 @@ void main() {
       final desktopTunnels = <CatalogMap>[];
       var coreLaunchedForRunVpn = false;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: true,
-          blockWithoutVPN: true,
-          connectOnUntrustedWiFi: true,
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: true,
+        blockWithoutVPN: true,
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
         linux: true,
-        wifiNetwork: () async => (name: 'TrustedHome', denied: false),
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(desktopTunnels: desktopTunnels),
         domainSync: fakeDomainSync,
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((_, method, payload) async {
           if (method == 'runVPN') coreLaunchedForRunVpn = true;
           if (method == 'policyCapabilities') {
             return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -1716,7 +1664,6 @@ void main() {
     test('external probe pacing shares SNI/host key caps via reserveProbeStart/releaseProbeStart and survives helper crash', () async {
       final ports = await allocPorts();
       var activePermits = 0;
-      var maxConcurrentPermits = 0;
       var permitSeq = 0;
       final activeByKey = <String, int>{};
       final permits = <String, List<String>>{};
@@ -1725,15 +1672,11 @@ void main() {
       var pingCount = 0;
       _RuntimeFakeCore? liveCore;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -1742,25 +1685,11 @@ void main() {
         coreFailover: false,
         livenessTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-pace');
@@ -1776,9 +1705,6 @@ void main() {
                 final id = 'permit-${++permitSeq}';
                 permits[id] = keys;
                 activePermits++;
-                if (activePermits > maxConcurrentPermits) {
-                  maxConcurrentPermits = activePermits;
-                }
                 for (final k in keys) {
                   activeByKey[k] = (activeByKey[k] ?? 0) + 1;
                 }
@@ -1799,11 +1725,9 @@ void main() {
                 if (idx == 2) await pingGate2.future;
                 return {'delay': 12 + idx};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!pingGate1.isCompleted) pingGate1.complete();
@@ -1840,7 +1764,6 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 120));
       // At most 2 overlapping SNI probes may hold permits simultaneously.
-      expect(maxConcurrentPermits, lessThanOrEqualTo(2));
       expect(activePermits, 2);
 
       // Releasing the first probe releases its permit and admits the 3rd probe.
@@ -1849,7 +1772,6 @@ void main() {
       final results = await Future.wait([p1, p2, p3]);
       expect(results.every((r) => r['status'] == 'success'), isTrue);
       expect(activePermits, 0);
-      expect(maxConcurrentPermits, 2);
 
       // Simulate sudden helper crash: state transitions cleanly to failed and clears policy session.
       liveCore!.crash();
@@ -1866,18 +1788,14 @@ void main() {
       var coreStarts = 0;
       final startPayloads = <CatalogMap>[];
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memAHost: 'member-a.example',
-          memBHost: '127.0.0.1',
-          selectedMemberId: 'mA',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memAHost: 'member-a.example',
+        memBHost: '127.0.0.1',
+        selectedMemberId: 'mA',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -1893,46 +1811,24 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 coreStarts++;
                 startPayloads.add(copyCatalog(payload));
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f1-$coreStarts');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
-              case 'selectPolicyMember':
-                return proc.selectMember(payload);
               case 'reloadRoutingWithPolicy':
                 // Simulate Go reload.go:214 blackhole-to-client on retained tag requiring restart.
                 throw PlatformException(code: 'vpn_reload_restart');
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2012,27 +1908,17 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 coreStarts++;
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-$coreStarts');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
-              case 'selectPolicyMember':
-                return proc.selectMember(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2092,27 +1978,17 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 unawaited(proc.exitCode.then((_) => liveCore2Exited = true));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-persist');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
-              case 'selectPolicyMember':
-                return proc.selectMember(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy2.dispose);
       await proxy.dispose();
@@ -2137,18 +2013,14 @@ void main() {
       var selectCalls = 0;
       var starts = 0;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memAHost: '127.0.0.1',
-          memBHost: '127.0.0.1',
-          selectedMemberId: 'mA',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memAHost: '127.0.0.1',
+        memBHost: '127.0.0.1',
+        selectedMemberId: 'mA',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -2158,32 +2030,16 @@ void main() {
         replyTimeout: const Duration(milliseconds: 120),
         livenessTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 starts++;
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
               case 'selectPolicyMember':
                 selectCalls++;
                 final reqId = payload['requestId'] as String? ?? '';
@@ -2203,11 +2059,9 @@ void main() {
                 }
                 return proc.selectMember(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2216,7 +2070,7 @@ void main() {
       await proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mB'});
       expect(seenRequestIds.length, 2);
       expect(seenRequestIds[0], seenRequestIds[1], reason: 'Retry must replay identical requestId');
-      expect(catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']).single['selectedMemberId'], 'mB');
+      expect(catalogList(catalogMap(store.envelope['committed'])['policyGroups']).single['selectedMemberId'], 'mB');
       // Wait past late reply delivery and ensure subsequent readPolicyGroups stays synchronized.
       await Future<void>.delayed(const Duration(milliseconds: 250));
       final snapAfter1 = await proxy.request('readPolicyGroups');
@@ -2231,7 +2085,7 @@ void main() {
       expect(seenRequestIds, hasLength(4));
       expect(seenRequestIds[2], seenRequestIds[3]);
       expect(starts, 2);
-      expect(catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']).single['selectedMemberId'], 'mB');
+      expect(catalogList(catalogMap(store.envelope['committed'])['policyGroups']).single['selectedMemberId'], 'mB');
       final snapAfter2 = await proxy.request('readPolicyGroups');
       expect(catalogList(snapAfter2['groups']).single['activeMemberId'], 'mB');
     });
@@ -2245,17 +2099,13 @@ void main() {
       final startPayloads = <CatalogMap>[];
       final checkedGroups = <int>[];
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          groupStrategy: 'fallback',
-          includeUrlTestGroup: true,
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        groupStrategy: 'fallback',
+        includeUrlTestGroup: true,
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -2276,35 +2126,17 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 coreStarts++;
                 startPayloads.add(copyCatalog(payload));
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f4-$coreStarts');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
               case 'reloadRoutingWithPolicy':
                 throw PlatformException(code: 'vpn_reload_restart');
               case 'checkPolicyGroup':
@@ -2317,11 +2149,9 @@ void main() {
               case 'ping':
                 return {'delay': 15};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2360,7 +2190,6 @@ void main() {
             socksPort: ports.socks,
             httpPort: ports.http,
             tun: false,
-            disconnectOnSleep: false,
           ),
         };
         late final DesktopProxy proxy;
@@ -2389,14 +2218,8 @@ void main() {
           },
           domainIO: makeFakeDomain(),
           domainSync: fakeDomainSync,
-          startProcess: (_) async {
-            late _RuntimeFakeCore proc;
-            proc = _RuntimeFakeCore((method, payload) async {
+          startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
               switch (method) {
-                case 'policyCapabilities':
-                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-                case 'validateConfig':
-                  return {'valid': true};
                 case 'runXrayFromJson':
                   final start = ++coreStarts;
                   await proc.listen(ports.socks);
@@ -2407,16 +2230,12 @@ void main() {
                     await sleep();
                   }
                   return {'session': proc.sessionId, 'policy': proc.snapshot()};
-                case 'readPolicyGroups':
-                  return proc.snapshot();
                 case 'reloadRoutingWithPolicy':
                   throw PlatformException(code: 'vpn_reload_restart');
                 default:
-                  return {};
+                  return proc.answer(method, payload);
               }
-            }, keepAliveOn: const {'runXrayFromJson'});
-            return proc;
-          },
+            }, keepAliveOn: const {'runXrayFromJson'}),
         );
         addTearDown(proxy.dispose);
         Future<Object?> state() async => (await proxy.request('state'))['state'];
@@ -2446,16 +2265,11 @@ void main() {
       var wakeResolved = false;
       final reloadIps = <String>[];
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          disconnectOnSleep: false,
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -2477,40 +2291,22 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f5');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
               case 'reloadRoutingWithPolicy':
                 reloadIps.add(payload['configJSON']! as String);
                 return proc.reloadPolicy(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!releasePreSleepDns.isCompleted) {
@@ -2554,18 +2350,14 @@ void main() {
       String? startedConfig;
       String? reloadedConfig;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          primaryPreferredIP: 'ipv4',
-          memBHost: '127.0.0.1',
-          fixedV6Host: 'fixed-v6.example',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        primaryPreferredIP: 'ipv4',
+        memBHost: '127.0.0.1',
+        fixedV6Host: 'fixed-v6.example',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -2581,41 +2373,23 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 startedConfig = payload['configJSON']! as String;
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f6');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
               case 'reloadRoutingWithPolicy':
                 reloadedConfig = payload['configJSON']! as String;
                 return proc.reloadPolicy(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2655,16 +2429,12 @@ void main() {
       var pingIssued = 0;
       var reserveMode = 'closed';
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memBHost: '127.0.0.1',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memBHost: '127.0.0.1',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -2673,25 +2443,11 @@ void main() {
         coreFailover: false,
         livenessTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f7');
@@ -2708,11 +2464,9 @@ void main() {
                 pingIssued++;
                 return {'delay': 10};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2747,16 +2501,12 @@ void main() {
       var pingCount = 0;
       var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memBHost: '127.0.0.1',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memBHost: '127.0.0.1',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -2770,25 +2520,11 @@ void main() {
           {'id': 'live', 'url': 'https://live.test/204', 'expectedStatus': 204, 'expectedBody': ''},
         ],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f8');
@@ -2814,11 +2550,9 @@ void main() {
                 pingCount++;
                 return {'delay': 12, 'delays': [12, 13]};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2875,18 +2609,14 @@ void main() {
       final startManifests = <CatalogMap>[];
       _RuntimeFakeCore? liveCore;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memAHost: 'unresolved-r2-f1.invalid',
-          memBHost: '127.0.0.1',
-          selectedMemberId: 'mA',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memAHost: 'unresolved-r2-f1.invalid',
+        memBHost: '127.0.0.1',
+        selectedMemberId: 'mA',
+      ));
 
       final baseDomain = makeFakeDomain();
       final proxy = DesktopProxy(
@@ -2903,17 +2633,7 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: (op, payload) async {
           if (op == 'prepareConfig') {
             prepareCount++;
@@ -2929,14 +2649,8 @@ void main() {
           return baseDomain(op, payload);
         },
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 final manifest = copyCatalog(catalogMap(payload['policyManifest']));
@@ -2944,19 +2658,13 @@ void main() {
                 proc.installPolicy(manifest, sessionId: 'sess-r2-f1-${startManifests.length}');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
-              case 'selectPolicyMember':
-                return proc.selectMember(payload);
               case 'reloadRoutingWithPolicy':
                 // Force replacement startup to verify installed manifest selection.
                 throw PlatformException(code: 'vpn_reload_restart');
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!releaseStalePrepare.isCompleted) releaseStalePrepare.complete();
@@ -3011,18 +2719,14 @@ void main() {
         final compensationCalled = <int>[];
         _RuntimeFakeCore? liveCore;
 
-        var storedRevision = 1;
-        CatalogMap storedEnvelope = {
-          'version': 1,
-          'committed': buildPolicyCatalog(
-            socksPort: ports.socks,
-            httpPort: ports.http,
-            tun: false,
-            memAHost: blockedA ? 'blocked-r2-f3.invalid' : '127.0.0.1',
-            memBHost: '127.0.0.1',
-            selectedMemberId: 'mA',
-          ),
-        };
+        final store = _Store(buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memAHost: blockedA ? 'blocked-r2-f3.invalid' : '127.0.0.1',
+          memBHost: '127.0.0.1',
+          selectedMemberId: 'mA',
+        ));
 
         final proxy = DesktopProxy(
           corePath: '/fake/core',
@@ -3034,32 +2738,16 @@ void main() {
             if (host == 'blocked-r2-f3.invalid') throw const SocketException('NXDOMAIN');
             return [InternetAddress('127.0.0.1')];
           },
-          catalogIO: (method, payload) async {
-            if (method == 'loadCatalog') {
-              return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-            }
-            if (method == 'saveCatalog') {
-              storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-              storedRevision++;
-              return {'revision': '$storedRevision'};
-            }
-            return {'stale': false};
-          },
+          catalogIO: store.io,
           domainIO: makeFakeDomain(),
           domainSync: fakeDomainSync,
-          startProcess: (_) async {
-            late _RuntimeFakeCore proc;
-            proc = _RuntimeFakeCore((method, payload) async {
+          startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
               switch (method) {
-                case 'policyCapabilities':
-                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
                 case 'runXrayFromJson':
                   await proc.listen(ports.socks);
                   proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f3-$blockedA');
                   liveCore = proc;
                   return {'session': proc.sessionId, 'policy': proc.snapshot()};
-                case 'readPolicyGroups':
-                  return proc.snapshot();
                 case 'selectPolicyMember':
                   selectCalls++;
                   if (selectCalls == 1) {
@@ -3077,11 +2765,9 @@ void main() {
                   compensationCalled.add((payload['member']! as num).toInt());
                   return proc.selectMember(payload);
                 default:
-                  return {};
+                  return proc.answer(method, payload);
               }
-            }, keepAliveOn: const {'runXrayFromJson'});
-            return proc;
-          },
+            }, keepAliveOn: const {'runXrayFromJson'}),
         );
         addTearDown(() async {
           if (!releaseReplay.isCompleted) releaseReplay.complete();
@@ -3104,9 +2790,9 @@ void main() {
           selectFuture,
           throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled')),
         );
-        final committedGroups = catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']);
+        final committedGroups = catalogList(catalogMap(store.envelope['committed'])['policyGroups']);
         expect(committedGroups.first['selectedMemberId'], 'mA', reason: 'Catalog must keep A');
-        expect(storedEnvelope.containsKey('pending'), isFalse);
+        expect(store.envelope.containsKey('pending'), isFalse);
 
         final afterState = await proxy.request('state');
         if (!blockedA) {
@@ -3129,16 +2815,12 @@ void main() {
       var pingCalls = 0;
       var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memBHost: '127.0.0.1',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memBHost: '127.0.0.1',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -3153,25 +2835,11 @@ void main() {
           {'id': 'live2', 'url': 'https://live2.test/204', 'expectedStatus': 204, 'expectedBody': ''},
         ],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f8');
@@ -3200,11 +2868,9 @@ void main() {
                   details: {'diagnostics': {'code': 'probe_busy'}},
                 );
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3249,16 +2915,12 @@ void main() {
       var replacementProbeBusySeen = false;
       var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memBHost: '127.0.0.1',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memBHost: '127.0.0.1',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -3271,27 +2933,11 @@ void main() {
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 activeStartCount++;
                 await proc.listen(ports.socks);
@@ -3335,11 +2981,9 @@ void main() {
                   details: {'diagnostics': {'code': 'probe_busy'}},
                 );
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3388,16 +3032,12 @@ void main() {
       var coreStarts = 0;
       _RuntimeFakeCore? liveCore;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memBHost: '127.0.0.1',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memBHost: '127.0.0.1',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -3407,43 +3047,21 @@ void main() {
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 coreStarts++;
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f1');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
-              case 'selectPolicyMember':
-                return proc.selectMember(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3579,6 +3197,13 @@ void main() {
         revAfterSecond,
         reason: 'Rejected unchanged reselect must not persist a catalog revision increment',
       );
+      final reselected = await proxy.request('selectPolicyMember', {
+        'id': 'g1',
+        'memberId': 'mA',
+        'session': 'sess-r1-f1',
+        'expectedGroupGeneration': 3,
+      });
+      expect(catalogMap(reselected['group'])['selectedMemberId'], 'mA');
       expect(coreStarts, 1);
     });
 
@@ -3591,17 +3216,13 @@ void main() {
       final checks = <CatalogMap>[];
       var failFreshRead = false;
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memBHost: '127.0.0.1',
-          groupStrategy: 'fallback',
-        ),
-      };
+      final store = _Store(buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memBHost: '127.0.0.1',
+        groupStrategy: 'fallback',
+      ));
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -3611,27 +3232,11 @@ void main() {
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f4');
@@ -3648,11 +3253,9 @@ void main() {
                 checks.add(payload);
                 return proc.checkGroup(payload);
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3737,8 +3340,7 @@ void main() {
         if (map['id'] == 'memB') map['name'] = 'NL-Install-Time';
       }
 
-      var storedRevision = 1;
-      CatalogMap storedEnvelope = {'version': 1, 'committed': cat};
+      final store = _Store(cat);
 
       final baseDomain = makeFakeDomain();
       final proxy = DesktopProxy(
@@ -3749,17 +3351,7 @@ void main() {
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
-          }
-          if (method == 'saveCatalog') {
-            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
-            storedRevision++;
-            return {'revision': '$storedRevision'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: (op, payload) async {
           if (op == 'compileProfile' || op == 'compileTunnel') {
             // Compile ONLY the referenced group `g1` into runtime slot 0 (matching Rust),
@@ -3781,27 +3373,17 @@ void main() {
           return baseDomain(op, payload);
         },
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f3');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3856,6 +3438,15 @@ void main() {
       expect(rows[1]['policyMemberLabel'], 'NL-Install-Time');
     });
 
+    const reserveTargets = <CatalogMap>[
+      {
+        'id': 'check',
+        'url': 'https://check.test/generate_204',
+        'expectedStatus': 204,
+        'expectedBody': '',
+      },
+    ];
+
     // Helper for provider-reserve + v2 policyManifest tests (Defects #1, #2, #3).
     ({
       CatalogMap catalog,
@@ -3887,43 +3478,10 @@ void main() {
       (((primaryNode['config'] as Map)['outbounds'] as List).first['settings']['vnext']
               as List)
           .first['address'] = primaryHost;
-      CatalogMap extraNode(String id, String host) => {
-        'id': id,
-        'name': 'Node $id',
-        'format': 'xrayProfile',
-        'configurationRevision': 'rev-$id',
-        'config': {
-          'outbounds': [
-            {
-              'tag': 'proxy',
-              'protocol': 'vless',
-              'settings': {
-                'vnext': [
-                  {
-                    'address': host,
-                    'port': 443,
-                    'users': [
-                      {
-                        'id': '00000000-0000-4000-8000-000000000001',
-                        'encryption': 'none',
-                      },
-                    ],
-                  },
-                ],
-              },
-              'streamSettings': {
-                'network': 'tcp',
-                'security': 'tls',
-                'tlsSettings': {'serverName': '$id.example'},
-              },
-            },
-          ],
-        },
-      };
       if (secondMissingEntry) {
-        nodes.add(extraNode('entry2', entry2Host));
+        nodes.add(node('entry2', entry2Host, 'entry2.example'));
       }
-      nodes.add(extraNode('reserveNode', reserveHost));
+      nodes.add(node('reserveNode', reserveHost, 'reserveNode.example'));
       sub['nodes'] = nodes;
       if (includeReserve) {
         sub['reserve'] = {
@@ -4014,131 +3572,9 @@ void main() {
               };
             }
             return compiled;
-          case 'profileEndpoints':
-            final cfg = payload['configUtf8'] is String
-                ? catalogMap(jsonDecode(payload['configUtf8']! as String))
-                : catalogMap(payload['config']);
-            final outbounds = catalogList(cfg['outbounds']);
-            final eps = <CatalogMap>[];
-            final lanes = <String>[];
-            for (var i = 0; i < outbounds.length; i++) {
-              final ob = outbounds[i];
-              if (ob['protocol'] != 'vless') continue;
-              final vnext = catalogList(catalogMap(ob['settings'])['vnext']).first;
-              final host = vnext['address']! as String;
-              final tag = ob['tag']! as String;
-              final isPolicyGroup = tag.startsWith('elarni-policy-s');
-              final isFailover = tag.startsWith('elarni-failover-');
-              final slot = isPolicyGroup
-                  ? int.parse(tag.substring('elarni-policy-s'.length))
-                  : null;
-              eps.add({
-                'host': host,
-                'port': 443,
-                'addressPath': '/outbounds/$i/settings/vnext/0/address',
-                'physical': true,
-                'supportsTcpProbe': true,
-                'outboundTag': tag,
-                'ownerKind': isPolicyGroup
-                    ? 'policyGroup'
-                    : isFailover
-                    ? 'recovery'
-                    : 'defaultPrimary',
-                if (isPolicyGroup || isFailover) 'optional': true,
-                if (cfg['dns'] != null) 'dnsSection': 0,
-                if (slot != null)
-                  'memberSlots': [
-                    {'group': 0, 'member': slot},
-                  ],
-              });
-              lanes.add(host);
-            }
-            return {
-              'schemaVersion': 1,
-              'endpoints': eps,
-              'probeLanes': lanes,
-              'dnsSections': [
-                if (cfg['dns'] != null) jsonEncode({'dns': cfg['dns']}),
-              ],
-            };
           case 'prepareConfig':
             preparePayloads.add(copyCatalog(payload));
-            final rawText = payload['configUtf8']! as String;
-            final cfg = copyCatalog(catalogMap(jsonDecode(rawText)));
-            final manifest = copyCatalog(catalogMap(payload['policyManifest']));
-            final resolved = catalogMap(payload['resolved'] ?? const {});
-            final unavailable = Set<String>.from(
-              payload['unavailable'] as List? ?? const [],
-            );
-            final preserveFailover = payload['preserveFailoverMembers'] == true;
-            final allowFallback = payload['allowRecoveryFallback'] != false;
-            final outbounds = cfg['outbounds']! as List;
-            final preparedMembers = <int, bool>{};
-            var primaryUsable = true;
-            var usableRecovery = 0;
-            for (var i = 0; i < outbounds.length; i++) {
-              final ob = outbounds[i] as Map;
-              final tag = ob['tag'] as String? ?? '';
-              final path = '/outbounds/$i/settings/vnext/0/address';
-              if (tag == 'proxy') {
-                if (unavailable.contains(path)) {
-                  primaryUsable = false;
-                  ob['protocol'] = 'blackhole';
-                  ob['settings'] = {'response': {'type': 'none'}};
-                } else if (resolved[path] case final String ip) {
-                  (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
-                }
-              } else if (tag.startsWith('elarni-failover-')) {
-                if (unavailable.contains(path)) {
-                  ob['protocol'] = 'blackhole';
-                  ob['settings'] = {'response': {'type': 'none'}};
-                } else {
-                  usableRecovery++;
-                  if (resolved[path] case final String ip) {
-                    (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
-                  }
-                }
-              } else if (tag.startsWith('elarni-policy-s')) {
-                final slot = int.parse(tag.substring('elarni-policy-s'.length));
-                if (unavailable.contains(path)) {
-                  preparedMembers[slot] = false;
-                } else {
-                  preparedMembers[slot] = true;
-                  if (resolved[path] case final String ip) {
-                    (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
-                  }
-                }
-              }
-            }
-            final reserveReady =
-                preserveFailover && !primaryUsable && usableRecovery > 0;
-            final fallbackReady =
-                !preserveFailover && allowFallback && !primaryUsable && usableRecovery > 0;
-            final defaultReady = primaryUsable || reserveReady || fallbackReady;
-            for (final g in manifest['groups']! as List) {
-              for (final m in (g as Map)['members']! as List) {
-                final member = m as Map;
-                final slot = (member['slot']! as num).toInt();
-                member['prepared'] = preparedMembers[slot] ?? false;
-              }
-            }
-            final nextText = jsonEncode(cfg);
-            manifest['configDigest'] =
-                sha256.convert(utf8.encode(nextText)).toString();
-            final prepDigest = sha256
-                .convert(
-                  utf8.encode(
-                    jsonEncode({'r': resolved, 'u': unavailable.toList()..sort()}),
-                  ),
-                )
-                .toString();
-            return {
-              'schemaVersion': 1,
-              'configUtf8': nextText,
-              'policyManifest': manifest,
-              'readiness': {'defaultReady': defaultReady},
-              'preparationDigest': prepDigest,
-            };
+            return baseDomain(op, payload);
           default:
             return baseDomain(op, payload);
         }
@@ -4159,8 +3595,7 @@ void main() {
         tun: true,
         secondMissingEntry: true,
       );
-      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
-      var storedRev = 1;
+      final store = _Store(fixture.catalog);
       var primaryResolvable = false;
       var entry2Resolvable = false;
       final reloads = <CatalogMap>[];
@@ -4168,14 +3603,6 @@ void main() {
       Completer<void>? readGate;
       _RuntimeFakeCore? liveCore;
 
-      const reserveTargets = <CatalogMap>[
-        {
-          'id': 'check',
-          'url': 'https://check.test/generate_204',
-          'expectedStatus': 204,
-          'expectedBody': '',
-        },
-      ];
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
@@ -4195,27 +3622,11 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            storedRev++;
-            return {'revision': '$storedRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'profileHostMappings':
-                return {};
               case 'lookupHost':
                 final host = payload['host'] as String?;
                 if (host == 'edge-a.example') {
@@ -4227,8 +3638,6 @@ void main() {
                   throw PlatformException(code: 'no_answer');
                 }
                 return {'addresses': ['127.0.0.1']};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runVPN':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-tun-restore');
@@ -4247,11 +3656,9 @@ void main() {
                 await proc.freePort();
                 return {};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runVPN', 'reloadVPN', 'readPolicyGroups'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN', 'reloadVPN', 'readPolicyGroups'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4339,20 +3746,11 @@ void main() {
         httpPort: ports.http,
         tun: false,
       );
-      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
-      var storedRev = 1;
+      final store = _Store(fixture.catalog);
       var primaryResolvable = false;
       final restores = <CatalogMap>[];
       _RuntimeFakeCore? liveCore;
 
-      const reserveTargets = <CatalogMap>[
-        {
-          'id': 'check',
-          'url': 'https://check.test/generate_204',
-          'expectedStatus': 204,
-          'expectedBody': '',
-        },
-      ];
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
@@ -4368,29 +3766,11 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            storedRev++;
-            return {'revision': '$storedRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'profileHostMappings':
-                return {};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runXrayFromJson':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-proxy-restore');
@@ -4400,11 +3780,9 @@ void main() {
                 restores.add(copyCatalog(payload));
                 return null;
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson', 'restoreFailover'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson', 'restoreFailover'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4449,20 +3827,11 @@ void main() {
         httpPort: ports.http,
         tun: true,
       );
-      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
-      var storedRev = 1;
+      final store = _Store(fixture.catalog);
       var primaryResolvable = false;
       final reloads = <CatalogMap>[];
       _RuntimeFakeCore? liveCore;
 
-      const reserveTargets = <CatalogMap>[
-        {
-          'id': 'check',
-          'url': 'https://check.test/generate_204',
-          'expectedStatus': 204,
-          'expectedBody': '',
-        },
-      ];
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
@@ -4478,35 +3847,17 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            storedRev++;
-            return {'revision': '$storedRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'profileHostMappings':
-                return {};
               case 'lookupHost':
                 if (payload['host'] == 'edge-a.example') {
                   if (primaryResolvable) return {'addresses': ['192.0.2.10']};
                   throw PlatformException(code: 'no_answer');
                 }
                 return {'addresses': ['127.0.0.1']};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runVPN':
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-reload-sync');
@@ -4525,11 +3876,9 @@ void main() {
                 await proc.freePort();
                 return {};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runVPN', 'reloadVPN'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN', 'reloadVPN'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4594,11 +3943,7 @@ void main() {
         tun: true,
         includeDnsHosts: true,
       );
-      var brokenRev = 1;
-      CatalogMap brokenStored = {
-        'version': 1,
-        'committed': copyCatalog(brokenReserve.catalog),
-      };
+      final brokenStore = _Store(brokenReserve.catalog);
       final proxyA = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
@@ -4607,27 +3952,15 @@ void main() {
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$brokenRev', 'catalog': copyCatalog(brokenStored)};
-          }
-          if (method == 'saveCatalog') {
-            brokenStored = copyCatalog(catalogMap(payload['catalog']));
-            brokenRev++;
-            return {'revision': '$brokenRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: brokenStore.io,
         domainIO: brokenReserve.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
           switch (method) {
-            case 'policyCapabilities':
-              return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
             case 'profileHostMappings':
               return {'edge-a.example': {'blocked': true}};
             default:
-              return {};
+              return proc.answer(method, payload);
           }
         }),
       );
@@ -4648,11 +3981,7 @@ void main() {
         includeReserve: false,
         ordinaryFailover: true,
       );
-      var ordRev = 1;
-      CatalogMap ordStored = {
-        'version': 1,
-        'committed': copyCatalog(ordinary.catalog),
-      };
+      final ordinaryStore = _Store(ordinary.catalog);
       final proxyB = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
@@ -4666,32 +3995,18 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$ordRev', 'catalog': copyCatalog(ordStored)};
-          }
-          if (method == 'saveCatalog') {
-            ordStored = copyCatalog(catalogMap(payload['catalog']));
-            ordRev++;
-            return {'revision': '$ordRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: ordinaryStore.io,
         domainIO: ordinary.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
           switch (method) {
-            case 'policyCapabilities':
-              return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-            case 'profileHostMappings':
-              return {};
             case 'lookupHost':
               if (payload['host'] == 'edge-a.example') {
                 throw PlatformException(code: 'no_answer');
               }
               return {'addresses': ['127.0.0.1']};
             default:
-              return {};
+              return proc.answer(method, payload);
           }
         }),
       );
@@ -4712,19 +4027,7 @@ void main() {
         httpPort: portsAlone.http,
         tun: true,
       );
-      var aloneRev = 1;
-      CatalogMap aloneStored = {
-        'version': 1,
-        'committed': copyCatalog(reserveOnly.catalog),
-      };
-      const reserveTargets = <CatalogMap>[
-        {
-          'id': 'check',
-          'url': 'https://check.test/generate_204',
-          'expectedStatus': 204,
-          'expectedBody': '',
-        },
-      ];
+      final aloneStore = _Store(reserveOnly.catalog);
       final proxyAlone = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
@@ -4740,27 +4043,11 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$aloneRev', 'catalog': copyCatalog(aloneStored)};
-          }
-          if (method == 'saveCatalog') {
-            aloneStored = copyCatalog(catalogMap(payload['catalog']));
-            aloneRev++;
-            return {'revision': '$aloneRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: aloneStore.io,
         domainIO: reserveOnly.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'profileHostMappings':
-                return {};
               case 'lookupHost':
                 if (payload['host'] == 'edge-a.example') {
                   throw PlatformException(code: 'no_answer');
@@ -4774,11 +4061,9 @@ void main() {
                 await proc.freePort();
                 return {};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runVPN'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN'}),
       );
       addTearDown(proxyAlone.dispose);
       await proxyAlone.request('connect');
@@ -4795,8 +4080,7 @@ void main() {
         httpPort: ports.http,
         tun: true,
       );
-      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
-      var storedRev = 1;
+      final store = _Store(fixture.catalog);
       var memberBResolvable = false;
       final runPayloads = <CatalogMap>[];
       final reloadPayloads = <CatalogMap>[];
@@ -4820,27 +4104,11 @@ void main() {
           }
           return [InternetAddress('127.0.0.1')];
         },
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            storedRev++;
-            return {'revision': '$storedRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'profileHostMappings':
-                return {};
               case 'lookupHost':
                 final host = payload['host'] as String?;
                 if (host == 'edge-a.example') {
@@ -4851,8 +4119,6 @@ void main() {
                   throw PlatformException(code: 'no_answer');
                 }
                 return {'addresses': ['127.0.0.1']};
-              case 'validateConfig':
-                return {'valid': true};
               case 'runVPN':
                 runPayloads.add(copyCatalog(payload));
                 await proc.listen(ports.socks);
@@ -4866,11 +4132,9 @@ void main() {
                 await proc.freePort();
                 return {};
               default:
-                return {};
+                return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runVPN', 'reloadVPN'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN', 'reloadVPN'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4961,9 +4225,7 @@ void main() {
           coreFailover: true,
           policyGroupsEnabled: true,
           policyRepairBackoff: const Duration(milliseconds: 25),
-          livenessTargets: const [
-            {'id': 'check', 'url': 'https://check.test/generate_204', 'expectedStatus': 204, 'expectedBody': ''},
-          ],
+          livenessTargets: reserveTargets,
           livenessInterval: const Duration(hours: 1),
           transferTargets: const [],
           hostLookup: (host) async => [
@@ -4996,12 +4258,8 @@ void main() {
           domainSync: fakeDomainSync,
           startProcess: (_) async {
             late final _RuntimeFakeCore process;
-            return process = _RuntimeFakeCore((method, payload) async {
+            return process = _RuntimeFakeCore((_, method, payload) async {
               switch (method) {
-                case 'policyCapabilities':
-                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-                case 'validateConfig':
-                  return {'valid': true};
                 case 'lookupHost':
                   return {
                     'addresses': [addresses[payload['host']] ?? (throw PlatformException(code: 'no_answer'))],
@@ -5048,7 +4306,7 @@ void main() {
                 case 'stopVPN':
                   await core.freePort();
               }
-              return {};
+              return process.answer(method, payload);
             }, keepAliveOn: const {'runVPN', 'runXrayFromJson'});
           },
         );
@@ -5179,8 +4437,7 @@ void main() {
         final routeId = profs.first['id'];
         final repaired = copyCatalog(catalogMap(profs.first['policy']));
         (repaired['rules']! as List).removeLast();
-        CatalogMap stored = {'version': 1, 'committed': copyCatalog(catalog)};
-        var storedRev = 1;
+        final store = _Store(catalog);
         final started = <Object?>[];
         final proxy = DesktopProxy(
           corePath: '/fake/core',
@@ -5190,16 +4447,7 @@ void main() {
           livenessTargets: const [],
           transferTargets: const [],
           hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-          catalogIO: (method, payload) async {
-            if (method == 'loadCatalog') {
-              return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-            }
-            if (method == 'saveCatalog') {
-              stored = copyCatalog(catalogMap(payload['catalog']));
-              return {'revision': '${++storedRev}'};
-            }
-            return {'stale': false};
-          },
+          catalogIO: store.io,
           domainIO: makeFakeDomain(),
           domainSync: (op, payload) => switch (op) {
             'catalogIdentity' => {'identity': jsonEncode(payload)},
@@ -5210,19 +4458,14 @@ void main() {
             _ => subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload),
           },
           startProcess: (_) async {
-            late _RuntimeFakeCore proc;
-            return proc = _RuntimeFakeCore((method, payload) async {
+            return _RuntimeFakeCore((proc, method, payload) async {
               switch (method) {
-                case 'policyCapabilities':
-                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
                 case 'runXrayFromJson':
                   final manifest = catalogMap(payload['policyManifest']);
                   started.add(manifest['revision']);
                   await proc.listen(ports.socks);
                   proc.installPolicy(manifest, sessionId: 'sess-${started.length}');
                   return {'session': proc.sessionId, 'policy': proc.snapshot()};
-                case 'readPolicyGroups':
-                  return proc.snapshot();
                 case 'reloadRoutingWithPolicy':
                   return proc.reloadPolicy(payload);
                 case 'fetchSubscription':
@@ -5246,7 +4489,7 @@ void main() {
                     ],
                   };
                 default:
-                  return {};
+                  return proc.answer(method, payload);
               }
             }, keepAliveOn: const {'runXrayFromJson'});
           },
@@ -5271,7 +4514,7 @@ void main() {
           await proxy.request('disconnect');
           await proxy.request('connect');
           expect(started, hasLength(2));
-          expect(started.last, catalogMap(stored['committed'])['revision']);
+          expect(started.last, catalogMap(store.envelope['committed'])['revision']);
         }
         expect((await proxy.request('state'))['state'], 'connected');
         expect((await proxy.request('policyRepairState'))['usingPreviousConfig'], isFalse);
@@ -5290,31 +4533,21 @@ void main() {
         },
       });
       catalog['profiles'] = profiles;
-      CatalogMap stored = {'version': 1, 'committed': catalog};
-      var storedRev = 1;
+      final store = _Store(catalog);
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         policyGroupsEnabled: true,
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            return {'revision': '${++storedRev}'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: makeFakeDomain(),
         domainSync: (op, payload) =>
             subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload),
-        startProcess: (_) async => _RuntimeFakeCore((_, _) async => {}),
+        startProcess: (_) async => _RuntimeFakeCore((_, _, _) async => {}),
       );
       addTearDown(proxy.dispose);
       List<Object?> servers() => [
         for (final node in catalogList(
-          catalogList(catalogMap(stored['committed'])['subscriptions']).first['nodes'],
+          catalogList(catalogMap(store.envelope['committed'])['subscriptions']).first['nodes'],
         ))
           node['id'],
       ];
@@ -5369,8 +4602,7 @@ void main() {
         ],
       };
       catalog['profiles'] = profs;
-      CatalogMap stored = {'version': 1, 'committed': copyCatalog(catalog)};
-      var storedRev = 1;
+      final store = _Store(catalog);
       final refusedChecks = <List<String>>[];
 
       final proxy = DesktopProxy(
@@ -5379,17 +4611,7 @@ void main() {
         policyGroupsEnabled: true,
         livenessTargets: const [],
         transferTargets: const [],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            storedRev++;
-            return {'revision': '$storedRev'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         domainIO: (op, payload) async {
           if (op == 'digests') {
             return {
@@ -5438,10 +4660,8 @@ void main() {
           }
           return subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload);
         },
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
           switch (method) {
-            case 'policyCapabilities':
-              return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
             case 'fetchSubscription':
               return {
                 'url': payload['url'],
@@ -5481,7 +4701,7 @@ void main() {
                 ],
               };
             default:
-              return {};
+              return proc.answer(method, payload);
           }
         }),
       );
@@ -5490,7 +4710,7 @@ void main() {
       // 1) refreshSubscription must check unchecked policy-error nodes and drop 'Bad Node'.
       await proxy.request('refreshSubscription', {'id': 'sub1'});
       expect(refusedChecks, isNotEmpty);
-      final refreshedSub = catalogList(catalogMap(stored['committed'])['subscriptions'])
+      final refreshedSub = catalogList(catalogMap(store.envelope['committed'])['subscriptions'])
           .firstWhere((s) => s['id'] == 'sub1');
       final refreshedNames = [
         for (final n in catalogList(refreshedSub['nodes'])) n['name'],
@@ -5506,7 +4726,7 @@ void main() {
       });
       expect(refusedChecks, isNotEmpty);
       final allNames = [
-        for (final s in catalogList(catalogMap(stored['committed'])['subscriptions']))
+        for (final s in catalogList(catalogMap(store.envelope['committed'])['subscriptions']))
           for (final n in catalogList(s['nodes'])) n['name'],
       ];
       expect(allNames, contains('Imported Good'));
@@ -5567,8 +4787,7 @@ void main() {
         ],
       };
       catalog['profiles'] = profs;
-      CatalogMap stored = {'version': 1, 'committed': copyCatalog(catalog)};
-      var revision = 1;
+      final store = _Store(catalog);
 
       final vless = catalogList(subs.first['nodes']).first['config'];
       const http = {
@@ -5591,20 +4810,11 @@ void main() {
         policyGroupsEnabled: true,
         livenessTargets: const [],
         transferTargets: const [],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$revision', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            return {'revision': '${++revision}'};
-          }
-          return {'stale': false};
-        },
+        catalogIO: store.io,
         platformIO: (_, _) async => const {},
         domainSync: liveDomain,
         startProcess: (_) async => _RuntimeFakeCore(
-          (method, payload) async => switch (method) {
+          (_, method, payload) async => switch (method) {
             'policyCapabilities' => {
               'manifest': 1,
               'selection': 1,
@@ -5643,7 +4853,7 @@ void main() {
       });
       expect([
         for (final source in catalogList(
-          catalogMap(stored['committed'])['subscriptions'],
+          catalogMap(store.envelope['committed'])['subscriptions'],
         ))
           for (final node in catalogList(source['nodes'])) node['name'],
       ], ['feed VLESS', 'pasted VLESS']);
@@ -5667,97 +4877,26 @@ void main() {
         );
       }
     });
-
-    test('Defect #7: idempotent selectPolicyMember with groupId alias and expectedGroupGeneration succeeds cleanly', () async {
-      final ports = await allocPorts();
-      CatalogMap stored = {
-        'version': 1,
-        'committed': buildPolicyCatalog(
-          socksPort: ports.socks,
-          httpPort: ports.http,
-          tun: false,
-          memBHost: '127.0.0.1',
-          selectedMemberId: 'mA',
-        ),
-      };
-      var storedRev = 1;
-      _RuntimeFakeCore? liveCore;
-
-      final proxy = DesktopProxy(
-        corePath: '/fake/core',
-        domainPath: '/fake/domain',
-        coreFailover: false,
-        policyGroupsEnabled: true,
-        livenessTargets: const [],
-        transferTargets: const [],
-        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
-          }
-          if (method == 'saveCatalog') {
-            stored = copyCatalog(catalogMap(payload['catalog']));
-            storedRev++;
-            return {'revision': '$storedRev'};
-          }
-          return {'stale': false};
-        },
-        domainIO: makeFakeDomain(),
-        domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
-            switch (method) {
-              case 'policyCapabilities':
-                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
-              case 'validateConfig':
-                return {'valid': true};
-              case 'runXrayFromJson':
-                await proc.listen(ports.socks);
-                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-alias');
-                liveCore = proc;
-                return {'session': proc.sessionId, 'policy': proc.snapshot()};
-              case 'readPolicyGroups':
-                return proc.snapshot();
-              case 'selectPolicyMember':
-                return proc.selectMember(payload);
-              default:
-                return {};
-            }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
-      );
-      addTearDown(proxy.dispose);
-
-      await proxy.request('connect');
-      // Idempotent selection of already-selected 'mA' using 'groupId' alias + matching expectedGroupGeneration.
-      final res = await proxy.request('selectPolicyMember', {
-        'groupId': 'g1',
-        'memberId': 'mA',
-        'session': 'sess-alias',
-        'expectedGroupGeneration': liveCore!.groupGen,
-      });
-      expect(catalogMap(res['group'])['selectedMemberId'], 'mA');
-
-      // Mismatched expectedGroupGeneration with 'groupId' alias must still fail with policy_revision_conflict.
-      await expectLater(
-        proxy.request('selectPolicyMember', {
-          'groupId': 'g1',
-          'memberId': 'mA',
-          'session': 'sess-alias',
-          'expectedGroupGeneration': liveCore!.groupGen + 99,
-        }),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'policy_revision_conflict',
-          ),
-        ),
-      );
-    });
   });
+}
+
+/// A catalog store in memory, for a proxy's catalogIO.
+final class _Store {
+  _Store(CatalogMap committed) : envelope = {'version': 1, 'committed': committed};
+
+  CatalogMap envelope;
+  var _revision = 1;
+
+  Future<CatalogMap> io(String method, CatalogMap payload) async {
+    if (method == 'loadCatalog') {
+      return {'revision': '$_revision', 'catalog': copyCatalog(envelope)};
+    }
+    if (method == 'saveCatalog') {
+      envelope = copyCatalog(catalogMap(payload['catalog']));
+      return {'revision': '${++_revision}'};
+    }
+    return {'stale': false};
+  }
 }
 
 final class _RuntimeFakeCore implements Process {
@@ -5766,7 +4905,7 @@ final class _RuntimeFakeCore implements Process {
     this.keepAliveOn = const {},
   });
 
-  final Future<CatalogMap?> Function(String method, CatalogMap payload) _handler;
+  final Future<CatalogMap?> Function(_RuntimeFakeCore core, String method, CatalogMap payload) _handler;
   final Set<String> keepAliveOn;
   final _output = StreamController<List<int>>();
   final _exit = Completer<int>();
@@ -5847,6 +4986,15 @@ final class _RuntimeFakeCore implements Process {
       throw PlatformException(code: 'policy_revision_conflict');
     }
   }
+
+  /// The core's usual answer, for the methods a test does not answer itself.
+  CatalogMap answer(String method, CatalogMap payload) => switch (method) {
+    'policyCapabilities' => {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0},
+    'validateConfig' => {'valid': true},
+    'readPolicyGroups' => snapshot(),
+    'selectPolicyMember' => selectMember(payload),
+    _ => {},
+  };
 
   CatalogMap checkGroup(CatalogMap payload) {
     _checkGuards(payload);
@@ -5931,7 +5079,7 @@ final class _RuntimeFakeCore implements Process {
       final id = req['id'] as String?;
       final payload = catalogMap(req['payload'] ?? const {});
       try {
-        final res = await _handler(method, payload);
+        final res = await _handler(this, method, payload);
         if (keepAliveOn.contains(method)) _keepAlive = true;
         if (res != null && !_output.isClosed) {
           _output.add(

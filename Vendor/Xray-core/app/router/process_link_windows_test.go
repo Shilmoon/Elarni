@@ -13,19 +13,10 @@ import (
 // directory junction; Windows reports a program started through it at the version's path. A rule
 // through the junction matches the program there, as a file, a folder or an exact rule.
 func TestRulesThroughAJunctionMatchTheProgramItLeadsTo(t *testing.T) {
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	at := tempTree(t)
 	version := at("scoop", "apps", "git", "2.47.1")
 	program := filepath.Join(version, "bin", "git.exe")
-	if err := os.MkdirAll(filepath.Dir(program), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(program, []byte("MZ"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeProgram(t, program)
 	junction := func(link, target string) {
 		t.Helper()
 		// A junction needs no privilege, unlike a symbolic link.

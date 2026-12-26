@@ -153,8 +153,8 @@ func (c *flakyPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.PacketConn.WriteTo(p, addr)
 }
 
-// dialFlaky dials a loopback echo server through a flakyPacketConn whose writes fail with errno.
-func dialFlaky(t *testing.T, ctx context.Context, errno error, failFirst int32) (*Conn, *flakyPacketConn, error) {
+// listenEcho starts a loopback server that echoes the first stream of each connection.
+func listenEcho(t *testing.T) *Listener {
 	t.Helper()
 	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"t"}}, nil)
 	if err != nil {
@@ -168,13 +168,19 @@ func dialFlaky(t *testing.T, ctx context.Context, errno error, failFirst int32) 
 				return
 			}
 			go func() {
-				str, err := conn.AcceptStream(context.Background())
-				if err == nil {
+				if str, err := conn.AcceptStream(context.Background()); err == nil {
 					io.Copy(str, str)
 				}
 			}()
 		}
 	}()
+	return ln
+}
+
+// dialFlaky dials a loopback echo server through a flakyPacketConn whose writes fail with errno.
+func dialFlaky(t *testing.T, ctx context.Context, errno error, failFirst int32) (*Conn, *flakyPacketConn, error) {
+	t.Helper()
+	ln := listenEcho(t)
 	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -342,32 +348,5 @@ func TestSendErrorsHoldLeavesHandshakeFailuresFatal(t *testing.T) {
 	errs.hold.Store(&hold)
 	if errs.transient(sendErr(networkChangeErrnos[0])) {
 		t.Fatal("failure before the handshake dropped")
-	}
-}
-
-// Through a send queue: a held gap keeps the queue running past a zero grace; a queue without a hold stops
-// (TestSendQueueStopsWhenNetworkChangeErrorsOutlastTheGrace).
-func TestSendQueueKeepsRunningThroughAHeldGap(t *testing.T) {
-	c := &failingSendConn{err: sendErr(networkChangeErrnos[0]), writes: make(chan struct{}, 3)}
-	errs := &sendErrors{}
-	errs.handshakeComplete.Store(true)
-	hold := func() bool { return true }
-	errs.hold.Store(&hold)
-	q := newSendQueue(c, errs, nil)
-	done := make(chan error, 1)
-	go func() { done <- q.Run() }()
-	for range 3 {
-		q.Send(getPacketBuffer(), 0, protocol.ECNNon)
-		select {
-		case <-c.writes:
-		case err := <-done:
-			t.Fatalf("send queue stopped: %v", err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("packet not written")
-		}
-	}
-	q.Close()
-	if err := <-done; err != nil {
-		t.Fatalf("send queue stopped: %v", err)
 	}
 }

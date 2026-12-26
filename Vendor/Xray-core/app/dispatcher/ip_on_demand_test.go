@@ -6,16 +6,12 @@ import (
 
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type countingDNS struct {
@@ -47,6 +43,7 @@ func (fakePool) IsIPInIPPool(ip net.Address) bool {
 }
 
 type taggedHandler struct {
+	idleHandler
 	tag    string
 	picked *string
 }
@@ -57,31 +54,22 @@ func (h taggedHandler) Dispatch(_ context.Context, link *transport.Link) {
 	common.Interrupt(link.Reader)
 	common.Close(link.Writer)
 }
-func (taggedHandler) Start() error                         { return nil }
-func (taggedHandler) Close() error                         { return nil }
-func (taggedHandler) SenderSettings() *serial.TypedMessage { return nil }
-func (taggedHandler) ProxySettings() *serial.TypedMessage  { return nil }
 
-type taggedHandlers struct{ picked *string }
+type taggedHandlers struct {
+	outbound.Manager // nil: nothing asks for its other methods
+	picked           *string
+}
 
-func (taggedHandlers) Type() interface{} { return outbound.ManagerType() }
-func (taggedHandlers) Start() error      { return nil }
-func (taggedHandlers) Close() error      { return nil }
 func (m taggedHandlers) GetHandler(tag string) outbound.Handler {
 	return taggedHandler{tag: tag, picked: m.picked}
 }
-func (m taggedHandlers) GetDefaultHandler() outbound.Handler              { return m.GetHandler("default") }
-func (taggedHandlers) AddHandler(context.Context, outbound.Handler) error { return nil }
-func (taggedHandlers) RemoveHandler(context.Context, string) error        { return nil }
-func (taggedHandlers) ListHandlers(context.Context) []outbound.Handler    { return nil }
+func (m taggedHandlers) GetDefaultHandler() outbound.Handler { return m.GetHandler("default") }
 
 // Elarni: IPOnDemand resolved the sniffed domain of every TUN connection before routing it, although
 // the connection already had its real IP: a lookup on the connection's critical path, and IP rules
 // judged on the name's addresses instead of the one being dialed. Names without an IP (proxy mode,
 // FakeDNS) still resolve.
 func TestIPOnDemandRoutesByTheRealIPAndResolvesOnlyNames(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	ipRules, err := geodata.ParseIPRules([]string{"198.51.100.0/24"})
 	common.Must(err)
 	resolver := &countingDNS{hosts: map[string]net.IP{
@@ -113,15 +101,7 @@ func TestIPOnDemandRoutesByTheRealIPAndResolvesOnlyNames(t *testing.T) {
 		{"proxy-mode name", net.TCPDestination(net.DomainAddress("direct-range.test"), 80), "direct-range.test", "direct", 1},
 	} {
 		resolver.lookups, picked = 0, ""
-		ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
-		ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
-			Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"http", "tls", "quic", "fakedns"},
-		}})
-		reader, writer := pipe.New(pipe.WithoutSizeLimit())
-		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("GET / HTTP/1.1\r\nHost: "+c.host+"\r\n\r\n"))))
-		_, downlink := pipe.New(pipe.WithoutSizeLimit())
-		common.Must(d.DispatchLink(ctx, c.dest, &transport.Link{Reader: reader, Writer: downlink}))
+		enterSniffed(d, session.Inbound{Tag: "tun"}, c.dest, []string{"http", "tls", "quic", "fakedns"}, []byte("GET / HTTP/1.1\r\nHost: "+c.host+"\r\n\r\n"))
 		if picked != c.want || resolver.lookups != c.lookups {
 			t.Errorf("%s: routed to %q after %d lookups, want %q after %d", c.name, picked, resolver.lookups, c.want, c.lookups)
 		}

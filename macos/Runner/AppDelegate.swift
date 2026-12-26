@@ -15,8 +15,7 @@ class AppDelegate: FlutterAppDelegate {
     if ProcessInfo.processInfo.environment["ELARNI_HEADLESS"] == "1" {
       NSApp.setActivationPolicy(.prohibited)
     }
-    // Posted when the user asks to log out, restart or shut down. Without a queue the flag is set as
-    // the notification is posted, not in a later turn of the run loop.
+    // Posted when the user asks to log out, restart or shut down.
     powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
     ) { [weak self] _ in

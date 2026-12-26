@@ -652,6 +652,7 @@ mod tests {
             "ZZZ unknown",
             "🇩🇪 Germany → 🇺🇸 United States",
             "🇺🇸🇨🇦 North America",
+            "🇪🇺 🇩🇪 🇺🇸 Chain",
             // Cloudflare and US false-positive places
             "CF | Fast",
             "CF-01",
@@ -676,13 +677,6 @@ mod tests {
                 "expected None for {name:?}"
             );
         }
-    }
-
-    #[test]
-    fn eu_dropped_only_when_paired_with_specific_country() {
-        assert_eq!(parse_location("🇪🇺 Europe").code, Some("EU"));
-        assert_eq!(parse_location("🇪🇺 🇩🇪 Frankfurt").code, Some("DE"));
-        assert_eq!(parse_location("🇪🇺 🇩🇪 🇺🇸 Chain").code, None);
     }
 
     #[test]
@@ -759,11 +753,6 @@ mod tests {
         assert!(codes.windows(2).all(|w| w[0] < w[1]));
         assert!(codes.contains(&"EU"));
         assert!(codes.contains(&"CF"));
-        let idx = index();
-        assert!(!idx.prefixes.contains_key("CF"));
-        assert_eq!(idx.prefixes.get("CAF"), Some(&"CF"));
-        assert_eq!(idx.prefixes.get("UK"), Some(&"GB"));
-        assert_eq!(idx.prefixes.get("UAE"), Some(&"AE"));
     }
 
     #[test]

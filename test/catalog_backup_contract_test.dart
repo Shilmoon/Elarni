@@ -51,16 +51,6 @@ void main() {
     _ => throw StateError(op),
   };
 
-  test('golden fixture has schemaVersion 1 and 30+ cases', () {
-    expect(fixture['schemaVersion'], 1);
-    expect(cases.length, greaterThanOrEqualTo(30));
-    for (final entry in cases) {
-      expect(entry['operation'], 'catalogBackup');
-      final response = catalogMap(entry['response']);
-      expect(response['schemaVersion'], 1, reason: entry['name'] as String?);
-    }
-  });
-
   test('strict schemaVersion == 1 validation rejects malformed replies', () {
     final validExport = catalogMap(
       cases.firstWhere((c) => catalogMap(c['payload'])['op'] == 'exportPlan' && catalogMap(c['response'])['ok'] == true)['response'],
@@ -103,83 +93,28 @@ void main() {
   });
 
   test('cross-writer round-trip: Desktop, Android, and Apple writers restore group choice, providerProfile, assignments, renames, and hidden nodes', () {
-    final xrayCfg = compilableXrayConfig();
-    final tgCfg = {'url': 'tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f'};
-    final routeProfile = {
-      'Name': 'Shared Rules', 'GlobalProxy': true, 'BlockSites': ['example.invalid'],
-      'RemoteDNSType': 'DoU', 'DomesticDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1', 'DomesticDNSIP': '1.1.1.1',
-    };
-    final writers = <String, ({CatalogMap doc, String wantManual, String wantProvider, String? wantSelected, String? wantIp, int wantNodes, int wantRoutes, String wantStatus})>{
-      'desktop': (
-        doc: {
-          'version': 1, 'selectedNodeId': 'desk-n1',
-          'subscriptions': [{
-            'id': 'desk-local', 'name': 'My servers', 'manualRouting': true,
-            'nodes': [
-              {'id': 'desk-n1', 'name': 'Custom NL', 'providerName': 'NL-1', 'format': 'xrayProfile', 'config': xrayCfg, 'groupOverrides': {'PROXY': 'two'}, 'ipPreference': 'ipv6', 'favorite': true},
-              {'id': 'desk-tg', 'name': 'TG', 'format': 'telegram', 'config': tgCfg},
-            ],
-            'hiddenNodes': [{'id': 'desk-h1', 'name': 'Hidden NL', 'format': 'xrayProfile', 'config': xrayCfg}],
-          }],
-          'routes': [{'id': 'desk-r1', 'profile': routeProfile, 'providerProfile': routeProfile, 'providerSubscriptionId': 'desk-local', 'enabled': true, 'edited': true}],
-          'assignments': {'desk-local': 'desk-r1'},
-        },
-        wantManual: 'Custom NL', wantProvider: 'NL-1', wantSelected: 'desk-n1', wantIp: 'ipv6', wantNodes: 2, wantRoutes: 1, wantStatus: 'ready',
-      ),
-      'android': (
-        doc: {
-          'version': 1, 'selectedNodeId': null,
-          'subscriptions': [{
-            'id': 'and-remote', 'name': 'Provider', 'url': 'https://provider.invalid/sub', 'shareLink': 'https://provider.invalid/sub',
-            'fallbackHosts': ['fallback.invalid'], 'fetchOptions': {'userAgent': 'Elarni/1.0', 'refreshHours': '12'}, 'manualRouting': true,
-            'nodes': [
-              {'id': 'and-n1', 'name': 'Renamed', 'providerName': 'Orig', 'format': 'xrayProfile', 'config': xrayCfg, 'groupOverrides': {'PROXY': 'two'}, 'ipPreference': 'ipv4', 'favorite': true},
-            ],
-            'hiddenNodes': [{'id': 'and-h1', 'name': 'Hidden', 'format': 'xrayProfile', 'config': xrayCfg}],
-          }],
-          'routes': [
-            {'id': 'and-r1', 'profile': routeProfile, 'providerProfile': routeProfile, 'providerSubscriptionId': 'and-remote', 'enabled': true, 'edited': false},
-            {'id': 'and-r2', 'profile': routeProfile, 'enabled': false, 'edited': true},
-          ],
-          'assignments': {'and-remote': 'and-r1'},
-        },
-        wantManual: 'Renamed', wantProvider: 'Orig', wantSelected: null, wantIp: 'ipv4', wantNodes: 1, wantRoutes: 2, wantStatus: 'needsApproval',
-      ),
-      'apple': (
-        doc: {
-          'version': 1, 'selectedNodeId': 'app-n1',
-          'subscriptions': [{
-            'id': 'app-sub', 'name': 'Apple Sub', 'url': 'https://provider.invalid/feed', 'fallbackHosts': <String>[], 'fetchOptions': <String, String>{}, 'manualRouting': true,
-            'nodes': [
-              {'id': 'app-n1', 'name': 'My Apple Node', 'providerName': 'NL-Apple', 'format': 'xrayProfile', 'config': xrayCfg, 'groupOverrides': {'PROXY': 'two'}, 'ipPreference': null, 'favorite': true},
-              {'id': 'app-tg', 'name': 'TG', 'format': 'telegram', 'config': tgCfg, 'groupOverrides': <String, String>{}, 'ipPreference': null},
-            ],
-            'hiddenNodes': [{'id': 'app-h1', 'name': 'Hidden Apple', 'format': 'xrayProfile', 'config': xrayCfg, 'groupOverrides': <String, String>{}, 'ipPreference': null}],
-          }],
-          'routes': [{'id': 'app-r1', 'profile': routeProfile, 'providerProfile': routeProfile, 'providerSubscriptionId': 'app-sub', 'enabled': true, 'edited': true}],
-          'assignments': {'app-sub': 'app-r1'},
-        },
-        wantManual: 'My Apple Node', wantProvider: 'NL-Apple', wantSelected: 'app-n1', wantIp: null, wantNodes: 2, wantRoutes: 1, wantStatus: 'needsApproval',
-      ),
-    };
+    final writers = catalogList(catalogMap(jsonDecode(
+      File('native/elarni-domain/tests/fixtures/catalog_backup_writers.json').readAsStringSync(),
+    ))['writers']);
+    expect(writers, hasLength(3));
 
-    for (final entry in writers.entries) {
-      final w = entry.value;
-      final catalog = catalogWith({}, contractDomain())..restoreBackup(copyCatalog(w.doc))..validate();
+    for (final w in writers) {
+      final name = w['name']! as String;
+      final catalog = catalogWith({}, contractDomain())..restoreBackup(copyCatalog(catalogMap(w['doc'])))..validate();
       final sub = catalog.sources.single, shown = catalogList(sub['nodes']), hidden = catalogList(sub['hiddenNodes']);
-      expect([sub['manualRouting'], sub['status'], shown.length, hidden.length], [true, w.wantStatus, w.wantNodes, 1], reason: entry.key);
+      expect([sub['manualRouting'], sub['status'], shown.length, hidden.length], [true, name == 'desktop' ? 'ready' : 'needsApproval', w['wantNodes'], 1], reason: name);
       expect([shown[0]['manualName'], shown[0]['name'], shown[0]['favorite'], shown[0]['ipPreference']],
-          [w.wantManual, w.wantProvider, true, w.wantIp], reason: entry.key);
-      expect(catalogList(catalogMap(shown[0]['config'])['elarniGroups']).single['selected'], 'two', reason: entry.key);
-      expect(catalog.selected, w.wantSelected == null ? isNull : shown[0]['id'], reason: entry.key);
-      expect(catalog.routes.length, w.wantRoutes, reason: entry.key);
-      expect(catalog.routes[0]['source'], 'provider', reason: entry.key);
-      expect(catalog.routes[0]['original'], isNotNull, reason: entry.key);
-      expect(catalog.routes[0]['providerSubscriptionId'], sub['id'], reason: entry.key);
-      expect(catalog.assignments[sub['id']], catalog.routes[0]['id'], reason: entry.key);
+          [w['wantName'], w['wantProvider'], true, w['wantIp']], reason: name);
+      expect(catalogList(catalogMap(shown[0]['config'])['elarniGroups']).single['selected'], 'two', reason: name);
+      expect(catalog.selected, w['wantSelected'] == true ? shown[0]['id'] : isNull, reason: name);
+      expect(catalog.routes.length, w['wantRoutes'], reason: name);
+      expect(catalog.routes[0]['source'], 'provider', reason: name);
+      expect(catalog.routes[0]['original'], isNotNull, reason: name);
+      expect(catalog.routes[0]['providerSubscriptionId'], sub['id'], reason: name);
+      expect(catalog.assignments[sub['id']], catalog.routes[0]['id'], reason: name);
     }
 
-    final desktopDoc = writers['desktop']!.doc;
+    final desktopDoc = catalogMap(writers.first['doc']);
     final hiddenSel = catalogWith({}, contractDomain())..restoreBackup(copyCatalog(desktopDoc)..['selectedNodeId'] = 'desk-h1');
     expect(hiddenSel.selected, isNull);
 

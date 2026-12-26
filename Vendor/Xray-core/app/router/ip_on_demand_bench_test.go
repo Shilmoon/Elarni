@@ -8,18 +8,8 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
 	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
-
-type cachedDNS struct{}
-
-func (cachedDNS) Type() interface{} { return dns.ClientType() }
-func (cachedDNS) Start() error      { return nil }
-func (cachedDNS) Close() error      { return nil }
-func (cachedDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
-	return []net.IP{net.ParseIP("203.0.113.9")}, 60, nil
-}
 
 // Routing a sniffed TUN connection with IPOnDemand, against a resolver that answers at once (the
 // cheapest possible lookup, as from cache).
@@ -30,7 +20,7 @@ func BenchmarkIPOnDemandRouteOfASniffedTUNConnection(b *testing.B) {
 	common.Must(r.Init(context.Background(), &Config{DomainStrategy: Config_IpOnDemand, Rule: []*RoutingRule{
 		{TargetTag: &RoutingRule_Tag{Tag: "direct"}, Ip: ipRules},
 		{TargetTag: &RoutingRule_Tag{Tag: "proxy"}, Networks: []net.Network{net.Network_TCP}},
-	}}, cachedDNS{}, nil, nil))
+	}}, &countingDNS{answers: map[string]string{"outside.test": "203.0.113.9"}}, nil, nil))
 	b.ReportAllocs()
 	for b.Loop() {
 		r.PickRoute(&routingsession.Context{Outbound: &session.Outbound{

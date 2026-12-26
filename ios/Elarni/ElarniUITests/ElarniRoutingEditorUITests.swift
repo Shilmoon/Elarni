@@ -4,10 +4,7 @@ import XCTest
 final class ElarniRoutingEditorUITests: XCTestCase {
   @MainActor
   func testRoutingStructuredAndJSONEditorsPreserveRules() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     app.tabBars.buttons["Routing"].tap()
     app.buttons["New profile"].tap()
     // New profile asks only for a name; nothing is created without one.
@@ -79,10 +76,7 @@ final class ElarniRoutingEditorUITests: XCTestCase {
 
   @MainActor
   private func routingEditor(language: String?, words: EditorWords) throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString] + (language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
-    app.launch()
+    let app = launchApp(language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
     let suffix = language ?? "en"
     func shot(_ name: String) {
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-editor-\(name)-\(suffix)"; image.lifetime = .keepAlways; add(image)

@@ -1,7 +1,6 @@
 package share
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -115,16 +114,9 @@ func TestSavedDoHSpellingsAskTheServerTheyName(t *testing.T) {
 			instance, stop := startTrafficCore(t, section)
 			defer stop()
 			resolver := instance.GetFeature(dns.ClientType()).(dns.Client)
-			answered := make(chan error, 1)
-			go func() {
-				ips, _, err := resolver.LookupIP("name.test", dns.IPOption{IPv4Enable: true})
-				if err == nil && (len(ips) != 1 || !ips[0].Equal(net.IPv4(203, 0, 113, 7))) {
-					err = context.Canceled
-				}
-				answered <- err
-			}()
-			if err := <-answered; err != nil {
-				t.Fatalf("no answer: %v", err)
+			ips, _, err := resolver.LookupIP("name.test", dns.IPOption{IPv4Enable: true})
+			if err != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(203, 0, 113, 7)) {
+				t.Fatalf("answered %v, %v", ips, err)
 			}
 			if got := <-requests; got != want {
 				t.Fatalf("asked %+v, want %+v", got, want)

@@ -230,33 +230,13 @@ enum RecoveryDecisionBridge {
 
   nonisolated static func call(
     _ payload: [String: Any],
+    operation: String = "recoveryDecision",
     hooks: DomainBridge.Hooks = .live
   ) throws -> [String: Any] {
-    let reply = try DomainBridge.request("recoveryDecision", payload: payload, hooks: hooks)
+    let reply = try DomainBridge.request(operation, payload: payload, hooks: hooks)
     guard reply.status == DomainBridge.okStatus else { throw Failure.requestFailed(reply.status) }
     guard let object = reply.jsonObject() else { throw Failure.malformedResponse }
     guard isStrictSchemaV1(object["schemaVersion"]) else { throw Failure.invalidSchemaVersion }
-    return object
-  }
-}
-
-enum RecoveryLifecycleBridge {
-  enum Failure: Error, Equatable, Sendable {
-    case requestFailed(UInt32)
-    case invalidSchemaVersion
-    case malformedResponse
-  }
-
-  nonisolated static func call(
-    _ payload: [String: Any],
-    hooks: DomainBridge.Hooks = .live
-  ) throws -> [String: Any] {
-    let reply = try DomainBridge.request("recoveryLifecycle", payload: payload, hooks: hooks)
-    guard reply.status == DomainBridge.okStatus else { throw Failure.requestFailed(reply.status) }
-    guard let object = reply.jsonObject() else { throw Failure.malformedResponse }
-    guard RecoveryDecisionBridge.isStrictSchemaV1(object["schemaVersion"]) else {
-      throw Failure.invalidSchemaVersion
-    }
     return object
   }
 }
@@ -380,16 +360,6 @@ struct AutomationPolicy {
     ]
   }
 
-  private static func strictBool(_ raw: Any?) -> Bool? {
-    guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
-    return n.boolValue
-  }
-
-  private static func strictInt(_ raw: Any?) -> Int? {
-    guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
-    return n.intValue
-  }
-
   private static func strictUInt64(_ raw: Any?) -> UInt64? {
     guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
     return n.uint64Value
@@ -404,13 +374,13 @@ struct AutomationPolicy {
   @discardableResult
   private mutating func applyLifecycleState(_ state: [String: Any]) -> Bool {
     guard let nextEpoch = Self.strictUInt64(state["epoch"]),
-          let nextOnline = Self.strictBool(state["online"]),
-          let nextSleeping = Self.strictBool(state["sleeping"]),
-          let nextAttempts = Self.strictInt(state["attempts"]),
-          let nextFailures = Self.strictInt(state["failures"]),
-          let nextExhausted = Self.strictBool(state["exhausted"]),
-          let nextExhaustions = Self.strictInt(state["exhaustions"]),
-          let nextInterrupted = Self.strictBool(state["interrupted"]),
+          let nextOnline = DomainBridge.bool(state["online"]),
+          let nextSleeping = DomainBridge.bool(state["sleeping"]),
+          let nextAttempts = DomainBridge.int(state["attempts"]),
+          let nextFailures = DomainBridge.int(state["failures"]),
+          let nextExhausted = DomainBridge.bool(state["exhausted"]),
+          let nextExhaustions = DomainBridge.int(state["exhaustions"]),
+          let nextInterrupted = DomainBridge.bool(state["interrupted"]),
           let nextStarted = Self.strictOptionalDouble(state["episodeStarted"]),
           let nextRetry = Self.strictOptionalDouble(state["retryAt"]),
           let nextHealth = Self.strictOptionalDouble(state["healthAt"]),
@@ -437,7 +407,6 @@ struct AutomationPolicy {
     completionEpoch: UInt64? = nil,
     switchCountInEvent: Int = 0,
     initial: Bool = false,
-    clearRetry: Bool = false,
     preservePendingRetry: Bool = false
   ) -> [String: Any]? {
     var payload: [String: Any] = [
@@ -449,9 +418,8 @@ struct AutomationPolicy {
       "switchCountInEvent": switchCountInEvent,
     ]
     if initial { payload["initial"] = true }
-    if clearRetry { payload["clearRetry"] = true }
     if preservePendingRetry { payload["preservePendingRetry"] = true }
-    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+    guard let reply = try? RecoveryDecisionBridge.call(payload, operation: "recoveryLifecycle", hooks: domainHooks),
           let state = reply["state"] as? [String: Any],
           applyLifecycleState(state) else { return nil }
     return reply
@@ -535,7 +503,7 @@ struct AutomationPolicy {
 
   mutating func healthy(now: Double, jitter: Double) {
     unattendedRearmAt = nil
-    _ = classifyHealth("none", now: now, healthInterval: 30, jitter: jitter, failureThreshold: 3)
+    _ = classifyHealth("none", now: now, healthInterval: 30, jitter: jitter)
   }
 
   mutating func failedHealth(_ failure: AutomationFailure, stalled: Bool = false) -> Bool {
@@ -544,7 +512,6 @@ struct AutomationPolicy {
       now: 0,
       healthInterval: 0,
       jitter: 0,
-      failureThreshold: 3
     )
   }
 
@@ -553,7 +520,6 @@ struct AutomationPolicy {
     now: Double,
     healthInterval: Double = 30,
     jitter: Double = 0,
-    failureThreshold: Int = 3
   ) -> Bool {
     let payload: [String: Any] = [
       "op": "classifyHealth",
@@ -562,12 +528,12 @@ struct AutomationPolicy {
       "now": now,
       "healthInterval": healthInterval,
       "jitter": jitter,
-      "failureThreshold": failureThreshold,
+      "failureThreshold": 3,
     ]
-    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+    guard let reply = try? RecoveryDecisionBridge.call(payload, operation: "recoveryLifecycle", hooks: domainHooks),
           let state = reply["state"] as? [String: Any],
           applyLifecycleState(state),
-          let trigger = Self.strictBool(reply["triggerRecovery"]) else { return false }
+          let trigger = DomainBridge.bool(reply["triggerRecovery"]) else { return false }
     return trigger
   }
 
@@ -578,10 +544,9 @@ struct AutomationPolicy {
       "now": now,
       "jitter": jitter,
       "exhaustionMode": "stopAtExhaustion",
-      "applyJitter": true,
       "allowOffline": allowOffline,
     ]
-    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+    guard let reply = try? RecoveryDecisionBridge.call(payload, operation: "recoveryLifecycle", hooks: domainHooks),
           let state = reply["state"] as? [String: Any],
           applyLifecycleState(state),
           let due = Self.strictOptionalDouble(reply["retryAt"]) else { return nil }
@@ -596,10 +561,10 @@ struct AutomationPolicy {
       "exhaustionMode": "stopAtExhaustion",
       "allowOffline": allowOffline,
     ]
-    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+    guard let reply = try? RecoveryDecisionBridge.call(payload, operation: "recoveryLifecycle", hooks: domainHooks),
           let state = reply["state"] as? [String: Any],
           applyLifecycleState(state),
-          let proceed = Self.strictBool(reply["proceed"]) else { return false }
+          let proceed = DomainBridge.bool(reply["proceed"]) else { return false }
     return proceed
   }
 
@@ -624,14 +589,18 @@ struct AutomationPolicy {
       completionEpoch: completionEpoch,
       switchCountInEvent: switchCountInEvent
     ),
-    let accepted = Self.strictBool(reply["accepted"]),
-    let allowSwitch = Self.strictBool(reply["allowSwitch"]) else {
+    let accepted = DomainBridge.bool(reply["accepted"]),
+    let allowSwitch = DomainBridge.bool(reply["allowSwitch"]) else {
       return (false, false)
     }
     return (accepted, allowSwitch)
   }
 
-  mutating func coreSwitch(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
+  /// The selection moved to another server, by the app or, when the core moved by itself, after it. The retries that
+  /// waited were the server's it left: none of them reconnects the one it runs on now, which is checked as a new
+  /// connection is.
+  @discardableResult
+  mutating func switched(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
     lastSwitch = now
     stallRestart = nil
     measurements.removeAll()
@@ -642,7 +611,7 @@ struct AutomationPolicy {
       intent: intent,
       switchCountInEvent: switchCountInEvent
     ),
-    let allowSwitch = Self.strictBool(reply["allowSwitch"]) else { return false }
+    let allowSwitch = DomainBridge.bool(reply["allowSwitch"]) else { return false }
     return allowSwitch
   }
 
@@ -683,7 +652,7 @@ struct AutomationPolicy {
       return []
     }
     rotation = nextRotation
-    resumeAt = reply["nextResumeAt"] as? String
+    resumeAt = nil
     return selected
   }
 
@@ -693,11 +662,7 @@ struct AutomationPolicy {
 
   /// DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static func tcp443(_ outbound: [String: Any]) -> Bool {
-    tcp443(outbound, hooks: .live)
-  }
-
-  static func tcp443(_ outbound: [String: Any], hooks: DomainBridge.Hooks) -> Bool {
-    guard let reply = try? RecoveryDecisionBridge.call(["op": "tcp443", "config": outbound], hooks: hooks),
+    guard let reply = try? RecoveryDecisionBridge.call(["op": "tcp443", "config": outbound]),
           let value = reply["tcp443"] as? Bool else { return false }
     return value
   }
@@ -842,19 +807,6 @@ struct AutomationPolicy {
           now - (lastSwitch ?? -.infinity) >= 60 else { return false }
     lastOptimization = now
     return true
-  }
-
-  @discardableResult
-  mutating func switched(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
-    coreSwitch(now: now, intent: intent, switchCountInEvent: switchCountInEvent)
-  }
-
-  /// The core moved to another server by itself and the selection followed it. The retries that waited were
-  /// the server's it left: none of them reconnects the one it runs on now, which is checked as a new
-  /// connection is.
-  @discardableResult
-  mutating func followed(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
-    coreSwitch(now: now, intent: intent, switchCountInEvent: switchCountInEvent)
   }
 }
 

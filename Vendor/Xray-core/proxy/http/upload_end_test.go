@@ -71,28 +71,37 @@ func (w *offered) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return w.Writer.WriteMultiBuffer(mb)
 }
 
-// proxied serves a connection of an app with the HTTP inbound; served is closed once its handler has ended.
-func proxied(t *testing.T, dispatcher routing.Dispatcher) (client stdnet.Conn, served chan struct{}) {
+// serve has the HTTP inbound serve a connection of an app, and closes served once the inbound's worker
+// has closed its socket.
+func serve(t *testing.T, dispatcher routing.Dispatcher, served chan struct{}) *stdnet.TCPConn {
 	t.Helper()
 	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	if client, err = stdnet.Dial("tcp4", listener.Addr().String()); err != nil {
+	client, err := stdnet.Dial("tcp4", listener.Addr().String())
+	if err != nil {
 		t.Fatal(err)
 	}
 	conn, err := listener.Accept()
 	if err != nil {
 		t.Fatal(err)
 	}
-	served = make(chan struct{})
 	server := &Server{config: &ServerConfig{}, policyManager: policy.DefaultManager{}}
 	go func() {
 		defer close(served)
 		server.Process(session.ContextWithInbound(context.Background(), &session.Inbound{}), net.Network_TCP, conn, dispatcher)
 		conn.Close() // as the inbound's worker does
 	}()
+	return client.(*stdnet.TCPConn)
+}
+
+// proxied serves a connection of an app with the HTTP inbound; served is closed once its handler has ended.
+func proxied(t *testing.T, dispatcher routing.Dispatcher) (client stdnet.Conn, served chan struct{}) {
+	t.Helper()
+	served = make(chan struct{})
+	client = serve(t, dispatcher, served)
 	t.Cleanup(func() {
 		client.Close()
 		<-served

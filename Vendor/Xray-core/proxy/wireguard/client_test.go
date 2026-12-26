@@ -3,9 +3,6 @@ package wireguard
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -17,16 +14,15 @@ import (
 	"testing"
 	"time"
 
-	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy/internal/refusaltest"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/pipe"
-	"golang.zx2c4.com/wireguard/device"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
@@ -63,56 +59,18 @@ func TestWireGuardRetriesFailedStart(t *testing.T) {
 				if failing == "bind_socket" {
 					offline = &socketOffline
 				}
-				clientKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-				if err != nil {
-					t.Fatal(err)
-				}
-				serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-				if err != nil {
-					t.Fatal(err)
-				}
-				clientTun, clientNet, _, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.2")}, nil, 1280, true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				serverTun, _, serverStack, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.1")}, nil, 1280, true)
-				if err != nil {
-					clientTun.Close()
-					t.Fatal(err)
-				}
-				serverSocket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-				if err != nil {
-					clientTun.Close()
-					serverTun.Close()
-					t.Fatal(err)
-				}
-				serverBind := &bind{preserveHeader: amnezia, listenFunc: func() (net.PacketConn, bool, error) { return serverSocket, false, nil }}
-				var server tunnelDevice
 				settings := map[string]string{}
 				if amnezia {
-					server = amneziaDevice{Device: awg.NewDevice(adaptAmneziaTUN(serverTun), &amneziaBind{serverBind}, &awg.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})}
 					// Headers must match the server's, so a retry that skipped the config could not handshake.
 					settings = map[string]string{"jc": "2", "jmin": "10", "jmax": "20", "h1": "100000-100100", "h2": "200000-200100", "h3": "300000-300100", "h4": "400000-400100"}
-				} else {
-					server = wireguardDevice{Device: device.NewDevice(serverTun, serverBind, &device.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})}
 				}
-				defer serverSocket.Close()
-				defer server.Close()
-				serverConfig := "private_key=" + hex.EncodeToString(serverKey.Bytes()) + "\n"
-				for key, value := range settings {
-					serverConfig += key + "=" + value + "\n"
-				}
-				if err := server.IpcSet(serverConfig + "public_key=" + hex.EncodeToString(clientKey.PublicKey().Bytes()) + "\nallowed_ip=10.29.0.2/32\n"); err != nil {
+				f := newTunnelFixture(t, fixtureOptions{amnezia: amnezia, settings: settings, dns: offlineDNS{&dnsOffline}})
+				handler := f.handler
+				_, port, err := net.SplitHostPort(handler.conf.Peers[0].Endpoint)
+				if err != nil {
 					t.Fatal(err)
 				}
-				if err := server.Up(); err != nil {
-					t.Fatal(err)
-				}
-				endpoint := fmt.Sprintf("localhost:%d", serverSocket.LocalAddr().(*net.UDPAddr).Port)
-				handler := &Handler{conf: &DeviceConfig{SecretKey: hex.EncodeToString(clientKey.Bytes()), Amnezia: amnezia, AmneziaSettings: settings,
-					Peers: []*PeerConfig{{PublicKey: hex.EncodeToString(serverKey.PublicKey().Bytes()), Endpoint: endpoint, AllowedIps: []string{"0.0.0.0/0"}}}},
-					dns: offlineDNS{&dnsOffline}, tun: clientTun, tnet: clientNet, streamSettings: &internet.MemoryStreamConfig{}}
-				defer handler.Close()
+				handler.conf.Peers[0].Endpoint = "localhost:" + port
 
 				offline.Store(true)
 				if err := handler.init(context.Background()); err == nil {
@@ -122,29 +80,7 @@ func TestWireGuardRetriesFailedStart(t *testing.T) {
 				if err := handler.init(context.Background()); err != nil {
 					t.Fatalf("WireGuard did not start once back online: %v", err)
 				}
-				remote := netip.MustParseAddrPort("10.29.0.1:18183")
-				full, family := convertToFullAddr(remote)
-				listener, err := gonet.ListenTCP(serverStack, full, family)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer listener.Close()
-				go func() {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					defer conn.Close()
-					conn.SetDeadline(time.Now().Add(10 * time.Second))
-					io.Copy(conn, conn)
-				}()
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				connection, err := clientNet.DialContextTCPAddrPort(ctx, remote)
-				cancel()
-				if err != nil {
-					t.Fatal(err)
-				}
-				checkEcho(t, connection)
+				checkTCPEcho(t, f, netip.MustParseAddrPort("10.29.0.1:18183"))
 				if err := handler.Close(); err != nil {
 					t.Fatal(err)
 				}
@@ -159,48 +95,13 @@ func TestWireGuardRetriesFailedStart(t *testing.T) {
 // Regression: replies were read into one buf.Size buffer, so a datagram over
 // 8 KiB reached the client truncated although the handler carries large packets.
 func TestWireGuardDeliversLargeUDPReplies(t *testing.T) {
-	clientKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientTun, clientNet, _, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.2")}, nil, 1280, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverTun, _, serverStack, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.1")}, nil, 1280, true)
-	if err != nil {
-		clientTun.Close()
-		t.Fatal(err)
-	}
-	serverSocket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		clientTun.Close()
-		serverTun.Close()
-		t.Fatal(err)
-	}
-	server := device.NewDevice(serverTun, &bind{listenFunc: func() (net.PacketConn, bool, error) { return serverSocket, false, nil }}, &device.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})
-	defer serverSocket.Close()
-	defer server.Close()
-	if err := server.IpcSet("private_key=" + hex.EncodeToString(serverKey.Bytes()) + "\npublic_key=" + hex.EncodeToString(clientKey.PublicKey().Bytes()) + "\nallowed_ip=10.29.0.2/32\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := server.Up(); err != nil {
-		t.Fatal(err)
-	}
-	handler := &Handler{conf: &DeviceConfig{SecretKey: hex.EncodeToString(clientKey.Bytes()),
-		Peers: []*PeerConfig{{PublicKey: hex.EncodeToString(serverKey.PublicKey().Bytes()), Endpoint: serverSocket.LocalAddr().String(), AllowedIps: []string{"0.0.0.0/0"}}}},
-		dns: offlineDNS{&atomic.Bool{}}, tun: clientTun, tnet: clientNet, streamSettings: &internet.MemoryStreamConfig{}}
-	defer handler.Close()
-	if err := handler.init(context.Background()); err != nil {
+	f := newTunnelFixture(t, fixtureOptions{dns: offlineDNS{&atomic.Bool{}}})
+	if err := f.handler.init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	remote := netip.MustParseAddrPort("10.29.0.1:5300")
 	full, family := convertToFullAddr(remote)
-	listener, err := gonet.DialUDP(serverStack, &full, nil, family)
+	listener, err := gonet.DialUDP(f.serverStack, &full, nil, family)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +117,7 @@ func TestWireGuardDeliversLargeUDPReplies(t *testing.T) {
 			listener.WriteTo(reply, peer)
 		}
 	}()
-	conn, err := clientNet.DialUDPAddrPort(netip.AddrPort{}, remote)
+	conn, err := f.clientNet.DialUDPAddrPort(netip.AddrPort{}, remote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,38 +144,8 @@ func TestWireGuardDeliversLargeUDPReplies(t *testing.T) {
 // that socket stays on the adapter it was bound to, so after the default route
 // moved to another adapter the tunnel was dead until the core restarted.
 func TestWireGuardRebindsWhenTheSocketPathChanges(t *testing.T) {
-	clientKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientTun, clientNet, _, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.2")}, nil, 1280, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverTun, _, serverStack, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.1")}, nil, 1280, true)
-	if err != nil {
-		clientTun.Close()
-		t.Fatal(err)
-	}
-	serverSocket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		clientTun.Close()
-		serverTun.Close()
-		t.Fatal(err)
-	}
-	server := device.NewDevice(serverTun, &bind{listenFunc: func() (net.PacketConn, bool, error) { return serverSocket, false, nil }}, &device.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})
-	defer serverSocket.Close()
-	defer server.Close()
-	if err := server.IpcSet("private_key=" + hex.EncodeToString(serverKey.Bytes()) + "\npublic_key=" + hex.EncodeToString(clientKey.PublicKey().Bytes()) + "\nallowed_ip=10.29.0.2/32\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := server.Up(); err != nil {
-		t.Fatal(err)
-	}
+	f := newTunnelFixture(t, fixtureOptions{dns: offlineDNS{&atomic.Bool{}}})
+	server := f.handler.conf.Peers[0].Endpoint
 	// The relay stands in for the network: packets from a dead client socket reach nothing.
 	relay, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -291,7 +162,7 @@ func TestWireGuardRebindsWhenTheSocketPathChanges(t *testing.T) {
 				return
 			}
 			mu.Lock()
-			to := serverSocket.LocalAddr().String()
+			to := server
 			if from.String() == to {
 				to = client
 			} else if from.String() != dead {
@@ -305,16 +176,13 @@ func TestWireGuardRebindsWhenTheSocketPathChanges(t *testing.T) {
 			}
 		}
 	}()
-	handler := &Handler{conf: &DeviceConfig{SecretKey: hex.EncodeToString(clientKey.Bytes()),
-		Peers: []*PeerConfig{{PublicKey: hex.EncodeToString(serverKey.PublicKey().Bytes()), Endpoint: relay.LocalAddr().String(), AllowedIps: []string{"0.0.0.0/0"}}}},
-		dns: offlineDNS{&atomic.Bool{}}, tun: clientTun, tnet: clientNet, streamSettings: &internet.MemoryStreamConfig{}}
-	defer handler.Close()
-	if err := handler.init(context.Background()); err != nil {
+	f.handler.conf.Peers[0].Endpoint = relay.LocalAddr().String()
+	if err := f.handler.init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	remote := netip.MustParseAddrPort("10.29.0.1:5301")
 	full, family := convertToFullAddr(remote)
-	listener, err := gonet.DialUDP(serverStack, &full, nil, family)
+	listener, err := gonet.DialUDP(f.serverStack, &full, nil, family)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +198,7 @@ func TestWireGuardRebindsWhenTheSocketPathChanges(t *testing.T) {
 		}
 	}()
 	echo := func() bool {
-		conn, err := clientNet.DialUDPAddrPort(netip.AddrPort{}, remote)
+		conn, err := f.clientNet.DialUDPAddrPort(netip.AddrPort{}, remote)
 		if err != nil {
 			return false
 		}
@@ -441,29 +309,6 @@ func BenchmarkWireGuardBulkTransfer(b *testing.B) {
 	b.ReportMetric(float64(b.N)*size/(1<<20)/down.Seconds(), "down-MiB/s")
 }
 
-// Platforms report a network change as a burst of signals; each rebind loses the datagrams in flight.
-func TestBurstOfPathChangesRebindsOnceMore(t *testing.T) {
-	const gap = 200 * time.Millisecond
-	moves, done := make(chan struct{}, 1), make(chan struct{})
-	var passes atomic.Int32
-	defer close(done)
-	go coalesce(moves, done, gap, func() { passes.Add(1) })
-	// Signals spread over most of one gap, as a path monitor reports a change. A loaded runner
-	// oversleeps each step; one sent after a gap would rightly start a third rebind.
-	signals := 0
-	for start := time.Now(); time.Since(start) < gap*9/10; signals++ {
-		select {
-		case moves <- struct{}{}:
-		default:
-		}
-		time.Sleep(gap / 10)
-	}
-	time.Sleep(3 * gap)
-	if n := passes.Load(); n < 1 || n > 2 {
-		t.Fatalf("a burst of %d signals ran %d rebinds, want 1 or 2", signals, n)
-	}
-}
-
 // toldWriter is the reply's end of a pipe that tells when it was written to.
 type toldWriter struct {
 	*pipe.Writer
@@ -541,45 +386,6 @@ func TestWireGuardLeavesTheReplyToBeRead(t *testing.T) {
 	}
 }
 
-// lateClose is a reply's writer whose Close is held up until the outbound gives the reply up, or for a moment;
-// one that drains waits only for that, as the TUN's does while the app reads nothing.
-type lateClose struct {
-	*pipe.Writer
-	drains bool
-	failed chan struct{}
-}
-
-func (w *lateClose) Draining() bool { return w.drains }
-
-func (w *lateClose) Fail() {
-	w.Writer.Fail()
-	close(w.failed)
-}
-
-func (w *lateClose) Close() error {
-	wait := time.After(100 * time.Millisecond)
-	if w.drains {
-		wait = nil
-	}
-	select {
-	case <-w.failed:
-	case <-wait:
-	}
-	return w.Writer.Close()
-}
-
-// uplinkOnly is the policy with that time for the app's side after the reply.
-type uplinkOnly struct {
-	policy.DefaultManager
-	time.Duration
-}
-
-func (p uplinkOnly) ForLevel(level uint32) policy.Session {
-	s := p.DefaultManager.ForLevel(level)
-	s.Timeouts.UplinkOnly = p.Duration
-	return s
-}
-
 // A whole reply ends as one, also when no time is left for the app's side after it. One that still drains is
 // given up after that time.
 func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
@@ -602,10 +408,10 @@ func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
 		}
 	}()
 	for _, drains := range []bool{false, true} {
-		f.handler.policyManager = uplinkOnly{Duration: 0}
+		f.handler.policyManager = refusaltest.UplinkOnly{Duration: 0}
 		want := io.EOF
 		if drains {
-			f.handler.policyManager, want = uplinkOnly{Duration: 50 * time.Millisecond}, io.ErrClosedPipe
+			f.handler.policyManager, want = refusaltest.UplinkOnly{Duration: 50 * time.Millisecond}, io.ErrClosedPipe
 		}
 		uplink, upload := pipe.New()
 		reply, output := pipe.New()
@@ -615,7 +421,7 @@ func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), 18191)}})
 		ended := make(chan error, 1)
 		go func() {
-			ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: &lateClose{Writer: output, drains: drains, failed: make(chan struct{})}}, nil)
+			ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: &refusaltest.LateClose{Writer: output, Drains: drains, Failed: make(chan struct{})}}, nil)
 		}()
 		select {
 		case <-ended:

@@ -59,10 +59,10 @@ func tunnelPrefixes() []netip.Prefix {
 //
 // cut is set on Linux, whose firewall moves a connection it does not keep into the tunnel, which
 // cuts it; keep, set with KeepOlder, gets each pass's list of the connections it leaves outside
-// the tunnel, which alone the firewall keeps there: see xray.MoveOpenedConnectionsSince.
+// the tunnel, which alone the firewall keeps there: see xray.MoveOpenedConnectionsForGeneration.
 //
 // since is set after a reload, to the per-app gate it replaced: only the programs the reload put
-// into the tunnel are looked at, see xray.MoveOpenedConnectionsSince.
+// into the tunnel are looked at, see xray.MoveOpenedConnectionsForGeneration.
 func moveOpenedConnections(ctx context.Context, routed, cut func(netip.Addr) bool, keep func([]xnet.TCPConnection), since *xray.PerAppGate) {
 	moveOpenedConnectionsWith(ctx, routed, cut, keep, since, xray.MoveOpenedConnectionsForGeneration)
 }

@@ -64,37 +64,46 @@ func guardDecision(filters []guardFilter, program int, protocol uintptr, remote 
 	return permit, matched
 }
 
+// guardCase is one connection and what the guard's filters decide on it.
+type guardCase struct {
+	name     string
+	program  int
+	protocol uintptr
+	remote   string
+	onTunnel bool
+	adapter  int
+	permit   bool
+	matched  bool
+}
+
+func checkGuard(t *testing.T, filters []guardFilter, about string, cases []guardCase) {
+	t.Helper()
+	for _, test := range cases {
+		permit, matched := guardDecision(filters, test.program, test.protocol, netip.MustParseAddrPort(test.remote), test.onTunnel, test.adapter)
+		if permit != test.permit || matched != test.matched {
+			t.Errorf("%s%s: permit %v, matched %v; want %v, %v", about, test.name, permit, matched, test.permit, test.matched)
+		}
+	}
+}
+
 func TestDNSGuardLetsLoopbackResolversThrough(t *testing.T) {
 	filters := guardFilters(1, 0, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")})
 	const app = 3 // a program the guard does not name
-	for _, test := range []struct {
-		name     string
-		program  int
-		protocol uintptr
-		remote   string
-		onTunnel bool
-		permit   bool
-		matched  bool
-	}{
-		{"a resolver on IPv4 loopback", app, 17, "127.0.0.1:53", false, true, true},
-		{"a resolver on another loopback address", app, 6, "127.0.0.53:53", false, true, true},
-		{"a resolver on IPv6 loopback", app, 17, "[::1]:53", false, true, true},
-		{"a resolver on IPv6 loopback over TCP", app, 6, "[::1]:53", false, true, true},
-		{"a LAN resolver", app, 17, "192.168.1.1:53", false, false, true},
-		{"a LAN resolver over TCP", app, 6, "192.168.1.1:53", false, false, true},
-		{"a public resolver", app, 17, "198.51.100.53:53", false, false, true},
-		{"an IPv6 link-local resolver", app, 17, "[fe80::1]:53", false, false, true},
-		{"the helper's own lookup", 1, 17, "198.51.100.53:53", false, true, true},
-		{"a lookup through the tunnel", app, 17, "198.51.100.53:53", true, false, false},
-		{"loopback on another port", app, 17, "127.0.0.1:5353", false, false, false},
-		{"a protected route off the tunnel", app, 6, "192.0.2.7:443", false, false, true},
-		{"a protected route from the helper", 1, 6, "192.0.2.7:443", false, true, true},
-	} {
-		permit, matched := guardDecision(filters, test.program, test.protocol, netip.MustParseAddrPort(test.remote), test.onTunnel, 0)
-		if permit != test.permit || matched != test.matched {
-			t.Errorf("%s: permit %v, matched %v; want %v, %v", test.name, permit, matched, test.permit, test.matched)
-		}
-	}
+	checkGuard(t, filters, "", []guardCase{
+		{"a resolver on IPv4 loopback", app, 17, "127.0.0.1:53", false, 0, true, true},
+		{"a resolver on another loopback address", app, 6, "127.0.0.53:53", false, 0, true, true},
+		{"a resolver on IPv6 loopback", app, 17, "[::1]:53", false, 0, true, true},
+		{"a resolver on IPv6 loopback over TCP", app, 6, "[::1]:53", false, 0, true, true},
+		{"a LAN resolver", app, 17, "192.168.1.1:53", false, 0, false, true},
+		{"a LAN resolver over TCP", app, 6, "192.168.1.1:53", false, 0, false, true},
+		{"a public resolver", app, 17, "198.51.100.53:53", false, 0, false, true},
+		{"an IPv6 link-local resolver", app, 17, "[fe80::1]:53", false, 0, false, true},
+		{"the helper's own lookup", 1, 17, "198.51.100.53:53", false, 0, true, true},
+		{"a lookup through the tunnel", app, 17, "198.51.100.53:53", true, 0, false, false},
+		{"loopback on another port", app, 17, "127.0.0.1:5353", false, 0, false, false},
+		{"a protected route off the tunnel", app, 6, "192.0.2.7:443", false, 0, false, true},
+		{"a protected route from the helper", 1, 6, "192.0.2.7:443", false, 0, true, true},
+	})
 }
 
 // Another VPN's own resolver stays reachable through that VPN's adapter; the networks the tunnel
@@ -105,29 +114,16 @@ func TestDNSGuardLetsAnotherVPNsResolverThrough(t *testing.T) {
 		t.Fatalf("got %d filters for two other adapters, want 28: %+v", len(filters), filters)
 	}
 	const app = 3
-	for _, test := range []struct {
-		name     string
-		protocol uintptr
-		remote   string
-		onTunnel bool
-		adapter  int
-		permit   bool
-		matched  bool
-	}{
-		{"the first VPN's resolver through its adapter", 17, "100.100.100.100:53", false, 1, true, true},
-		{"its IPv6 resolver", 17, "[fd7a:115c:a1e0::53]:53", false, 1, true, true},
-		{"over TCP", 6, "100.100.100.100:53", false, 1, true, true},
-		{"the second VPN's resolver through its adapter", 17, "10.77.0.53:53", false, 2, true, true},
-		{"a LAN resolver through the network card", 17, "192.168.1.1:53", false, 0, false, true},
-		{"a public resolver through the network card", 6, "198.51.100.53:53", false, 0, false, true},
-		{"a lookup through the tunnel", 17, "198.51.100.53:53", true, 0, false, false},
-		{"another port through the other VPN", 6, "10.77.0.10:443", false, 1, false, false},
-	} {
-		permit, matched := guardDecision(filters, app, test.protocol, netip.MustParseAddrPort(test.remote), test.onTunnel, test.adapter)
-		if permit != test.permit || matched != test.matched {
-			t.Errorf("%s: permit %v, matched %v; want %v, %v", test.name, permit, matched, test.permit, test.matched)
-		}
-	}
+	checkGuard(t, filters, "", []guardCase{
+		{"the first VPN's resolver through its adapter", app, 17, "100.100.100.100:53", false, 1, true, true},
+		{"its IPv6 resolver", app, 17, "[fd7a:115c:a1e0::53]:53", false, 1, true, true},
+		{"over TCP", app, 6, "100.100.100.100:53", false, 1, true, true},
+		{"the second VPN's resolver through its adapter", app, 17, "10.77.0.53:53", false, 2, true, true},
+		{"a LAN resolver through the network card", app, 17, "192.168.1.1:53", false, 0, false, true},
+		{"a public resolver through the network card", app, 6, "198.51.100.53:53", false, 0, false, true},
+		{"a lookup through the tunnel", app, 17, "198.51.100.53:53", true, 0, false, false},
+		{"another port through the other VPN", app, 6, "10.77.0.10:443", false, 1, false, false},
+	})
 }
 
 // XDNS sends its tunnel as DNS questions from the helper to the provider's resolvers on UDP
@@ -146,24 +142,11 @@ func TestDNSGuardCarriesXDNSQueriesOnlyForTheHelper(t *testing.T) {
 			}
 		}
 		for _, resolver := range resolvers {
-			remote := netip.MustParseAddrPort(resolver)
-			for _, test := range []struct {
-				name     string
-				program  int
-				onTunnel bool
-				permit   bool
-				matched  bool
-			}{
-				{"the helper's question off the tunnel", helper, false, true, true},
-				{"an app's question off the tunnel", app, false, false, true},
-				{"an app's question through the tunnel", app, true, false, false},
-			} {
-				permit, matched := guardDecision(filters, test.program, 17, remote, test.onTunnel, 0)
-				if permit != test.permit || matched != test.matched {
-					t.Errorf("%s to %s (protected routes %v): permit %v, matched %v; want %v, %v",
-						test.name, resolver, routes, permit, matched, test.permit, test.matched)
-				}
-			}
+			checkGuard(t, filters, fmt.Sprintf("%s (protected routes %v), ", resolver, routes), []guardCase{
+				{"the helper's question off the tunnel", helper, 17, resolver, false, 0, true, true},
+				{"an app's question off the tunnel", app, 17, resolver, false, 0, false, true},
+				{"an app's question through the tunnel", app, 17, resolver, true, 0, false, false},
+			})
 		}
 	}
 }
@@ -173,16 +156,7 @@ func TestDNSGuardCarriesXDNSQueriesOnlyForTheHelper(t *testing.T) {
 func TestDNSGuardHoldsWindowsEncryptedDNSToTheTunnel(t *testing.T) {
 	const helper, app = 1, 3
 	filters := guardFilters(1, 2, nil)
-	for _, test := range []struct {
-		name     string
-		program  int
-		protocol uintptr
-		remote   string
-		onTunnel bool
-		adapter  int
-		permit   bool
-		matched  bool
-	}{
+	checkGuard(t, filters, "", []guardCase{
 		{"DoH through the network card", dnsClient, 6, "198.51.100.53:443", false, 0, false, true},
 		{"DoH over IPv6", dnsClient, 6, "[2001:db8::53]:443", false, 0, false, true},
 		{"DoT through the network card", dnsClient, 6, "198.51.100.53:853", false, 0, false, true},
@@ -197,35 +171,18 @@ func TestDNSGuardHoldsWindowsEncryptedDNSToTheTunnel(t *testing.T) {
 		{"LLMNR", dnsClient, 17, "[ff02::1:3]:5355", false, 0, false, false},
 		{"a browser's own DoH", app, 6, "198.51.100.53:443", false, 0, false, false},
 		{"the helper's connection to a server", helper, 6, "198.51.100.7:443", false, 0, false, false},
-	} {
-		permit, matched := guardDecision(filters, test.program, test.protocol, netip.MustParseAddrPort(test.remote), test.onTunnel, test.adapter)
-		if permit != test.permit || matched != test.matched {
-			t.Errorf("%s: permit %v, matched %v; want %v, %v", test.name, permit, matched, test.permit, test.matched)
-		}
-	}
+	})
 	// While System DNS asks, the service gets out through the adapter asked, and nowhere else.
 	const network = 1
 	asking := append(guardFilters(1, 0, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}), askingFilters()...)
-	for _, test := range []struct {
-		name    string
-		program int
-		remote  string
-		adapter int
-		permit  bool
-		matched bool
-	}{
-		{"DoH through the adapter asked", dnsClient, "198.51.100.53:443", network, true, true},
-		{"DoH over IPv6 through the adapter asked", dnsClient, "[2001:db8::53]:443", network, true, true},
-		{"DoH through another adapter", dnsClient, "198.51.100.53:443", 0, false, true},
-		{"DoH to a protected route", dnsClient, "192.0.2.53:443", network, false, true},
-		{"a plain question over TCP", dnsClient, "198.51.100.53:53", network, false, true},
-		{"an app's connection to a protected route", app, "192.0.2.53:443", network, false, true},
-	} {
-		permit, matched := guardDecision(asking, test.program, 6, netip.MustParseAddrPort(test.remote), false, test.adapter)
-		if permit != test.permit || matched != test.matched {
-			t.Errorf("while System DNS asks, %s: permit %v, matched %v; want %v, %v", test.name, permit, matched, test.permit, test.matched)
-		}
-	}
+	checkGuard(t, asking, "while System DNS asks, ", []guardCase{
+		{"DoH through the adapter asked", dnsClient, 6, "198.51.100.53:443", false, network, true, true},
+		{"DoH over IPv6 through the adapter asked", dnsClient, 6, "[2001:db8::53]:443", false, network, true, true},
+		{"DoH through another adapter", dnsClient, 6, "198.51.100.53:443", false, 0, false, true},
+		{"DoH to a protected route", dnsClient, 6, "192.0.2.53:443", false, network, false, true},
+		{"a plain question over TCP", dnsClient, 6, "198.51.100.53:53", false, network, false, true},
+		{"an app's connection to a protected route", app, 6, "192.0.2.53:443", false, network, false, true},
+	})
 }
 
 // guardChanges records what a tunnelDNSGuard does to the guard in place.

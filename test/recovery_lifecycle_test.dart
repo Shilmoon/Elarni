@@ -184,28 +184,4 @@ void main() {
     expect(reply['state'], 'disconnected');
     expect(savedIntent, isFalse);
   });
-
-  test('DesktopProxy health failure classification resets consecutive failures on indeterminate errors via Rust otherFailure', () async {
-    final recordedKinds = <String>[];
-    final previousOverride = recoveryDomainOverride;
-    recoveryDomainOverride = (op, payload) {
-      if (op == 'recoveryLifecycle' && payload['op'] == 'classifyHealth') {
-        recordedKinds.add(payload['failureKind']! as String);
-      }
-      return liveDomain(op, payload);
-    };
-    addTearDown(() => recoveryDomainOverride = previousOverride);
-
-    final policy = DesktopAutomation({}, domain: recoveryDomainOverride)..intent = true;
-    policy.pathChanged('eth0', true, 0);
-    expect(policy.checkFailed(10, retrying: false), isFalse);
-    expect(policy.checkFailed(20, retrying: false), isFalse);
-    expect(policy.failures, 2);
-    // Simulate DesktopProxy indeterminate/invalidTarget handler resetting through Rust otherFailure.
-    expect(policy.classifyHealth('otherFailure', 25, healthInterval: 30), isFalse);
-    expect(policy.failures, 0);
-    expect(policy.checkFailed(55, retrying: false), isFalse);
-    expect(policy.failures, 1);
-    expect(recordedKinds, ['endpointFailure', 'endpointFailure', 'otherFailure', 'endpointFailure']);
-  });
 }

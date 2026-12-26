@@ -93,61 +93,22 @@ struct ProviderBoundaryAttempt: Equatable, Sendable {
     fileprivate let generation: UInt64
 }
 
-struct ProviderBoundaryMarker: Equatable, Sendable {
+struct ProviderBoundaryMarker: Sendable {
   let stage: ProviderBoundaryStage
-  let event: ProviderBoundaryEvent
-  let code: ProviderBoundaryCode
-  let statusClass: ProviderKeychainStatusClass
-  let status: Int32
-  let reason: ProviderBoundaryReason
-  let path: ProviderBoundaryPath
-  let generation: UInt64
-  let monotonicNanoseconds: UInt64
-
-  init(
-    stage: ProviderBoundaryStage,
-    event: ProviderBoundaryEvent,
-    code: ProviderBoundaryCode,
-    statusClass: ProviderKeychainStatusClass,
-    status: Int32,
-    reason: ProviderBoundaryReason = .none,
-    path: ProviderBoundaryPath = .none,
-    generation: UInt64 = 0,
-    monotonicNanoseconds: UInt64 = 0
-  ) {
-    self.stage = stage
-    self.event = event
-    self.code = code
-    self.statusClass = statusClass
-    self.status = status
-    self.reason = reason
-    self.path = path
-    self.generation = generation
-    self.monotonicNanoseconds = monotonicNanoseconds
-  }
+  var event: ProviderBoundaryEvent
+  var code = ProviderBoundaryCode.none
+  var statusClass = ProviderKeychainStatusClass.none
+  var status: Int32 = 0
+  var reason = ProviderBoundaryReason.none
+  var path = ProviderBoundaryPath.none
+  var generation: UInt64 = 0
+  var monotonicNanoseconds: UInt64 = 0
 
   func stamped(generation: UInt64) -> ProviderBoundaryMarker {
-    ProviderBoundaryMarker(
-      stage: stage,
-      event: event,
-      code: code,
-      statusClass: statusClass,
-      status: status,
-      reason: reason,
-      path: path,
-      generation: generation,
-      monotonicNanoseconds: DispatchTime.now().uptimeNanoseconds
-    )
-  }
-
-  static func == (lhs: ProviderBoundaryMarker, rhs: ProviderBoundaryMarker) -> Bool {
-    lhs.stage == rhs.stage
-      && lhs.event == rhs.event
-      && lhs.code == rhs.code
-      && lhs.statusClass == rhs.statusClass
-      && lhs.status == rhs.status
-      && lhs.reason == rhs.reason
-      && lhs.path == rhs.path
+    var copy = self
+    copy.generation = generation
+    copy.monotonicNanoseconds = DispatchTime.now().uptimeNanoseconds
+    return copy
   }
 }
 
@@ -219,25 +180,11 @@ final class ProviderBoundaryGate: @unchecked Sendable {
             return false
         }
 
-        let failure = firstFailure ?? ProviderBoundaryMarker(
-            stage: .providerLifecycle,
-            event: .failure,
-            code: .providerUnhandledFailure,
-            statusClass: .none,
-            status: 0
-        )
+        var final = firstFailure
+            ?? ProviderBoundaryMarker(stage: .providerLifecycle, event: .failure, code: .providerUnhandledFailure)
+        final.event = .finalFailure
         finalized = true
-    emitter(
-      ProviderBoundaryMarker(
-        stage: failure.stage,
-        event: .finalFailure,
-        code: failure.code,
-        statusClass: failure.statusClass,
-        status: failure.status,
-        reason: failure.reason,
-        path: failure.path
-      ).stamped(generation: generation)
-    )
+    emitter(final.stamped(generation: generation))
         return true
     }
 

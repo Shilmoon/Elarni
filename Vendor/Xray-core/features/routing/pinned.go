@@ -45,24 +45,17 @@ type PolicyPinned interface {
 	PolicySequence() uint64   // advances on any policy group install, switch, or status event
 	RouteGeneration() uint64  // advances on any effective route change (global, policy, reload)
 	ManifestRevision() uint64
-	BlockTag() string
 	RecoveryBalancer() string
 	RecoveryMember() string
 	GroupGeneration(balancer string) (uint64, bool)
 	PolicySelection(balancer string) (PolicyGroupSnapshot, bool)
-	PolicySelections() []PolicyGroupSnapshot
 	HasPolicies() bool
 }
 
 // PolicyPinner extends Pinner with current F5 sequence/generation and snapshot accessors.
 type PolicyPinner interface {
 	Pinner
-	RecoverySequence() uint64
-	PolicySequence() uint64
 	RouteGeneration() uint64
-	ManifestRevision() uint64
-	GroupGeneration(balancer string) (uint64, bool)
-	PolicySelection(balancer string) (PolicyGroupSnapshot, bool)
 	Snapshot() PolicyPinned
 }
 
@@ -86,24 +79,6 @@ const (
 	FlowOwnerDirect
 	FlowOwnerFixed
 )
-
-// String returns a static, tag-free role label for diagnostics and tests.
-func (r FlowOwnerRole) String() string {
-	switch r {
-	case FlowOwnerRecovery:
-		return "recovery"
-	case FlowOwnerPolicyGroup:
-		return "policy_group"
-	case FlowOwnerPerApp:
-		return "per_app"
-	case FlowOwnerDirect:
-		return "direct"
-	case FlowOwnerFixed:
-		return "fixed"
-	default:
-		return "unknown"
-	}
-}
 
 // FlowOwnerKey is the compact comparable logical owner identity propagated on flow contexts for
 // owner-scoped health accounting and connection reaping.
@@ -148,7 +123,6 @@ type FlowOwnership struct {
 	GroupGeneration  uint64
 	RouteGeneration  uint64
 	ManifestRevision uint64
-	RecoverySequence uint64
 	HasPolicies      bool
 }
 
@@ -183,29 +157,15 @@ func (o FlowOwnership) SameOwner(other FlowOwnership) bool {
 // An empty filter matches nothing to prevent accidental global reaping.
 type FlowOwnerFilter struct {
 	Role               FlowOwnerRole
-	RuleSet            string
-	HasRuleSet         bool // when true, requires exact match on RuleSet (including "")
 	PolicyGroup        string
 	Balancer           string
 	SelectedTag        string
-	RuleTag            string
-	ManifestRevision   uint64
 	MaxGroupGeneration uint64
-	MaxRouteGeneration uint64
 }
 
 // IsZero reports whether no filter constraint was specified.
 func (f FlowOwnerFilter) IsZero() bool {
-	return f.Role == FlowOwnerUnknown &&
-		!f.HasRuleSet &&
-		f.RuleSet == "" &&
-		f.PolicyGroup == "" &&
-		f.Balancer == "" &&
-		f.SelectedTag == "" &&
-		f.RuleTag == "" &&
-		f.ManifestRevision == 0 &&
-		f.MaxGroupGeneration == 0 &&
-		f.MaxRouteGeneration == 0
+	return f == (FlowOwnerFilter{})
 }
 
 // Matches reports whether owner satisfies all non-zero constraints of f.
@@ -214,13 +174,6 @@ func (f FlowOwnerFilter) Matches(owner FlowOwnership) bool {
 		return false
 	}
 	if f.Role != FlowOwnerUnknown && owner.Role != f.Role {
-		return false
-	}
-	if f.HasRuleSet {
-		if owner.RuleSet != f.RuleSet {
-			return false
-		}
-	} else if f.RuleSet != "" && owner.RuleSet != f.RuleSet {
 		return false
 	}
 	if f.PolicyGroup != "" && owner.PolicyGroup != f.PolicyGroup {
@@ -232,16 +185,7 @@ func (f FlowOwnerFilter) Matches(owner FlowOwnership) bool {
 	if f.SelectedTag != "" && owner.SelectedTag != f.SelectedTag {
 		return false
 	}
-	if f.RuleTag != "" && owner.RuleTag != f.RuleTag {
-		return false
-	}
-	if f.ManifestRevision != 0 && owner.ManifestRevision != f.ManifestRevision {
-		return false
-	}
 	if f.MaxGroupGeneration != 0 && (owner.GroupGeneration == 0 || owner.GroupGeneration > f.MaxGroupGeneration) {
-		return false
-	}
-	if f.MaxRouteGeneration != 0 && (owner.RouteGeneration == 0 || owner.RouteGeneration > f.MaxRouteGeneration) {
 		return false
 	}
 	return true
@@ -271,12 +215,7 @@ type DNSContextKey struct {
 
 // IsZero reports whether k carries no F5 DNS context identity.
 func (k DNSContextKey) IsZero() bool {
-	return k.View == "" &&
-		k.RuleSet == "" &&
-		k.Owner.IsZero() &&
-		k.Member == "" &&
-		k.OwnerGeneration == 0 &&
-		k.NetworkGeneration == 0
+	return k == (DNSContextKey{})
 }
 
 // OwnerSlot returns the logical owner slot k belongs to.
@@ -299,12 +238,11 @@ func (k DNSContextKey) PinEgress() bool {
 }
 
 type (
-	pinnedKey          struct{}
-	ruleSetKey         struct{}
-	flowOwnerKey       struct{}
-	dnsContextKey      struct{}
-	dnsEgressPinnedKey struct{}
-	skipSystemDNSKey   struct{}
+	pinnedKey        struct{}
+	ruleSetKey       struct{}
+	flowOwnerKey     struct{}
+	dnsContextKey    struct{}
+	skipSystemDNSKey struct{}
 )
 
 // ContextWithDNSContext attaches the compact F5 DNS context key to ctx.
@@ -319,21 +257,6 @@ func DNSContextFromContext(ctx context.Context) (DNSContextKey, bool) {
 	}
 	key, ok := ctx.Value(dnsContextKey{}).(DNSContextKey)
 	return key, ok && !key.IsZero()
-}
-
-// ContextWithDNSEgressPinned explicitly enables or disables egress pinning to DNSContextKey.Member
-// for non-policy-group DNS lookups (such as fixed server rules).
-func ContextWithDNSEgressPinned(ctx context.Context, pinned bool) context.Context {
-	return context.WithValue(ctx, dnsEgressPinnedKey{}, pinned)
-}
-
-// DNSEgressPinnedFromContext reports whether ctx explicitly requests DNS egress pinning.
-func DNSEgressPinnedFromContext(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	pinned, _ := ctx.Value(dnsEgressPinnedKey{}).(bool)
-	return pinned
 }
 
 // ContextWithSkipSystemDNS marks ctx so local system DNS (dns.systemLookup) is never consulted

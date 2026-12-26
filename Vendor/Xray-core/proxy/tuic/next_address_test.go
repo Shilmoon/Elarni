@@ -18,66 +18,10 @@ import (
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/internal/udptest"
 	"github.com/xtls/xray-core/transport/internet"
 	xTLS "github.com/xtls/xray-core/transport/internet/tls"
 )
-
-// silentSocket takes datagrams and never answers, as an address without a route does.
-type silentSocket struct {
-	net.PacketConn
-	received atomic.Int32
-}
-
-func listenSilent(t *testing.T, network, address string) (*silentSocket, error) {
-	socket, err := net.ListenPacket(network, address)
-	if err != nil {
-		return nil, err
-	}
-	s := &silentSocket{PacketConn: socket}
-	t.Cleanup(func() { socket.Close() })
-	go func() {
-		packet := make([]byte, 65535)
-		for {
-			if _, _, err := socket.ReadFrom(packet); err != nil {
-				return
-			}
-			s.received.Add(1)
-		}
-	}()
-	return s, nil
-}
-
-// settled returns how many datagrams arrived once none came for 100 ms.
-func (s *silentSocket) settled() int32 {
-	for {
-		n := s.received.Load()
-		time.Sleep(100 * time.Millisecond)
-		if s.received.Load() == n {
-			return n
-		}
-	}
-}
-
-// loopbackNames is the core's DNS: every name has ::1 and then 127.0.0.1.
-type loopbackNames struct{}
-
-func (loopbackNames) Type() interface{} { return dns.ClientType() }
-func (loopbackNames) Start() error      { return nil }
-func (loopbackNames) Close() error      { return nil }
-func (loopbackNames) LookupIP(_ string, option dns.IPOption) ([]net.IP, uint32, error) {
-	var ips []net.IP
-	if option.IPv6Enable {
-		ips = append(ips, net.IPv6loopback)
-	}
-	if option.IPv4Enable {
-		ips = append(ips, net.IPv4(127, 0, 0, 1).To4())
-	}
-	return ips, 60, nil
-}
-
-func loopbackNamesContext() context.Context {
-	return internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return loopbackNames{}, nil })
-}
 
 // nameClient is an outbound of its own, so each flow opens a new connection, whose server is
 // a name the core's DNS resolves.
@@ -97,7 +41,7 @@ func ipv6First(c *Client) *Client {
 
 // nameFlow opens a TCP flow over c as Process does.
 func nameFlow(c *Client) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(loopbackNamesContext(), 2*handshakeTimeout)
+	ctx, cancel := context.WithTimeout(udptest.LoopbackNamesContext(), 2*handshakeTimeout)
 	defer cancel()
 	client, err := c.initialize(ctx, noGateway{})
 	if err != nil {
@@ -115,11 +59,11 @@ func TestHandshakeReachesTheNextAddressOfTheServerName(t *testing.T) {
 	handshakeTimeout = 2 * time.Second
 	t.Cleanup(internet.SetUDPAttemptStagger(time.Second))
 	t.Cleanup(internet.SocketPathChanged)
-	var silent *silentSocket
+	var silent *udptest.SilentSocket
 	var port int
 	for silent == nil {
 		port = startService(t, echo{}).(*net.UDPAddr).Port
-		silent, _ = listenSilent(t, "udp6", net.JoinHostPort("::1", xnet.Port(port).String()))
+		silent, _ = udptest.ListenSilent(t, "udp6", net.JoinHostPort("::1", xnet.Port(port).String()))
 	}
 	flow := func() time.Duration {
 		t.Helper()
@@ -138,19 +82,19 @@ func TestHandshakeReachesTheNextAddressOfTheServerName(t *testing.T) {
 	if took := flow(); took > handshakeTimeout {
 		t.Fatalf("connected after %v, budget %v", took, handshakeTimeout)
 	}
-	tried := silent.settled()
+	tried := silent.Settled()
 	if tried == 0 {
 		t.Fatal("the handshake did not start with the IPv6 address")
 	}
 	if took := flow(); took >= handshakeTimeout/2 {
 		t.Fatalf("the next connection took %v: it waited for the silent address", took)
 	}
-	if silent.settled() != tried {
+	if silent.Settled() != tried {
 		t.Fatal("the next connection tried the silent address before the one that answered")
 	}
 	internet.SocketPathChanged()
 	flow()
-	if silent.settled() == tried {
+	if silent.Settled() == tried {
 		t.Fatal("after a network change the handshake did not start with the IPv6 address")
 	}
 }
@@ -161,13 +105,13 @@ func TestHandshakeNamesEachSilentAddressOfTheServerName(t *testing.T) {
 	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
 	handshakeTimeout = time.Second
 	t.Cleanup(internet.SetUDPAttemptStagger(200 * time.Millisecond))
-	var v4, v6 *silentSocket
+	var v4, v6 *udptest.SilentSocket
 	for v4 == nil {
 		var err error
-		if v6, err = listenSilent(t, "udp6", "[::1]:0"); err != nil {
+		if v6, err = udptest.ListenSilent(t, "udp6", "[::1]:0"); err != nil {
 			t.Fatal(err)
 		}
-		if v4, err = listenSilent(t, "udp4", strings.Replace(v6.LocalAddr().String(), "[::1]", "127.0.0.1", 1)); err != nil {
+		if v4, err = udptest.ListenSilent(t, "udp4", strings.Replace(v6.LocalAddr().String(), "[::1]", "127.0.0.1", 1)); err != nil {
 			v6.Close()
 		}
 	}
@@ -188,7 +132,7 @@ func TestHandshakeNamesEachSilentAddressOfTheServerName(t *testing.T) {
 			t.Errorf("the error does not name %s: %v", address, err)
 		}
 	}
-	if v6.settled() == 0 || v4.settled() == 0 {
+	if v6.Settled() == 0 || v4.Settled() == 0 {
 		t.Fatal("an address was not tried")
 	}
 	c.mu.Lock()
@@ -199,10 +143,10 @@ func TestHandshakeNamesEachSilentAddressOfTheServerName(t *testing.T) {
 	}
 }
 
-// heldNames is the core's DNS of loopbackNames that counts its lookups and, once held, keeps
+// heldNames is the core's DNS of udptest.LoopbackNames that counts its lookups and, once held, keeps
 // each until released.
 type heldNames struct {
-	loopbackNames
+	udptest.LoopbackNames
 	asked   atomic.Int32
 	held    atomic.Bool
 	entered chan struct{}
@@ -215,7 +159,7 @@ func (n *heldNames) LookupIP(host string, option dns.IPOption) ([]net.IP, uint32
 		n.entered <- struct{}{}
 		<-n.release
 	}
-	return n.loopbackNames.LookupIP(host, option)
+	return n.LoopbackNames.LookupIP(host, option)
 }
 
 // The lookup of the server name is probe work, as the socket after it is: a sealed probe starts

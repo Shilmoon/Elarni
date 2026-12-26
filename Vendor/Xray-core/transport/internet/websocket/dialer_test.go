@@ -2,12 +2,11 @@ package websocket
 
 import (
 	"context"
-	"io"
 	"net"
 	"testing"
 	"time"
 
-	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/internal/handshaketest"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -29,45 +28,11 @@ func TestWSSHandshakeIsBoundedAndFailuresReleaseTheSocket(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			released := make(chan struct{})
-			go func() {
-				conn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				defer conn.Close()
-				test.answer(conn)
-				_, _ = io.Copy(io.Discard, conn)
-				close(released)
-			}()
-			dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(listener.Addr().(*net.TCPAddr).Port))
+			dest, released := handshaketest.Server(t, test.answer)
 			settings := &internet.MemoryStreamConfig{ProtocolName: "websocket", ProtocolSettings: &Config{}, SecuritySettings: &tls.Config{ServerName: "fixture.invalid", Fingerprint: "chrome"}}
-			dialed := make(chan error, 1)
-			go func() {
-				conn, err := Dial(context.Background(), dest, settings)
-				if conn != nil {
-					conn.Close()
-				}
-				dialed <- err
-			}()
-			select {
-			case err := <-dialed:
-				if err == nil {
-					t.Fatal("the handshake failed, yet Dial returned a connection")
-				}
-			case <-time.After(handshakeTimeout + 3*time.Second):
-				t.Fatal("Dial outlived gorilla's handshake timeout")
-			}
-			select {
-			case <-released:
-			case <-time.After(2 * time.Second):
-				t.Fatal("the failed dial kept its socket open")
-			}
+			handshaketest.CheckFailedDial(t, func() (net.Conn, error) {
+				return Dial(context.Background(), dest, settings)
+			}, handshakeTimeout, released, false)
 		})
 	}
 }

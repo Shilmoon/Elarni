@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 const (
@@ -60,8 +61,7 @@ type policyFallbackTimings struct {
 	transfer              nodep.TransferLimits
 	maxQueueWait          time.Duration
 
-	// Optional test injections (nil in production -> uses session's ProbeScheduler & real clocks).
-	scheduler *ProbeScheduler
+	// Optional test injections (nil in production -> uses the scheduler's and real clocks).
 	clock     ProbeClock
 	healthNow func() time.Time
 	probeFunc func(ctx context.Context, groupSlot, memberSlot int, targetURL string, probeType ProbeType, priority ProbePriority) (ProbeResult, error)
@@ -215,19 +215,18 @@ type fallbackCandidate struct {
 }
 
 type policyFallbackController struct {
-	sessionID       string
-	spec            PolicyFallbackSpec
-	timings         policyFallbackTimings
-	probeType       ProbeType
-	server          *core.Instance
-	routes          *router.Router
-	manager         outbound.Manager
-	open            *dispatcher.DefaultDispatcher
-	scheduler       *ProbeScheduler
-	customScheduler bool
-	clock           ProbeClock
-	rootCtx         context.Context
-	rootCancel      context.CancelFunc
+	sessionID  string
+	spec       PolicyFallbackSpec
+	timings    policyFallbackTimings
+	probeType  ProbeType
+	server     *core.Instance
+	routes     *router.Router
+	manager    outbound.Manager
+	open       *dispatcher.DefaultDispatcher
+	scheduler  *ProbeScheduler
+	clock      ProbeClock
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
 
 	// Lock hierarchy: coreLifecycleMu -> coreServerMu -> mu -> (router.mu | scheduler.mu) (NEVER invert!).
 	mu          sync.Mutex
@@ -326,59 +325,20 @@ func validatePolicyFallbackSpec(spec PolicyFallbackSpec) error {
 	return nil
 }
 
-func fallbackDurOr(v, def time.Duration) time.Duration {
-	if v <= 0 {
-		return def
-	}
-	return v
-}
-
-func normalizePolicyFallbackTimings(t policyFallbackTimings) policyFallbackTimings {
-	d := defaultPolicyFallbackTimings
-	t.tick = fallbackDurOr(t.tick, d.tick)
-	t.stall = fallbackDurOr(t.stall, d.stall)
-	t.probe = fallbackDurOr(t.probe, d.probe)
-	t.retryDelay = fallbackDurOr(t.retryDelay, d.retryDelay)
-	t.recoveryInterval = fallbackDurOr(t.recoveryInterval, d.recoveryInterval)
-	t.gap = fallbackDurOr(t.gap, d.gap)
-	t.suspect = fallbackDurOr(t.suspect, d.suspect)
-	t.maxSuspectWait = max(fallbackDurOr(t.maxSuspectWait, d.maxSuspectWait), t.suspect)
-	t.maxQueueWait = fallbackDurOr(t.maxQueueWait, d.maxQueueWait)
-	if t.failbackConfirmations <= 0 {
-		t.failbackConfirmations = d.failbackConfirmations
-	}
-	if t.transfer.Pass <= 0 || t.transfer.Total <= 0 || t.transfer.Idle <= 0 {
-		t.transfer = nodep.DefaultTransferLimits
-	}
-	return t
-}
-
 func initPolicyControllerBaseLocked(spec PolicyFallbackSpec, timings policyFallbackTimings) (*policyFallbackController, error) {
-	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
-		return nil, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
-	}
 	routes, routed := coreServer.GetFeature(routing.RouterType()).(*router.Router)
 	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	open, dispatched := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
 	if !routed || routes == nil || !managed || manager == nil || !dispatched || open == nil {
 		return nil, fmt.Errorf("%w: policy runtime unavailable", ErrPolicySessionChanged)
 	}
-	sched := timings.scheduler
-	customScheduler := false
-	if sched != nil {
-		customScheduler = sched != coreProbeScheduler
-		if runningConfig != "" {
-			sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
-		}
-	} else if sched = coreProbeScheduler; sched == nil {
+	sched := coreProbeScheduler
+	if sched == nil {
 		return nil, fmt.Errorf("%w: probe scheduler unavailable", ErrPolicySessionChanged)
 	}
 	clk := timings.clock
 	if clk == nil {
 		clk = sched.Clock()
-	}
-	if clk == nil {
-		clk = realProbeClock{}
 	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	probeCtx, probeCancel := context.WithCancel(rootCtx)
@@ -388,8 +348,8 @@ func initPolicyControllerBaseLocked(spec PolicyFallbackSpec, timings policyFallb
 			Targets:   append([]FailoverTarget(nil), spec.Targets...),
 			Transfers: append([]FailoverTarget(nil), spec.Transfers...),
 		},
-		timings: timings, server: coreServer, routes: routes, manager: manager, open: open,
-		scheduler: sched, customScheduler: customScheduler, clock: clk,
+		timings: timings, probeType: ProbeTypeOrdinary, server: coreServer, routes: routes, manager: manager, open: open,
+		scheduler: sched, clock: clk,
 		rootCtx: rootCtx, rootCancel: rootCancel, revision: corePolicy.manifest.Revision,
 		probeCtx: probeCtx, probeCancel: probeCancel, groups: make(map[int]*fallbackGroupState),
 	}, nil
@@ -399,7 +359,6 @@ func startPolicyFallback(spec PolicyFallbackSpec, timings policyFallbackTimings)
 	if err := validatePolicyFallbackSpec(spec); err != nil {
 		return err
 	}
-	timings = normalizePolicyFallbackTimings(timings)
 
 	notify := false
 	defer func() {
@@ -459,7 +418,7 @@ func startPolicyFallback(spec PolicyFallbackSpec, timings policyFallbackTimings)
 	corePolicyFallback = ctrl
 	for _, fg := range startGroups {
 		ctrl.wg.Add(1)
-		go ctrl.runGroup(fg)
+		go ctrl.runGroupWith(fg, ctrl.stepGroup)
 	}
 	return nil
 }
@@ -508,7 +467,7 @@ func (c *policyFallbackController) syncGroupMembersLocked(
 						if higherBecamePrepared {
 							fg.nextRecoveryCheckAt = now
 						} else if fg.nextRecoveryCheckAt.IsZero() {
-							fg.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(fg))
+							fg.nextRecoveryCheckAt = now.Add(fg.recoveryInterval)
 						}
 					} else {
 						fg.nextRecoveryCheckAt = time.Time{}
@@ -519,13 +478,6 @@ func (c *policyFallbackController) syncGroupMembersLocked(
 		}
 	}
 	return anyEligible, anyNewlyPrepared
-}
-
-func (c *policyFallbackController) groupRecoveryInterval(g *fallbackGroupState) time.Duration {
-	if g != nil && g.recoveryInterval > 0 {
-		return g.recoveryInterval
-	}
-	return c.timings.recoveryInterval
 }
 
 func (c *policyFallbackController) now() time.Time { return c.clock.Now() }
@@ -546,29 +498,28 @@ func (c *policyFallbackController) stop() {
 		c.stopped = true
 		probeCancel := c.probeCancel
 		c.mu.Unlock()
-		if probeCancel != nil {
-			probeCancel()
-		}
+		probeCancel()
 		c.rootCancel()
 		c.wg.Wait()
 	})
 }
 
-func notifyPolicyFallbackNetworkChanged() {
-	coreServerMu.Lock()
-	fb, sched := corePolicyFallback, coreProbeScheduler
-	coreServerMu.Unlock()
-	if fb != nil {
-		fb.notifyNetworkChanged(sched)
-	}
+// watchPolicyNetwork tells scheduler and the policy controllers, in that order, of every change of the socket path;
+// the result ends the watch.
+func watchPolicyNetwork(scheduler *ProbeScheduler) (stop func()) {
+	return internet.OnSocketPathChange(func() {
+		scheduler.NotifyNetworkChanged()
+		coreServerMu.Lock()
+		fallback, latency := corePolicyFallback, corePolicyLatency
+		coreServerMu.Unlock()
+		fallback.notifyNetworkChanged()
+		latency.notifyNetworkChanged()
+	})
 }
 
-func (c *policyFallbackController) notifyNetworkChanged(alreadyNotified *ProbeScheduler) {
+func (c *policyFallbackController) notifyNetworkChanged() {
 	if c == nil {
 		return
-	}
-	if c.customScheduler && c.scheduler != nil && c.scheduler != alreadyNotified {
-		c.scheduler.NotifyNetworkChanged()
 	}
 	var (
 		oldCancel context.CancelFunc
@@ -597,7 +548,7 @@ func (c *policyFallbackController) notifyNetworkChanged(alreadyNotified *ProbeSc
 			if g.active >= 0 {
 				g.unchecked = true
 				if c.hasHigherEligibleLocked(g, g.active) {
-					g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
+					g.nextRecoveryCheckAt = now.Add(g.recoveryInterval)
 				} else {
 					g.nextRecoveryCheckAt = time.Time{}
 				}
@@ -611,10 +562,8 @@ func (c *policyFallbackController) notifyNetworkChanged(alreadyNotified *ProbeSc
 		}
 		if observableChanged && coreServer == c.server && coreServer != nil && coreServer.IsHealthy() &&
 			corePolicy != nil && corePolicy.sessionID == c.sessionID {
-			beforeSeq := c.routes.PolicySequence()
-			if afterSnap, err := c.routes.AdvancePolicySequence(); err == nil && afterSnap != nil && afterSnap.PolicySequence() != beforeSeq {
-				notify = true
-			}
+			_, err := c.routes.AdvancePolicySequence()
+			notify = err == nil
 		}
 	}
 	c.mu.Unlock()
@@ -628,9 +577,6 @@ func (c *policyFallbackController) notifyNetworkChanged(alreadyNotified *ProbeSc
 }
 
 func (c *policyFallbackController) triggerGroupCheck(groupSlot int) {
-	if c == nil {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
@@ -660,9 +606,6 @@ func (c *policyFallbackController) triggerGroupCheck(groupSlot int) {
 func (c *policyFallbackController) onReloadLocked(nextSession *PolicySession, postSnap routing.PolicyPinned, manager outbound.Manager) {
 	if c == nil || nextSession == nil || c.sessionID != nextSession.sessionID {
 		return
-	}
-	if c.customScheduler && c.scheduler != nil && runningConfig != "" {
-		c.scheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 	}
 	c.mu.Lock()
 	if c.stopped {
@@ -709,15 +652,10 @@ func (c *policyFallbackController) onReloadLocked(nextSession *PolicySession, po
 		fg.wake()
 	}
 	c.mu.Unlock()
-	if oldCancel != nil {
-		oldCancel()
-	}
+	oldCancel()
 }
 
 func (c *policyFallbackController) overlayForGroup(slot int) (policyFallbackGroupOverlay, bool) {
-	if c == nil {
-		return policyFallbackGroupOverlay{}, false
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	g, ok := c.groups[slot]
@@ -745,6 +683,12 @@ func (c *policyFallbackController) anyEligibleLocked(g *fallbackGroupState) bool
 		}
 	}
 	return false
+}
+
+func (c *policyFallbackController) anyFailedLocked(g *fallbackGroupState) bool {
+	return slices.ContainsFunc(g.members, func(m *fallbackMemberState) bool {
+		return c.isMemberEligible(m) && (!m.failedAt.IsZero() || m.stalled)
+	})
 }
 
 func (c *policyFallbackController) eligibleCandidatesLocked(g *fallbackGroupState, excludeSlot, maxSlot int, now time.Time, respectBackoff bool) []fallbackCandidate {
@@ -784,7 +728,7 @@ func (c *policyFallbackController) epochMatchesLocked(ep fallbackEpoch) bool {
 	if c.stopped || c.revision != ep.revision || c.reloadEpoch != ep.reloadEpoch || c.netEpoch != ep.netEpoch {
 		return false
 	}
-	return c.scheduler == nil || c.scheduler.NetworkGeneration() == ep.netGen
+	return c.scheduler.NetworkGeneration() == ep.netGen
 }
 
 func (c *policyFallbackController) snapshotEpoch() (fallbackEpoch, bool) {
@@ -793,10 +737,7 @@ func (c *policyFallbackController) snapshotEpoch() (fallbackEpoch, bool) {
 	if c.stopped {
 		return fallbackEpoch{}, false
 	}
-	var netGen uint64
-	if c.scheduler != nil {
-		netGen = c.scheduler.NetworkGeneration()
-	}
+	netGen := c.scheduler.NetworkGeneration()
 	return fallbackEpoch{revision: c.revision, reloadEpoch: c.reloadEpoch, netEpoch: c.netEpoch, netGen: netGen, probeCtx: c.probeCtx}, true
 }
 
@@ -819,14 +760,10 @@ func (c *policyFallbackController) activateMemberLocked(g *fallbackGroupState, s
 	g.nextRetryAt = time.Time{}
 	g.resetActiveTransient()
 	if c.hasHigherEligibleLocked(g, slot) {
-		g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
+		g.nextRecoveryCheckAt = now.Add(g.recoveryInterval)
 	} else {
 		g.nextRecoveryCheckAt = time.Time{}
 	}
-}
-
-func (c *policyFallbackController) runGroup(g *fallbackGroupState) {
-	c.runGroupWith(g, c.stepGroup)
 }
 
 func (c *policyFallbackController) runGroupWith(g *fallbackGroupState, step func(*fallbackGroupState) (time.Duration, bool)) {
@@ -1011,22 +948,10 @@ func (c *policyFallbackController) runInitialSweep(g *fallbackGroupState, ep fal
 		return
 	} else {
 		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, now time.Time) bool {
-			anyFailed := false
-			for _, m := range g.members {
-				if c.isMemberEligible(m) && (!m.failedAt.IsZero() || m.stalled) {
-					anyFailed = true
-					break
-				}
-			}
+			anyFailed := c.anyFailedLocked(g)
 			changed := g.checking != !anyFailed || !g.exhausted
 			g.active, g.needsInitialSweep, g.exhausted, g.checking = -1, false, true, !anyFailed
-			nextAt := c.computeNextRetryAtLocked(g, now)
-			if sawNonFailure {
-				if floor := now.Add(min(c.timings.retryDelay, max(c.timings.tick, time.Second))); nextAt.Before(floor) {
-					nextAt = floor
-				}
-			}
-			g.nextRetryAt = nextAt
+			g.nextRetryAt = c.nextRetryDueLocked(g, now, sawNonFailure)
 			return changed
 		})
 	}
@@ -1048,23 +973,10 @@ func (c *policyFallbackController) runBlockedRecoveryPass(g *fallbackGroupState,
 		if g.active >= 0 {
 			return false
 		}
-		anyFailed := false
-		for _, m := range g.members {
-			if c.isMemberEligible(m) && (!m.failedAt.IsZero() || m.stalled) {
-				anyFailed = true
-				break
-			}
-		}
-		wantChecking := !anyFailed
+		wantChecking := !c.anyFailedLocked(g)
 		changed := g.checking != wantChecking || !g.exhausted
 		g.checking, g.exhausted = wantChecking, true
-		nextAt := c.computeNextRetryAtLocked(g, doneNow)
-		if sawNonFailure {
-			if floor := doneNow.Add(min(c.timings.retryDelay, max(c.timings.tick, time.Second))); nextAt.Before(floor) {
-				nextAt = floor
-			}
-		}
-		g.nextRetryAt = nextAt
+		g.nextRetryAt = c.nextRetryDueLocked(g, doneNow, sawNonFailure)
 		return changed
 	})
 }
@@ -1174,7 +1086,7 @@ func (c *policyFallbackController) stepActiveBase(
 	if reason, beganReal, alive := evaluatePolicyHealthEvidence(view, clearedReal, c.healthNow(), c.timings.stall); reason != "" {
 		gap := c.timings.gap
 		if alive {
-			gap = doubled(gap, passes, max(c.groupRecoveryInterval(g), c.timings.gap))
+			gap = doubled(gap, passes, max(g.recoveryInterval, c.timings.gap))
 		}
 		if askedAt.IsZero() || now.Sub(askedAt) >= gap {
 			probeBeganReal := c.healthNow()
@@ -1291,7 +1203,7 @@ func (c *policyFallbackController) runHigherPriorityRecoveryCheck(g *fallbackGro
 		c.mu.Unlock()
 		return
 	}
-	g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
+	g.nextRecoveryCheckAt = now.Add(g.recoveryInterval)
 	cands := c.eligibleCandidatesLocked(g, -1, activeIdx, now, true)
 	c.mu.Unlock()
 
@@ -1385,13 +1297,7 @@ func (c *policyFallbackController) failoverRound(g *fallbackGroupState, ep fallb
 			}
 			g.resetActiveTransient()
 			g.nextRecoveryCheckAt = time.Time{}
-			nextAt := c.computeNextRetryAtLocked(g, commitNow)
-			if sawNonFailure {
-				if floor := commitNow.Add(min(c.timings.retryDelay, max(c.timings.tick, time.Second))); nextAt.Before(floor) {
-					nextAt = floor
-				}
-			}
-			g.nextRetryAt = nextAt
+			g.nextRetryAt = c.nextRetryDueLocked(g, commitNow, sawNonFailure)
 		}) {
 			c.reapFailedMembers(g)
 			c.recordFallbackEvent("policy_fallback_exhausted", g.slot, -1, reason)
@@ -1419,6 +1325,16 @@ func (c *policyFallbackController) computeNextRetryAtLocked(g *fallbackGroupStat
 		return now.Add(c.timings.retryDelay)
 	}
 	return earliest
+}
+
+func (c *policyFallbackController) nextRetryDueLocked(g *fallbackGroupState, now time.Time, sawNonFailure bool) time.Time {
+	nextAt := c.computeNextRetryAtLocked(g, now)
+	if sawNonFailure {
+		if floor := now.Add(min(c.timings.retryDelay, max(c.timings.tick, time.Second))); nextAt.Before(floor) {
+			nextAt = floor
+		}
+	}
+	return nextAt
 }
 
 // reapFailedMembers closes strictly stalled flows (waiting > stall threshold, never healthy idle
@@ -1456,15 +1372,11 @@ func (c *policyFallbackController) reapFailedMembers(g *fallbackGroupState) {
 		}
 		if t.reason == "unavailable" && !t.ended && t.failedGen > 0 {
 			c.mu.Lock()
-			if t.slot >= 0 && t.slot < len(g.members) {
-				if m := g.members[t.slot]; !m.failedAt.IsZero() && m.failedGen == t.failedGen {
-					m.ended = true
-				}
+			if m := g.members[t.slot]; !m.failedAt.IsZero() && m.failedGen == t.failedGen {
+				m.ended = true
 			}
 			c.mu.Unlock()
-			if c.open != nil {
-				_ = c.open.ClosePolicyGroupConnections(g.balancer, t.tag, t.failedGen)
-			}
+			_ = c.open.ClosePolicyGroupConnections(g.balancer, t.tag, t.failedGen)
 		}
 	}
 }
@@ -1517,10 +1429,10 @@ func (c *policyFallbackController) commitSelectionGuarded(
 					if mutate != nil {
 						mutate(g, commitNow)
 					}
-					if afterSnap.PolicySequence() != beforeSeq {
-						notify = true
-					} else if seqSnap, seqErr := c.routes.AdvancePolicySequence(); seqErr == nil && seqSnap != nil && seqSnap.PolicySequence() != beforeSeq {
-						notify = true
+					notify = afterSnap.PolicySequence() != beforeSeq
+					if !notify {
+						_, err = c.routes.AdvancePolicySequence()
+						notify = err == nil
 					}
 					committed = true
 				}
@@ -1542,10 +1454,8 @@ func (c *policyFallbackController) commitStatusUpdate(g *fallbackGroupState, ep 
 	if c.sessionActiveLocked(ep.revision) {
 		c.mu.Lock()
 		if c.epochMatchesLocked(ep) && mutate(g, c.now()) {
-			beforeSeq := c.routes.PolicySequence()
-			if afterSnap, err := c.routes.AdvancePolicySequence(); err == nil && afterSnap != nil && afterSnap.PolicySequence() != beforeSeq {
-				notify = true
-			}
+			_, err := c.routes.AdvancePolicySequence()
+			notify = err == nil
 		}
 		c.mu.Unlock()
 	}
@@ -1570,7 +1480,7 @@ func (c *policyFallbackController) checkMemberUsable(
 		tr := c.probeTransfer(ctx, groupSlot, memberSlot, priority)
 		if tr.Outcome == ProbeOutcomeSuccess {
 			out := res
-			out.TransferVerdict, out.TransferBytes = nodep.TransferOK, tr.TransferBytes
+			out.TransferVerdict = nodep.TransferOK
 			if !tr.CompletedAt.IsZero() {
 				out.CompletedAt = tr.CompletedAt
 			}
@@ -1621,17 +1531,13 @@ func (c *policyFallbackController) runOneProbe(
 }
 
 func (c *policyFallbackController) probeTargets(parent context.Context, groupSlot, memberSlot int, priority ProbePriority, bypassCache, bypassCoalesce bool) ProbeResult {
-	probeType := c.probeType
-	if probeType == "" {
-		probeType = ProbeTypeOrdinary
-	}
 	var sawFailure bool
 	var lastNonFail ProbeResult
 	for _, target := range c.spec.Targets {
 		if parent.Err() != nil {
 			return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: parent.Err()}
 		}
-		res := c.runOneProbe(parent, groupSlot, memberSlot, target.URL, probeType, priority, bypassCache, bypassCoalesce)
+		res := c.runOneProbe(parent, groupSlot, memberSlot, target.URL, c.probeType, priority, bypassCache, bypassCoalesce)
 		if res.Outcome == ProbeOutcomeSuccess {
 			return res
 		}
@@ -1718,6 +1624,8 @@ func evaluatePolicyHealthEvidence(view proxyman.HealthView, clearedReal, nowReal
 	if !view.Asked.IsZero() && nowReal.Sub(view.Asked) >= stall {
 		began = view.Asked
 	}
+	// A wait an app gave up counts like one that lasts, when it lasted: a connection that closes
+	// right after its last bytes, as each does when its app is done with it, waited for nothing.
 	if view.LeftFor >= stall/2 && nowReal.Sub(view.Left) >= stall && (began.IsZero() || view.Left.Before(began)) {
 		began = view.Left
 	}

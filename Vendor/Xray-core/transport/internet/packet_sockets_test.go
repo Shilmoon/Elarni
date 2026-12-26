@@ -372,7 +372,7 @@ func TestPacketSocketsSurviveABurstOfChanges(t *testing.T) {
 	}
 	SocketPathChanged()
 	packetSockets.Lock()
-	sweepPacketSocketsLocked()
+	packetSockets.sweepLocked()
 	packetSockets.Unlock()
 	packetSockets.Lock()
 	defer packetSockets.Unlock()

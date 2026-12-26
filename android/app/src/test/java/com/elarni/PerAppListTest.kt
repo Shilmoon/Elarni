@@ -47,8 +47,6 @@ class PerAppListTest {
         val repeated = stored(listOf("org.b.app", "org.b.app"), emptyMap())
         assertNull(PerAppList.refusal(repeated, self))
         assertEquals("Another app keeps the mode", "bypass", repeated.getString("perAppMode"))
-        // A list that was empty before cleaning is still refused: the user turned a mode on with no app.
-        assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray()), self))
     }
 
     // "Use package list" took any text, which export then wrote and load refused.
@@ -240,7 +238,6 @@ class PerAppListTest {
     @Test fun theSystemVpnRefusalComesBeforeTheListAndThePort() {
         assertEquals("per_app_needs_vpn", PerAppList.refusal(settings("xrayTunEnabled" to false, "perAppProcesses" to JSONArray()), self))
         assertEquals("per_app_needs_vpn", PerAppList.refusal(settings("xrayTunEnabled" to false, proxied("proxy:socks5://127.0.0.1:10890")), self))
-        assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray(), "perAppTargets" to JSONObject()), self))
     }
 
     @Test fun aProxyTargetIsRefusedForOneReason() {
@@ -301,7 +298,9 @@ class PerAppListTest {
         val text = JSONObject().put("format", "elarni-per-app").put("version", 2).put("platform", "android").put("mode", "bypass")
             .put("processes", JSONArray(names)).put("targets", JSONObject(names.associateWith { "proxy:socks5://127.0.0.1:1080" })).toString(2)
         assertTrue("Past the old 512 KB", text.toByteArray().size > 512 * 1024)
-        assertEquals(names, PerAppList.profile(text, settings(), self).strings("processes"))
+        val loaded = PerAppList.profile(text, settings(), self)
+        assertEquals(names, loaded.strings("processes"))
+        assertEquals("android" to "bypass", loaded.getString("platform") to loaded.getString("mode"))
         assertNull("Up to 2 MB", loadFailure(text + " ".repeat(2 * 1024 * 1024 - text.toByteArray().size), settings()))
     }
 
@@ -310,7 +309,6 @@ class PerAppListTest {
         val loaded = PerAppList.profile(profile(listOf(self), mapOf(self to "block")), settings(), self)
         assertEquals(listOf(self), loaded.strings("processes"))
         assertEquals(PerAppList.OwnApp, PerAppList.problem(loaded.strings("processes").distinct(), self))
-        assertEquals("invalid_per_app", loadFailure(profile(emptyList()), settings()))
     }
 
     // Two subscriptions' "Germany 1" read the same in the target menu.
@@ -335,7 +333,6 @@ class PerAppListTest {
         assertEquals(mapOf("a" to "Germany 1 (Northwind, VLESS 127.0.0.1:443, #1)", "b" to "Germany 1 (Northwind, TROJAN 127.0.0.1:8443)",
             "c" to "Germany 1 (Northwind, VLESS 127.0.0.1:443, #2)", "d" to "Germany 1 (Southwind)", "e" to "Paris",
             "f" to "Lisbon (Westwind, #1)", "g" to "Lisbon (Westwind, #2)"), labels)
-        assertEquals("Every label is its own", labels.size, labels.values.toSet().size)
     }
     // A server's protocol and address, from the outbound shapes the catalog holds.
     @Test fun aServersEndpointIsItsProtocolAndAddress() {

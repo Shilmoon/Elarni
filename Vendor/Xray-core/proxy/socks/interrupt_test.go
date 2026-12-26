@@ -38,44 +38,51 @@ func (d cutMidReply) DispatchLink(_ context.Context, _ net.Destination, link *tr
 	return nil
 }
 
-// readAfterCut connects through the SOCKS server, as the packet bridge of macOS and the iPhone does,
-// reads the part the outbound sent, lets it end, and returns how the connection ended.
-func readAfterCut(t *testing.T, end func(link *transport.Link)) error {
+// greeted connects to the SOCKS server, as the packet bridge of macOS and the iPhone does, with dispatcher
+// behind it, and returns the client's side after the method selection.
+func greeted(t *testing.T, dispatcher routing.Dispatcher) stdnet.Conn {
 	t.Helper()
 	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	t.Cleanup(func() { listener.Close() })
 	client, err := stdnet.Dial("tcp4", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
 	conn, err := listener.Accept()
 	if err != nil {
 		t.Fatal(err)
 	}
-	read := make(chan struct{})
 	server := &Server{config: &ServerConfig{AuthType: AuthType_NO_AUTH}, policyManager: policy.DefaultManager{}}
 	port := listener.Addr().(*stdnet.TCPAddr).Port
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Gateway: net.TCPDestination(net.LocalHostIP, net.Port(port))})
 	go func() {
-		server.Process(ctx, net.Network_TCP, conn, cutMidReply{read: read, end: end})
+		server.Process(ctx, net.Network_TCP, conn, dispatcher)
 		conn.Close() // as the inbound's worker does
 	}()
 	client.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := client.Write([]byte{5, 1, 0}); err != nil {
 		t.Fatal(err)
 	}
-	reply := make([]byte, 2)
-	if _, err := io.ReadFull(client, reply); err != nil {
+	if _, err := io.ReadFull(client, make([]byte, 2)); err != nil {
 		t.Fatal(err)
 	}
+	return client
+}
+
+// readAfterCut connects through the SOCKS server, reads the part the outbound sent, lets it end, and returns
+// how the connection ended.
+func readAfterCut(t *testing.T, end func(link *transport.Link)) error {
+	t.Helper()
+	read := make(chan struct{})
+	client := greeted(t, cutMidReply{read: read, end: end})
 	if _, err := client.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80}); err != nil {
 		t.Fatal(err)
 	}
-	reply = make([]byte, 10+4)
+	reply := make([]byte, 10+4)
 	if _, err := io.ReadFull(client, reply); err != nil || string(reply[10:]) != "part" {
 		t.Fatalf("read %q, %v; want the reply and the part that was sent", reply, err)
 	}
@@ -135,38 +142,8 @@ func (d earlyReplyDispatcher) DispatchLink(_ context.Context, _ net.Destination,
 // uploading a large body, the SOCKS server sends FIN immediately via CloseWrite and drains unread
 // upload bytes so the client reads the full response and EOF rather than getting ECONNRESET.
 func TestEarlyReplyDuringUploadDeliversFullResponseAndFIN(t *testing.T) {
-	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	client, err := stdnet.Dial("tcp4", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	conn, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	wantReply := []byte("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large")
-	server := &Server{config: &ServerConfig{AuthType: AuthType_NO_AUTH}, policyManager: policy.DefaultManager{}}
-	port := listener.Addr().(*stdnet.TCPAddr).Port
-	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Gateway: net.TCPDestination(net.LocalHostIP, net.Port(port))})
-	go func() {
-		server.Process(ctx, net.Network_TCP, conn, earlyReplyDispatcher{reply: wantReply})
-		conn.Close()
-	}()
-
-	client.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := client.Write([]byte{5, 1, 0}); err != nil {
-		t.Fatal(err)
-	}
-	greeting := make([]byte, 2)
-	if _, err := io.ReadFull(client, greeting); err != nil {
-		t.Fatal(err)
-	}
+	client := greeted(t, earlyReplyDispatcher{reply: wantReply})
 	// Send CONNECT request plus a large unread upload burst in the same stream.
 	req := append([]byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80}, make([]byte, 256<<10)...)
 	uploadDone := make(chan struct{})

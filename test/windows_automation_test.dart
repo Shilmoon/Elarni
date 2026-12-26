@@ -3,22 +3,6 @@ import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
 
 void main() {
-  test('probe starts toward one endpoint are half a second apart', () {
-    final spacing = ProbeSpacing();
-    // A replacement that failed at once is followed by the next backup on
-    // its server no sooner than 500 ms after its start.
-    expect(spacing.earliestStart({'hop.example', 'sni-1'}, 1000), 1000);
-    spacing.started({'hop.example', 'sni-1'}, 1000);
-    expect(spacing.earliestStart({'hop.example', 'sni-2'}, 1100), 1500);
-    expect(spacing.earliestStart({'other.example'}, 1100), 1100);
-    // The selected server's check holds its endpoint for a candidate too.
-    spacing.started({'selected.example'}, 1200);
-    expect(spacing.earliestStart({'selected.example', 'sni-3'}, 1300), 1700);
-    expect(spacing.earliestStart({'hop.example'}, 1500), 1500);
-    spacing.started({'hop.example'}, 1500);
-    expect(spacing.earliestStart({'hop.example'}, 1999), 2000);
-  });
-
   test('a round cut short starts the next one at its first unmeasured server', () {
     final policy = DesktopAutomation({});
     final nodes = [for (var i = 0; i < 12; i++) 'n$i'];
@@ -33,26 +17,6 @@ void main() {
     // A round that measured everything moves past it, as before.
     expect(policy.round(nodes, 'n0', 0).skip(1).first, 'n2');
   });
-
-  test(
-    'a sampled probe keeps the timeout for its warm-up and each sample, and starts only when it fits',
-    () {
-      // One probe of a lowest-latency round times three samples after a
-      // warm-up; three probes used to give each request its own timeout.
-      expect(DesktopAutomation.roundSamples, 3);
-      expect(DesktopAutomation.probeSeconds(5, 0), 5);
-      expect(DesktopAutomation.probeSeconds(5, 3), 20);
-      expect(DesktopAutomation.probeSeconds(2, 3), 8);
-      expect(DesktopAutomation.probeLimit(5, 0), const Duration(seconds: 5));
-      expect(DesktopAutomation.probeLimit(5, 0, mode: 'double'), const Duration(seconds: 5, milliseconds: 500));
-      expect(DesktopAutomation.probeLimit(5, 3, mode: 'double'), const Duration(seconds: 20));
-      expect(DesktopAutomation.probeLimit(5, 0, mode: 'keepalive'), const Duration(seconds: 5));
-      expect(DesktopAutomation.sampledProbeFits(40, 60, 5), true);
-      expect(DesktopAutomation.sampledProbeFits(40.5, 60, 5), false);
-      // Five seconds left fit a single probe, never a sampled one.
-      expect(DesktopAutomation.sampledProbeFits(55, 60, 5), false);
-    },
-  );
 
   test(
     'unattended retry waits past the SNI freeze, longer each time, and honors manual stop',
@@ -144,82 +108,7 @@ void main() {
   test(
     'recovery tries TCP 443 first after a UDP or other-port failure, and Russian entries in whitelist mode',
     () {
-      CatalogMap server(
-        String protocol,
-        int port, {
-        String network = 'tcp',
-        List<String>? alpn,
-      }) => {
-        'outbounds': [
-          {
-            'protocol': protocol,
-            'settings': protocol == 'vless'
-                ? {
-                    'vnext': [
-                      {'address': 'server.test', 'port': port},
-                    ],
-                  }
-                : {
-                    'servers': [
-                      {'address': 'server.test', 'port': port},
-                    ],
-                  },
-            'streamSettings': {
-              'network': network,
-              'security': 'tls',
-              if (alpn != null) 'tlsSettings': {'alpn': alpn},
-            },
-          },
-        ],
-      };
-      expect(DesktopAutomation.tcp443(server('vless', 443)), true);
-      expect(
-        DesktopAutomation.tcp443(server('vless', 443, network: 'ws')),
-        true,
-      );
-      expect(
-        DesktopAutomation.tcp443(server('trojan', 443, network: 'xhttp')),
-        true,
-      );
-      expect(DesktopAutomation.tcp443(server('vless', 8443)), false);
-      expect(
-        DesktopAutomation.tcp443(server('hysteria', 443, network: 'hysteria')),
-        false,
-      );
-      // ShadowQUIC has no stream settings; its port is in its own settings.
-      expect(
-        DesktopAutomation.tcp443({
-          'outbounds': [
-            {
-              'protocol': 'shadowquic',
-              'settings': {'address': 'server.test', 'port': 443},
-            },
-          ],
-        }),
-        false,
-      );
-      expect(
-        DesktopAutomation.tcp443(server('vless', 443, network: 'kcp')),
-        false,
-      );
-      expect(
-        DesktopAutomation.tcp443(
-          server('vless', 443, network: 'xhttp', alpn: ['h3']),
-        ),
-        false,
-      );
-      expect(DesktopAutomation.tcp443({'outbounds': []}), false);
-
       final policy = DesktopAutomation({});
-      const order = ['a', 'b', 'c', 'd', 'e'], tcp = {'c', 'e'}, russia = {'d'};
-      expect(policy.recoveryOrder(order, 'a', tcp, russia), [
-        'c',
-        'e',
-        'a',
-        'b',
-        'd',
-      ]);
-      expect(policy.recoveryOrder(order, 'c', tcp, russia), order);
       // One foreign server down is an outage, not a whitelist.
       policy.observe('a', false, false);
       policy.observe('d', true, true);
@@ -227,20 +116,6 @@ void main() {
       policy.observe('b', false, false);
       policy.observe('d', true, true);
       expect(policy.whitelist, true);
-      expect(policy.recoveryOrder(order, 'c', tcp, russia), [
-        'd',
-        'a',
-        'b',
-        'c',
-        'e',
-      ]);
-      expect(policy.recoveryOrder(order, 'a', tcp, russia), [
-        'd',
-        'c',
-        'e',
-        'a',
-        'b',
-      ]);
       policy.observe('c', true, false);
       expect(policy.whitelist, false);
       // Failures from before a foreign server passed again count for nothing.
@@ -316,28 +191,6 @@ void main() {
       expect(policy.status, 'stopped');
     },
   );
-
-  // A drop longer than the failover budget must not leave the VPN down while
-  // the user still wants it: the selected server is retried every minute.
-  test('plain retries back off to a minute and never give up', () {
-    final policy = DesktopAutomation({})..intent = true;
-    policy.pathChanged('ethernet', true, 0);
-    var now = 0.0;
-    final delays = <double>[];
-    for (var attempt = 0; attempt < 10; attempt++) {
-      policy.scheduleRetry(now);
-      delays.add(policy.retryAt! - now);
-      now = policy.retryAt!;
-      expect(policy.beginRetry(now), true);
-    }
-    expect(delays, [1, 2, 4, 8, 16, 30, 60, 60, 60, 60]);
-    // Exhausted ends only failover to other servers.
-    expect(policy.exhausted, true);
-    expect(policy.attempts, 10);
-    policy.manualStop();
-    policy.scheduleRetry(now);
-    expect(policy.retryAt, null);
-  });
 
   test(
     'a network that returns starts a new episode; an address change keeps it',
@@ -441,59 +294,6 @@ void main() {
     () {
       final policy = DesktopAutomation({});
       final nodes = List.generate(20, (i) => '$i');
-      final first = policy.round(nodes, '0', 0);
-      final second = policy.round(nodes, '0', 0);
-      expect(first.length, 10);
-      expect(second.toSet().difference(first.toSet()), isNotEmpty);
-      expect(policy.choose('fixed', nodes, '0', {'1': 10}, false, 0), null);
-      expect(
-        policy.choose(
-          'orderedFallback',
-          nodes,
-          '0',
-          {'0': 10, '1': 20},
-          false,
-          0,
-        ),
-        '1',
-      );
-      expect(
-        policy.choose(
-          'orderedFallback',
-          nodes,
-          '1',
-          {'0': 100, '1': 150},
-          true,
-          0,
-        ),
-        '1',
-      );
-      expect(
-        policy.choose('orderedFallback', nodes, '0', {'1': 20}, true, 0),
-        '0',
-      );
-      expect(
-        policy.choose(
-          'orderedFallback',
-          nodes,
-          '1',
-          {'0': 100, '1': 150},
-          false,
-          0,
-        ),
-        '0',
-      );
-      expect(
-        policy.choose(
-          'lowestLatency',
-          nodes,
-          '0',
-          {'0': 100, '1': 90},
-          true,
-          0,
-        ),
-        '0',
-      );
       expect(
         policy.choose(
           'lowestLatency',

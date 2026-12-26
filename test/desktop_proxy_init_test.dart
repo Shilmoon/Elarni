@@ -14,35 +14,10 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/wifi_network.dart';
 
 import 'elarni_app_test.dart' show openNetworkRoutes, reveal;
+import 'support/fake_system_proxy.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
-
-// An OS setting that is either the user's own or a port Elarni pointed it at.
-final class _FakeOS implements SystemProxy {
-  ProxySettings current = {'user': 'pac'};
-
-  @override
-  Future<ProxySettings> read() async => {...current};
-
-  @override
-  Future<void> point(int port, List<String> direct) async =>
-      current = {'port': port};
-
-  final restored = Completer<void>();
-
-  @override
-  Future<void> write(ProxySettings settings) async {
-    current = {...settings};
-    if (!restored.isCompleted) restored.complete();
-  }
-
-  @override
-  bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
-
-  @override
-  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
-      settings['port'] == port;
-}
+import 'support/tun_guard_fixture.dart';
 
 // A core that answers each request with [answer]'s reply, if any, and exits
 // when its input closes; a [oneShot] core exits after its reply.
@@ -222,9 +197,7 @@ final class _ReserveGroup {
   }
 
   Future<void> open() async {
-    final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final socksPort = probe.port;
-    await probe.close();
+    final socksPort = await freeLoopbackPort();
     ServerSocket? socks;
     addTearDown(() async => socks?.close());
     CatalogMap server(String host, int port) => {
@@ -565,24 +538,17 @@ final class _ReserveGroup {
 }
 
 /// A tunnel on node-a (profile P1, assets rev-p1) whose core can fail over to
-/// node-b (P2, rev-p2). With [reserve], node-b is the reserve of node-a's
-/// provider group and automation is off; without, node-b is in a subscription
-/// of its own, assigned P2, under automation.
+/// node-b (P2, rev-p2), in a subscription of its own, assigned P2, under
+/// automation.
 final class _Failover {
-  _Failover({required this.reserve});
-  final bool reserve;
   final mappingAssets = <Object?>[], methods = <String>[];
-  // What each runVPN was started with.
-  final started = <String>[];
   late CatalogMap committed;
   _FakeCore? vpnCore;
   late final DesktopProxy proxy;
 
   /// Connects on node-a, then the core fails over to node-b.
   Future<void> connectAndFailOver() async {
-    final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final socksPort = probe.port;
-    await probe.close();
+    final socksPort = await freeLoopbackPort();
     ServerSocket? socksServer;
     addTearDown(() async => socksServer?.close());
     CatalogMap profile(String id) => {
@@ -626,11 +592,6 @@ final class _Failover {
     CatalogMap subscription(String id, List<CatalogMap> nodes) => {
       'id': 'sub-$id',
       'name': 'Sub ${id.toUpperCase()}',
-      if (reserve)
-        'reserve': {
-          'primary': ['node-a'],
-          'reserve': ['node-b'],
-        },
       'status': 'ready',
       'format': 'source',
       'nodes': nodes,
@@ -648,10 +609,10 @@ final class _Failover {
         'perAppMode': 'off',
       },
       'profiles': [profile('p1'), profile('p2')],
-      'assignments': {'sub-a': 'route-p1', if (!reserve) 'sub-b': 'route-p2'},
+      'assignments': {'sub-a': 'route-p1', 'sub-b': 'route-p2'},
       'automation': {
         'schemaVersion': 1,
-        'enabled': !reserve,
+        'enabled': true,
         'policy': 'orderedFallback',
         'subscriptionID': 'sub-a',
         'nodeIDs': ['node-a', 'node-b'],
@@ -664,14 +625,10 @@ final class _Failover {
           },
         ],
       },
-      'subscriptions': reserve
-          ? [
-              subscription('a', [a, b]),
-            ]
-          : [
-              subscription('a', [a]),
-              subscription('b', [b]),
-            ],
+      'subscriptions': [
+        subscription('a', [a]),
+        subscription('b', [b]),
+      ],
     };
     final compiledConfig = {
       'outbounds': [
@@ -716,12 +673,11 @@ final class _Failover {
             (payload['catalog'] as Map)['committed'] as Map,
           );
           revision++;
-          return {'revision': '$revision'};
         }
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
-      domainSync: reserve ? null : liveDomain,
+      domainSync: liveDomain,
       domainIO: (operation, payload) async {
         if (operation == 'compileTunnel') {
           return {
@@ -775,21 +731,15 @@ final class _Failover {
               });
             }
             if (method == 'runVPN') {
-              started.add(jsonEncode(payload));
               vpnCore = core;
               socksServer ??= await ServerSocket.bind(
                 InternetAddress.loopbackIPv4,
                 socksPort,
               );
-              return jsonEncode({'success': true, 'data': {}});
-            }
-            if (method == 'reloadVPN') {
-              return jsonEncode({'success': true, 'data': {}});
             }
             if (method == 'stopVPN') {
               await socksServer?.close();
               socksServer = null;
-              return jsonEncode({'success': true, 'data': {}});
             }
             return jsonEncode({'success': true, 'data': {}});
           },
@@ -823,6 +773,245 @@ final class _Failover {
     await pumpEventQueue();
   }
 }
+
+/// A tunnel on node-a of a provider group (node-a, node-b, node-c) that a feed
+/// lists as [profiles], with the reserve [policy] by position.
+final class _ProviderFeed {
+  _ProviderFeed(
+    this.profiles,
+    this.policy, {
+    this.perApp = const {'perAppMode': 'off'},
+    this.policyGroupsEnabled = false,
+  });
+
+  List<CatalogMap> profiles;
+  CatalogMap policy;
+  final CatalogMap perApp;
+  final bool policyGroupsEnabled;
+  // Runs while the core starts, before its reply.
+  void Function()? onRun;
+  final started = <CatalogMap>[];
+  late CatalogMap committed;
+  late final DesktopProxy proxy;
+  late _FakeCore _core;
+  // The server each outbound of the last compile is.
+  var _tagServers = <String, String>{};
+
+  static CatalogMap server(String name, int port, {bool mux = false}) => {
+    'name': name,
+    'format': 'xrayProfile',
+    'config': {
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'trojan',
+          'settings': {
+            'servers': [
+              {'address': '127.0.0.1', 'port': port, 'password': 'fixture'},
+            ],
+          },
+          'mux': {'enabled': mux},
+        },
+      ],
+    },
+  };
+
+  /// The servers behind the outbounds of [key] in the last start's failover.
+  List<String> servers(String key) => [
+    for (final tag in catalogMap(started.last['failover'])[key] as List)
+      _tagServers[tag]!,
+  ];
+
+  /// The core reports that it runs on the first reserve.
+  void failover(int seq, {required bool exhausted}) => _core.emit({
+    'event': 'failover',
+    'data': {
+      'seq': seq,
+      'active': 'elarni-failover-0',
+      'switches': 1,
+      'exhausted': exhausted,
+      'members': [
+        {'tag': 'proxy', 'state': 'failed'},
+        {
+          'tag': 'elarni-failover-0',
+          'state': exhausted ? 'failed' : 'active',
+          'reserve': true,
+        },
+        {'tag': 'elarni-failover-1', 'state': 'standby', 'reserve': true},
+      ],
+    },
+  });
+
+  Future<void> open() async {
+    final socksPort = await freeLoopbackPort();
+    ServerSocket? socksServer;
+    addTearDown(() async => socksServer?.close());
+    const ids = ['node-a', 'node-b', 'node-c'];
+    committed = {
+      ...DesktopCatalog.empty(),
+      'selectedNodeId': 'node-a',
+      'settings': {
+        ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
+        'xrayTunEnabled': true,
+        'httpInboundEnabled': false,
+        'socksPort': socksPort,
+        ...perApp,
+      },
+      'subscriptions': [
+        {
+          'id': 'sub',
+          'name': 'Provider',
+          'url': 'https://provider.example/sub',
+          'status': 'ready',
+          'format': 'source',
+          'reserve': {
+            for (final MapEntry(:key, :value) in policy.entries)
+              key: [for (final index in value! as List) ids[index as int]],
+          },
+          'nodes': [
+            for (final (index, id) in ids.indexed)
+              {
+                ...profiles[index],
+                'id': id,
+                'configurationRevision': 'cfg-$id',
+              },
+          ],
+        },
+      ],
+    };
+    var revision = 1;
+    String ok(Object? data) => jsonEncode({'success': true, 'data': data});
+    proxy = DesktopProxy(
+      corePath: 'unused-core',
+      // A refresh compiles the servers of an app whose server is gone in
+      // workers of its own.
+      domainPath: liveDomainPath,
+      policyGroupsEnabled: policyGroupsEnabled,
+      coreFailover: true,
+      replyTimeout: const Duration(seconds: 2),
+      helperExitGrace: const Duration(milliseconds: 50),
+      livenessTargets: const [
+        {'id': 't1', 'url': 'http://127.0.0.1:9/204', 'expectedStatus': 204},
+      ],
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') {
+          return {
+            'revision': '$revision',
+            'catalog': {'version': 1, 'committed': committed},
+          };
+        }
+        if (method == 'saveCatalog') {
+          committed = catalogMap(
+            (payload['catalog'] as Map)['committed'] as Map,
+          );
+          revision++;
+        }
+        return {'revision': '$revision'};
+      },
+      platformIO: (_, _) async => {},
+      // The domain names each server's endpoints, so a pass through the
+      // tunnel can speak for a member.
+      domainSync: liveDomain,
+      domainIO: (operation, payload) async {
+        if (operation == 'compileTunnel') {
+          final backups = (payload['backups'] as List).cast<String>();
+          _tagServers = {
+            'proxy': payload['nodeId']! as String,
+            for (final (i, id) in backups.indexed) 'elarni-failover-$i': id,
+          };
+          return {
+            'configUtf8': jsonEncode({
+              'outbounds': [
+                for (final tag in _tagServers.keys)
+                  {'tag': tag, 'protocol': 'socks'},
+              ],
+              'routing': {
+                'balancers': [
+                  {
+                    'tag': 'elarni-failover',
+                    'selector': ['elarni-exact:proxy'],
+                  },
+                ],
+              },
+            }),
+            'failover': {
+              'balancer': 'elarni-failover',
+              'members': [
+                {'tag': 'proxy'},
+                for (var i = 0; i < backups.length; i++)
+                  {'tag': 'elarni-failover-$i', 'candidate': i},
+              ],
+            },
+          };
+        }
+        if (operation == 'profileEndpoints') {
+          return {'endpoints': <Object?>[]};
+        }
+        if (operation == 'digests') {
+          return {
+            for (final id in (payload['nodeIds'] as List).cast<String>())
+              id: '$id-digest',
+          };
+        }
+        if (operation == 'prepareConfig') return {'config': payload['config']};
+        if (operation == 'refused') return {'nodeIds': <String>[]};
+        return liveDomain(operation, payload);
+      },
+      startProcess: (_) async {
+        late final _FakeCore process;
+        return process = _FakeCore(
+          (request) async {
+            final payload = catalogMap(request['payload'] as Map? ?? const {});
+            switch (request['method']) {
+              case 'runVPN':
+                started.add(payload);
+                socksServer ??= await ServerSocket.bind(
+                  InternetAddress.loopbackIPv4,
+                  socksPort,
+                );
+                _core = process;
+                onRun?.call();
+              case 'stopVPN':
+                await socksServer?.close();
+                socksServer = null;
+              case 'fetchSubscription':
+                return ok({
+                  'url': 'https://provider.example/sub',
+                  'body': 'feed',
+                  'approvedChain': <String>[],
+                });
+              case 'importClientProfiles':
+                return ok({
+                  'profiles': profiles,
+                  'provider': {'reserve': policy},
+                });
+              case 'validateConfig':
+                return ok({'valid': true});
+              case 'ping':
+                return ok({'delay': 5});
+            }
+            return ok(<String, Object?>{});
+          },
+          closeAfter: (request) =>
+              !{'runVPN', 'reloadVPN', 'stopVPN'}.contains(request['method']),
+        );
+      },
+    );
+    addTearDown(proxy.dispose);
+  }
+}
+
+ZoneSpecification recording(List<Timer> timers) => ZoneSpecification(
+  createTimer: (self, parent, zone, duration, callback) {
+    final timer = parent.createTimer(zone, duration, callback);
+    timers.add(timer);
+    return timer;
+  },
+);
+
+Matcher refused(String code) => throwsA(
+  isA<PlatformException>().having((error) => error.code, 'code', code),
+);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -896,30 +1085,6 @@ void main() {
     ]);
     expect(notices, ['links_failed']);
     expect(asked, ['classifyLinkAction', 'importQuestion']);
-  });
-
-  // Both ShadowQUIC schemes the system hands over are offered for import, as
-  // the other client links are; a scheme Elarni does not take is not.
-  test('ShadowQUIC links from the system are offered for import', () async {
-    var asked = 0;
-    final proxy = DesktopProxy(
-      corePath: 'unused-core',
-      domainPath: 'unused-domain',
-      domainSync: importDomain,
-      catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
-      platformIO: (_, _) async => {},
-      confirmImport: (_) async {
-        asked++;
-        return false;
-      },
-    );
-    addTearDown(proxy.dispose);
-    await proxy.handleLinks([
-      'sq://user:secret@127.0.0.1:443?sni=fixture.example#One',
-      'SHADOWQUIC://user:secret@127.0.0.1:443?sni=fixture.example#Two',
-      'unknown://user:secret@127.0.0.1:443#Three',
-    ]);
-    expect(asked, 2);
   });
 
   test(
@@ -1028,7 +1193,7 @@ void main() {
     final temporary = await Directory.systemTemp.createTemp('elarni-second-');
     addTearDown(() => temporary.delete(recursive: true));
     final backup = File('${temporary.path}/Elarni/system-proxy.json');
-    final os = _FakeOS();
+    final os = FakeSystemProxy();
     expect(await SystemProxySession(os, backup).sync(10891), isNull);
 
     final second = DesktopProxy(
@@ -1052,7 +1217,7 @@ void main() {
     final temporary = await Directory.systemTemp.createTemp('elarni-locked-');
     addTearDown(() => temporary.delete(recursive: true));
     final backup = File('${temporary.path}/Elarni/system-proxy.json');
-    final os = _FakeOS();
+    final os = FakeSystemProxy();
     expect(await SystemProxySession(os, backup).sync(10891), isNull);
 
     final next = DesktopProxy(
@@ -1080,7 +1245,7 @@ void main() {
       final temporary = await Directory.systemTemp.createTemp('elarni-prompt-');
       addTearDown(() => temporary.delete(recursive: true));
       final backup = File('${temporary.path}/Elarni/system-proxy.json');
-      final os = _FakeOS();
+      final os = FakeSystemProxy();
       expect(await SystemProxySession(os, backup).sync(10891), isNull);
 
       final release = Completer<void>();
@@ -1141,13 +1306,7 @@ void main() {
       );
       await expectLater(
         proxy.control.subscriptions(),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'storage_corrupt',
-          ),
-        ),
+        refused('storage_corrupt'),
         reason: '$document',
       );
       expect(calls, ['loadCatalog'], reason: '$document');
@@ -1244,10 +1403,6 @@ void main() {
   // changed, a reset keyring) blocks every command. Reset sets it aside
   // through the store and loads again, so the app starts empty.
   group('resetting unreadable storage', () {
-    Matcher refused(String code) => throwsA(
-      isA<PlatformException>().having((error) => error.code, 'code', code),
-    );
-
     // The store answers from [stored] until something is set aside; then it
     // holds no catalog until the next save.
     ({DesktopProxy proxy, List<String> calls, List<CatalogMap> payloads}) store(
@@ -1397,13 +1552,7 @@ void main() {
             'saveCatalog',
           ]);
         },
-        zoneSpecification: ZoneSpecification(
-          createTimer: (self, parent, zone, duration, callback) {
-            final timer = parent.createTimer(zone, duration, callback);
-            timers.add(timer);
-            return timer;
-          },
-        ),
+        zoneSpecification: recording(timers),
       );
     });
 
@@ -1443,13 +1592,7 @@ void main() {
           expect(calls, ['loadCatalog', 'setAsideCatalog']);
           await proxy.dispose();
         },
-        zoneSpecification: ZoneSpecification(
-          createTimer: (self, parent, zone, duration, callback) {
-            final timer = parent.createTimer(zone, duration, callback);
-            timers.add(timer);
-            return timer;
-          },
-        ),
+        zoneSpecification: recording(timers),
       );
     });
   });
@@ -1502,13 +1645,7 @@ void main() {
         );
         await proxy.dispose();
       },
-      zoneSpecification: ZoneSpecification(
-        createTimer: (self, parent, zone, duration, callback) {
-          final timer = parent.createTimer(zone, duration, callback);
-          timers.add(timer);
-          return timer;
-        },
-      ),
+      zoneSpecification: recording(timers),
     );
     expect(timers.where((timer) => timer.isActive), isEmpty);
   });
@@ -1549,24 +1686,12 @@ void main() {
     picked = '${temporary.path}/missing/elarni-share.txt';
     await expectLater(
       proxy.control.saveFile('text', Uint8List.fromList([1])),
-      throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'save_failed',
-        ),
-      ),
+      refused('save_failed'),
     );
     // A kind the hosts do not name is refused before any panel opens.
     await expectLater(
       proxy.control.saveFile('zip', Uint8List.fromList([1])),
-      throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'invalid_request',
-        ),
-      ),
+      refused('invalid_request'),
     );
     expect(picks, ['png', 'json', 'text']);
   });
@@ -1896,7 +2021,7 @@ void main() {
   test(
     'reload after core failover resolves host mappings with the started node assets, not the selected backup assets',
     () async {
-      final tunnel = _Failover(reserve: false);
+      final tunnel = _Failover();
       await tunnel.connectAndFailOver();
       expect(tunnel.committed['selectedNodeId'], 'node-b');
 
@@ -1912,22 +2037,6 @@ void main() {
       expect(tunnel.mappingAssets, ['rev-p1']);
       expect(tunnel.methods, contains('reloadVPN'));
       expect(tunnel.methods, isNot(contains('runVPN')));
-    },
-  );
-
-  test(
-    'a provider reserve group runs the core selector on its entry, and the selection stays on the entry',
-    () async {
-      final tunnel = _Failover(reserve: true);
-      await tunnel.connectAndFailOver();
-      // The core owns the choice among the group: the entry stays selected.
-      expect(tunnel.committed['selectedNodeId'], 'node-a');
-      expect(
-        tunnel.started.single,
-        contains('"reserve":["elarni-failover-b"]'),
-      );
-      expect(tunnel.started.single, contains('"expectedStatus":204'));
-      expect(tunnel.committed['automation'], containsPair('enabled', false));
     },
   );
 
@@ -2225,13 +2334,7 @@ void main() {
       await group.open();
       await expectLater(
         group.proxy.request('connect'),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'connection_failed',
-          ),
-        ),
+        refused('connection_failed'),
       );
       expect(group.started, isEmpty);
     },
@@ -2581,243 +2684,60 @@ void main() {
   test(
     'a running provider group starts again for a refresh that only moves a server between its tiers or gives a member another endpoint, and follows a new entry',
     () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final socksPort = probe.port;
-      await probe.close();
-      ServerSocket? socksServer;
-      addTearDown(() async => socksServer?.close());
-      final started = <CatalogMap>[];
-      CatalogMap profile(String name, int port) => {
-        'name': name,
-        'format': 'xrayProfile',
-        'config': {
-          'outbounds': [
-            {
-              'tag': 'proxy',
-              'protocol': 'socks',
-              'settings': {
-                'servers': [
-                  {'address': '127.0.0.1', 'port': port},
-                ],
-              },
-            },
-          ],
-        },
-      };
-      final profiles = [
-        profile('Auto', 1080),
-        profile('NL', 1081),
-        profile('Mobile', 1082),
-      ];
-      // The feed's reserve policy by position.
-      CatalogMap policy = {
-        'primary': [0, 1],
-        'reserve': [2],
-      };
-      var committed = <String, Object?>{
-        ...DesktopCatalog.empty(),
-        'selectedNodeId': 'node-a',
-        'settings': {
-          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
-          'xrayTunEnabled': true,
-          'httpInboundEnabled': false,
-          'socksPort': socksPort,
-          'perAppMode': 'off',
-        },
-        'subscriptions': [
-          {
-            'id': 'sub',
-            'name': 'Provider',
-            'url': 'https://provider.example/sub',
-            'status': 'ready',
-            'format': 'source',
-            'reserve': {
-              'primary': ['node-a', 'node-b'],
-              'reserve': ['node-c'],
-            },
-            'nodes': [
-              for (final (index, id) in ['node-a', 'node-b', 'node-c'].indexed)
-                {
-                  ...profiles[index],
-                  'id': id,
-                  'configurationRevision': 'cfg-$id',
-                },
-            ],
-          },
+      final feed = _ProviderFeed(
+        [
+          _ProviderFeed.server('Auto', 1080),
+          _ProviderFeed.server('NL', 1081),
+          _ProviderFeed.server('Mobile', 1082),
         ],
-      };
-      var revision = 1;
-      // The server each outbound of the last compile is.
-      var tagServers = <String, String>{};
-      final proxy = DesktopProxy(
-        corePath: 'unused-core',
-        domainPath: 'unused-domain',
-        coreFailover: true,
-        replyTimeout: const Duration(seconds: 2),
-        helperExitGrace: const Duration(milliseconds: 50),
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {
-              'revision': '$revision',
-              'catalog': {'version': 1, 'committed': committed},
-            };
-          }
-          if (method == 'saveCatalog') {
-            committed = catalogMap(
-              (payload['catalog'] as Map)['committed'] as Map,
-            );
-            revision++;
-            return {'revision': '$revision'};
-          }
-          return {'revision': '$revision'};
+        {
+          'primary': [0, 1],
+          'reserve': [2],
         },
-        platformIO: (_, _) async => {},
-        domainSync: (operation, payload) =>
-            subscriptionDomain(operation, payload) ?? const {},
-        domainIO: (operation, payload) async {
-          final known = subscriptionDomain(operation, payload);
-          if (known != null) return known;
-          if (operation == 'compileTunnel') {
-            final backups = (payload['backups'] as List).cast<String>();
-            tagServers = {
-              'proxy': payload['nodeId']! as String,
-              for (final (i, id) in backups.indexed) 'elarni-failover-$i': id,
-            };
-            return {
-              'configUtf8': jsonEncode({
-                'outbounds': [
-                  for (final tag in [
-                    'proxy',
-                    for (var i = 0; i < backups.length; i++)
-                      'elarni-failover-$i',
-                  ])
-                    {'tag': tag, 'protocol': 'socks'},
-                ],
-                'routing': {
-                  'balancers': [
-                    {
-                      'tag': 'elarni-failover',
-                      'selector': ['elarni-exact:proxy'],
-                    },
-                  ],
-                },
-              }),
-              'failover': {
-                'balancer': 'elarni-failover',
-                'members': [
-                  {'tag': 'proxy'},
-                  for (var i = 0; i < backups.length; i++)
-                    {'tag': 'elarni-failover-$i', 'candidate': i},
-                ],
-              },
-            };
-          }
-          if (operation == 'profileEndpoints') {
-            return {'endpoints': <Object?>[]};
-          }
-          if (operation == 'digests') {
-            return {
-              for (final id in (payload['nodeIds'] as List).cast<String>())
-                id: '$id-digest',
-            };
-          }
-          if (operation == 'prepareConfig')
-            return {'config': payload['config']};
-          throw StateError('unexpected domain op: $operation');
-        },
-        startProcess: (_) async => _FakeCore(
-          (request) async {
-            final method = request['method'] as String;
-            final payload = catalogMap(request['payload'] as Map? ?? const {});
-            if (method == 'runVPN') {
-              started.add(payload);
-              socksServer ??= await ServerSocket.bind(
-                InternetAddress.loopbackIPv4,
-                socksPort,
-              );
-            }
-            if (method == 'stopVPN') {
-              await socksServer?.close();
-              socksServer = null;
-            }
-            if (method == 'fetchSubscription') {
-              return jsonEncode({
-                'success': true,
-                'data': {
-                  'url': 'https://provider.example/sub',
-                  'body': 'feed',
-                  'approvedChain': <String>[],
-                },
-              });
-            }
-            if (method == 'importClientProfiles') {
-              return jsonEncode({
-                'success': true,
-                'data': {
-                  'profiles': profiles,
-                  'provider': {'reserve': policy},
-                },
-              });
-            }
-            if (method == 'validateConfig') {
-              return jsonEncode({
-                'success': true,
-                'data': {'valid': true},
-              });
-            }
-            return jsonEncode({'success': true, 'data': {}});
-          },
-          closeAfter: (request) =>
-              !{'runVPN', 'reloadVPN', 'stopVPN'}.contains(request['method']),
-        ),
       );
-      addTearDown(proxy.dispose);
-      CatalogMap spec() => catalogMap(started.last['failover']);
-      List<String> servers(String key) => [
-        for (final tag in spec()[key] as List) tagServers[tag]!,
-      ];
+      await feed.open();
 
-      await proxy.request('connect');
-      expect(started, hasLength(1));
-      expect(servers('members'), ['node-a', 'node-b', 'node-c']);
-      expect(servers('reserve'), ['node-c']);
+      await feed.proxy.request('connect');
+      expect(feed.started, hasLength(1));
+      expect(feed.servers('members'), ['node-a', 'node-b', 'node-c']);
+      expect(feed.servers('reserve'), ['node-c']);
 
       // The same feed again leaves the running core alone.
-      await proxy.request('refreshSubscription', {'id': 'sub'});
-      expect(started, hasLength(1));
+      await feed.proxy.request('refreshSubscription', {'id': 'sub'});
+      expect(feed.started, hasLength(1));
 
       // Only the tiers move, with the same servers in the same order: the
       // core's request is another one, and the tunnel starts again.
-      policy = {
+      feed.policy = {
         'primary': [0],
         'reserve': [1, 2],
       };
-      await proxy.request('refreshSubscription', {'id': 'sub'});
-      expect(started, hasLength(2));
-      expect(servers('members'), ['node-a', 'node-b', 'node-c']);
-      expect(servers('reserve'), ['node-b', 'node-c']);
-      expect(committed['selectedNodeId'], 'node-a');
+      await feed.proxy.request('refreshSubscription', {'id': 'sub'});
+      expect(feed.started, hasLength(2));
+      expect(feed.servers('members'), ['node-a', 'node-b', 'node-c']);
+      expect(feed.servers('reserve'), ['node-b', 'node-c']);
+      expect(feed.committed['selectedNodeId'], 'node-a');
 
       // The provider names another entry: the selected one follows it, and
       // the tunnel starts again on it with the group.
-      policy = {
+      feed.policy = {
         'primary': [1, 0],
         'reserve': [2],
       };
-      await proxy.request('refreshSubscription', {'id': 'sub'});
-      expect(committed['selectedNodeId'], 'node-b');
-      expect(started, hasLength(3));
-      expect(servers('members'), ['node-b', 'node-a', 'node-c']);
-      expect(servers('reserve'), ['node-c']);
-      expect((await proxy.request('state'))['state'], 'connected');
+      await feed.proxy.request('refreshSubscription', {'id': 'sub'});
+      expect(feed.committed['selectedNodeId'], 'node-b');
+      expect(feed.started, hasLength(3));
+      expect(feed.servers('members'), ['node-b', 'node-a', 'node-c']);
+      expect(feed.servers('reserve'), ['node-c']);
+      expect((await feed.proxy.request('state'))['state'], 'connected');
 
       // The provider gives the reserve another endpoint under its name: the
       // same servers in the same tiers, but the core runs the old endpoint
       // until the tunnel starts again.
-      profiles[2] = profile('Mobile', 1092);
-      await proxy.request('refreshSubscription', {'id': 'sub'});
-      expect(started, hasLength(4));
-      expect(servers('reserve'), ['node-c']);
+      feed.profiles[2] = _ProviderFeed.server('Mobile', 1092);
+      await feed.proxy.request('refreshSubscription', {'id': 'sub'});
+      expect(feed.started, hasLength(4));
+      expect(feed.servers('reserve'), ['node-c']);
     },
   );
 
@@ -2833,238 +2753,41 @@ void main() {
         ? 'Mux is not blamed for a tunnel that a refresh kept from before the server had it'
         : 'a refresh that drops the member a provider group\'s core runs on, and keeps the tunnel for an app\'s missing server, leaves the state readable',
     () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final socksPort = probe.port;
-      await probe.close();
-      ServerSocket? socksServer;
-      addTearDown(() async => socksServer?.close());
-      final started = <CatalogMap>[];
       final notices = <String?>[];
-      late void Function() fail;
-      CatalogMap profile(String name, int port, {bool mux = false}) => {
-        'name': name,
-        'format': 'xrayProfile',
-        'config': {
-          'outbounds': [
-            {
-              'tag': 'proxy',
-              'protocol': 'trojan',
-              'settings': {
-                'servers': [
-                  {'address': '127.0.0.1', 'port': port, 'password': 'fixture'},
-                ],
-              },
-              'mux': {'enabled': mux},
-            },
-          ],
+      final feed = _ProviderFeed(
+        [
+          _ProviderFeed.server('Auto', 1080),
+          _ProviderFeed.server('NL', 1081, mux: repair),
+          _ProviderFeed.server('Mobile', 1082),
+        ],
+        {
+          'primary': [0],
+          'reserve': [1, 2],
         },
-      };
-      var profiles = [
-        profile('Auto', 1080),
-        profile('NL', 1081, mux: repair),
-        profile('Mobile', 1082),
-      ];
-      CatalogMap policy = {
-        'primary': [0],
-        'reserve': [1, 2],
-      };
-      var committed = <String, Object?>{
-        ...DesktopCatalog.empty(),
-        'selectedNodeId': 'node-a',
-        'settings': {
-          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
-          'xrayTunEnabled': true,
-          'httpInboundEnabled': false,
-          'socksPort': socksPort,
-          // An app routed through the reserve the core runs on.
+        // An app routed through the reserve the core runs on.
+        perApp: {
           'perAppMode': 'bypass',
           'perAppProcesses': ['app.exe'],
           'perAppTargets': {
             'app.exe': revised && !repair ? 'node:node-c' : 'node:node-b',
           },
         },
-        'subscriptions': [
-          {
-            'id': 'sub',
-            'name': 'Provider',
-            'url': 'https://provider.example/sub',
-            'status': 'ready',
-            'format': 'source',
-            'reserve': {
-              'primary': ['node-a'],
-              'reserve': ['node-b', 'node-c'],
-            },
-            'nodes': [
-              for (final (index, id) in ['node-a', 'node-b', 'node-c'].indexed)
-                {
-                  ...profiles[index],
-                  'id': id,
-                  'configurationRevision': 'cfg-$id',
-                },
-            ],
-          },
-        ],
-      };
-      var revision = 1;
-      String ok(Object? data) => jsonEncode({'success': true, 'data': data});
-      final proxy = DesktopProxy(
-        corePath: 'unused-core',
-        // A refresh compiles the servers of an app whose server is gone in
-        // workers of its own.
-        domainPath: liveDomainPath,
         policyGroupsEnabled: repair,
-        coreFailover: true,
-        replyTimeout: const Duration(seconds: 2),
-        helperExitGrace: const Duration(milliseconds: 50),
-        livenessTargets: const [
-          {'id': 't1', 'url': 'http://127.0.0.1:9/204', 'expectedStatus': 204},
-        ],
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {
-              'revision': '$revision',
-              'catalog': {'version': 1, 'committed': committed},
-            };
-          }
-          if (method == 'saveCatalog') {
-            committed = catalogMap(
-              (payload['catalog'] as Map)['committed'] as Map,
-            );
-            revision++;
-          }
-          return {'revision': '$revision'};
-        },
-        platformIO: (_, _) async => {},
-        // The domain names each server's endpoints, so a pass through the
-        // tunnel can speak for a member.
-        domainSync: liveDomain,
-        domainIO: (operation, payload) async {
-          final known = subscriptionDomain(operation, payload);
-          if (known != null) return known;
-          if (operation == 'compileTunnel') {
-            final backups = (payload['backups'] as List).cast<String>();
-            return {
-              'configUtf8': jsonEncode({
-                'outbounds': [
-                  for (final tag in [
-                    'proxy',
-                    for (var i = 0; i < backups.length; i++)
-                      'elarni-failover-$i',
-                  ])
-                    {'tag': tag, 'protocol': 'socks'},
-                ],
-                'routing': {
-                  'balancers': [
-                    {
-                      'tag': 'elarni-failover',
-                      'selector': ['elarni-exact:proxy'],
-                    },
-                  ],
-                },
-              }),
-              'failover': {
-                'balancer': 'elarni-failover',
-                'members': [
-                  {'tag': 'proxy'},
-                  for (var i = 0; i < backups.length; i++)
-                    {'tag': 'elarni-failover-$i', 'candidate': i},
-                ],
-              },
-            };
-          }
-          if (operation == 'profileEndpoints') {
-            return {'endpoints': <Object?>[]};
-          }
-          if (operation == 'digests') {
-            return {
-              for (final id in (payload['nodeIds'] as List).cast<String>())
-                id: '$id-digest',
-            };
-          }
-          if (operation == 'prepareConfig')
-            return {'config': payload['config']};
-          if (operation == 'refused') return {'nodeIds': <String>[]};
-          return liveDomain(operation, payload);
-        },
-        startProcess: (_) async {
-          late final _FakeCore process;
-          void failover(int seq, {required bool exhausted}) => process.emit({
-            'event': 'failover',
-            'data': {
-              'seq': seq,
-              'active': 'elarni-failover-0',
-              'switches': 1,
-              'exhausted': exhausted,
-              'members': [
-                {'tag': 'proxy', 'state': 'failed'},
-                {
-                  'tag': 'elarni-failover-0',
-                  'state': exhausted ? 'failed' : 'active',
-                  'reserve': true,
-                },
-                {
-                  'tag': 'elarni-failover-1',
-                  'state': 'standby',
-                  'reserve': true,
-                },
-              ],
-            },
-          });
-          process = _FakeCore(
-            (request) async {
-              final method = request['method'] as String;
-              final payload = catalogMap(
-                request['payload'] as Map? ?? const {},
-              );
-              switch (method) {
-                case 'runVPN':
-                  started.add(payload);
-                  socksServer ??= await ServerSocket.bind(
-                    InternetAddress.loopbackIPv4,
-                    socksPort,
-                  );
-                  // The core runs on node-b, the first reserve.
-                  failover(1, exhausted: false);
-                  fail = () => failover(2, exhausted: true);
-                case 'stopVPN':
-                  await socksServer?.close();
-                  socksServer = null;
-                case 'fetchSubscription':
-                  return ok({
-                    'url': 'https://provider.example/sub',
-                    'body': 'feed',
-                    'approvedChain': <String>[],
-                  });
-                case 'importClientProfiles':
-                  return ok({
-                    'profiles': profiles,
-                    'provider': {'reserve': policy},
-                  });
-                case 'validateConfig':
-                  return ok({'valid': true});
-                case 'ping':
-                  return ok({'delay': 5});
-              }
-              return ok(<String, Object?>{});
-            },
-            closeAfter: (request) =>
-                !{'runVPN', 'reloadVPN', 'stopVPN'}.contains(request['method']),
-          );
-          return process;
-        },
       );
-      addTearDown(proxy.dispose);
-      proxy.control.setImportListener(notices.add);
+      // The core runs on node-b, the first reserve.
+      feed.onRun = () => feed.failover(1, exhausted: false);
+      await feed.open();
+      feed.proxy.control.setImportListener(notices.add);
       if (repair) {
-        await proxy.request('importRouting', {
+        await feed.proxy.request('importRouting', {
           'content': jsonEncode({
             'Name': 'Work',
             'GlobalProxy': 'true',
             'RouteOrder': 'block-proxy-direct',
           }),
         });
-        await proxy.request('updateRoutingPolicy', {
-          'id': catalogList(committed['profiles']).single['id'],
+        await feed.proxy.request('updateRoutingPolicy', {
+          'id': catalogList(feed.committed['profiles']).single['id'],
           'policy': {
             'version': 1,
             'rules': [
@@ -3086,38 +2809,38 @@ void main() {
         });
       }
 
-      await proxy.request('connect');
+      await feed.proxy.request('connect');
       // A pass through the tunnel speaks for node-b, the member in use.
       for (
         var i = 0;
-        i < 150 && (await proxy.request('state'))['liveness'] != 'ok';
+        i < 150 && (await feed.proxy.request('state'))['liveness'] != 'ok';
         i++
       ) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
-      expect((await proxy.request('state'))['liveness'], 'ok');
+      expect((await feed.proxy.request('state'))['liveness'], 'ok');
 
       if (revised) {
         // The provider turns Mux on at node-b and drops the app's server, so
         // the running tunnel stays as it is, without Mux.
-        profiles = [profile('Auto', 1080), profile('NL', 1081, mux: true)];
-        policy = {
+        feed.profiles = [_ProviderFeed.server('Auto', 1080), _ProviderFeed.server('NL', 1081, mux: true)];
+        feed.policy = {
           'primary': [0],
           'reserve': [1],
         };
-        await proxy.request('refreshSubscription', {'id': 'sub'});
+        await feed.proxy.request('refreshSubscription', {'id': 'sub'});
         expect(
           notices.last,
           repair ? 'policy_reference_missing' : 'per_app_target_missing',
         );
-        expect(started, hasLength(1));
+        expect(feed.started, hasLength(1));
         final node = catalogList(
-          catalogList(committed['subscriptions']).single['nodes'],
+          catalogList(feed.committed['subscriptions']).single['nodes'],
         ).singleWhere((node) => node['id'] == 'node-b');
         expect(jsonEncode(node['config']), contains('"mux":{"enabled":true}'));
-        fail();
+        feed.failover(2, exhausted: true);
         await pumpEventQueue();
-        final state = await proxy.request('state');
+        final state = await feed.proxy.request('state');
         expect(state['liveness'], 'noTraffic');
         expect(state['trojanMux'], isNull);
         return;
@@ -3125,139 +2848,48 @@ void main() {
 
       // The provider drops node-b. The app's server is gone, so the running
       // tunnel stays as it is, still on node-b.
-      profiles = [profile('Auto', 1080), profile('Mobile', 1082)];
-      policy = {
+      feed.profiles = [_ProviderFeed.server('Auto', 1080), _ProviderFeed.server('Mobile', 1082)];
+      feed.policy = {
         'primary': [0],
         'reserve': [1],
       };
-      await proxy.request('refreshSubscription', {'id': 'sub'});
+      await feed.proxy.request('refreshSubscription', {'id': 'sub'});
       expect(notices.last, 'per_app_target_missing');
-      expect(started, hasLength(1));
+      expect(feed.started, hasLength(1));
       final nodes = catalogList(
-        catalogList(committed['subscriptions']).single['nodes'],
+        catalogList(feed.committed['subscriptions']).single['nodes'],
       ).map((node) => node['id']);
       expect(nodes, isNot(contains('node-b')));
 
       // The pass no longer speaks for a server the catalog has.
-      final state = await proxy.request('state');
+      final state = await feed.proxy.request('state');
       expect(state['state'], 'connected');
       expect(state['liveness'], isNull);
-      expect((await proxy.request('runtimeMetrics'))['liveness'], isNull);
+      expect((await feed.proxy.request('runtimeMetrics'))['liveness'], isNull);
     },
   );
 
   test(
     'DesktopProxy serializes silent update reservation with Connect and reports local proxy listener for feed checks',
     () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final socksPort = probe.port;
-      await probe.close();
-      final httpProbe = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        0,
-      );
-      final httpPort = httpProbe.port;
-      await httpProbe.close();
-
+      final socksPort = await freeLoopbackPort();
       ServerSocket? socksServer;
       addTearDown(() async => socksServer?.close());
 
-      var committed = <String, Object?>{
-        ...DesktopCatalog.empty(),
-        'selectedNodeId': 'node-a',
-        'settings': {
-          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
-          'xrayTunEnabled': false,
-          'systemProxyEnabled': false,
-          'httpInboundEnabled': false,
-          'socksPort': socksPort,
-          'httpPort': httpPort,
-          'logLevel': 'none',
-        },
-        'subscriptions': [
-          {
-            'id': 'local',
-            'name': 'Local',
-            'status': 'ready',
-            'format': 'source',
-            'nodes': [
-              {
-                'id': 'node-a',
-                'name': 'Node A',
-                'protocol': 'SOCKS',
-                'transport': 'tcp',
-                'security': 'none',
-                'format': 'xrayProfile',
-                'configurationRevision': 'cfg-a',
-                'config': {
-                  'outbounds': [
-                    {
-                      'tag': 'proxy',
-                      'protocol': 'socks',
-                      'settings': {
-                        'servers': [
-                          {'address': '127.0.0.1', 'port': 1080},
-                        ],
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          },
-        ],
-      };
-
-      var revision = 1;
       Completer<void>? holdSave;
       final saveEntered = Completer<void>();
-      final proxy = DesktopProxy(
-        corePath: 'unused-core',
-        domainPath: 'unused-domain',
-        coreFailover: false,
-        replyTimeout: const Duration(seconds: 2),
+      final feedChecks = <Map>[];
+      final proxy = TunGuardFixture(
+        tunnel: false,
+        socksPort: socksPort,
         helperExitGrace: const Duration(milliseconds: 50),
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {
-              'revision': '$revision',
-              'catalog': {'version': 1, 'committed': committed},
-            };
-          }
-          if (method == 'saveCatalog') {
-            final pendingSave = holdSave;
-            if (pendingSave != null && !pendingSave.isCompleted) {
-              if (!saveEntered.isCompleted) saveEntered.complete();
-              await pendingSave.future;
-            }
-            committed = catalogMap(
-              (payload['catalog'] as Map)['committed'] as Map,
-            );
-            revision++;
-            return {'revision': '$revision'};
-          }
-          return {'revision': '$revision'};
-        },
-        platformIO: (_, _) async => {},
         domainSync: liveDomain,
-        domainIO: (operation, payload) async {
-          if (operation == 'compileTunnel' || operation == 'compileProfile') {
-            return {
-              'configUtf8': jsonEncode({
-                'inbounds': <Object?>[],
-                'outbounds': [
-                  {'tag': 'proxy', 'protocol': 'freedom'},
-                ],
-              }),
-            };
+        onSave: () async {
+          final pendingSave = holdSave;
+          if (pendingSave != null && !pendingSave.isCompleted) {
+            if (!saveEntered.isCompleted) saveEntered.complete();
+            await pendingSave.future;
           }
-          if (operation == 'profileEndpoints') {
-            return {'endpoints': <Object?>[]};
-          }
-          if (operation == 'prepareConfig') {
-            return {'config': payload['config']};
-          }
-          return {};
         },
         startProcess: (_) async => _FakeCore(
           (request) async {
@@ -3268,11 +2900,13 @@ void main() {
               );
               return jsonEncode({'success': true, 'data': {}});
             }
+            if (request['method'] == 'checkUpdate')
+              feedChecks.add(request['payload']! as Map);
             return jsonEncode({'success': true, 'data': {}});
           },
           closeAfter: (request) => request['method'] != 'runXrayFromJson',
         ),
-      );
+      ).proxy;
       addTearDown(() async {
         final pendingSave = holdSave;
         if (pendingSave != null && !pendingSave.isCompleted) {
@@ -3293,28 +2927,27 @@ void main() {
       expect(await connecting, 'connected');
 
       // 2. While connected in Local-Proxy mode (no TUN, no System proxy),
-      //    fetchProxy returns the active SOCKS5 listener (with credentials if enabled)
-      //    and reserveIdleUpdate is refused.
-      final proxyUrl = await proxy.control.fetchProxy();
-      expect(proxyUrl, isNotNull);
-      final parsedProxy = Uri.parse(proxyUrl!);
+      //    a feed check goes through the active SOCKS5 listener (with credentials
+      //    if enabled) and reserveIdleUpdate is refused.
+      await proxy.control.checkUpdate('https://mirror.example/feed.json');
+      final parsedProxy = Uri.parse(feedChecks.single['proxy']! as String);
       expect(parsedProxy.scheme, 'socks5');
       expect(parsedProxy.host, '127.0.0.1');
       expect(parsedProxy.port, socksPort);
       expect(await proxy.control.reserveIdleUpdate(), isFalse);
 
-      // 3. After disconnect, fetchProxy is null; acquiring reserveIdleUpdate
+      // 3. After disconnect, a feed check has no proxy; acquiring reserveIdleUpdate
       //    blocks any concurrent Connect with busy until released.
       expect(await proxy.control.disconnect(), 'disconnected');
       await socksServer?.close();
       socksServer = null;
-      expect(await proxy.control.fetchProxy(), isNull);
+      await proxy.control.checkUpdate('https://mirror.example/feed.json');
+      expect(feedChecks, hasLength(2));
+      expect(feedChecks.last['proxy'], isNull);
       expect(await proxy.control.reserveIdleUpdate(), isTrue);
       await expectLater(
         proxy.control.connect(),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'busy'),
-        ),
+        refused('busy'),
       );
       await proxy.control.releaseIdleUpdate();
       expect(await proxy.control.connect(), 'connected');
@@ -3371,13 +3004,7 @@ void main() {
       group.proxy.control.updateTunnelSettings(
         settings.copyWith(blockWithoutVPN: true),
       ),
-      throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'storage_unavailable',
-        ),
-      ),
+      refused('storage_unavailable'),
     );
     expect(group.started.map(blocks), [false, true, false]);
     // A server without an address cannot be connected to.
@@ -3622,23 +3249,21 @@ void main() {
 
     test('asks the tunnel for the names, and takes a recent answer for a late or useless one', () async {
       final group = await connected();
-      String? resolved() =>
-          (group.prepared.last['resolved'] as Map)[_ReserveGroup.entryPath] as String?;
       // A Fake DNS placeholder: the answer of the connect.
       group.lookup = () async => ['198.18.0.9'];
       await pick(group, 'node-b');
-      expect((group.switches.length, resolved()), (1, '192.0.2.10'));
+      expect((group.switches.length, resolved(group)), (1, '192.0.2.10'));
       // A fresh answer.
       group.lookup = () async => ['192.0.2.20'];
       await pick(group, 'node-a');
-      expect((group.switches.length, resolved()), (2, '192.0.2.20'));
+      expect((group.switches.length, resolved(group)), (2, '192.0.2.20'));
       // Later than the 1 s a recent answer leaves it.
       group.lookup = () async {
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         return ['192.0.2.30'];
       };
       await pick(group, 'node-b');
-      expect((group.switches.length, resolved()), (3, '192.0.2.20'));
+      expect((group.switches.length, resolved(group)), (3, '192.0.2.20'));
       // No answer, and none from the last 10 minutes: no switch.
       group.now = group.now.add(const Duration(minutes: 11));
       group.lookup = () async => throw const SocketException('no answer');

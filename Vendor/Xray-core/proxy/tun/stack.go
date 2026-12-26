@@ -726,10 +726,6 @@ func (s *stack) handleICMP(p packet) {
 		// a stack that takes no connections is one host, not all of them
 		return
 	}
-	if p.dst.IsMulticast() || p.dst.IsUnspecified() || p.dst == limitedBroadcast ||
-		p.src.IsMulticast() || p.src.IsUnspecified() || p.src == limitedBroadcast {
-		return
-	}
 	var b [ipv6HeaderSize]byte
 	n := putIPHeader(b[:], p.proto, p.dst, p.src)
 	// the reply is the request with another type

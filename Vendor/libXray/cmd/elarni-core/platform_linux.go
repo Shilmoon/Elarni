@@ -84,17 +84,6 @@ func linuxAssetRoot() (string, error) {
 	return filepath.Join(root, "Elarni", "assets"), nil
 }
 
-func linuxValidateAssetRequest(payload json.RawMessage) error {
-	var request struct {
-		Proxy      string `json:"proxy"`
-		ConfigJSON string `json:"configJSON"`
-	}
-	if json.Unmarshal(payload, &request) != nil {
-		return errors.New("invalid_assets")
-	}
-	return nil
-}
-
 func linuxOnPingLoaded(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool) {
 	if packetPath {
 		return nil, nil, false
@@ -119,25 +108,24 @@ func linuxOnPingLoaded(payload json.RawMessage, packetPath bool, assets map[stri
 }
 
 var linuxPlatform = desktopPlatform{
-	assetRoot:            linuxAssetRoot,
-	catalogRoot:          linuxCatalogRoot,
-	runVPN:               runVPN,
-	reloadVPN:            reloadVPN,
-	switchVPN:            switchVPN,
-	stopVPN:              stopVPN,
-	tunnelUp:             platformTunnelUp,
-	controlVPN:           controlVPN,
-	otherVPNNames:        otherVPNNames,
-	otherVPNs:            otherVPNs,
-	staleVPNGuard:        linuxGuardLeft,
-	guardOwnerEnds:       guardOwnerEnds,
-	clearVPNGuard:        clearVPNGuard,
-	vpnServiceStatus:     vpnServiceStatus,
-	setVPNService:        setVPNService,
-	pingEndpoint:         linuxPingEndpoint,
-	pingICMP:             linuxICMP,
-	validateAssetRequest: linuxValidateAssetRequest,
-	onPingLoaded:         linuxOnPingLoaded,
+	assetRoot:        linuxAssetRoot,
+	catalogRoot:      linuxCatalogRoot,
+	runVPN:           runVPN,
+	reloadVPN:        reloadVPN,
+	switchVPN:        switchVPN,
+	stopVPN:          stopVPN,
+	tunnelUp:         platformTunnelUp,
+	controlVPN:       controlVPN,
+	otherVPNNames:    otherVPNNames,
+	otherVPNs:        otherVPNs,
+	staleVPNGuard:    linuxGuardLeft,
+	guardOwnerEnds:   guardOwnerEnds,
+	clearVPNGuard:    clearVPNGuard,
+	vpnServiceStatus: vpnServiceStatus,
+	setVPNService:    setVPNService,
+	pingEndpoint:     linuxPingEndpoint,
+	pingICMP:         linuxICMP,
+	onPingLoaded:     linuxOnPingLoaded,
 	acquireCatalog: func(root string) error {
 		var err error
 		catalogLease, err = acquireCatalog(root)

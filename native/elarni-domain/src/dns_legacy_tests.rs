@@ -34,7 +34,7 @@ fn route_model(profile: Value, lists: &[(&str, &[&str])]) -> RouteModel {
 
 /// What of a compiled config the DNS decides: the DNS section, the routing rules and the
 /// outbounds that carry DNS.
-fn dns_parts(config: &[u8]) -> Value {
+pub(crate) fn dns_parts(config: &[u8]) -> Value {
     let config: Value = serde_json::from_slice(config).unwrap();
     let outbounds: Vec<Value> = config["outbounds"]
         .as_array()
@@ -187,7 +187,7 @@ fn snapshot() -> Value {
     let mut out = serde_json::Map::new();
     for (name, profile, lists, protocol) in cases() {
         let routes = route_model(profile, &lists);
-        let (config, _) = compile_xray_outbound_config_with_options(
+        let config = compile_xray_outbound_config_with_options(
             outbound(protocol),
             &routes,
             10890,

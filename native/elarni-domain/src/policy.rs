@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
+use crate::cidr::CidrPrefix;
 use crate::closed::{closed_object, closed_tagged, closed_text};
 use crate::model::{
     EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, ROUTE_MODEL_V2_VERSION, RouteAction,
@@ -488,7 +489,6 @@ impl RoutingPolicy {
         catalog: &PolicyCatalogContext,
         managed_sources: &ManagedSourcesContext,
     ) -> Result<(), PolicyError> {
-        managed_sources.validate()?;
         self.validate_with(mode, Some(catalog), Some(managed_sources))
     }
 
@@ -513,12 +513,7 @@ impl RoutingPolicy {
         for rule in &self.rules {
             match rule {
                 PolicyRule::Builtin { action } => {
-                    let slot = match action {
-                        RouteAction::Block => 0,
-                        RouteAction::Direct => 1,
-                        RouteAction::Proxy => 2,
-                    };
-                    if std::mem::replace(&mut seen_builtins[slot], true) {
+                    if std::mem::replace(&mut seen_builtins[builtin_slot(*action)], true) {
                         return Err(PolicyError::InvalidField("builtin"));
                     }
                 }
@@ -671,16 +666,6 @@ impl ManagedSourcesContext {
         }
         Ok(ctx)
     }
-
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        for id in self.routing_ids.iter().chain(&self.dns_ids) {
-            validate_managed_source_id(id)?;
-        }
-        if !self.routing_ids.is_disjoint(&self.dns_ids) {
-            return Err(PolicyError::InvalidField("managedSources"));
-        }
-        Ok(())
-    }
 }
 
 /// Validated catalog snapshot of visible/eligible nodes and shared policy groups.
@@ -743,13 +728,7 @@ pub fn validate_policy_groups(
         if !seen_ids.insert(group.id.as_str()) {
             return Err(PolicyError::InvalidField("groupId"));
         }
-        total_memberships = total_memberships.checked_add(group.members.len()).ok_or(
-            PolicyError::LimitExceeded {
-                field: "totalMemberships",
-                actual: usize::MAX,
-                max: MAX_POLICY_TOTAL_MEMBERSHIPS,
-            },
-        )?;
+        total_memberships += group.members.len();
         ensure_limit(
             "totalMemberships",
             total_memberships,
@@ -856,14 +835,7 @@ pub(crate) fn prepare_candidate_policy(
     let mut total_raw = 0usize;
     for rule in &candidate.rules {
         if let PolicyRule::Custom { domains, ips, .. } = rule {
-            total_raw = total_raw
-                .checked_add(domains.len())
-                .and_then(|n| n.checked_add(ips.len()))
-                .ok_or(PolicyError::LimitExceeded {
-                    field: "matchers",
-                    actual: usize::MAX,
-                    max: MAX_ROUTING_TARGETS,
-                })?;
+            total_raw += domains.len() + ips.len();
             ensure_limit("matchers", total_raw, MAX_ROUTING_TARGETS)?;
         }
     }
@@ -895,14 +867,6 @@ impl fmt::Debug for ManagedListState {
             Self::Missing => f.write_str("ManagedListState::Missing"),
         }
     }
-}
-
-/// How v2 resolution handles declared managed sources lacking validated list data.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum MissingManagedListBehavior {
-    #[default]
-    Reject,
-    Record,
 }
 
 /// Deterministic mapping between catalog server/group references and session-local v2 slots.
@@ -994,7 +958,6 @@ fn intern_slot<K: Ord + Clone>(
 pub struct RouteModelV2Options<'a> {
     pub validation_mode: ValidationMode,
     pub catalog: Option<&'a PolicyCatalogContext>,
-    pub missing_managed_lists: MissingManagedListBehavior,
     /// The slots of another route of the same tunnel: new targets take those after them.
     pub after: Option<&'a PolicySlotMap>,
 }
@@ -1004,7 +967,6 @@ impl Default for RouteModelV2Options<'_> {
         Self {
             validation_mode: ValidationMode::UserEdit,
             catalog: None,
-            missing_managed_lists: MissingManagedListBehavior::Reject,
             after: None,
         }
     }
@@ -1078,14 +1040,7 @@ pub fn resolve_effective_route_model_v2(
         profile.managed_sources.len(),
         MAX_MANAGED_SOURCES,
     )?;
-    let raw_targets = profile
-        .raw_target_count()
-        .ok_or(PolicyError::LimitExceeded {
-            field: "matchers",
-            actual: usize::MAX,
-            max: MAX_ROUTING_TARGETS,
-        })?;
-    ensure_limit("matchers", raw_targets, MAX_ROUTING_TARGETS)?;
+    ensure_limit("matchers", profile.raw_target_count(), MAX_ROUTING_TARGETS)?;
 
     let base_model = profile.to_route_model().map_err(routing_error_to_policy)?;
     let active_policy = match policy {
@@ -1119,15 +1074,10 @@ pub fn resolve_effective_route_model_v2(
     let mut dns_policy = base_model.dns_policy;
     for source in &profile.managed_sources {
         match managed_lists.get(&source.id) {
-            None | Some(ManagedListState::Missing) => match options.missing_managed_lists {
-                MissingManagedListBehavior::Reject => {
-                    return Err(PolicyError::Code(PolicyErrorCode::PolicyAssetsMissing));
-                }
-                MissingManagedListBehavior::Record => {
-                    missing_managed_sources.push(source.id.clone());
-                    managed_meta.insert(source.id.as_str(), (ManagedSourceStatus::Missing, 0));
-                }
-            },
+            None | Some(ManagedListState::Missing) => {
+                missing_managed_sources.push(source.id.clone());
+                managed_meta.insert(source.id.as_str(), (ManagedSourceStatus::Missing, 0));
+            }
             Some(ManagedListState::Ready(domains)) => {
                 ensure_limit("matchers", domains.len(), MAX_ROUTING_TARGETS)?;
                 let deduped =
@@ -1283,6 +1233,12 @@ pub fn normalize_domain_matcher(target: &str) -> Result<String, PolicyError> {
     Ok(normalized)
 }
 
+/// The first of `domains`, then of `ips`, that no custom rule may hold.
+pub fn refused_matcher<'a>(domains: &'a [String], ips: &'a [String]) -> Option<&'a String> {
+    let domain = domains.iter().find(|d| validate_domain_matcher(d).is_err());
+    domain.or_else(|| ips.iter().find(|ip| validate_ip_matcher(ip).is_err()))
+}
+
 /// Validates and normalizes one custom IP/CIDR/GeoIP matcher (negated GeoIP beside code and
 /// canonical IPv4/IPv6 CIDR host-bit masking, unmapping IPv4-mapped IPv6 addresses like Xray).
 pub fn normalize_ip_matcher(target: &str) -> Result<String, PolicyError> {
@@ -1300,44 +1256,23 @@ pub fn normalize_ip_matcher(target: &str) -> Result<String, PolicyError> {
     let parsed: IpAddr = addr_str
         .parse()
         .map_err(|_| PolicyError::InvalidField("ips"))?;
-    let canonical = match parsed {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-    };
-    let body = match (canonical, prefix_opt) {
-        (IpAddr::V4(v4), None) => v4.to_string(),
-        (IpAddr::V4(v4), Some(p)) => {
-            let prefix: u8 = p.parse().map_err(|_| PolicyError::InvalidField("ips"))?;
-            if prefix > 32 {
-                return Err(PolicyError::InvalidField("ips"));
-            }
-            let mask = if prefix == 0 {
-                0
-            } else {
-                !0u32 << (32 - prefix)
-            };
-            format!("{}/{prefix}", Ipv4Addr::from(u32::from(v4) & mask))
-        }
-        (IpAddr::V6(v6), None) => v6.to_string(),
-        (IpAddr::V6(v6), Some(p)) => {
-            let prefix: u8 = p.parse().map_err(|_| PolicyError::InvalidField("ips"))?;
-            if prefix > 128 {
-                return Err(PolicyError::InvalidField("ips"));
-            }
-            let mask = if prefix == 0 {
-                0
-            } else {
-                !0u128 << (128 - prefix)
-            };
-            format!("{}/{prefix}", Ipv6Addr::from(u128::from(v6) & mask))
-        }
+    let canonical = parsed.to_canonical();
+    let body = match prefix_opt {
+        None => canonical.to_string(),
+        // The prefix may have leading zeros, which `CidrPrefix::parse` refuses.
+        Some(p) => p
+            .parse::<u8>()
+            .ok()
+            .and_then(|prefix| CidrPrefix::parse(&format!("{canonical}/{prefix}")))
+            .ok_or(PolicyError::InvalidField("ips"))?
+            .to_string(),
     };
     let normalized = if negated { format!("!{body}") } else { body };
     validate_ip_matcher(&normalized)?;
     Ok(normalized)
 }
 
-fn normalize_custom_matchers(
+pub(crate) fn normalize_custom_matchers(
     domains: &[String],
     ips: &[String],
 ) -> Result<(Vec<String>, Vec<String>), PolicyError> {
@@ -1364,7 +1299,7 @@ fn normalize_custom_matchers(
     Ok((norm_domains, norm_ips))
 }
 
-fn builtin_slot(action: RouteAction) -> usize {
+pub(crate) fn builtin_slot(action: RouteAction) -> usize {
     match action {
         RouteAction::Block => 0,
         RouteAction::Direct => 1,
@@ -1565,15 +1500,7 @@ pub(crate) fn validate_rule_matchers(
     if domains.is_empty() && ips.is_empty() {
         return Err(PolicyError::InvalidField("matchers"));
     }
-    let count = domains
-        .len()
-        .checked_add(ips.len())
-        .and_then(|n| total_matchers.checked_add(n))
-        .ok_or(PolicyError::LimitExceeded {
-            field: "matchers",
-            actual: usize::MAX,
-            max: MAX_ROUTING_TARGETS,
-        })?;
+    let count = *total_matchers + domains.len() + ips.len();
     ensure_limit("matchers", count, MAX_ROUTING_TARGETS)?;
     *total_matchers = count;
     let mut seen = BTreeSet::new();
@@ -1592,7 +1519,7 @@ pub(crate) fn validate_rule_matchers(
     Ok(())
 }
 
-fn has_unsafe_ext_path(target: &str) -> bool {
+pub(crate) fn has_unsafe_ext_path(target: &str) -> bool {
     let bare = target.trim_start_matches('!');
     let Some(rest) = ["ext:", "ext-ip:", "ext-domain:", "ext-site:"]
         .iter()
@@ -1745,11 +1672,7 @@ pub(crate) fn some_string_enum<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 pub(crate) fn some_non_null_json_object<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde_json::Value>, D::Error> {
-    let value = UniqueJsonValue::deserialize(deserializer)?.0;
-    if !value.is_object() {
-        return Err(de::Error::custom("expected JSON object"));
-    }
-    Ok(Some(value))
+    non_null_json_object(deserializer).map(Some)
 }
 
 /// Deserializes a JSON object without duplicate keys, rejecting `null` and non-objects.
@@ -1834,10 +1757,6 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(serde_json::Value::Null))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
                 Ok(UniqueJsonValue(serde_json::Value::Null))
             }
 

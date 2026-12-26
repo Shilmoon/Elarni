@@ -113,22 +113,7 @@ func moved() {
 }
 
 func watchPath() {
-	moves := make(chan struct{}, 1)
-	internet.OnSocketPathChange(func() {
-		select {
-		case moves <- struct{}{}:
-		default:
-		}
-	})
-	go coalesce(moves, moved)
-}
-
-// coalesce runs pass on each signal; a burst of signals while its checks run gets one more pass.
-func coalesce(moves <-chan struct{}, pass func()) {
-	for range moves {
-		pass()
-		time.Sleep(probeBound)
-	}
+	internet.WatchSocketPath(probeBound, moved)
 }
 
 // releaseClients closes the gRPC connections dialed for streamSettings,

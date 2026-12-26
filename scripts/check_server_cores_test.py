@@ -2,8 +2,6 @@
 import contextlib
 import hashlib
 import http.server
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -20,18 +18,12 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
-
-
-def load_script():
-    loader = importlib.machinery.SourceFileLoader('check_server_cores', str(SCRIPTS / 'check-server-cores'))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+from script_loader import load_script  # noqa: E402
 
 
 class ServerCoreCacheIntegrity(unittest.TestCase):
     def test_write_and_verify_cached_binary_rehashes_on_hit(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         with tempfile.TemporaryDirectory(prefix='elarni-server-core-') as temporary:
             cache_dir = Path(temporary) / 'Xray'
             binary = cache_dir / 'v1.0.0' / 'xray'
@@ -50,7 +42,7 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
             self.assertIsNone(mod.verify_cached_binary(binary))
 
     def test_load_cached_record_refuses_missing_or_tampered_sha256_and_escaped_paths(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         with tempfile.TemporaryDirectory(prefix='elarni-server-core-') as temporary:
             root = Path(temporary)
             cache_dir = root / 'Xray'
@@ -82,7 +74,7 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
                 mod.load_cached_record(record, cache_dir)
 
     def test_sanitized_subprocess_env_strips_github_and_actions_tokens(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         dirty = {
             'PATH': '/usr/bin',
             'GITHUB_TOKEN': 'ghs_secret_token',
@@ -100,7 +92,7 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
             self.assertNotIn(secret, clean)
 
     def test_main_strips_github_tokens_from_version_and_test_subprocesses(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         with tempfile.TemporaryDirectory(prefix='elarni-server-core-env-') as temporary:
             temp_cache = Path(temporary) / 'cache'
             seen_envs = []
@@ -133,7 +125,7 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
                     self.assertNotIn(secret, env, f'{label} subprocess inherited {secret}')
 
     def test_download_only_caches_without_executing_binaries(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         with tempfile.TemporaryDirectory(prefix='elarni-server-core-dl-') as temporary:
             temp_cache = Path(temporary) / 'cache'
             with mock.patch.object(mod, 'cache', temp_cache), \
@@ -151,7 +143,7 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
             self.assertEqual(loaded['tag'], 'v9.9.9')
 
     def test_fetch_tries_again_only_when_the_server_failed(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         mod.RETRY_WAITS = (0, 0, 0)
         answers = []
 
@@ -189,7 +181,7 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
             self.assertEqual((failed.exception.code, answers), (404, [200]))
 
     def test_every_try_through_a_proxy_stays_https(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         mod.RETRY_WAITS = (0, 0)
         sent = []
 
@@ -211,7 +203,7 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
         self.assertEqual(sent, [('https', '127.0.0.1:9', 'api.example.test')] * 3)
 
     def test_fetch_strips_authorization_on_cross_origin_redirect_and_keeps_same_origin(self):
-        mod = load_script()
+        mod = load_script('check-server-cores')
         seen = []
 
         class TargetHandler(http.server.BaseHTTPRequestHandler):

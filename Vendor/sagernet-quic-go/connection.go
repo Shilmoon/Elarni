@@ -328,7 +328,7 @@ var newConnection = func(
 	s.rttStats.SetInitialRTT(rtt)
 	s.sentPacketHandler = ackhandler.NewSentPacketHandler(
 		0,
-		s.config.initialPacketSize(),
+		protocol.ByteCount(s.config.InitialPacketSize),
 		s.rttStats,
 		&s.connStats,
 		clientAddressValidated,
@@ -339,8 +339,8 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
-	s.currentInitialPacketSize.Store(uint32(s.config.initialPacketSize()))
+	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
+	s.currentInitialPacketSize.Store(uint32(protocol.ByteCount(s.config.InitialPacketSize)))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiLocal:   protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -462,7 +462,7 @@ var newClientConnection = func(
 	s.preSetup()
 	s.sentPacketHandler = ackhandler.NewSentPacketHandler(
 		initialPacketNumber,
-		s.config.initialPacketSize(),
+		protocol.ByteCount(s.config.InitialPacketSize),
 		s.rttStats,
 		&s.connStats,
 		false, // has no effect
@@ -473,8 +473,8 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
-	s.currentInitialPacketSize.Store(uint32(s.config.initialPacketSize()))
+	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
+	s.currentInitialPacketSize.Store(uint32(protocol.ByteCount(s.config.InitialPacketSize)))
 	oneRTTStream := newCryptoStream()
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -3117,12 +3117,6 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 // packet while hold reports true, instead of closing the connection; the idle timeout still ends it. hold
 // runs on the send path, at most once a second.
 func (c *Conn) SetNetworkGapHold(hold func() bool) { c.sendErrors.hold.Store(&hold) }
-
-// Ping (Elarni) queues a PING frame, which the peer acknowledges: a check that the path answers, which
-// needs no stream credit and never blocks.
-func (c *Conn) Ping() {
-	c.queueControlFrame(&wire.PingFrame{})
-}
 
 // PingSent (Elarni) queues a PING frame, like Ping, and returns a channel closed once the packet carrying
 // it was written to the socket: a check of the path times the answer from then, not from a PING that

@@ -57,6 +57,7 @@ for address, _ in held:
 '''
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
+from policy_fixture import policy_bundle
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
 
@@ -162,27 +163,21 @@ def peer_main(core, protocol='vless'):
             direct = self.client_address[0] in (CLIENT4, CLIENT6)
             counts['directHTTP' if direct else 'proxyHTTP'] += 1
             if self.path.startswith('/seen/'): note(self.path.removeprefix('/seen/'), self.client_address[0])
+            self.reply(BODY, 'direct' if direct else 'proxy')
+        def reply(self, body, path):
             self.send_response(200)
-            self.send_header('Content-Length', str(len(BODY)))
-            self.send_header('X-Elarni-Path', 'direct' if direct else 'proxy')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('X-Elarni-Path', path)
             self.end_headers()
             try:
-                self.wfile.write(BODY)
+                self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 pass
         def log_message(self, *_): pass
-    class FixedHandler(http.server.BaseHTTPRequestHandler):
+    class FixedHandler(Handler):
         def do_GET(self):
             counts['fixedHTTP'] += 1
-            self.send_response(200)
-            self.send_header('Content-Length', str(len(FIXED_BODY)))
-            self.send_header('X-Elarni-Path', 'fixed')
-            self.end_headers()
-            try:
-                self.wfile.write(FIXED_BODY)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-        def log_message(self, *_): pass
+            self.reply(FIXED_BODY, 'fixed')
     class V6HTTP(http.server.ThreadingHTTPServer):
         address_family = socket.AF_INET6
         def server_bind(self):
@@ -554,7 +549,6 @@ def isolated_main(core, selected, protocol='vless'):
                         {'type':'field','network':'tcp,udp','outboundTag':'direct','ruleTag':'elarni-per-app-other'}]}
             # The router a reload hands its rules to exists only when the configuration has a routing section.
             if case == 'per-app-reload': current['routing'] = {'rules': []}
-            policy_caps = {}
             if case == 'policy-fixed':
                 cap_owner = Core(core); owners.append(cap_owner)
                 try:
@@ -569,25 +563,7 @@ def isolated_main(core, selected, protocol='vless'):
                     and policy_caps.get('clashGroupImport') == 0
                 ), 'policy-fixed requires a fixed-only core (manifest=1, selection=0, reload=1, dns=1, clashGroupImport=0): ' + json.dumps(policy_caps)
                 # Unconditionally verify fixed-only builds reject a real group-bearing manifest with policy_runtime_unsupported.
-                grp_cfg = copy.deepcopy(config)
-                g0 = copy.deepcopy(grp_cfg['outbounds'][0]); g0['tag'] = 'elarni-policy-s0'
-                g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': PEER4, 'port': 18084, 'users': [{'id': USER_ID, 'encryption': 'none'}]}]}}
-                grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
-                grp_cfg['routing'] = {
-                    'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
-                    'rules': [{'type': 'field', 'ip': [TARGET4 + '/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
-                }
-                grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
-                grp_text = json.dumps(grp_cfg)
-                grp_manifest = {
-                    'version': 1, 'revision': 1,
-                    'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
-                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
-                    'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
-                        'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
-                    'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
-                    'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
-                }
+                grp_text, grp_manifest = policy_bundle(config, 1, TARGET4 + '/32')
                 refuse_owner = Core(core); owners.append(refuse_owner)
                 try:
                     refuse_owner.request('runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64},
@@ -613,28 +589,7 @@ def isolated_main(core, selected, protocol='vless'):
                 }
                 options = {'configJSON': cfg_text, 'policyManifest': fixed_manifest, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}
             elif case == 'policy-ipc':
-                def build_policy_bundle(rev):
-                    cfg = copy.deepcopy(config)
-                    m0 = copy.deepcopy(cfg['outbounds'][0]); m0['tag'] = 'elarni-policy-s0'
-                    m1 = copy.deepcopy(cfg['outbounds'][0]); m1['tag'] = 'elarni-policy-s1'
-                    cfg['outbounds'].extend([m0, m1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
-                    cfg['routing'] = {
-                        'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
-                        'rules': [{'type': 'field', 'ip': [TARGET4 + '/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
-                    }
-                    cfg['elarniPolicy'] = {'version': 1, 'revision': rev, 'blockTag': 'elarni-policy-block'}
-                    cfg_text = json.dumps(cfg)
-                    manifest = {
-                        'version': 1, 'revision': rev,
-                        'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
-                        'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
-                        'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
-                            'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
-                        'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
-                        'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
-                    }
-                    return cfg_text, manifest
-                policy_cfg_1, policy_manifest_1 = build_policy_bundle(1)
+                policy_cfg_1, policy_manifest_1 = policy_bundle(config, 1, TARGET4 + '/32')
                 # Marker without manifest must fail closed before supervisor/worker start
                 # (use an isolated broker since pre-supervisor refusal exits the process).
                 bad_owner = Core(core); owners.append(bad_owner)
@@ -787,9 +742,8 @@ def isolated_main(core, selected, protocol='vless'):
                 held.close()
                 assert b'X-Elarni-Path: proxy' in answer and answer.endswith(BODY), 'The reload cut or moved an open connection: '+repr(answer)
                 # More than rules and their outbounds: refused, and the tunnel routes as before.
-                owner.send('reloadVPN', dict(changed, routePolicy=dict(routes, excludedRoutes=['192.0.2.0/24'])))
-                refused = owner.replies.get(timeout=55)
-                assert refused.get('error') == 'vpn_reload_restart', 'A reload of other settings: '+json.dumps(refused)
+                owner.request('reloadVPN', dict(changed, routePolicy=dict(routes, excludedRoutes=['192.0.2.0/24'])),
+                    success=False, expected_error='vpn_reload_restart')
                 check_http(TARGET4, 'direct'); check_http(TARGET6, 'direct')
                 owner.request('reloadVPN', options)
                 assert resource_state()['links'] == [ready['adapter']], 'The reload replaced the tunnel'
@@ -808,9 +762,8 @@ def isolated_main(core, selected, protocol='vless'):
                 check_http(TARGET6, 'proxy', expected_body=BODY)
                 assert counts()['fixedHTTP'] == after_fixed, 'Default proxy traffic leaked into fixed exit responder'
                 check_udp(TARGET4, 'proxy'); check_udp(TARGET6, 'proxy')
-                if policy_caps.get('selection', 0) == 0:
-                    owner.request('selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
-                        'requestId': 'linux-fixed-denied', 'group': 0, 'member': 0}, success=False, expected_error='policy_runtime_unsupported')
+                owner.request('selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
+                    'requestId': 'linux-fixed-denied', 'group': 0, 'member': 0}, success=False, expected_error='policy_runtime_unsupported')
             if case == 'policy-ipc':
                 pol_session = ready['session']
                 assert pol_session, 'Missing policy session ID in Linux runVPN ready reply'
@@ -823,7 +776,7 @@ def isolated_main(core, selected, protocol='vless'):
                 replayed = owner.request('selectPolicyMember', sel_payload)
                 assert replayed['groups'][0]['active'] == 1, json.dumps(replayed)
                 owner.request('selectPolicyMember', {**sel_payload, 'requestId': 'linux-ipc-stale-1', 'member': 0}, success=False)
-                policy_cfg_2, policy_manifest_2 = build_policy_bundle(2)
+                policy_cfg_2, policy_manifest_2 = policy_bundle(config, 2, TARGET4 + '/32')
                 reloaded = owner.request('reloadVPN', dict(options, configJSON=policy_cfg_2, policyManifest=policy_manifest_2, policySession=pol_session, expectedRevision=1))
                 assert reloaded['revision'] == 2 and reloaded['groups'][0]['active'] == 1 and resource_state()['links'] == [ready['adapter']], json.dumps(reloaded)
                 owner.request('reloadVPN', {'configJSON': json.dumps(config), 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
@@ -848,9 +801,8 @@ def isolated_main(core, selected, protocol='vless'):
                 after = counts()
                 assert after['profileDNS'] > before['profileDNS'] and after['physicalDNS'] == before['physicalDNS'], 'DNS after the switch: '+json.dumps(after)
                 # The Kill switch needs a start: refused, and the new core runs on.
-                owner.send('switchVPN', dict(options, configJSON=json.dumps(current), routePolicy=dict(routes, blockWithoutVPN=True)))
-                refused = owner.replies.get(timeout=55)
-                assert refused.get('error') == 'vpn_reload_restart', 'A switch with the Kill switch: '+json.dumps(refused)
+                owner.request('switchVPN', dict(options, configJSON=json.dumps(current), routePolicy=dict(routes, blockWithoutVPN=True)),
+                    success=False, expected_error='vpn_reload_restart')
                 check_http(TARGET4, 'direct')
                 owner.request('switchVPN', options)
                 assert resource_state()['links'] == [ready['adapter']], 'The switch back replaced the tunnel'

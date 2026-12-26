@@ -48,16 +48,6 @@ func (c *systemClient) questions() []string {
 	return append([]string(nil), c.asked...)
 }
 
-func systemQueryFor(name string, qType dnsmessage.Type, id uint16) []byte {
-	msg := dnsmessage.Message{
-		Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
-		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: qType, Class: dnsmessage.ClassINET}},
-	}
-	query, err := msg.Pack()
-	common.Must(err)
-	return query
-}
-
 // txtReply answers query with records TXT records, under the ID 0x7777.
 func txtReply(query []byte, records int) []byte {
 	var msg dnsmessage.Message
@@ -74,57 +64,13 @@ func txtReply(query []byte, records int) []byte {
 	return reply
 }
 
-// payloadResolver is a name server on loopback that hands over every query it is sent.
-type payloadResolver struct {
-	conn     *net.UDPConn
-	received chan []byte
-}
-
-func newPayloadResolver(t *testing.T) *payloadResolver {
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-	common.Must(err)
-	t.Cleanup(func() { conn.Close() })
-	r := &payloadResolver{conn: conn, received: make(chan []byte, 8)}
-	go func() {
-		packet := make([]byte, 2048)
-		for {
-			n, _, err := conn.ReadFromUDP(packet)
-			if err != nil {
-				return
-			}
-			r.received <- append([]byte(nil), packet[:n]...)
-		}
-	}()
-	return r
-}
-
-func (r *payloadResolver) query(t *testing.T) []byte {
+func systemHandler(t *testing.T, client *systemClient) (*Handler, *resolver, *resolverLink) {
 	t.Helper()
-	select {
-	case query := <-r.received:
-		return query
-	case <-time.After(5 * time.Second):
-		t.Fatal("the name server was sent no query")
-		return nil
-	}
-}
-
-func (r *payloadResolver) silent(t *testing.T) {
-	t.Helper()
-	select {
-	case query := <-r.received:
-		t.Fatalf("the name server was sent a query: % x", query)
-	case <-time.After(150 * time.Millisecond):
-	}
-}
-
-func systemHandler(t *testing.T, client *systemClient) (*Handler, *payloadResolver, *resolverLink) {
-	t.Helper()
-	upstream := newPayloadResolver(t)
+	upstream := newResolver(t)
 	tunnel := newTunnel(client, client)
 	h := &Handler{
 		client: client, timeout: time.Minute, pinner: tunnel,
-		rewriteServer: net.DestinationFromAddr(upstream.conn.LocalAddr()),
+		rewriteServer: upstream.destination(),
 		rules: []*DNSRule{
 			{action: RuleAction_Hijack, qTypes: []uint16{1, 28}},
 			{action: RuleAction_Return, qTypes: []uint16{64, 65}},
@@ -145,7 +91,7 @@ func TestSystemDNSAnswersAForwardedTypeForAListedName(t *testing.T) {
 		return reply, true
 	}}
 	_, upstream, link := systemHandler(t, client)
-	link.send(systemQueryFor("git.internal.lan.", dnsmessage.TypeTXT, 0x4242))
+	link.send(namedQuery(0x4242, "git.internal.lan.", dnsmessage.TypeTXT))
 	var msg dnsmessage.Message
 	common.Must(msg.Unpack(link.reply()))
 	if msg.ID != 0x4242 || len(msg.Answers) != 1 || msg.Answers[0].Header.Type != dnsmessage.TypeTXT {
@@ -157,9 +103,9 @@ func TestSystemDNSAnswersAForwardedTypeForAListedName(t *testing.T) {
 func TestAQueryTheNetworkDidNotAnswerIsSentOnAsItCame(t *testing.T) {
 	client := &systemClient{answer: func([]byte) ([]byte, bool) { return nil, false }}
 	_, upstream, link := systemHandler(t, client)
-	query := systemQueryFor("_ssh._tcp.git.internal.lan.", dnsmessage.TypeSRV, 0x5151)
+	query := namedQuery(0x5151, "_ssh._tcp.git.internal.lan.", dnsmessage.TypeSRV)
 	link.send(query)
-	if got := upstream.query(t); !bytes.Equal(got, query) {
+	if _, got := upstream.query(t); !bytes.Equal(got, query) {
 		t.Fatalf("the name server was sent % x, the query was % x", got, query)
 	}
 	if got := client.questions(); len(got) != 1 || got[0] != "_ssh._tcp.git.internal.lan." {
@@ -170,14 +116,14 @@ func TestAQueryTheNetworkDidNotAnswerIsSentOnAsItCame(t *testing.T) {
 func TestAQueryForANameNotListedNeverReachesSystemDNS(t *testing.T) {
 	client := &systemClient{answer: func(query []byte) ([]byte, bool) { return txtReply(query, 1), true }}
 	_, upstream, link := systemHandler(t, client)
-	query := systemQueryFor("example.com.", dnsmessage.TypeTXT, 0x6161)
+	query := namedQuery(0x6161, "example.com.", dnsmessage.TypeTXT)
 	link.send(query)
-	if got := upstream.query(t); !bytes.Equal(got, query) {
+	if _, got := upstream.query(t); !bytes.Equal(got, query) {
 		t.Fatalf("the name server was sent % x, the query was % x", got, query)
 	}
-	query = systemQueryFor("internal.lan.", dnsmessage.TypeTXT, 0x6162)
+	query = namedQuery(0x6162, "internal.lan.", dnsmessage.TypeTXT)
 	link.send(query)
-	if got := upstream.query(t); !bytes.Equal(got, query) {
+	if _, got := upstream.query(t); !bytes.Equal(got, query) {
 		t.Fatalf("the name server was sent % x, the query was % x", got, query)
 	}
 	if got := client.questions(); len(got) != 0 {
@@ -189,7 +135,7 @@ func TestAQueryForANameNotListedNeverReachesSystemDNS(t *testing.T) {
 func TestSystemDNSKeepsTheHTTPSPolicy(t *testing.T) {
 	client := &systemClient{answer: func(query []byte) ([]byte, bool) { return txtReply(query, 1), true }}
 	_, upstream, link := systemHandler(t, client)
-	link.send(systemQueryFor("git.internal.lan.", dnsmessage.TypeHTTPS, 0x7171))
+	link.send(namedQuery(0x7171, "git.internal.lan.", dnsmessage.TypeHTTPS))
 	var msg dnsmessage.Message
 	common.Must(msg.Unpack(link.reply()))
 	if msg.ID != 0x7171 || len(msg.Answers) != 0 {
@@ -210,13 +156,13 @@ func TestALongSystemDNSAnswerIsTruncatedForUDP(t *testing.T) {
 		return reply, true
 	}}
 	h := &Handler{client: client, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Direct}}}
-	query := systemQueryFor("git.internal.lan.", dnsmessage.TypeTXT, 0x0102)
+	query := namedQuery(0x0102, "git.internal.lan.", dnsmessage.TypeTXT)
 	var msg dnsmessage.Message
-	common.Must(msg.Unpack(answerFor(t, h, net.Network_UDP, query)))
+	common.Must(msg.Unpack(answerFor(t, h, net.Network_UDP, query, nil)))
 	if !msg.Truncated || len(msg.Answers) != 0 || msg.ID != 0x0102 || len(msg.Questions) != 1 {
 		t.Fatalf("over UDP: truncated %v, %d answers, ID %#x", msg.Truncated, len(msg.Answers), msg.ID)
 	}
-	common.Must(msg.Unpack(answerFor(t, h, net.Network_TCP, query)))
+	common.Must(msg.Unpack(answerFor(t, h, net.Network_TCP, query, nil)))
 	if msg.Truncated || len(msg.Answers) != 20 || msg.ID != 0x0102 {
 		t.Fatalf("over TCP: truncated %v, %d answers, ID %#x", msg.Truncated, len(msg.Answers), msg.ID)
 	}
@@ -226,14 +172,14 @@ func TestOnlyOneQuestionMayGoToSystemDNS(t *testing.T) {
 	client := &systemClient{answer: func([]byte) ([]byte, bool) { return nil, false }}
 	_, upstream, link := systemHandler(t, client)
 	var q dnsmessage.Message
-	common.Must(q.Unpack(systemQueryFor("git.internal.lan.", dnsmessage.TypeTXT, 0x4050)))
+	common.Must(q.Unpack(namedQuery(0x4050, "git.internal.lan.", dnsmessage.TypeTXT)))
 	other := q.Questions[0]
 	other.Name = dnsmessage.MustNewName("unlisted.example.")
 	q.Questions = append(q.Questions, other)
 	query, err := q.Pack()
 	common.Must(err)
 	link.send(query)
-	if got := upstream.query(t); !bytes.Equal(got, query) {
+	if _, got := upstream.query(t); !bytes.Equal(got, query) {
 		t.Fatal("ordinary forwarding changed")
 	}
 	if got := client.questions(); len(got) != 0 {
@@ -247,7 +193,7 @@ func TestInvalidHijackedAddressQuestionsAreRejectedBeforeLookup(t *testing.T) {
 	for _, qt := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
 		for _, invalid := range []string{"class", "opcode", "multiple", "response"} {
 			var msg dnsmessage.Message
-			common.Must(msg.Unpack(systemQueryFor("git.internal.lan.", qt, 10)))
+			common.Must(msg.Unpack(namedQuery(10, "git.internal.lan.", qt)))
 			switch invalid {
 			case "class":
 				msg.Questions[0].Class = dnsmessage.ClassCHAOS
@@ -261,7 +207,7 @@ func TestInvalidHijackedAddressQuestionsAreRejectedBeforeLookup(t *testing.T) {
 			wire, err := msg.Pack()
 			common.Must(err)
 			var reply dnsmessage.Message
-			common.Must(reply.Unpack(answerFor(t, h, net.Network_UDP, wire)))
+			common.Must(reply.Unpack(answerFor(t, h, net.Network_UDP, wire, nil)))
 			if reply.RCode != dnsmessage.RCodeFormatError || len(reply.Answers) != 0 {
 				t.Errorf("%s %s: got %v, %d answers", qt, invalid, reply.RCode, len(reply.Answers))
 			}
@@ -277,7 +223,7 @@ func (c aliasSystemClient) LookupIP(name string, option dns.IPOption) ([]net.IP,
 		name = "git.internal.lan."
 	}
 	if c.UsesSystemDNS(name) {
-		c.SystemExchange(context.Background(), name, systemQueryFor(name, dnsmessage.TypeA, 10))
+		c.SystemExchange(context.Background(), name, namedQuery(10, name, dnsmessage.TypeA))
 	}
 	return c.staticClient.LookupIP(name, option)
 }
@@ -285,15 +231,15 @@ func (c aliasSystemClient) LookupIP(name string, option dns.IPOption) ([]net.IP,
 func TestMalformedAliasDoesNotReachSystemDNS(t *testing.T) {
 	client := aliasSystemClient{&systemClient{answer: func([]byte) ([]byte, bool) { return nil, false }}}
 	h := &Handler{client: client, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Hijack}}}
-	query := systemQueryFor("alias.example.", dnsmessage.TypeA, 10)
+	query := namedQuery(10, "alias.example.", dnsmessage.TypeA)
 	query[2] |= 0x10 // nonstandard opcode
 	var reply dnsmessage.Message
-	common.Must(reply.Unpack(answerFor(t, h, net.Network_UDP, query)))
+	common.Must(reply.Unpack(answerFor(t, h, net.Network_UDP, query, nil)))
 	if got := client.questions(); len(got) != 0 || reply.RCode != dnsmessage.RCodeFormatError {
 		t.Fatalf("malformed alias: system queries %v, reply %v", got, reply.RCode)
 	}
 	query[2] &^= 0x10
-	answerFor(t, h, net.Network_UDP, query)
+	answerFor(t, h, net.Network_UDP, query, nil)
 	if got := client.questions(); len(got) != 1 || got[0] != "git.internal.lan." {
 		t.Fatalf("valid alias: system queries %v", got)
 	}

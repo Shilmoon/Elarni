@@ -72,6 +72,15 @@ def record(command, root):
         drain_seconds = float(os.environ.get('ELARNI_CHECK_REPORT_DRAIN_SECONDS', 5))
         stop_reading = threading.Event()
         drained = False
+
+        def drain():
+            deadline = time.monotonic() + drain_seconds
+            while reader.is_alive() and time.monotonic() < deadline:
+                reader.join(min(.1, max(0.0, deadline - time.monotonic())))
+            stop_reading.set()
+            if reader.is_alive():
+                reader.join(.5)
+
         with (directory / 'output.log').open('wb') as transcript:
             try:
                 child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
@@ -106,13 +115,7 @@ def record(command, root):
                 while reader.is_alive() and child.poll() is None:
                     reader.join(.1)
                 code = child.wait()
-                if reader.is_alive():
-                    deadline = time.monotonic() + drain_seconds
-                    while reader.is_alive() and time.monotonic() < deadline:
-                        reader.join(min(.1, max(0.0, deadline - time.monotonic())))
-                    stop_reading.set()
-                    if reader.is_alive():
-                        reader.join(.5)
+                drain()
                 drained = True
                 report.update(status='completed', exitCode=code if code >= 0 else 128 - code)
                 if code < 0:
@@ -149,12 +152,7 @@ def record(command, root):
                                     pass
                             child.wait()
                     if reader is not None and not drained:
-                        deadline = time.monotonic() + drain_seconds
-                        while reader.is_alive() and time.monotonic() < deadline:
-                            reader.join(min(.1, max(0.0, deadline - time.monotonic())))
-                        stop_reading.set()
-                        if reader.is_alive():
-                            reader.join(.5)
+                        drain()
                     if reader is None or not reader.is_alive():
                         child.stdout.close()
     finally:

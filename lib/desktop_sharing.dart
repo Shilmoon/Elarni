@@ -95,18 +95,17 @@ final class DesktopSharing {
     if (eligibility['allowed'] != true && refusedNodeId == null) {
       throw desktopError(refusedReason!);
     }
+    // The window words this in its language, with the name it is given.
+    PlatformException noShareLink(String name) => PlatformException(
+      code: 'no_share_link',
+      message: '$name has no share link. Share it from its own page.',
+      details: name,
+    );
     final links = <String>[];
     for (final node in nodes) {
       if (refusedNodeId != null && node['id'] == refusedNodeId) {
-        if (refusedReason == 'no_share_link') {
-          final name = eligibility['nodeName'] as String? ?? '';
-          // The window words this in its language, with the name it is given.
-          throw PlatformException(
-            code: 'no_share_link',
-            message: '$name has no share link. Share it from its own page.',
-            details: name,
-          );
-        }
+        if (refusedReason == 'no_share_link')
+          throw noShareLink(eligibility['nodeName'] as String? ?? '');
         throw desktopError(refusedReason!);
       }
       if (node['format'] == 'telegram') {
@@ -114,12 +113,6 @@ final class DesktopSharing {
         continue;
       }
       final name = (node['manualName'] ?? node['name'])! as String;
-      // The window words this in its language, with the name it is given.
-      final none = PlatformException(
-        code: 'no_share_link',
-        message: '$name has no share link. Share it from its own page.',
-        details: name,
-      );
       final outbounds = catalogList(catalogMap(node['config'])['outbounds']);
       final CatalogMap converted;
       try {
@@ -135,12 +128,13 @@ final class DesktopSharing {
         // The core's refusal of a protocol it writes no link for, such as
         // WireGuard or HTTP, reads as operation_failed.
         if (error.code != 'operation_failed') rethrow;
-        throw none;
+        throw noShareLink(name);
       }
       final text = converted['links'];
       // An outbound whose link would lose settings comes back as the JSON
       // it was given.
-      if (text is! String || text.isEmpty || text.startsWith('{')) throw none;
+      if (text is! String || text.isEmpty || text.startsWith('{'))
+        throw noShareLink(name);
       links.add(text);
     }
     return {'text': links.join('\n')};

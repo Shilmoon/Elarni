@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 
 	"golang.org/x/sys/unix"
 
@@ -44,13 +45,7 @@ func darwinHasForeignPID(connections []TCPConnection, self int) bool {
 func darwinMergeTCPConnections(base, extra []TCPConnection) []TCPConnection {
 	seen := make(map[TCPConnection]struct{}, len(base)+len(extra))
 	merged := make([]TCPConnection, 0, len(base)+len(extra))
-	for _, c := range base {
-		if _, ok := seen[c]; !ok {
-			seen[c] = struct{}{}
-			merged = append(merged, c)
-		}
-	}
-	for _, c := range extra {
+	for _, c := range slices.Concat(base, extra) {
 		if _, ok := seen[c]; !ok {
 			seen[c] = struct{}{}
 			merged = append(merged, c)
@@ -60,54 +55,28 @@ func darwinMergeTCPConnections(base, extra []TCPConnection) []TCPConnection {
 }
 
 func darwinLibprocEstablishedTCP() []TCPConnection {
-	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
-	if err != nil {
-		return nil
-	}
-	euid := uint32(os.Geteuid())
 	zones := map[uint16]string{}
-	var sbuf [darwinSocketFDInfoSize]byte
 	var connections []TCPConnection
-	for _, proc := range procs {
-		pid := proc.Proc.P_pid
-		if pid <= 0 {
+	for pid, sbuf := range darwinProcessSockets {
+		if int32(binary.NativeEndian.Uint32(sbuf[256:260])) != darwinSockInfoTCP ||
+			int32(binary.NativeEndian.Uint32(sbuf[180:184])) != unix.IPPROTO_TCP ||
+			int32(binary.NativeEndian.Uint32(sbuf[344:348])) != darwinTCPSIEstablished {
 			continue
 		}
-		if euid != 0 && proc.Eproc.Ucred.Uid != euid {
+		var local, remote netip.Addr
+		switch {
+		case sbuf[288]&1 != 0: // INI_IPV4
+			local, remote = netip.AddrFrom4([4]byte(sbuf[324:328])), netip.AddrFrom4([4]byte(sbuf[308:312]))
+		case sbuf[288]&2 != 0: // INI_IPV6
+			local, remote = darwinTableAddr(sbuf[312:328], zones), darwinTableAddr(sbuf[296:312], zones)
+		default:
 			continue
 		}
-		fds, ok := darwinProcPIDListFDBytes(pid)
-		if !ok {
-			continue
-		}
-		for off := 0; off+darwinProcFDInfoSize <= len(fds); off += darwinProcFDInfoSize {
-			if binary.NativeEndian.Uint32(fds[off+4:off+8]) != darwinProxFDTypeSocket {
-				continue
-			}
-			fd := int32(binary.NativeEndian.Uint32(fds[off : off+4]))
-			if !darwinProcPIDFDSocketInfo(pid, fd, sbuf[:]) {
-				continue
-			}
-			if int32(binary.NativeEndian.Uint32(sbuf[256:260])) != darwinSockInfoTCP ||
-				int32(binary.NativeEndian.Uint32(sbuf[180:184])) != unix.IPPROTO_TCP ||
-				int32(binary.NativeEndian.Uint32(sbuf[344:348])) != darwinTCPSIEstablished {
-				continue
-			}
-			var local, remote netip.Addr
-			switch {
-			case sbuf[288]&1 != 0: // INI_IPV4
-				local, remote = netip.AddrFrom4([4]byte(sbuf[324:328])), netip.AddrFrom4([4]byte(sbuf[308:312]))
-			case sbuf[288]&2 != 0: // INI_IPV6
-				local, remote = darwinTableAddr(sbuf[312:328], zones), darwinTableAddr(sbuf[296:312], zones)
-			default:
-				continue
-			}
-			connections = append(connections, TCPConnection{
-				Local:  netip.AddrPortFrom(local, binary.BigEndian.Uint16(sbuf[268:270])),
-				Remote: netip.AddrPortFrom(remote, binary.BigEndian.Uint16(sbuf[264:266])),
-				PID:    int(pid),
-			})
-		}
+		connections = append(connections, TCPConnection{
+			Local:  netip.AddrPortFrom(local, binary.BigEndian.Uint16(sbuf[268:270])),
+			Remote: netip.AddrPortFrom(remote, binary.BigEndian.Uint16(sbuf[264:266])),
+			PID:    int(pid),
+		})
 	}
 	return connections
 }
@@ -116,48 +85,25 @@ func darwinLibprocEstablishedTCP() []TCPConnection {
 // records are xinpcb_n, xsocket_n, two xsockbuf_n, xsockstat_n, then xtcpcb_n with its state
 // (bsd/netinet/in_pcblist.c, tcp_pcblist_n).
 func darwinTCPConnections(table []byte) ([]TCPConnection, error) {
-	invalid := errors.New("invalid Darwin socket table")
-	if len(table) < 24 {
-		return nil, invalid
+	generation, records, err := darwinSocketRecords(table)
+	if err != nil {
+		return nil, err
 	}
-	headerSize := int(binary.NativeEndian.Uint32(table[:4]))
-	if headerSize < 24 || (headerSize+7)&^7 > len(table) {
-		return nil, invalid
-	}
-	generation := binary.NativeEndian.Uint64(table[8:16])
 	var pcb, socket []byte
 	var connections []TCPConnection
 	zones := map[uint16]string{}
-	complete := headerSize == len(table)
-	for offset := (headerSize + 7) &^ 7; offset < len(table); {
-		if len(table)-offset < 8 {
-			return nil, invalid
+	for record, err := range records {
+		if err != nil {
+			return nil, err
 		}
-		size := int(binary.NativeEndian.Uint32(table[offset:]))
-		aligned := (size + 7) &^ 7
-		if size < 8 || aligned > len(table)-offset {
-			return nil, invalid
-		}
-		if size == 24 && offset+size == len(table) { // final xinpgen
-			complete = true
-			break
-		}
-		record := table[offset : offset+size]
-		offset += aligned
 		switch binary.NativeEndian.Uint32(record[4:8]) {
-		case 0x010: // XSO_INPCB / xinpcb_n
-			if size < 104 {
-				return nil, invalid
-			}
+		case darwinRecordPCB:
 			pcb, socket = record, nil
-		case 0x001: // XSO_SOCKET / xsocket_n
-			if size < 76 {
-				return nil, invalid
-			}
+		case darwinRecordSocket:
 			socket = record
 		case 0x020: // XSO_TCPCB / xtcpcb_n: t_state follows t_segq, t_dupacks and four timers
-			if size < 40 {
-				return nil, invalid
+			if len(record) < 40 {
+				return nil, errors.New("invalid Darwin socket table")
 			}
 			entry, owner := pcb, socket
 			pcb, socket = nil, nil
@@ -191,9 +137,6 @@ func darwinTCPConnections(table []byte) ([]TCPConnection, error) {
 				PID:    int(pid),
 			})
 		}
-	}
-	if !complete {
-		return nil, invalid
 	}
 	return connections, nil
 }

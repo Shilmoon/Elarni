@@ -1,4 +1,3 @@
-import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/tunnel_channel.dart';
@@ -7,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'elarni_app_test.dart' show desktopPreferences;
 import 'support/fake_tunnel_control.dart';
 
 // A file of its own: the app keeps the resolved language in a global, which
@@ -86,14 +86,7 @@ void main() {
     addTearDown(tester.platformDispatcher.clearLocalesTestValue);
     await tester.binding.setSurfaceSize(const Size(1200, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      DesktopIntegration.channel,
-      (call) async => call.method == 'getPreferences' ? '{}' : null,
-    );
-    addTearDown(
-      () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
+    desktopPreferences(tester);
 
     final control = FakeTunnelControl()
       ..settings = const TunnelSettings(monitoringEnabled: true);

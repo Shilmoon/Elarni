@@ -3,7 +3,8 @@
 Upstream: github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e (the
 version Vendor/Xray-core requires), joined to the build by `go.work`. Only the
 non-test sources are copied; the example, interop, integration-test, test-utility
-and mock directories are left out.
+and mock directories are left out, and so are the files for systems Elarni does not
+build for and for Go versions older than `go.mod` asks for.
 
 - `flow_controller_connection.go`: bytes that arrived on a stream count as read for
   the connection window, up to twice its maximum size. Before, bytes held unread by
@@ -27,8 +28,8 @@ and mock directories are left out.
   `Conn.PingSent` also tells when the PING was written. One the socket refused is queued again after
   50 ms (`pingRetryDelay`): at once, the refused packets filled the congestion window, and nothing
   new went out when the network was back. Tests: `ping_sent_test.go`, `ping_tracking_test.go`.
-- `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_nobufs_{unix,windows,other}.go`,
-  `sys_conn_netchange_{unix,windows,other}.go`: a send that fails with ENOBUFS (a full socket or
+- `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_nobufs_{unix,windows}.go`,
+  `sys_conn_netchange_{unix,windows}.go`: a send that fails with ENOBUFS (a full socket or
   interface queue, common on macOS and iOS) drops that packet instead of closing the connection.
   So does a send that fails with ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL or ENETDOWN (the
   interface, route or local address gone while the device moves between Wi-Fi and cellular;

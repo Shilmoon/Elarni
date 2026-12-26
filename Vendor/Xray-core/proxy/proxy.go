@@ -614,17 +614,8 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 		}
 		pad64 = randPad
 	}
-	maxPadding := int64(buf.Size - 21 - contentLen)
-	if maxPadding < 0 {
-		maxPadding = 0
-	}
-	if pad64 < 0 {
-		pad64 = 0
-	}
-	if pad64 > maxPadding {
-		pad64 = maxPadding
-	}
-	paddingLen := int32(pad64)
+	maxPadding := max(int64(buf.Size-21-contentLen), 0)
+	paddingLen := int32(min(max(pad64, 0), maxPadding))
 	newbuffer := buf.New()
 	if userUUID != nil {
 		newbuffer.Write(*userUUID)

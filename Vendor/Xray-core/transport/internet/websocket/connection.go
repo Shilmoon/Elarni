@@ -14,8 +14,6 @@ import (
 
 var _ buf.Writer = (*connection)(nil)
 
-const maxHeartbeatPeriodSeconds uint32 = 86400
-
 // connection is a wrapper for net.Conn over WebSocket connection.
 // remoteAddr is used to pass "virtual" remote IP addresses in X-Forwarded-For.
 // so we shouldn't directly read it form conn.
@@ -35,9 +33,8 @@ func NewConnection(conn *websocket.Conn, remoteAddr net.Addr, extraReader io.Rea
 		closeCh:    make(chan struct{}),
 	}
 	if heartbeatPeriod != 0 {
-		period := min(heartbeatPeriod, maxHeartbeatPeriodSeconds)
 		go func() {
-			ticker := time.NewTicker(time.Duration(period) * time.Second)
+			ticker := time.NewTicker(time.Duration(heartbeatPeriod) * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
@@ -108,9 +105,7 @@ func (c *connection) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 func (c *connection) Close() error {
 	c.closeOnce.Do(func() {
-		if c.closeCh != nil {
-			close(c.closeCh)
-		}
+		close(c.closeCh)
 	})
 	var errs []interface{}
 	if err := c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second*5)); err != nil {

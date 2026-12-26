@@ -52,11 +52,6 @@ func init() {
 	xray.SetPolicyReleaseStageProvider(func() string { return policyReleaseStage })
 }
 
-// CurrentReleasePolicyCapabilities returns the build-time intersected policy capability vector.
-func CurrentReleasePolicyCapabilities() xray.PolicyCapabilities {
-	return xray.ActivePolicyReleaseCapabilities()
-}
-
 func logRecoveredPanic(boundary string, recovered any) {
 	stack := string(debug.Stack())
 	log.Record(&log.GeneralMessage{
@@ -156,7 +151,7 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		if err != nil {
 			return encodeInvokeResponse(nil, err)
 		}
-		if payload.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
+		if payload.PolicyGroupImportVersion > 0 && xray.ActivePolicyReleaseCapabilities().ClashGroupImport < 1 {
 			return encodeInvokeResponse(nil, fmt.Errorf("%w: policy_runtime_unsupported", share.ErrUnsupportedPolicyGroupImport))
 		}
 		opts := share.ClientImportOptions{
@@ -164,23 +159,15 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 			AllowBuiltinProbeSubstitution: payload.AllowBuiltinProbeSubstitution,
 		}
 		result, err := share.ImportFeedProfilesWithOptions(payload.Text, payload.SourceURL, opts)
-		if payload.MigrationHeaders == nil && payload.Headers != nil {
-			payload.MigrationHeaders = map[string]string{}
-			for _, key := range []string{"new-url", "new-domain", "fallback-url"} {
-				if value, ok := payload.Headers[key]; ok {
-					payload.MigrationHeaders[key] = value
-				}
-			}
-		}
 		if err == nil && payload.Headers != nil {
 			result.Provider = share.ReadProviderReply(payload.Headers, result)
 		}
 		if err == nil && payload.SourceURL != "" {
 			// An invalid move hint is ignored so the parsed servers still apply.
-			if newURL, hintErr := share.SubscriptionMigrationURL(payload.SourceURL, result.Migration, payload.MigrationHeaders); hintErr == nil {
+			if newURL, hintErr := share.SubscriptionMigrationURL(payload.SourceURL, result.Migration, payload.Headers); hintErr == nil {
 				result.NewSourceURL = newURL
 			}
-			result.FallbackURL = share.SubscriptionFallbackURL(payload.SourceURL, result.Migration, payload.MigrationHeaders)
+			result.FallbackURL = share.SubscriptionFallbackURL(payload.SourceURL, result.Migration, payload.Headers)
 		}
 		return encodeInvokeResponse(result, err)
 	case LibXrayMethodNormalizeClientInput:
@@ -649,20 +636,20 @@ func invokePing(payload json.RawMessage) string {
 	if err := ctx.Err(); err != nil {
 		return encodeInvokeResponse(nil, errors.New(probe.Code(err)))
 	}
+	if request.RunningCore && (request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath) {
+		return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
+	}
+	if request.PacketPath && (request.ConfigJSON != "" || request.Proxy != "") {
+		return encodeInvokeResponse(nil, errors.New("invalid_packet_probe"))
+	}
 	if request.Transfer {
 		return invokeTransfer(ctx, request)
 	}
 	if request.RunningCore {
-		if request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath {
-			return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
-		}
 		delay, delays, err := xray.PingRunningCore(ctx, request.OutboundTag, request.Timeout, request.URL, request.Method, request.Samples, expected)
 		return encodeInvokeResponse(&PingResponse{Delay: delay, Exit: exit(err), Delays: delays}, err)
 	}
 	if request.PacketPath {
-		if request.ConfigJSON != "" || request.Proxy != "" {
-			return encodeInvokeResponse(nil, errors.New("invalid_packet_probe"))
-		}
 		ctx, recorder := probe.New(ctx, "")
 		probe.Emit(ctx, "request_begin", nil, 0)
 		delay, delays, err := nodep.MeasureContext(ctx, request.Timeout, request.URL, "", request.Method, request.Mode, request.Samples, expected)
@@ -683,7 +670,7 @@ func invokePing(payload json.RawMessage) string {
 		}
 		return encodeInvokeResponse(&PingResponse{Delay: delay, Diagnostics: diagnostic, Exit: exit(err), Delays: delays}, err)
 	}
-	delay, delays, diagnostic, err := xray.PingJSONWithPreparation(ctx, request.ConfigJSON, request.Timeout, request.URL, request.Proxy, request.Method, request.Mode, request.DiagnosticVariant, request.Samples,
+	delay, delays, diagnostic, err := xray.PingJSONWithPreparation(ctx, request.ConfigJSON, request.Timeout, request.URL, request.Proxy, request.Method, request.Mode, request.Samples,
 		func() (func(), error) { return prepareProbeAssets(request.AndroidAssetDirectory) }, expected)
 	if err != nil {
 		err = fmt.Errorf("%s", diagnostic.Code)
@@ -706,16 +693,10 @@ func invokeTransfer(ctx context.Context, request PingRequest) string {
 			Verdict: result.Verdict, TransferBytes: result.Bytes}, err)
 	}
 	if request.RunningCore {
-		if request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath {
-			return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
-		}
 		result, err := xray.TransferRunningCore(ctx, request.OutboundTag, request.URL, limits)
 		return respond(result, nil, err)
 	}
 	if request.PacketPath {
-		if request.ConfigJSON != "" || request.Proxy != "" {
-			return encodeInvokeResponse(nil, errors.New("invalid_packet_probe"))
-		}
 		return respond(nodep.MeasureTransferContext(ctx, request.URL, "", limits), nil, nil)
 	}
 	result, diagnostic, err := xray.TransferJSONWithPreparation(ctx, request.ConfigJSON,
@@ -765,7 +746,7 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 		return encodeInvokeNoDataResponse(err)
 	}
 	if hasPolicyManifest {
-		caps := CurrentReleasePolicyCapabilities()
+		caps := xray.ActivePolicyReleaseCapabilities()
 		if caps.Manifest < xray.PolicyManifestVersion {
 			return encodeInvokeNoDataResponse(fmt.Errorf("%w: policy manifest disabled in this release stage", xray.ErrPolicyRuntimeUnsupported))
 		}
@@ -819,7 +800,7 @@ func invokePolicyCapabilities(payload json.RawMessage) string {
 	if err := xray.DecodeEmptyPayload(payload, string(LibXrayMethodPolicyCapabilities)); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}
-	caps := CurrentReleasePolicyCapabilities()
+	caps := xray.ActivePolicyReleaseCapabilities()
 	return encodeInvokeResponse(&caps, nil)
 }
 

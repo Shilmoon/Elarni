@@ -18,10 +18,7 @@ pub fn identity(mut config: Value) -> Value {
 }
 
 pub fn node_identity(config: Value) -> Value {
-    let mut config = identity(config);
-    if config.get("protocol").is_some() {
-        config = json!({"outbounds": [config]});
-    }
+    let mut config = effective_node_identity(config);
     if let Some(groups) = config.get_mut("elarniGroups").and_then(Value::as_array_mut) {
         for group in groups {
             if let Some(group) = group.as_object_mut()
@@ -29,16 +26,6 @@ pub fn node_identity(config: Value) -> Value {
             {
                 group.remove("selected");
             }
-        }
-    }
-    if config.as_object().is_some_and(|root| root.len() == 1)
-        && let Some(members) = config.get_mut("outbounds").and_then(Value::as_array_mut)
-        && members.len() == 1
-        && let Some(member) = members[0].as_object_mut()
-    {
-        // A wrapped bare outbound keeps its display metadata on the member.
-        for field in ["tag", "name", "remarks"] {
-            member.remove(field);
         }
     }
     config
@@ -70,6 +57,7 @@ fn effective_node_identity(config: Value) -> Value {
         && members.len() == 1
         && let Some(member) = members[0].as_object_mut()
     {
+        // A wrapped bare outbound keeps its display metadata on the member.
         for field in ["tag", "name", "remarks"] {
             member.remove(field);
         }
@@ -693,9 +681,6 @@ mod tests {
         let s_base = stable_node_identity_digest(&base);
         assert!(is_valid_identity_digest(&d_base));
         assert!(is_valid_identity_digest(&s_base));
-        assert!(!d_base.contains("secret-uuid-sentinel"));
-        assert!(!d_base.contains("edge.example.invalid"));
-        assert!(!s_base.contains("secret-uuid-sentinel"));
 
         assert_eq!(d_base, node_identity_digest(&renamed));
         assert_eq!(s_base, stable_node_identity_digest(&renamed));

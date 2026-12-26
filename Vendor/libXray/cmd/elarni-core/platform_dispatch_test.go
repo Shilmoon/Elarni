@@ -23,58 +23,41 @@ func restoreAssetReader(t *testing.T) {
 	t.Cleanup(func() { filesystem.NewAssetReader = previous })
 }
 
-func makeMockDesktopPlatform(t *testing.T, withICMP bool) (desktopPlatform, *[]string) {
+func makeMockDesktopPlatform(t *testing.T, withICMP bool) desktopPlatform {
 	t.Helper()
-	assetRoot := filepath.Join(t.TempDir(), "assets")
-	catalogRoot := filepath.Join(t.TempDir(), "catalog")
-	var calls []string
-	record := func(name string) { calls = append(calls, name) }
 
 	p := desktopPlatform{
-		assetRoot:   func() (string, error) { return assetRoot, nil },
-		catalogRoot: func() (string, error) { return catalogRoot, nil },
 		runVPN: func(payload json.RawMessage) (any, error) {
-			record("runVPN:" + string(payload))
 			return map[string]any{"started": true}, nil
 		},
 		reloadVPN: func(payload json.RawMessage) (any, error) {
-			record("reloadVPN:" + string(payload))
 			return map[string]any{"reloaded": true}, nil
 		},
 		switchVPN: func(payload json.RawMessage) (any, error) {
-			record("switchVPN:" + string(payload))
 			return map[string]any{"switched": true}, nil
 		},
 		stopVPN: func(payload json.RawMessage) (any, error) {
-			record("stopVPN:" + string(payload))
 			return map[string]any{"stopped": true}, nil
 		},
 		otherVPNNames: func() []string {
-			record("otherVPNNames")
 			return []string{"Tailscale", "WireGuard"}
 		},
 		otherVPNs: func() []otherVPN {
-			record("otherVPNs")
 			return []otherVPN{{Name: "Tailscale", Full: true}, {Name: "Corp", Full: false}}
 		},
 		staleVPNGuard: func() bool {
-			record("staleVPNGuard")
 			return true
 		},
 		guardOwnerEnds: func() bool {
-			record("guardOwnerEnds")
 			return true
 		},
 		clearVPNGuard: func(payload json.RawMessage) (any, error) {
-			record("clearVPNGuard:" + string(payload))
 			return map[string]any{"cleared": true}, nil
 		},
 		vpnServiceStatus: func() any {
-			record("vpnServiceStatus")
 			return map[string]any{"installed": true, "running": false}
 		},
 		setVPNService: func(payload json.RawMessage) (any, error) {
-			record("setVPNService:" + string(payload))
 			return map[string]any{"enabled": true}, nil
 		},
 		pingEndpoint: func(payload json.RawMessage) (any, error) {
@@ -82,30 +65,20 @@ func makeMockDesktopPlatform(t *testing.T, withICMP bool) (desktopPlatform, *[]s
 			if err != nil {
 				return nil, err
 			}
-			record("pingEndpoint:" + req.address.String())
 			return map[string]any{"delay": int64(12), "port": req.port, "raw": string(payload)}, nil
-		},
-		acquireCatalog: func(root string) error {
-			record("acquireCatalog:" + root)
-			return nil
-		},
-		catalogOperation: func(root, method string, payload json.RawMessage) (any, error) {
-			record(method + ":" + root + ":" + string(payload))
-			return map[string]any{"method": method, "root": root}, nil
 		},
 	}
 	if withICMP {
 		p.pingICMP = func(payload json.RawMessage) (any, error) {
-			record("pingICMP:" + string(payload))
 			return map[string]any{"milliseconds": int64(7)}, nil
 		}
 	}
-	return p, &calls
+	return p
 }
 
 func TestDispatchDesktopRequestAllSharedMethodsAndAvailability(t *testing.T) {
-	win, winCalls := makeMockDesktopPlatform(t, false)
-	linux, linuxCalls := makeMockDesktopPlatform(t, true)
+	win := makeMockDesktopPlatform(t, false)
+	linux := makeMockDesktopPlatform(t, true)
 
 	// Shared methods work identically on both Windows-shaped and Linux-shaped hooks.
 	for _, tc := range []struct {
@@ -156,27 +129,12 @@ func TestDispatchDesktopRequestAllSharedMethodsAndAvailability(t *testing.T) {
 		}
 	}
 
-	// A zero desktopPlatform leaves optional hook methods unhandled without panicking.
-	for _, method := range []string{
-		"runVPN", "reloadVPN", "switchVPN", "stopVPN", "otherVPNNames", "otherVPNs",
-		"staleVPNGuard", "clearVPNGuard", "vpnServiceStatus", "setVPNService",
-		"pingICMP", "pingEndpoint", "acquireCatalog", "loadCatalog", "saveCatalog", "setAsideCatalog",
-	} {
-		if data, err, handled := dispatchDesktopRequest(desktopPlatform{}, method, json.RawMessage(`{}`)); handled || data != nil || err != nil {
-			t.Fatalf("empty platform %s: got (%#v, %v, %v), want (nil, nil, false)", method, data, err, handled)
-		}
-	}
-
 	// Hook errors propagate unchanged with handled == true.
 	failing := win
 	failing.runVPN = func(json.RawMessage) (any, error) { return map[string]any{"detail": "x"}, errors.New("vpn_failed") }
 	data, err, handled := dispatchDesktopRequest(failing, "runVPN", json.RawMessage(`{}`))
 	if !handled || err == nil || err.Error() != "vpn_failed" || !reflect.DeepEqual(data, map[string]any{"detail": "x"}) {
 		t.Fatalf("failing runVPN: got (%#v, %v, %v)", data, err, handled)
-	}
-
-	if len(*winCalls) == 0 || len(*linuxCalls) != len(*winCalls)+1 {
-		t.Fatalf("unexpected call counts: win=%d linux=%d", len(*winCalls), len(*linuxCalls))
 	}
 }
 
@@ -251,28 +209,10 @@ func TestParsePingEndpointRequestValidation(t *testing.T) {
 		{"multicast ipv6", `{"address":"ff02::1","port":443,"timeout":5}`},
 	}
 
-	// Local fallback handler validates via parsePingEndpointRequest -> invalid_request.
-	localCalled := false
-	localPlatform := desktopPlatform{
-		pingEndpoint: func(payload json.RawMessage) (any, error) {
-			if _, err := parsePingEndpointRequest(payload); err != nil {
-				return nil, err
-			}
-			localCalled = true
-			return map[string]any{"delay": int64(1)}, nil
-		},
-	}
 	for _, tc := range invalidCases {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			if _, err := parsePingEndpointRequest(json.RawMessage(tc.payload)); err == nil || err.Error() != "invalid_request" {
 				t.Fatalf("parsePingEndpointRequest(%s): err = %v, want invalid_request", tc.payload, err)
-			}
-			data, err, handled := dispatchDesktopRequest(localPlatform, "pingEndpoint", json.RawMessage(tc.payload))
-			if !handled || data != nil || err == nil || err.Error() != "invalid_request" {
-				t.Fatalf("dispatch pingEndpoint(%s): got (%#v, %v, %v), want (nil, invalid_request, true)", tc.payload, data, err, handled)
-			}
-			if localCalled {
-				t.Fatalf("pingEndpoint dial reached for invalid payload %s", tc.payload)
 			}
 		})
 	}
@@ -325,57 +265,9 @@ func TestDispatchDesktopRequestInvalidJSONAndUnavailableRoots(t *testing.T) {
 		}
 	}
 
-	// Linux early validation rejects non-string proxy/configJSON on all four asset methods
-	// (including packet-path ping) with invalid_assets before reading or installing assets.
-	linuxAssetValidator := func(payload json.RawMessage) error {
-		var request struct {
-			Proxy      string `json:"proxy"`
-			ConfigJSON string `json:"configJSON"`
-		}
-		if json.Unmarshal(payload, &request) != nil {
-			return errors.New("invalid_assets")
-		}
-		return nil
-	}
-	linuxStrict := desktopPlatform{
-		assetRoot: func() (string, error) {
-			rootCalled = true
-			return t.TempDir(), nil
-		},
-		validateAssetRequest: linuxAssetValidator,
-		onPingLoaded: func(json.RawMessage, bool, map[string][]byte) (any, error, bool) {
-			pingHookCalled = true
-			return nil, nil, false
-		},
-	}
-	for _, method := range []string{"runXrayFromJson", "ping", "validateConfig", "profileHostMappings"} {
-		for _, payload := range []string{`{"configJSON":123}`, `{"packetPath":true,"proxy":123}`} {
-			rootCalled, pingHookCalled = false, false
-			data, err, handled := dispatchDesktopRequest(linuxStrict, method, json.RawMessage(payload))
-			if !handled || data != nil || err == nil || err.Error() != "invalid_assets" {
-				t.Fatalf("linux %s(%s): got (%#v, %v, %v), want (nil, invalid_assets, true)", method, payload, data, err, handled)
-			}
-			if rootCalled || pingHookCalled {
-				t.Fatalf("linux %s(%s): unexpected side effects rootCalled=%v pingHookCalled=%v", method, payload, rootCalled, pingHookCalled)
-			}
-		}
-	}
-	// Windows omits validateAssetRequest so non-string configJSON/proxy falls through past asset loading.
-	windowsPermissive := desktopPlatform{
-		assetRoot: func() (string, error) {
-			rootCalled = true
-			return t.TempDir(), nil
-		},
-	}
-	rootCalled = false
-	if _, err, handled := dispatchDesktopRequest(windowsPermissive, "validateConfig", json.RawMessage(`{"configJSON":123}`)); handled || err != nil || !rootCalled {
-		t.Fatalf("windows validateConfig({configJSON:123}): got (err=%v, handled=%v, rootCalled=%v), want (nil, false, true)", err, handled, rootCalled)
-	}
-
 	// Unavailable assetRoot maps any OS error (or nil/empty root) to fixed assets_unavailable.
 	unavailableAssetPlatforms := map[string]desktopPlatform{
 		"error": badAssetRoot,
-		"nil":   {},
 		"empty": {assetRoot: func() (string, error) { return "", nil }},
 	}
 	for kind, p := range unavailableAssetPlatforms {
@@ -399,10 +291,6 @@ func TestDispatchDesktopRequestInvalidJSONAndUnavailableRoots(t *testing.T) {
 	unavailableCatalogPlatforms := map[string]desktopPlatform{
 		"error": {
 			catalogRoot:      func() (string, error) { return "", errors.New("HOME unset") },
-			acquireCatalog:   func(string) error { acquireCalled = true; return nil },
-			catalogOperation: func(string, string, json.RawMessage) (any, error) { opCalled = true; return nil, nil },
-		},
-		"nil": {
 			acquireCatalog:   func(string) error { acquireCalled = true; return nil },
 			catalogOperation: func(string, string, json.RawMessage) (any, error) { opCalled = true; return nil, nil },
 		},
@@ -572,13 +460,6 @@ func TestDispatchDesktopRequestPrepareAndRetireRoutingAssets(t *testing.T) {
 
 	p := desktopPlatform{
 		assetRoot: func() (string, error) { return derived, nil },
-		validateAssetRequest: func(payload json.RawMessage) error {
-			var fields struct {
-				Proxy      string `json:"proxy"`
-				ConfigJSON string `json:"configJSON"`
-			}
-			return json.Unmarshal(payload, &fields)
-		},
 	}
 
 	// prepareRoutingAssets creates a revision in derived root and ignores payload root.

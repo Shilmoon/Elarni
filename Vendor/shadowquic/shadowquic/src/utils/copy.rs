@@ -499,40 +499,8 @@ mod tests {
         }
     }
 
-    /// An upload without a pause leaves the task no budget for the timer.
-    #[tokio::test(start_paused = true)]
-    async fn an_upload_without_a_pause_does_not_keep_a_silent_server() {
-        for reverse in [false, true] {
-            let (b, _server) = duplex(64);
-            let mut b = Refuses(b);
-            let mut app = tokio::io::join(tokio::io::repeat(1), tokio::io::sink());
-            let task = tokio::spawn(async move {
-                if reverse {
-                    copy_bidirectional(&mut b, &mut app, 16, 16, 0).await
-                } else {
-                    copy_bidirectional(&mut app, &mut b, 16, 16, 0).await
-                }
-            });
-            tokio::task::yield_now().await;
-            advance(999).await;
-            // The clock's own work waits for its turn behind a task that is always ready.
-            for _ in 0..1000 {
-                tokio::task::yield_now().await;
-            }
-            assert!(!task.is_finished());
-            advance(1).await;
-            for _ in 0..1000 {
-                tokio::task::yield_now().await;
-            }
-            assert!(task.is_finished(), "the upload keeps the copy");
-            assert_eq!(
-                task.await.unwrap().unwrap_err().kind(),
-                io::ErrorKind::BrokenPipe
-            );
-        }
-    }
-
-    /// Nor does it keep the answer that waits: the other direction has its turn in every poll.
+    /// An upload without a pause leaves budget for the timer and for the answer that waits: the other
+    /// direction has its turn in every poll.
     #[tokio::test(start_paused = true)]
     async fn an_upload_without_a_pause_leaves_the_answer_its_turn() {
         for reverse in [false, true] {

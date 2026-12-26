@@ -9,10 +9,6 @@ Version links compare each release with the preceding tag.
 
 ### Changed
 
-- Builds with jemalloc carry the allocator settings `narenas:1,dirty_decay_ms:1000,muzzy_decay_ms:0`:
-  freed memory goes back to the system after 1 s instead of 10 s, from one arena. On a
-  multi-gigabit transfer the server's peak memory drops from about 140 MB to about 50 MB at
-  equal throughput and CPU use. The `_RJEM_MALLOC_CONF` environment variable overrides them.
 - UDP over stream keeps at most 256 streams open per connection and closes the least recently
   used ones; a destination whose stream was closed gets a new one with its next datagram.
 - The direct outbound no longer binds or resolves the address named in a UDP association

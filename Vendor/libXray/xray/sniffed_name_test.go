@@ -14,65 +14,8 @@ import (
 
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
-	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/proxy"
 )
-
-func unusedPort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
-}
-
-// nameServer answers A and AAAA queries from records (name without the final dot to an address of
-// either family) and everything else empty, on a loopback UDP port it returns.
-func nameServer(t *testing.T, records map[string]string) int {
-	t.Helper()
-	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { socket.Close() })
-	go func() {
-		packet := make([]byte, 1500)
-		for {
-			n, from, err := socket.ReadFrom(packet)
-			if err != nil {
-				return
-			}
-			var parser dnsmessage.Parser
-			header, err := parser.Start(packet[:n])
-			if err != nil {
-				continue
-			}
-			question, err := parser.Question()
-			if err != nil {
-				continue
-			}
-			answer := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, RecursionAvailable: true})
-			answer.StartQuestions()
-			answer.Question(question)
-			answer.StartAnswers()
-			name := question.Name.String()
-			address := net.ParseIP(records[name[:len(name)-1]])
-			if ipv4 := address.To4(); ipv4 != nil && question.Type == dnsmessage.TypeA {
-				answer.AResource(dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-					dnsmessage.AResource{A: [4]byte(ipv4)})
-			} else if ipv4 == nil && address != nil && question.Type == dnsmessage.TypeAAAA {
-				answer.AAAAResource(dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
-					dnsmessage.AAAAResource{AAAA: [16]byte(address.To16())})
-			}
-			if reply, err := answer.Finish(); err == nil {
-				socket.WriteTo(reply, from)
-			}
-		}
-	}()
-	return socket.LocalAddr().(*net.UDPAddr).Port
-}
 
 // appLooksUp asks instance's DNS for names, as an app does through the tunnel before it connects.
 func appLooksUp(t *testing.T, instance *core.Instance, names ...string) {
@@ -93,8 +36,8 @@ func TestServerGetsTheSniffedNameWhileDirectKeepsTheIP(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "site") }))
 	defer site.Close()
 	siteURL, _ := url.Parse(site.URL)
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
-	names := nameServer(t, map[string]string{"named.test": "2001:db8::1", "looped.test": "2001:db8::1", "named4.test": "192.0.2.1"})
+	clientPort, serverPort := freePort(t), freePort(t)
+	names := newPathNames(t, "names", map[string]string{"named.test": "2001:db8::1", "looped.test": "2001:db8::1", "named4.test": "192.0.2.1"}).port
 	// server-in stands in for the remote server: only a request that names the site reaches it.
 	instance, err := StartXrayFromJSON(fmt.Sprintf(`{
 		"dns": {"tag": "names", "servers": [{"address": "127.0.0.1", "port": %d}], "useSystemHosts": false},
@@ -148,7 +91,7 @@ func TestServerGetsTheIPOfAPinnedName(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "site") }))
 	defer site.Close()
 	siteURL, _ := url.Parse(site.URL)
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
+	clientPort, serverPort := freePort(t), freePort(t)
 	// server-in refuses the name, as a server that resolves it elsewhere would; only a request for
 	// the pinned address reaches the site.
 	instance, err := StartXrayFromJSON(fmt.Sprintf(`{
@@ -232,9 +175,9 @@ func TestServerGetsTheIPv4AddressOfADisguisedConnection(t *testing.T) {
 			}()
 		}
 	}()
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
+	clientPort, serverPort := freePort(t), freePort(t)
 	// The decoy is a real site with its own address, and somebody on the device has looked it up.
-	dnsPort := nameServer(t, map[string]string{"decoy.test": "192.0.2.9"})
+	dnsPort := newPathNames(t, "names", map[string]string{"decoy.test": "192.0.2.9"}).port
 	// server-in refuses the name, as a server that looks it up reaches the site, and dials an IP.
 	instance, err := StartXrayFromJSON(fmt.Sprintf(`{
 		"dns": {"tag": "names", "servers": [{"address": "127.0.0.1", "port": %d}], "useSystemHosts": false},
@@ -289,8 +232,8 @@ func TestServerGetsTheAddressANameDoesNotDescribe(t *testing.T) {
 	named := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "by name") }))
 	defer named.Close()
 	namedURL, _ := url.Parse(named.URL)
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
-	names := nameServer(t, map[string]string{"elsewhere.test": "2001:db8::99", "real.test": "2001:db8::2"})
+	clientPort, serverPort := freePort(t), freePort(t)
+	names := newPathNames(t, "names", map[string]string{"elsewhere.test": "2001:db8::99", "real.test": "2001:db8::2"}).port
 	// server-in stands in for the remote server: a request for the dialed address reaches the
 	// origin, one that names real.test the host a lookup of that name leads to, any other name
 	// nothing, as a server that looks one up reaches another host.

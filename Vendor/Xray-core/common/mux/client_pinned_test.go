@@ -28,6 +28,17 @@ func (p *heldProxy) Process(ctx context.Context, _ *transport.Link, _ internet.D
 	return nil
 }
 
+func (p *heldProxy) nextDial(t *testing.T, what string) context.Context {
+	t.Helper()
+	select {
+	case ctx := <-p.dialed:
+		return ctx
+	case <-time.After(5 * time.Second):
+		t.Fatal(what)
+		return nil
+	}
+}
+
 type flowDNS struct{ dns.Client }
 
 // Elarni: a mux worker connects to its server outside any flow, and a core that holds the rules
@@ -59,12 +70,7 @@ func TestAMuxWorkerDialsByWhatTheFlowItWasMadeForIsPinnedTo(t *testing.T) {
 	if err := manager.Dispatch(flow, &transport.Link{Reader: reader, Writer: writer}); err != nil {
 		t.Fatal(err)
 	}
-	var worker context.Context
-	select {
-	case worker = <-proxy.dialed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the worker did not start its connection")
-	}
+	worker := proxy.nextDial(t, "the worker did not start its connection")
 	if got := dns.FlowClient(worker, nil); got != dns.Client(client) {
 		t.Fatalf("the worker's connection resolves names by %v, want the DNS of the flow it was made for", got)
 	}
@@ -174,12 +180,7 @@ func TestMuxPreservesOwnerAndProbeAndIsolatesWorkers(t *testing.T) {
 	// 1. Policy probe preserves BOTH logical owner and probe identity, is unpooled, and cancels
 	// when the probe context ends.
 	cancelProbe, _, _ := dispatchAs(g1, true)
-	var probeWorkerCtx context.Context
-	select {
-	case probeWorkerCtx = <-p.dialed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("probe worker did not dial")
-	}
+	probeWorkerCtx := p.nextDial(t, "probe worker did not dial")
 	if gotOwner, ok := routing.FlowOwnerFromContext(probeWorkerCtx); !ok || gotOwner != g1 {
 		t.Fatalf("probe worker owner = (%+v, %v), want %+v", gotOwner, ok, g1)
 	}
@@ -201,12 +202,7 @@ func TestMuxPreservesOwnerAndProbeAndIsolatesWorkers(t *testing.T) {
 
 	// 2. Non-probe G1 flow dials a non-probe G1 worker; a second G1 flow reuses that worker.
 	dispatchAs(g1, false)
-	var g1WorkerCtx context.Context
-	select {
-	case g1WorkerCtx = <-p.dialed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("G1 worker did not dial")
-	}
+	g1WorkerCtx := p.nextDial(t, "G1 worker did not dial")
 	if gotOwner, ok := routing.FlowOwnerFromContext(g1WorkerCtx); !ok || gotOwner != g1 || session.IsProbe(g1WorkerCtx) {
 		t.Fatalf("G1 worker = (owner=%+v, ok=%v, probe=%v)", gotOwner, ok, session.IsProbe(g1WorkerCtx))
 	}
@@ -219,22 +215,14 @@ func TestMuxPreservesOwnerAndProbeAndIsolatesWorkers(t *testing.T) {
 
 	// 3. G2 and Recovery flows never share G1's worker and each carries its own owner key.
 	dispatchAs(g2, false)
-	select {
-	case g2WorkerCtx := <-p.dialed:
-		if gotOwner, ok := routing.FlowOwnerFromContext(g2WorkerCtx); !ok || gotOwner != g2 || session.IsProbe(g2WorkerCtx) {
-			t.Fatalf("G2 worker = (owner=%+v, ok=%v, probe=%v)", gotOwner, ok, session.IsProbe(g2WorkerCtx))
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("G2 flow shared G1 worker instead of dialing its own")
+	g2WorkerCtx := p.nextDial(t, "G2 flow shared G1 worker instead of dialing its own")
+	if gotOwner, ok := routing.FlowOwnerFromContext(g2WorkerCtx); !ok || gotOwner != g2 || session.IsProbe(g2WorkerCtx) {
+		t.Fatalf("G2 worker = (owner=%+v, ok=%v, probe=%v)", gotOwner, ok, session.IsProbe(g2WorkerCtx))
 	}
 
 	dispatchAs(rec, false)
-	select {
-	case recWorkerCtx := <-p.dialed:
-		if gotOwner, ok := routing.FlowOwnerFromContext(recWorkerCtx); !ok || gotOwner != rec || session.IsProbe(recWorkerCtx) {
-			t.Fatalf("Recovery worker = (owner=%+v, ok=%v, probe=%v)", gotOwner, ok, session.IsProbe(recWorkerCtx))
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Recovery flow shared policy worker instead of dialing its own")
+	recWorkerCtx := p.nextDial(t, "Recovery flow shared policy worker instead of dialing its own")
+	if gotOwner, ok := routing.FlowOwnerFromContext(recWorkerCtx); !ok || gotOwner != rec || session.IsProbe(recWorkerCtx) {
+		t.Fatalf("Recovery worker = (owner=%+v, ok=%v, probe=%v)", gotOwner, ok, session.IsProbe(recWorkerCtx))
 	}
 }

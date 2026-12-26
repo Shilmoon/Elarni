@@ -16,16 +16,9 @@ import (
 func flowOfAFailingDial(t *testing.T, credit int64, prepare func(*client, *connection), during func(*client)) (old *connection, log *dialLog, flow stat.Connection, left time.Duration, err error) {
 	t.Helper()
 	c := pooledClient(t, newRelay(t, limitedEchoServer(t, credit).Addr()))
-	held, err := c.tcp(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { held.Close() })
-	if err := echoes(held); err != nil {
-		t.Fatal(err)
-	}
+	openEchoing(t, c)
 	log = newDialLog(t, redialServer(t))
-	log.cut.Store(true)
+	log.Cut.Store(true)
 	redirect(c, log.dest(), nil)
 	old, _, _ = c.state()
 	prepare(c, old)
@@ -40,7 +33,7 @@ func flowOfAFailingDial(t *testing.T, credit int64, prepare func(*client, *conne
 		defer close(ended)
 		flow, err = c.tcp(ctx)
 	}()
-	for ctx.Err() == nil && len(log.dials()) == 0 {
+	for ctx.Err() == nil && len(log.Dials()) == 0 {
 		time.Sleep(time.Millisecond)
 	}
 	during(c)
@@ -71,7 +64,7 @@ func TestAFlowWhoseDialFailedLeavesAFullOldConnection(t *testing.T) {
 			if n := old.streams.Load(); n != 1 {
 				t.Errorf("the old connection has %d streams, want only the held one", n)
 			}
-			if n := len(log.dials()); n != 1 {
+			if n := len(log.Dials()); n != 1 {
 				t.Errorf("%d dials, want only the failed one", n)
 			}
 		})
@@ -109,7 +102,7 @@ func TestAFlowWhoseDialFailedTakesAFreeStreamOfTheOldConnection(t *testing.T) {
 			if n := old.streams.Load(); n != 2 {
 				t.Errorf("the old connection has %d streams, want the held one and the flow's", n)
 			}
-			if n := len(log.dials()); n != 1 {
+			if n := len(log.Dials()); n != 1 {
 				t.Errorf("%d dials, want only the failed one", n)
 			}
 		})

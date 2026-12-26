@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	mrand "math/rand/v2"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -418,7 +417,6 @@ type ClientUDPSession struct {
 	clientSessionID  uint64
 	nextPacketID     atomic.Uint64
 	clientBodyCipher cipher.AEAD
-	sessionMu        sync.Mutex
 	current          atomic.Pointer[serverSessionState]
 	old              atomic.Pointer[serverSessionState]
 }
@@ -487,10 +485,7 @@ func (s *ClientUDPSession) lookupOrPrepareServerSession(sessionID uint64, now in
 	}, true, nil
 }
 
-func (s *ClientUDPSession) commitServerSession(candidate *serverSessionState, isNew bool, packetID uint64, now int64) error {
-	s.sessionMu.Lock()
-	defer s.sessionMu.Unlock()
-
+func (s *ClientUDPSession) commitServerSession(candidate *serverSessionState, packetID uint64, now int64) error {
 	cur := s.current.Load()
 	if cur != nil && cur.sessionID == candidate.sessionID {
 		if !cur.check(packetID) {
@@ -513,12 +508,6 @@ func (s *ClientUDPSession) commitServerSession(candidate *serverSessionState, is
 		old.add(packetID)
 		old.lastSeen.Store(now)
 		return nil
-	}
-
-	// If lookup matched an existing session that has since been rotated out by newer sessions,
-	// do not re-promote the detached session over newer ones.
-	if !isNew {
-		return errors.New("server session rotated out before commit")
 	}
 
 	if old != nil && now-old.lastSeen.Load() < 60 {
@@ -683,13 +672,8 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		if err != nil {
 			return DecodedUDPPacket{}, err
 		}
-		if !isNew {
-			s.sessionMu.Lock()
-			ok := st.check(packetID)
-			s.sessionMu.Unlock()
-			if !ok {
-				return DecodedUDPPacket{}, ErrPacketIdNotUnique
-			}
+		if !isNew && !st.check(packetID) {
+			return DecodedUDPPacket{}, ErrPacketIdNotUnique
 		}
 
 		decoded, err := parsePlainUDPPacket(sessionID, packetID, plain[16:])
@@ -704,7 +688,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 			return DecodedUDPPacket{}, errors.New("client session ID mismatch")
 		}
 
-		if err := s.commitServerSession(st, isNew, packetID, now); err != nil {
+		if err := s.commitServerSession(st, packetID, now); err != nil {
 			return DecodedUDPPacket{}, err
 		}
 
@@ -722,13 +706,8 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 	if err != nil {
 		return DecodedUDPPacket{}, err
 	}
-	if !isNew {
-		s.sessionMu.Lock()
-		ok := st.check(packetID)
-		s.sessionMu.Unlock()
-		if !ok {
-			return DecodedUDPPacket{}, ErrPacketIdNotUnique
-		}
+	if !isNew && !st.check(packetID) {
+		return DecodedUDPPacket{}, ErrPacketIdNotUnique
 	}
 	bodyAead := st.cipher
 
@@ -751,7 +730,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		return DecodedUDPPacket{}, errors.New("client session ID mismatch")
 	}
 
-	if err := s.commitServerSession(st, isNew, packetID, now); err != nil {
+	if err := s.commitServerSession(st, packetID, now); err != nil {
 		return DecodedUDPPacket{}, err
 	}
 

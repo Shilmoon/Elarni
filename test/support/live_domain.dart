@@ -67,15 +67,15 @@ typedef FixtureCase = ({
 });
 
 /// The golden cases of native/elarni-domain/tests/fixtures/[file], which the
-/// Rust tests pin to the library.
-List<FixtureCase> fixtureCases(String file) {
+/// Rust tests pin to the library; [key] is the list they are in.
+List<FixtureCase> fixtureCases(String file, {String key = 'cases'}) {
   final decoded = catalogMap(
     jsonDecode(
       File('native/elarni-domain/tests/fixtures/$file').readAsStringSync(),
     ),
   );
   return [
-    for (final item in catalogList(decoded['cases']))
+    for (final item in catalogList(decoded[key]))
       (
         name: item['name']! as String,
         operation: item['operation'] as String? ?? '',

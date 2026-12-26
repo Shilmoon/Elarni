@@ -8,6 +8,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/subscription_domain.dart';
+import 'support/tun_guard_fixture.dart';
 
 final class _ContractCore implements Process {
   _ContractCore(this._onLine) {
@@ -148,9 +149,7 @@ void main() {
       CatalogMap catalog = _seedCatalog();
       DesktopRequest? domainIO;
       if (name == 'valid_validate_config') {
-        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-        bindPort = probe.port;
-        await probe.close();
+        bindPort = await freeLoopbackPort();
         final cfg = payload['configJSON']! as String;
         catalog = _seedCatalog(port: bindPort, selected: 'n1', subs: [{'id': 'local-1', 'name': 'Local', 'nodes': [
           {'id': 'n1', 'name': 'One', 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'freedom', 'tag': 'one'}]}},

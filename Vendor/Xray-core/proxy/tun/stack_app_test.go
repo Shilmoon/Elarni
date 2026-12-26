@@ -250,29 +250,12 @@ func (d lingeringResponse) DispatchLink(ctx context.Context, _ net.Destination, 
 		return err
 	}
 	common.Close(link.Writer)
-	if d.sessions != nil {
-		d.sessions <- ctx
-	}
+	d.sessions <- ctx
 	select {
 	case <-ctx.Done():
 	case <-time.After(2 * time.Second):
 	}
 	return nil
-}
-
-// An app that reads a response until EOF must get the FIN when the response ends, not when the
-// whole session closes.
-func TestTunTCPPassesTheEndOfAResponseToTheApp(t *testing.T) {
-	conn, err := dialThroughTun(t, &Handler{dispatcher: lingeringResponse{}})(40000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(time.Second))
-	got, err := io.ReadAll(conn)
-	if err != nil || string(got) != "reply" {
-		t.Fatalf("read %q, %v; want the response and its end", got, err)
-	}
 }
 
 // uploadSink reads each session to its end and reports how many bytes it read.

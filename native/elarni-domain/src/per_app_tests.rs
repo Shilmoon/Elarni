@@ -94,287 +94,139 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
     }))
     .unwrap();
 
+    let proxy = |text: &str, http_port: u16, http_enabled: bool| {
+        json!({
+            "op": "validateProxy",
+            "text": text,
+            "socksPort": 10890,
+            "httpPort": http_port,
+            "httpInboundEnabled": http_enabled,
+        })
+    };
+    let settings = |platform: &str, processes: &[&str]| {
+        json!({
+            "op": "validateSettings",
+            "platform": platform,
+            "mode": "bypass",
+            "processes": processes,
+            "targets": {},
+            "xrayTunEnabled": true,
+        })
+    };
+
     vec![
         // --- validateProxy ---
         (
             "proxy: valid socks5 ipv4 loopback",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://127.0.0.1:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://127.0.0.1:1080", 10891, false),
         ),
         (
             "proxy: dot-segment path normalized to root still rejected",
-            json!({
-                "op": "validateProxy",
-                "text": "http://localhost:8000/abc/..",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://localhost:8000/abc/..", 10891, false),
         ),
         (
             "proxy: empty userinfo marker rejected",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://@localhost:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://@localhost:1080", 10891, false),
         ),
         (
             "proxy: port above 65535 rejected",
-            json!({
-                "op": "validateProxy",
-                "text": "http://localhost:65536",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://localhost:65536", 10891, false),
         ),
         (
             "proxy: negative port rejected",
-            json!({
-                "op": "validateProxy",
-                "text": "http://localhost:-1",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://localhost:-1", 10891, false),
         ),
         (
             "proxy: signed positive port rejected",
-            json!({
-                "op": "validateProxy",
-                "text": "http://localhost:+80",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://localhost:+80", 10891, false),
         ),
         (
             "proxy: oversized port overflow rejected without throwing",
-            json!({
-                "op": "validateProxy",
-                "text": "http://example.org:999999999999999999999999",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://example.org:999999999999999999999999", 10891, false),
         ),
         (
             "proxy: backslash normalized path rejected before url parse",
-            json!({
-                "op": "validateProxy",
-                "text": "http://localhost:8080\\abc\\..",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://localhost:8080\\abc\\..", 10891, false),
         ),
         (
             "proxy: valid trimmed socks localhost uppercase",
-            json!({
-                "op": "validateProxy",
-                "text": " socks://LOCALHOST:1080 ",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy(" socks://LOCALHOST:1080 ", 10891, false),
         ),
         (
             "proxy: valid http ipv6 loopback",
-            json!({
-                "op": "validateProxy",
-                "text": "http://[::1]:8080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": true,
-            }),
+            proxy("http://[::1]:8080", 10891, true),
         ),
         (
             "proxy: valid socks5 127/8 loopback",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://127.8.9.10:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://127.8.9.10:1080", 10891, false),
         ),
         (
             "proxy: valid http default port 80",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://127.0.0.1", 10891, false),
         ),
         (
             "proxy: valid http trailing slash",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1:3128/",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://127.0.0.1:3128/", 10891, false),
         ),
         (
             "proxy: http port allowed when http inbound disabled",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1:10891",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://127.0.0.1:10891", 10891, false),
         ),
         (
             "proxy: reject https scheme",
-            json!({
-                "op": "validateProxy",
-                "text": "https://127.0.0.1:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("https://127.0.0.1:1080", 10891, false),
         ),
         (
             "proxy: reject missing scheme",
-            json!({
-                "op": "validateProxy",
-                "text": "127.0.0.1:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("127.0.0.1:1080", 10891, false),
         ),
         (
             "proxy: reject embedded space",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://127.0.0.1:1080 x",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://127.0.0.1:1080 x", 10891, false),
         ),
         (
             "proxy: reject non-loopback ip",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://192.0.2.1:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://192.0.2.1:1080", 10891, false),
         ),
         (
             "proxy: reject remote hostname",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://proxy.example:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://proxy.example:1080", 10891, false),
         ),
         (
             "proxy: reject socks without port",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://127.0.0.1",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://127.0.0.1", 10891, false),
         ),
         (
             "proxy: reject port zero",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1:0",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://127.0.0.1:0", 10891, false),
         ),
         (
             "proxy: reject userinfo",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://user:secret@127.0.0.1:1080",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://user:secret@127.0.0.1:1080", 10891, false),
         ),
         (
             "proxy: reject non-root path",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1:8080/path",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://127.0.0.1:8080/path", 10891, false),
         ),
         (
             "proxy: reject query string",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1:8080?x=1",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://127.0.0.1:8080?x=1", 10891, false),
         ),
         (
             "proxy: reject fragment",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1:8080#frag",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("http://127.0.0.1:8080#frag", 10891, false),
         ),
         (
             "proxy: reject own socks port",
-            json!({
-                "op": "validateProxy",
-                "text": "socks5://127.0.0.1:10890",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": false,
-            }),
+            proxy("socks5://127.0.0.1:10890", 10891, false),
         ),
         (
             "proxy: reject own enabled http port",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1:10891",
-                "socksPort": 10890,
-                "httpPort": 10891,
-                "httpInboundEnabled": true,
-            }),
+            proxy("http://127.0.0.1:10891", 10891, true),
         ),
         (
             "proxy: reject own enabled http default port 80",
-            json!({
-                "op": "validateProxy",
-                "text": "http://127.0.0.1",
-                "socksPort": 10890,
-                "httpPort": 80,
-                "httpInboundEnabled": true,
-            }),
+            proxy("http://127.0.0.1", 80, true),
         ),
         // --- validateSettings ---
         (
@@ -496,91 +348,35 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
         ),
         (
             "settings: reject empty children rule",
-            json!({
-                "op": "validateSettings",
-                "platform": "linux",
-                "mode": "bypass",
-                "processes": ["children:"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("linux", &["children:"]),
         ),
         (
             "settings: reject children unknown owner",
-            json!({
-                "op": "validateSettings",
-                "platform": "linux",
-                "mode": "bypass",
-                "processes": ["children:-1"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("linux", &["children:-1"]),
         ),
         (
             "settings: reject linux flatpak rule on macos",
-            json!({
-                "op": "validateSettings",
-                "platform": "macos",
-                "mode": "bypass",
-                "processes": ["flatpak:org.mozilla.firefox"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("macos", &["flatpak:org.mozilla.firefox"]),
         ),
         (
             "settings: reject windows service rule on linux",
-            json!({
-                "op": "validateSettings",
-                "platform": "linux",
-                "mode": "bypass",
-                "processes": ["service:BITS"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("linux", &["service:BITS"]),
         ),
         (
             "settings: reject windows path on macos",
-            json!({
-                "op": "validateSettings",
-                "platform": "macos",
-                "mode": "bypass",
-                "processes": ["C:\\Apps\\Browser.exe"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("macos", &["C:\\Apps\\Browser.exe"]),
         ),
         (
             "settings: reject mac bundle on linux",
-            json!({
-                "op": "validateSettings",
-                "platform": "linux",
-                "mode": "bypass",
-                "processes": ["/Applications/Browser.app/"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("linux", &["/Applications/Browser.app/"]),
         ),
         (
             "settings: reject unix path on windows",
-            json!({
-                "op": "validateSettings",
-                "platform": "windows",
-                "mode": "bypass",
-                "processes": ["/usr/bin/curl"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("windows", &["/usr/bin/curl"]),
         ),
         (
             "settings: reject android non-package rule",
-            json!({
-                "op": "validateSettings",
-                "platform": "android",
-                "mode": "bypass",
-                "processes": ["com.a.app", "children:com.example.app"],
-                "targets": {},
-                "xrayTunEnabled": true,
-            }),
+            settings("android", &["com.a.app", "children:com.example.app"]),
         ),
         (
             "settings: android clean deduplicates and drops self package",
@@ -870,7 +666,7 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
         ),
         // --- remapTargets ---
         (
-            "remapTargets: direct id wins, then identity fallback, missing becomes routing",
+            "remapTargets: shown id wins, hidden or missing becomes routing",
             json!({
                 "op": "remapTargets",
                 "targets": {
@@ -888,29 +684,7 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
                     "old-h": "hidden-h",
                 },
                 "shownNodeIds": ["new-a", "new-b"],
-                "identityFallback": {
-                    "old-a": "new-a",
-                    "old-b": "new-b",
-                },
                 "processes": ["com.gone", "com.hidden", "com.id", "com.both", "com.same", "com.direct", "com.proxy"],
-            }),
-        ),
-        (
-            "remapTargets: hidden direct id falls back to shown same-config server",
-            json!({
-                "op": "remapTargets",
-                "targets": {
-                    "com.config": "node:dev-b",
-                    "com.id": "node:dev-h",
-                },
-                "nodeIdMap": {
-                    "dev-h": "hidden-h",
-                },
-                "shownNodeIds": ["new-b", "new-h"],
-                "identityFallback": {
-                    "dev-b": "new-b",
-                    "dev-h": "new-h",
-                },
             }),
         ),
         (
@@ -1138,6 +912,18 @@ fn compiler_and_per_app_process_rule_parity() {
 
 #[test]
 fn boundaries_count_node_id_and_profile_size() {
+    let settings = |processes: Value, targets: Value| {
+        let (status, reply) = call(json!({
+            "op": "validateSettings",
+            "platform": "android",
+            "mode": "bypass",
+            "processes": processes,
+            "targets": targets,
+            "xrayTunEnabled": true,
+        }));
+        assert_eq!(status, ELARNI_STATUS_OK);
+        reply
+    };
     // 256 rules accepted; 257 rules refused with "count"; 257 + bad rule refused with rule error first.
     let valid_256: Vec<String> = (1..=MAX_PER_APP_RULES)
         .map(|i| format!("com.example.app{i}"))
@@ -1145,38 +931,16 @@ fn boundaries_count_node_id_and_profile_size() {
     let valid_257: Vec<String> = (1..=MAX_PER_APP_RULES + 1)
         .map(|i| format!("com.example.app{i}"))
         .collect();
-    let (status, ok_256) = call(json!({
-        "op": "validateSettings",
-        "platform": "android",
-        "mode": "bypass",
-        "processes": valid_256,
-        "targets": {},
-        "xrayTunEnabled": true,
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
+    let ok_256 = settings(json!(valid_256), json!({}));
     assert_eq!(ok_256["ok"], json!(true));
 
-    let (_, too_many) = call(json!({
-        "op": "validateSettings",
-        "platform": "android",
-        "mode": "bypass",
-        "processes": valid_257,
-        "targets": {},
-        "xrayTunEnabled": true,
-    }));
+    let too_many = settings(json!(valid_257), json!({}));
     assert_eq!(too_many["ok"], json!(false));
     assert_eq!(too_many["cause"], json!("count"));
 
     let mut bad_after_257 = valid_257.clone();
     bad_after_257.push("bad name".to_owned());
-    let (_, bad_beats_count) = call(json!({
-        "op": "validateSettings",
-        "platform": "android",
-        "mode": "bypass",
-        "processes": bad_after_257,
-        "targets": {},
-        "xrayTunEnabled": true,
-    }));
+    let bad_beats_count = settings(json!(bad_after_257), json!({}));
     assert_eq!(bad_beats_count["ok"], json!(false));
     assert_eq!(bad_beats_count["cause"], json!("androidPackages"));
     assert_eq!(bad_beats_count["rule"], json!("bad name"));
@@ -1184,24 +948,10 @@ fn boundaries_count_node_id_and_profile_size() {
     // node:<id> 1..=128 bytes accepted; 129 bytes rejected.
     let node_128 = format!("node:{}", "x".repeat(MAX_PER_APP_NODE_ID_BYTES));
     let node_129 = format!("node:{}", "x".repeat(MAX_PER_APP_NODE_ID_BYTES + 1));
-    let (_, ok_node) = call(json!({
-        "op": "validateSettings",
-        "platform": "android",
-        "mode": "bypass",
-        "processes": ["com.a.app"],
-        "targets": {"com.a.app": node_128},
-        "xrayTunEnabled": true,
-    }));
+    let ok_node = settings(json!(["com.a.app"]), json!({"com.a.app": node_128}));
     assert_eq!(ok_node["ok"], json!(true));
 
-    let (_, bad_node) = call(json!({
-        "op": "validateSettings",
-        "platform": "android",
-        "mode": "bypass",
-        "processes": ["com.a.app"],
-        "targets": {"com.a.app": node_129},
-        "xrayTunEnabled": true,
-    }));
+    let bad_node = settings(json!(["com.a.app"]), json!({"com.a.app": node_129}));
     assert_eq!(bad_node["ok"], json!(false));
     assert_eq!(bad_node["cause"], json!("target"));
 
@@ -1293,8 +1043,6 @@ fn ffi_rejects_malformed_shapes_with_invalid_argument() {
         json!({"op": "remapTargets", "targets": [], "nodeIdMap": {}}),
         json!({"op": "remapTargets", "targets": {}, "nodeIdMap": []}),
         json!({"op": "remapTargets", "targets": {}, "nodeIdMap": [["a", "b"]]}),
-        json!({"op": "remapTargets", "targets": {}, "nodeIdMap": {}, "identityFallback": []}),
-        json!({"op": "remapTargets", "targets": {}, "nodeIdMap": {}, "identityFallback": null}),
         // Unknown fields (deny_unknown_fields) and cross-op field leaks on every op.
         json!({"op": "validateProxy", "text": "socks5://127.0.0.1:1080", "unknown": 1}),
         json!({"op": "validateProxy", "text": "socks5://127.0.0.1:1080", "deletedNodeIds": []}),

@@ -18,7 +18,6 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -55,39 +54,15 @@ func TestTunnelLookupsReuseAnswersWithinTheirTTL(t *testing.T) {
 	go pipeTUN(clientTun, serverTun)
 	go pipeTUN(serverTun, clientTun)
 
-	dnsAddress, dnsFamily := convertToFullAddr(netip.MustParseAddrPort("10.29.0.1:53"))
-	dnsSocket, err := gonet.DialUDP(serverStack, &dnsAddress, nil, dnsFamily)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dnsSocket.Close()
 	var queries atomic.Int32
-	go func() {
-		buffer := make([]byte, 2048)
-		for {
-			n, from, err := dnsSocket.ReadFrom(buffer)
-			if err != nil {
-				return
-			}
-			var request dns.Msg
-			if request.Unpack(buffer[:n]) != nil {
-				continue
-			}
-			queries.Add(1)
-			response := new(dns.Msg)
-			response.SetReply(&request)
-			for _, q := range request.Question {
-				ttl := uint32(60)
-				if q.Name == "short.test." {
-					ttl = 0
-				}
-				response.Answer = append(response.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.ParseIP("192.0.2.29")})
-			}
-			if packet, err := response.Pack(); err == nil {
-				dnsSocket.WriteTo(packet, from)
-			}
+	serveDNS(t, serverStack, func(q dns.Question) []dns.RR {
+		queries.Add(1)
+		ttl := uint32(60)
+		if q.Name == "short.test." {
+			ttl = 0
 		}
-	}()
+		return []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.ParseIP("192.0.2.29")}}
+	})
 
 	lookup := func(host string) {
 		t.Helper()

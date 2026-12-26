@@ -7,82 +7,23 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/apernet/quic-go/http3"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/internal/udptest"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-// silentSocket takes datagrams and never answers, as an address without a route does.
-type silentSocket struct {
-	net.PacketConn
-	received atomic.Int32
-}
-
-func listenSilent(t *testing.T, network, address string) (*silentSocket, error) {
-	socket, err := net.ListenPacket(network, address)
-	if err != nil {
-		return nil, err
-	}
-	s := &silentSocket{PacketConn: socket}
-	t.Cleanup(func() { socket.Close() })
-	go func() {
-		packet := make([]byte, 65535)
-		for {
-			if _, _, err := socket.ReadFrom(packet); err != nil {
-				return
-			}
-			s.received.Add(1)
-		}
-	}()
-	return s, nil
-}
-
-// settled returns how many datagrams arrived once none came for 100 ms.
-func (s *silentSocket) settled() int32 {
-	for {
-		n := s.received.Load()
-		time.Sleep(100 * time.Millisecond)
-		if s.received.Load() == n {
-			return n
-		}
-	}
-}
-
-// loopbackNames is the core's DNS: every name has ::1 and then 127.0.0.1.
-type loopbackNames struct{}
-
-func (loopbackNames) Type() interface{} { return dns.ClientType() }
-func (loopbackNames) Start() error      { return nil }
-func (loopbackNames) Close() error      { return nil }
-func (loopbackNames) LookupIP(_ string, option dns.IPOption) ([]net.IP, uint32, error) {
-	var ips []net.IP
-	if option.IPv6Enable {
-		ips = append(ips, net.IPv6loopback)
-	}
-	if option.IPv4Enable {
-		ips = append(ips, net.IPv4(127, 0, 0, 1).To4())
-	}
-	return ips, 60, nil
-}
-
-func loopbackNamesContext() context.Context {
-	return internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return loopbackNames{}, nil })
-}
-
 // silentIPv6Server runs a Hysteria server on 127.0.0.1 and a silent socket on [::1] at the
 // same port.
-func silentIPv6Server(t *testing.T) (*silentSocket, xnet.Port) {
+func silentIPv6Server(t *testing.T) (*udptest.SilentSocket, xnet.Port) {
 	for range 20 {
-		silent, err := listenSilent(t, "udp6", "[::1]:0")
+		silent, err := udptest.ListenSilent(t, "udp6", "[::1]:0")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,7 +81,7 @@ func TestDialReachesTheNextAddressOfTheServerName(t *testing.T) {
 	dial := func() time.Duration {
 		t.Helper()
 		started := time.Now()
-		conn, err := Dial(loopbackNamesContext(), dest, ipv6First(nameClient(t)))
+		conn, err := Dial(udptest.LoopbackNamesContext(), dest, ipv6First(nameClient(t)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,19 +92,19 @@ func TestDialReachesTheNextAddressOfTheServerName(t *testing.T) {
 	if took := dial(); took > dialTimeout {
 		t.Fatalf("connected after %v, budget %v", took, dialTimeout)
 	}
-	tried := silent.settled()
+	tried := silent.Settled()
 	if tried == 0 {
 		t.Fatal("the dial did not start with the IPv6 address")
 	}
 	if took := dial(); took >= dialTimeout/2 {
 		t.Fatalf("the next dial took %v: it waited for the silent address", took)
 	}
-	if silent.settled() != tried {
+	if silent.Settled() != tried {
 		t.Fatal("the next dial tried the silent address before the one that answered")
 	}
 	internet.SocketPathChanged()
 	dial()
-	if silent.settled() == tried {
+	if silent.Settled() == tried {
 		t.Fatal("after a network change the dial did not start with the IPv6 address")
 	}
 }
@@ -184,11 +125,11 @@ func TestDialStopsAtAServerThatRefusesThePassword(t *testing.T) {
 	if alone == nil || !strings.Contains(alone.Error(), "auth failed") {
 		t.Fatalf("a dial of the server's address with a wrong password gave %v", alone)
 	}
-	_, err := Dial(loopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-refused.test"), port), wrongPassword())
+	_, err := Dial(udptest.LoopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-refused.test"), port), wrongPassword())
 	if err == nil || err.Error() != alone.Error() {
 		t.Fatalf("the name's dial gave %v, the address's %v", err, alone)
 	}
-	if tried := silent.settled(); tried != 0 {
+	if tried := silent.Settled(); tried != 0 {
 		t.Fatalf("the dial went on to the name's other address (%d datagrams)", tried)
 	}
 }
@@ -199,19 +140,19 @@ func TestDialNamesEachSilentAddressOfTheServerName(t *testing.T) {
 	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
 	dialTimeout = time.Second
 	t.Cleanup(internet.SetUDPAttemptStagger(200 * time.Millisecond))
-	var v4, v6 *silentSocket
+	var v4, v6 *udptest.SilentSocket
 	for v4 == nil {
 		var err error
-		if v6, err = listenSilent(t, "udp6", "[::1]:0"); err != nil {
+		if v6, err = udptest.ListenSilent(t, "udp6", "[::1]:0"); err != nil {
 			t.Fatal(err)
 		}
-		if v4, err = listenSilent(t, "udp4", strings.Replace(v6.LocalAddr().String(), "[::1]", "127.0.0.1", 1)); err != nil {
+		if v4, err = udptest.ListenSilent(t, "udp4", strings.Replace(v6.LocalAddr().String(), "[::1]", "127.0.0.1", 1)); err != nil {
 			v6.Close()
 		}
 	}
 	port := xnet.Port(v6.LocalAddr().(*net.UDPAddr).Port)
 	started := time.Now()
-	_, err := Dial(loopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-silent.test"), port), nameClient(t))
+	_, err := Dial(udptest.LoopbackNamesContext(), xnet.UDPDestination(xnet.DomainAddress("hysteria-silent.test"), port), nameClient(t))
 	if took := time.Since(started); took > dialTimeout+500*time.Millisecond {
 		t.Fatalf("failed after %v, budget %v", took, dialTimeout)
 	}
@@ -224,7 +165,7 @@ func TestDialNamesEachSilentAddressOfTheServerName(t *testing.T) {
 			t.Errorf("the error does not name %s: %v", address, err)
 		}
 	}
-	if v6.settled() == 0 || v4.settled() == 0 {
+	if v6.Settled() == 0 || v4.Settled() == 0 {
 		t.Fatal("an address was not tried")
 	}
 }

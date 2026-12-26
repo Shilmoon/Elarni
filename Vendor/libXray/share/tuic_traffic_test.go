@@ -3,17 +3,11 @@ package share
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +32,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy/socks"
@@ -69,16 +64,14 @@ func TestImportedTUICClientsCarryLoopbackTraffic(t *testing.T) {
 	}
 }
 
-// SMTP, IMAP and MySQL servers greet first; their clients send nothing until then.
-func TestTUICServerFirstProtocols(t *testing.T) {
-	profile := tuicTrafficFixture(t, "127.0.0.1", "native")
-	client, stop := startTrafficCore(t, profile)
-	defer stop()
+// bannerListener greets the one connection it takes, and answers nothing else.
+func bannerListener(t *testing.T) net.Addr {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	t.Cleanup(func() { listener.Close() })
 	go func() {
 		peer, err := listener.Accept()
 		if err != nil {
@@ -88,9 +81,40 @@ func TestTUICServerFirstProtocols(t *testing.T) {
 		peer.Write([]byte("220 synthetic banner\r\n"))
 		io.Copy(io.Discard, peer)
 	}()
+	return listener.Addr()
+}
+
+// fallbackListener is a target only a direct fallback reaches: it reports a connection and echoes.
+func fallbackListener(t *testing.T) (net.Addr, <-chan struct{}) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	reached := make(chan struct{}, 1)
+	go func() {
+		peer, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer peer.Close()
+		reached <- struct{}{}
+		peer.SetDeadline(time.Now().Add(2 * time.Second))
+		io.Copy(peer, peer)
+	}()
+	return listener.Addr(), reached
+}
+
+// SMTP, IMAP and MySQL servers greet first; their clients send nothing until then.
+func TestTUICServerFirstProtocols(t *testing.T) {
+	profile := tuicTrafficFixture(t, "127.0.0.1", "native")
+	client, stop := startTrafficCore(t, profile)
+	defer stop()
+	target := bannerListener(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := core.Dial(ctx, client, xnet.DestinationFromAddr(listener.Addr()))
+	conn, err := core.Dial(ctx, client, xnet.DestinationFromAddr(target))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,14 +180,7 @@ func TestServerFirstAfterClientHalfClose(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			imported, err := ImportClientProfiles(string(input))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var profile object
-			if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-				t.Fatal(err)
-			}
+			profile := importedTrafficProfile(t, string(input))
 			socksPort := trafficPort(t)
 			profile["inbounds"] = []any{object{"listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": object{"auth": "noauth"}}}
 			_, stopClient := startTrafficCore(t, profile)
@@ -176,27 +193,14 @@ func TestServerFirstAfterClientHalfClose(t *testing.T) {
 // serverFirstAfterHalfClose half-closes a SOCKS stream through port before
 // sending anything and expects the destination's greeting back.
 func serverFirstAfterHalfClose(t *testing.T, port int) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	go func() {
-		peer, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer peer.Close()
-		peer.Write([]byte("220 synthetic banner\r\n"))
-		io.Copy(io.Discard, peer)
-	}()
+	target := bannerListener(t)
 	control, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer control.Close()
 	control.SetDeadline(time.Now().Add(5 * time.Second))
-	dest := xnet.DestinationFromAddr(listener.Addr())
+	dest := xnet.DestinationFromAddr(target)
 	if _, err := socks.ClientHandshake(&protocol.RequestHeader{Command: protocol.RequestCommandTCP, Address: dest.Address, Port: dest.Port}, control, control); err != nil {
 		t.Fatal(err)
 	}
@@ -256,24 +260,8 @@ func TestTUICAuthenticationTLSAndRequiredSocketFailures(t *testing.T) {
 			client, stop := startTrafficCore(t, profile)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			// A direct fallback would reach this independent listener and return the nonce.
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			reached := make(chan struct{}, 1)
-			go func() {
-				peer, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				defer peer.Close()
-				reached <- struct{}{}
-				peer.SetDeadline(time.Now().Add(2 * time.Second))
-				io.Copy(peer, peer)
-			}()
-			conn, err := core.Dial(ctx, client, xnet.DestinationFromAddr(listener.Addr()))
+			target, reached := fallbackListener(t)
+			conn, err := core.Dial(ctx, client, xnet.DestinationFromAddr(target))
 			if err == nil {
 				closeOnCancel := context.AfterFunc(ctx, func() { conn.Close() })
 				conn.Write([]byte("must-not-pass"))
@@ -494,23 +482,8 @@ func TestTUICUDPUpstreamChainTraffic(t *testing.T) {
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	reached := make(chan struct{}, 1)
-	go func() {
-		peer, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer peer.Close()
-		reached <- struct{}{}
-		peer.SetDeadline(time.Now().Add(2 * time.Second))
-		io.Copy(peer, peer)
-	}()
-	conn, err := core.Dial(ctx, client, xnet.DestinationFromAddr(listener.Addr()))
+	target, reached := fallbackListener(t)
+	conn, err := core.Dial(ctx, client, xnet.DestinationFromAddr(target))
 	if err != nil {
 		return
 	}
@@ -534,23 +507,8 @@ func tuicTrafficFixture(t *testing.T, host, mode string, expiry ...time.Time) ma
 	if len(expiry) != 0 {
 		notAfter = expiry[0]
 	}
-	pub, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certificate, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "tuic-fixture.example"},
-		DNSNames: []string{"tuic-fixture.example"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: notAfter,
-		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IsCA: true, BasicConstraintsValid: true},
-		&x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "tuic-fixture.example"}, IsCA: true, BasicConstraintsValid: true}, pub, private)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := x509.MarshalPKCS8PrivateKey(private)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})
+	generated, _ := cert.MustGenerate(nil, cert.CommonName("tuic-fixture.example"), cert.DNSNames("tuic-fixture.example"), cert.NotAfter(notAfter))
+	certPEM, keyPEM := generated.ToPEM()
 	port := trafficPort(t, host)
 	if binary := os.Getenv("ELARNI_TUIC_SERVER"); binary != "" {
 		dir := t.TempDir()
@@ -598,7 +556,7 @@ func tuicTrafficFixture(t *testing.T, host, mode string, expiry ...time.Time) ma
 			t.Fatal(err)
 		}
 		command := exec.Command(binary, arguments...)
-		output := &tuicFixtureLog{}
+		output := &lockedBuffer{}
 		command.Stdout, command.Stderr = output, output
 		t.Cleanup(func() {
 			if t.Failed() {
@@ -666,28 +624,8 @@ func tuicTrafficFixture(t *testing.T, host, mode string, expiry ...time.Time) ma
 		"streamSettings": map[string]any{"security": "tls", "tlsSettings": map[string]any{"serverName": "tuic-fixture.example", "alpn": []string{"h3"}, "disableSystemRoot": true,
 			"certificates": []any{map[string]any{"usage": "verify", "certificate": strings.Split(string(certPEM), "\n")}}}}}}}
 	raw, _ := json.Marshal(profile)
-	imported, err := ImportClientProfiles(string(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-		t.Fatal(err)
-	}
-	profile["log"] = map[string]any{"loglevel": "none"}
-	return profile
+	return importedTrafficProfile(t, string(raw))
 }
-
-type tuicFixtureLog struct {
-	mu sync.Mutex
-	bytes.Buffer
-}
-
-func (b *tuicFixtureLog) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.Buffer.Write(p)
-}
-func (b *tuicFixtureLog) String() string { b.mu.Lock(); defer b.mu.Unlock(); return b.Buffer.String() }
 
 type tuicServerTLS struct{ config *tls.Config }
 

@@ -29,26 +29,30 @@ type serviceFixture struct {
 
 func startServiceFixture(t *testing.T, users []string, own string) *serviceFixture {
 	t.Helper()
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatal(err)
-	}
-	fixture := &serviceFixture{name: `\\.\pipe\Elarni-VPN-Service-test-` + hex.EncodeToString(random[:])}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spawnChild := func() (windows.Handle, error) {
+	return startServiceFixtureWith(t, users, own, func() (windows.Handle, error) {
 		command := exec.Command(self, "-test.run=^$")
 		if err := command.Start(); err != nil {
 			return 0, err
 		}
 		t.Cleanup(func() { _ = command.Wait() })
 		return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(command.Process.Pid))
+	})
+}
+
+func startServiceFixtureWith(t *testing.T, users []string, own string, spawnChild func() (windows.Handle, error)) *serviceFixture {
+	t.Helper()
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		t.Fatal(err)
+	}
+	fixture := &serviceFixture{name: `\\.\pipe\Elarni-VPN-Service-test-` + hex.EncodeToString(random[:])}
+	stop, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	hooks := vpnServiceHooks{
 		own: own,
@@ -233,16 +237,7 @@ func TestVPNServiceUpdateHandleDeniesTerminateAndCapsConcurrency(t *testing.T) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
 	}
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatal(err)
-	}
-	fixture := &serviceFixture{name: `\\.\pipe\Elarni-VPN-Service-test-` + hex.EncodeToString(random[:])}
 	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,42 +263,7 @@ func TestVPNServiceUpdateHandleDeniesTerminateAndCapsConcurrency(t *testing.T) {
 		})
 		return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(cmd.Process.Pid))
 	}
-	hooks := vpnServiceHooks{
-		own: ownDigest(t),
-		start: func(pipe string, _ uint32) (windows.Handle, error) {
-			fixture.mu.Lock()
-			fixture.starts = append(fixture.starts, pipe)
-			fixture.mu.Unlock()
-			return spawnWaiting()
-		},
-		clear: func() error {
-			fixture.mu.Lock()
-			fixture.cleared++
-			fixture.mu.Unlock()
-			return nil
-		},
-		update: func(directory string, _ uint32) (windows.Handle, error) {
-			fixture.mu.Lock()
-			fixture.updates = append(fixture.updates, directory)
-			fixture.mu.Unlock()
-			return spawnWaiting()
-		},
-	}
-	ready := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- serveVPNService(fixture.name, []string{currentUserSID(t)}, hooks, stop, func() { close(ready) })
-	}()
-	select {
-	case <-ready:
-	case err := <-done:
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		windows.SetEvent(stop)
-		<-done
-		windows.CloseHandle(stop)
-	})
+	fixture := startServiceFixtureWith(t, []string{currentUserSID(t)}, ownDigest(t), spawnWaiting)
 
 	// 1. Update handle must NOT grant PROCESS_TERMINATE, and at most 1 global update child runs at once.
 	dir := t.TempDir()

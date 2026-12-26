@@ -68,7 +68,8 @@ type ProcessRuleCheckResponse struct {
 
 func invokeCheckProcessRules(payload json.RawMessage) string {
 	request, err := decodePayload[ProcessRuleCheckRequest](payload)
-	if err != nil || !validProcessRules(request.Rules, 256) || len(request.Apps) > 4096 {
+	if err != nil || len(request.Rules) > 256 || len(request.Apps) > 4096 ||
+		slices.ContainsFunc(request.Rules, func(rule string) bool { return !validProcessRule(rule) }) {
 		return encodeInvokeResponse(nil, errors.New("invalid_rules"))
 	}
 	response := checkProcessRules(request.Rules)
@@ -95,20 +96,7 @@ func sameProcessRules(rules, apps []string) map[string]string {
 	return same
 }
 
-// The same bounds as per-app settings: 256 rules of 1024 bytes without control characters. An
-// app list is longer.
-func validProcessRules(rules []string, most int) bool {
-	if len(rules) > most {
-		return false
-	}
-	for _, rule := range rules {
-		if !validProcessRule(rule) {
-			return false
-		}
-	}
-	return true
-}
-
+// The same bounds as per-app settings: 256 rules of 1024 bytes without control characters.
 func validProcessRule(rule string) bool {
 	return rule != "" && len(rule) <= 1024 && strings.TrimSpace(rule) == rule &&
 		strings.IndexFunc(rule, unicode.IsControl) < 0
@@ -121,7 +109,7 @@ func checkProcessRules(rules []string) ProcessRuleCheckResponse {
 	processes, err := listProcesses()
 	response := ProcessRuleCheckResponse{Rules: make([]ProcessRuleCheck, 0, len(rules)), Listed: err == nil}
 	for _, rule := range rules {
-		check := ProcessRuleCheck{Rule: rule, Warnings: processRuleWarnings(rule)}
+		check := ProcessRuleCheck{Rule: rule, Warnings: ruleWarnings(rule, true)}
 		if rule != "-1" {
 			matcher := router.NewProcessNameMatcher([]string{rule})
 			// The programs a "children:" rule's program starts are not versions of it.
@@ -218,10 +206,6 @@ func (v *ruleVersions) told() []ProcessRuleVersion {
 	return v.found
 }
 
-func processRuleWarnings(rule string) []ProcessRuleWarning {
-	return ruleWarnings(rule, true)
-}
-
 // ruleWarnings checks a rule; throughLinks tells a rule that routing also matches at the path its
 // links lead to, as it matches path rules (router.RuleLinkTarget).
 func ruleWarnings(rule string, throughLinks bool) (warnings []ProcessRuleWarning) {
@@ -233,7 +217,7 @@ func ruleWarnings(rule string, throughLinks bool) (warnings []ProcessRuleWarning
 		if inner == "" || inner == "-1" || strings.HasPrefix(inner, "children:") {
 			return nil
 		}
-		warnings := processRuleWarnings(inner)
+		warnings := ruleWarnings(inner, true)
 		for i := range warnings {
 			if warnings[i].Suggestion != "" {
 				warnings[i].Suggestion = "children:" + warnings[i].Suggestion

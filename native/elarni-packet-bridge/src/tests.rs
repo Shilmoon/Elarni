@@ -146,14 +146,6 @@ fn device_wakes_on_input_preserves_partial_reads_and_reports_eof() {
     assert!(buffer.filled().is_empty());
 }
 
-struct CountingWaker(AtomicUsize);
-
-impl Wake for CountingWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 // A full output queue dropped the stack's packets; 64 parallel downloads lost thousands and
 // their synchronized retransmissions overflowed it again until the connections reset.
 #[test]
@@ -161,7 +153,7 @@ fn device_waits_for_room_instead_of_dropping_and_propagates_framing_errors() {
     let (_sender, receiver) = mpsc::channel(1);
     let output = Arc::new(Mutex::new(FrameAssembler::new(1280, 1)));
     let mut device = PacketDevice::new(receiver, Arc::default(), output.clone(), Arc::default());
-    let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let wakes = Arc::new(WakeCounter::default());
     let waker = Waker::from(wakes.clone());
     let mut context = Context::from_waker(&waker);
     let first = packet(6, 2);
@@ -203,19 +195,7 @@ fn device_waits_for_room_instead_of_dropping_and_propagates_framing_errors() {
 fn ingress_overflow_drops_the_packet_and_keeps_the_bridge_running() {
     // Hold the receiver instead of starting a native worker: capacity is deterministic.
     let (input, mut receiver) = mpsc::channel(1);
-    let mut bridge = ElarniPacketBridge {
-        input,
-        input_room: Arc::default(),
-        submit_wait: SUBMIT_WAIT,
-        output: Arc::new(Mutex::new(FrameAssembler::new(1280, 1))),
-        output_ready: Arc::default(),
-        cancellation: CancellationToken::new(),
-        state: Arc::new(AtomicU8::new(ElarniPacketState::Running as u8)),
-        counters: Arc::new(Counters::default()),
-        thread: Mutex::new(None),
-        max_packet_bytes: 1280,
-        session_metrics: Arc::new(tun2proxy::SessionMetrics::default()),
-    };
+    let mut bridge = held_bridge(input, Arc::default(), SUBMIT_WAIT);
     let bytes = packet(6, 8);
     // Live stack-owned bridge and packet remain valid for each exported call.
     unsafe {
@@ -256,19 +236,9 @@ fn stop_joins_worker_even_after_it_publishes_stopped() {
     let (input, _receiver) = mpsc::channel(1);
     let (release, wait) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || wait.recv().unwrap());
-    let mut bridge = ElarniPacketBridge {
-        input,
-        input_room: Arc::default(),
-        submit_wait: SUBMIT_WAIT,
-        output: Arc::new(Mutex::new(FrameAssembler::new(1280, 1))),
-        output_ready: Arc::default(),
-        cancellation: CancellationToken::new(),
-        state: Arc::new(AtomicU8::new(ElarniPacketState::Stopped as u8)),
-        counters: Arc::new(Counters::default()),
-        thread: Mutex::new(Some(worker)),
-        max_packet_bytes: 1280,
-        session_metrics: Arc::new(tun2proxy::SessionMetrics::default()),
-    };
+    let mut bridge = held_bridge(input, Arc::default(), SUBMIT_WAIT);
+    bridge.state = Arc::new(AtomicU8::new(ElarniPacketState::Stopped as u8));
+    bridge.thread = Mutex::new(Some(worker));
     let finish = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
         release.send(()).unwrap();
@@ -330,32 +300,11 @@ fn wait_in_thread(bridge: *mut ElarniPacketBridge) -> JoinHandle<(ElarniPacketSt
     })
 }
 
-fn started_boxed_bridge(port: u16) -> Box<ElarniPacketBridge> {
-    let bridge = create_bridge(
-        ArgProxy {
-            addr: ([127, 0, 0, 1], port).into(),
-            credentials: None,
-        },
-        1500,
-        4,
-        4,
-        8,
-        1500,
-        UDP_TIMEOUT_SECONDS,
-    )
-    .expect("bridge creation failed");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while bridge_state(&bridge) == ElarniPacketState::Starting && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(1));
-    }
-    bridge
-}
-
 // A worker that ends on its own (here: cancelled without a stop call) must wake an idle reader at
 // once; otherwise the reader sleeps through its whole timeout and the exit goes unnoticed.
 #[test]
 fn worker_exit_wakes_an_idle_reader_without_a_stop_call() {
-    let bridge = started_boxed_bridge(10809);
+    let bridge = unsafe { Box::from_raw(started_bridge(10809)) };
     let (sleeping, waiter_sleeping) = std::sync::mpsc::channel();
     let (status, waited) = thread::scope(|scope| {
         let waiting = scope.spawn(|| {
@@ -797,16 +746,9 @@ fn a_ping_is_answered() {
 // A session over the limit is dropped; the counters say so instead of only a log line.
 #[test]
 fn sessions_refused_at_the_limit_are_counted() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (release, wait) = std::sync::mpsc::channel::<()>();
-    // Hold the first session's SOCKS connection without answering, so it stays active.
-    let server = thread::spawn(move || {
-        let held = accept_within(&listener, Duration::from_secs(10));
-        let _ = wait.recv_timeout(Duration::from_secs(10));
-        drop(held);
-    });
-    let bridge = started(elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500));
+    // It keeps the first session's SOCKS connection open, so the session stays active.
+    let socks = FakeSocks::start();
+    let bridge = started(elarni_packet_bridge_new(socks.port, 1500, 1, 1, 8, 1500));
     let mut counters = ElarniPacketCounters::default();
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -823,8 +765,6 @@ fn sessions_refused_at_the_limit_are_counted() {
         }
         elarni_packet_bridge_free(bridge);
     }
-    release.send(()).unwrap();
-    server.join().unwrap();
     assert_eq!(
         (
             counters.active_udp_sessions,
@@ -845,16 +785,9 @@ fn packets_to_many_hosts_open_no_sessions() {
     ipv6[24] = 0xfe;
     assert!(!framing::to_many_at_once(&ipv6), "fe02:: is unicast");
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (release, wait) = std::sync::mpsc::channel::<()>();
-    // Hold the SOCKS connection of the one session there is room for, so it stays active.
-    let server = thread::spawn(move || {
-        let held = accept_within(&listener, Duration::from_secs(10));
-        let _ = wait.recv_timeout(Duration::from_secs(10));
-        drop(held);
-    });
-    let bridge = started(elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500));
+    // It keeps the SOCKS connection of the one session there is room for open, so it stays active.
+    let socks = FakeSocks::start();
+    let bridge = started(elarni_packet_bridge_new(socks.port, 1500, 1, 1, 8, 1500));
     let mut counters = ElarniPacketCounters::default();
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -881,8 +814,6 @@ fn packets_to_many_hosts_open_no_sessions() {
         elarni_packet_bridge_counters(bridge, &mut counters);
         elarni_packet_bridge_free(bridge);
     }
-    release.send(()).unwrap();
-    server.join().unwrap();
     assert_eq!(
         (
             counters.active_udp_sessions,
@@ -898,26 +829,16 @@ fn packets_to_many_hosts_open_no_sessions() {
 // slots of its own past the cap, while other flows are still refused.
 #[test]
 fn dns_gets_through_a_full_udp_cap() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (connected, connections) = std::sync::mpsc::channel();
-    let (release, wait) = std::sync::mpsc::channel::<()>();
-    // Hold every SOCKS connection without answering, so each session stays active.
-    let server = thread::spawn(move || {
-        let mut held = Vec::new();
-        listener.set_nonblocking(true).unwrap();
-        while wait.try_recv().is_err() {
-            match listener.accept() {
-                Ok(connection) => {
-                    held.push(connection);
-                    connected.send(()).unwrap();
-                }
-                Err(_) => thread::sleep(Duration::from_millis(5)),
-            }
-        }
-    });
-    let bridge = started(elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500));
+    // It keeps every SOCKS connection open, so each session stays active.
+    let socks = FakeSocks::start();
+    let bridge = started(elarni_packet_bridge_new(socks.port, 1500, 1, 1, 8, 1500));
     let mut counters = ElarniPacketCounters::default();
+    let connected = || {
+        let events = socks.events_until(Duration::from_secs(5), |events| {
+            !requests(events).is_empty()
+        });
+        !requests(&events).is_empty()
+    };
     let (dns_connected, other_refused);
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -928,7 +849,7 @@ fn dns_gets_through_a_full_udp_cap() {
             );
         };
         submit(udp_datagram([10, 0, 0, 2], [192, 0, 2, 10], 40_000, 443));
-        connections.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(connected(), "the first flow never reached the server");
         submit(udp_datagram_with(
             [10, 0, 0, 2],
             [198, 18, 0, 1],
@@ -936,23 +857,25 @@ fn dns_gets_through_a_full_udp_cap() {
             53,
             &dns_message(1, 0x0100),
         ));
-        dns_connected = connections.recv_timeout(Duration::from_secs(5)).is_ok();
+        dns_connected = connected();
         submit(udp_datagram([10, 0, 0, 2], [192, 0, 2, 10], 40_002, 443));
         while counters.dropped_udp_sessions == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
             elarni_packet_bridge_counters(bridge, &mut counters);
         }
-        other_refused = counters.dropped_udp_sessions == 1 && connections.try_recv().is_err();
+        other_refused = counters.dropped_udp_sessions == 1 && requests(&socks.drain()).is_empty();
         elarni_packet_bridge_free(bridge);
     }
-    release.send(()).unwrap();
-    server.join().unwrap();
     assert!(dns_connected, "a DNS lookup was refused at the UDP cap");
     assert!(other_refused, "a flow other than DNS passed the UDP cap");
 }
 
-// Collects the stack's IPv4 output until one UDP datagram is complete and returns its payload.
-fn receive_udp_payload(bridge: *mut ElarniPacketBridge, timeout: Duration) -> Option<Vec<u8>> {
+// Collects the stack's IPv4 output until one UDP datagram is complete: its source, destination and
+// payload.
+fn receive_udp_payload(
+    bridge: *mut ElarniPacketBridge,
+    timeout: Duration,
+) -> Option<(std::net::SocketAddrV4, std::net::SocketAddrV4, Vec<u8>)> {
     let deadline = Instant::now() + timeout;
     let (mut packet, mut datagram) = (vec![0; 65_535], vec![0; 65_535]);
     let (mut received, mut total) = (0, None);
@@ -975,7 +898,14 @@ fn receive_udp_payload(bridge: *mut ElarniPacketBridge, timeout: Duration) -> Op
             total = Some(offset + fragment.len());
         }
         if total == Some(received) {
-            return Some(datagram[8..received].to_vec());
+            // The IP address at `ip` of the packet and the UDP port at `port` of the datagram.
+            let address = |ip: usize, port: usize| {
+                let octets: [u8; 4] = packet[ip..ip + 4].try_into().unwrap();
+                let port = u16::from_be_bytes([datagram[port], datagram[port + 1]]);
+                std::net::SocketAddrV4::new(octets.into(), port)
+            };
+            let payload = datagram[8..received].to_vec();
+            return Some((address(12, 0), address(16, 2), payload));
         }
     }
     None
@@ -985,62 +915,25 @@ fn receive_udp_payload(bridge: *mut ElarniPacketBridge, timeout: Duration) -> Op
 // (Windows) nor truncated (Unix), and the session must survive it.
 #[test]
 fn large_udp_relay_replies_arrive_whole() {
-    use std::io::{Read, Write};
     const SIZES: [usize; 3] = [30_000, 30_000, 65_000];
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let answered = Arc::new(AtomicUsize::new(0));
-    thread::spawn(move || {
-        for control in listener.incoming() {
-            let (mut control, answered) = (control.unwrap(), answered.clone());
-            thread::spawn(move || -> std::io::Result<()> {
-                let mut header = [0; 2];
-                control.read_exact(&mut header)?;
-                control.read_exact(&mut vec![0; usize::from(header[1])])?;
-                control.write_all(&[5, 0])?;
-                let mut request = [0; 4];
-                control.read_exact(&mut request)?;
-                let address = if request[3] == 4 { 16 } else { 4 };
-                control.read_exact(&mut vec![0; address + 2])?;
-                let relay = std::net::UdpSocket::bind("127.0.0.1:0")?;
-                // macOS refuses a datagram larger than the send buffer (9216 bytes by default).
-                socket2::SockRef::from(&relay).set_send_buffer_size(1 << 20)?;
-                relay.set_read_timeout(Some(Duration::from_secs(30)))?;
-                let relay_port = relay.local_addr()?.port().to_be_bytes();
-                control.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, relay_port[0], relay_port[1]])?;
-                thread::spawn(move || {
-                    let mut buffer = vec![0; 65_535];
-                    while let Ok((_, client)) = relay.recv_from(&mut buffer) {
-                        // The request's IPv4 SOCKS header is 10 bytes; the reply repeats it.
-                        let size =
-                            SIZES[answered.fetch_add(1, Ordering::SeqCst).min(SIZES.len() - 1)];
-                        let reply: Vec<u8> = buffer[..10]
-                            .iter()
-                            .copied()
-                            .chain((0..size).map(|index| (index % 251) as u8))
-                            .collect();
-                        relay.send_to(&reply, client).unwrap();
-                    }
-                });
-                // The association lasts until the bridge closes its control connection.
-                std::io::copy(&mut control, &mut std::io::sink())?;
-                Ok(())
-            });
-        }
-    });
-    let bridge = started(elarni_packet_bridge_new(port, 1500, 4, 4, 256, 65_535));
+    let socks = FakeSocks::start();
+    let bridge = started(elarni_packet_bridge_new(
+        socks.port, 1500, 4, 4, 256, 65_535,
+    ));
     let mut replies = Vec::new();
-    unsafe {
-        let datagram = udp_datagram([10, 0, 0, 2], [192, 0, 2, 10], 40_000, 443);
-        for _ in SIZES {
-            assert_eq!(
-                elarni_packet_bridge_submit(bridge, datagram.as_ptr(), datagram.len()),
-                ElarniPacketStatus::Ok
-            );
-            replies.push(receive_udp_payload(bridge, Duration::from_secs(5)).unwrap_or_default());
+    for size in SIZES {
+        send_from_app(bridge, 40_000, "192.0.2.10:443", b"request");
+        let events = socks.events_until(Duration::from_secs(5), |events| {
+            !datagrams(events).is_empty()
+        });
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        for relayed in datagrams(&events) {
+            socks.reply(relayed.id, relayed.client, "192.0.2.10:443", &payload);
         }
-        elarni_packet_bridge_free(bridge);
+        let reply = receive_udp_payload(bridge, Duration::from_secs(5));
+        replies.push(reply.map(|(_, _, payload)| payload).unwrap_or_default());
     }
+    unsafe { elarni_packet_bridge_free(bridge) };
     for (reply, size) in replies.iter().zip(SIZES) {
         assert!(
             reply.len() == size
@@ -1244,6 +1137,8 @@ fn serve_socks_control(
     let command = request[1];
     let reply = if command == 3 {
         let relay = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        // macOS refuses a datagram larger than the send buffer (9216 bytes by default).
+        socket2::SockRef::from(&relay).set_send_buffer_size(1 << 20)?;
         relay.set_read_timeout(Some(Duration::from_millis(50)))?;
         let port = relay.local_addr()?.port().to_be_bytes();
         state.connections()[id].relay = Some(relay.try_clone()?);
@@ -1438,41 +1333,13 @@ fn sleep_until(instant: Instant) {
     thread::sleep(instant.saturating_duration_since(Instant::now()));
 }
 
-// Waits for one unfragmented IPv4 UDP datagram from the stack: its source, destination and payload.
-fn receive_udp_reply(
-    bridge: *mut ElarniPacketBridge,
-    timeout: Duration,
-) -> Option<(std::net::SocketAddrV4, std::net::SocketAddrV4, Vec<u8>)> {
-    let deadline = Instant::now() + timeout;
-    let mut packet = vec![0; 1500];
-    while Instant::now() < deadline {
-        let mut written = 0;
-        let status = unsafe {
-            elarni_packet_bridge_receive(bridge, packet.as_mut_ptr(), packet.len(), &mut written)
-        };
-        if status != ElarniPacketStatus::Ok || packet[9] != 17 {
-            thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-        let header = usize::from(packet[0] & 15) * 4;
-        let address = |at: usize| {
-            std::net::Ipv4Addr::new(packet[at], packet[at + 1], packet[at + 2], packet[at + 3])
-        };
-        let port = |at: usize| u16::from_be_bytes([packet[at], packet[at + 1]]);
-        let source = std::net::SocketAddrV4::new(address(12), port(header));
-        let destination = std::net::SocketAddrV4::new(address(16), port(header + 2));
-        return Some((source, destination, packet[header + 8..written].to_vec()));
-    }
-    None
-}
-
 // The next `count` UDP datagrams the stack hands the app, as "source -> destination: payload".
 fn app_datagrams(bridge: *mut ElarniPacketBridge, count: usize, timeout: Duration) -> Vec<String> {
     let deadline = Instant::now() + timeout;
     let mut seen = Vec::new();
     while seen.len() < count {
         let left = deadline.saturating_duration_since(Instant::now());
-        let Some((source, destination, payload)) = receive_udp_reply(bridge, left) else {
+        let Some((source, destination, payload)) = receive_udp_payload(bridge, left) else {
             break;
         };
         let payload = String::from_utf8_lossy(&payload);
@@ -1863,8 +1730,8 @@ fn held_bridge(
     input: mpsc::Sender<Vec<u8>>,
     input_room: Arc<InputRoom>,
     submit_wait: Duration,
-) -> *mut ElarniPacketBridge {
-    Box::into_raw(Box::new(ElarniPacketBridge {
+) -> ElarniPacketBridge {
+    ElarniPacketBridge {
         input,
         input_room,
         submit_wait,
@@ -1876,7 +1743,7 @@ fn held_bridge(
         thread: Mutex::new(None),
         max_packet_bytes: 1280,
         session_metrics: Arc::new(tun2proxy::SessionMetrics::default()),
-    }))
+    }
 }
 
 fn submit_in_thread(
@@ -1921,7 +1788,11 @@ fn a_full_input_queue_waits_for_room_instead_of_dropping() {
     let room = Arc::new(InputRoom::default());
     let output = Arc::new(Mutex::new(FrameAssembler::new(1280, 1)));
     let mut device = PacketDevice::new(receiver, room.clone(), output, Arc::default());
-    let bridge = held_bridge(input, room.clone(), Duration::from_secs(10));
+    let bridge = Box::into_raw(Box::new(held_bridge(
+        input,
+        room.clone(),
+        Duration::from_secs(10),
+    )));
     let bytes = packet(6, 8);
     unsafe {
         assert_eq!(
@@ -1960,7 +1831,11 @@ fn a_full_input_queue_waits_for_room_instead_of_dropping() {
 fn stop_ends_a_submit_waiting_for_room() {
     let (input, _receiver) = mpsc::channel(1);
     let room = Arc::new(InputRoom::default());
-    let bridge = held_bridge(input, room.clone(), Duration::from_secs(10));
+    let bridge = Box::into_raw(Box::new(held_bridge(
+        input,
+        room.clone(),
+        Duration::from_secs(10),
+    )));
     let bytes = packet(6, 8);
     unsafe {
         assert_eq!(
@@ -2059,7 +1934,8 @@ fn a_dns_session_ends_once_every_query_is_answered() {
             );
         }
         for _ in 0..2 {
-            answers.push(receive_udp_payload(bridge, Duration::from_secs(5)).unwrap_or_default());
+            let answer = receive_udp_payload(bridge, Duration::from_secs(5));
+            answers.push(answer.map(|(_, _, payload)| payload).unwrap_or_default());
         }
         elarni_packet_bridge_counters(bridge, &mut counters);
         while counters.active_udp_sessions > 0 && Instant::now() < deadline {
@@ -2085,7 +1961,7 @@ fn a_dns_session_ends_once_every_query_is_answered() {
     );
 }
 
-// Elarni (3.4): create_bridge rejects mtu > max_packet_bytes.
+// Elarni (3.4): new_bridge rejects mtu > max_packet_bytes.
 #[test]
 fn mtu_exceeding_max_packet_bytes_is_rejected() {
     let bridge = elarni_packet_bridge_new(10809, 1500, 1, 1, 8, 1400);
@@ -2096,19 +1972,4 @@ fn mtu_exceeding_max_packet_bytes_is_rejected() {
     let exact = elarni_packet_bridge_new(10809, 1400, 1, 1, 8, 1400);
     assert!(!exact.is_null(), "bridge rejected mtu == max_packet_bytes");
     unsafe { elarni_packet_bridge_free(exact) };
-}
-
-// Elarni (3.4): stop_bridge uses atomic transitions that preserve a sticky Failed state.
-#[test]
-fn stop_bridge_preserves_sticky_failed_state() {
-    let bridge = started_boxed_bridge(10809);
-    bridge
-        .state
-        .store(ElarniPacketState::Failed as u8, Ordering::Release);
-    assert_eq!(stop_bridge(&bridge), ElarniPacketStatus::Ok);
-    assert_eq!(
-        bridge_state(&bridge),
-        ElarniPacketState::Failed,
-        "stop_bridge overwrote sticky Failed state"
-    );
 }

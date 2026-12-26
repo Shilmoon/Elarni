@@ -10,24 +10,16 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
-
-type pipeDispatcher struct{ routing.Dispatcher }
-
-func (pipeDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	return &transport.Link{Reader: reader, Writer: writer}, nil
-}
 
 // The cleanup of the ended XUDP sessions reads the status of every session once a minute, while a flow starts.
 // Under the race detector (scripts/check-tests race) this fails when the server sets the status without the lock.
 func TestAnXUDPSessionStartsWhileTheCleanupReadsIt(t *testing.T) {
 	up, client := pipe.New(pipe.WithoutSizeLimit())
 	_, down := pipe.New(pipe.WithoutSizeLimit())
-	server, err := NewServerWorker(context.Background(), pipeDispatcher{}, &transport.Link{Reader: up, Writer: down})
+	server, err := NewServerWorker(context.Background(), &echoDispatcher{}, &transport.Link{Reader: up, Writer: down})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +64,7 @@ func TestAnXUDPSessionIsTakenOverAsItStarts(t *testing.T) {
 		for range 20 {
 			up, client := pipe.New(pipe.WithoutSizeLimit())
 			_, down := pipe.New(pipe.WithoutSizeLimit())
-			server, err := NewServerWorker(context.Background(), pipeDispatcher{}, &transport.Link{Reader: up, Writer: down})
+			server, err := NewServerWorker(context.Background(), &echoDispatcher{}, &transport.Link{Reader: up, Writer: down})
 			if err != nil {
 				t.Fatal(err)
 			}

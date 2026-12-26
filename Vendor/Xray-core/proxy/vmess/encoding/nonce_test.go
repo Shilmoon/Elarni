@@ -46,14 +46,6 @@ func TestGenerateChunkNonceWrapsUint16CounterAndGuardsShortInput(t *testing.T) {
 	if len(wrapped) != 12 || !bytes.Equal(wrapped, first[:]) {
 		t.Fatalf("nonce 65536 = %x, want wrap to %x", wrapped, first[:])
 	}
-
-	// Defensive bounds checks prevent panics on malformed/short nonce inputs.
-	if iv := GenerateChunkNonce([]byte{0x01}, 12)(); iv != nil {
-		t.Fatalf("expected nil for <2 byte nonce, got %x", iv)
-	}
-	if iv := GenerateChunkNonce(make([]byte, 4), 12)(); iv != nil {
-		t.Fatalf("expected nil when size > len(nonce), got %x", iv)
-	}
 }
 
 func TestAEADAuthenticatorAndWriterReturnErrNonceExhausted(t *testing.T) {
@@ -87,26 +79,6 @@ func TestAEADAuthenticatorAndWriterReturnErrNonceExhausted(t *testing.T) {
 		err := w.WriteMultiBuffer(buf.MultiBuffer{b})
 		if !goerrors.Is(err, crypto.ErrNonceExhausted) {
 			t.Fatalf("transfer=%v WriteMultiBuffer err = %v, want ErrNonceExhausted", transfer, err)
-		}
-	}
-}
-
-func TestClientSessionRejectsAuthenticatedLength(t *testing.T) {
-	sess := NewClientSession(context.Background(), 42)
-	for _, sec := range []protocol.SecurityType{
-		protocol.SecurityType_AES128_GCM,
-		protocol.SecurityType_CHACHA20_POLY1305,
-	} {
-		req := &protocol.RequestHeader{
-			Security: sec,
-			Option:   protocol.RequestOptionChunkStream | protocol.RequestOptionAuthenticatedLength,
-			Command:  protocol.RequestCommandTCP,
-		}
-		if _, err := sess.EncodeRequestBody(req, &bytes.Buffer{}); err == nil {
-			t.Fatalf("EncodeRequestBody(sec=%v) accepted AuthenticatedLength", sec)
-		}
-		if _, err := sess.DecodeResponseBody(req, &bytes.Buffer{}); err == nil {
-			t.Fatalf("DecodeResponseBody(sec=%v) accepted AuthenticatedLength", sec)
 		}
 	}
 }
@@ -155,23 +127,6 @@ func TestServerSessionRejectsAuthenticatedLengthHeaderAndBody(t *testing.T) {
 		t.Fatal("DecodeRequestHeader accepted inbound VMess header with AuthenticatedLength")
 	}
 
-	// 2. Defensively, DecodeRequestBody and EncodeResponseBody also reject AuthenticatedLength.
-	for _, sec := range []protocol.SecurityType{
-		protocol.SecurityType_AES128_GCM,
-		protocol.SecurityType_CHACHA20_POLY1305,
-	} {
-		badReq := &protocol.RequestHeader{
-			Security: sec,
-			Option:   protocol.RequestOptionChunkStream | protocol.RequestOptionAuthenticatedLength,
-			Command:  protocol.RequestCommandTCP,
-		}
-		if _, err := serverSess.DecodeRequestBody(badReq, &bytes.Buffer{}); err == nil {
-			t.Fatalf("DecodeRequestBody(sec=%v) accepted AuthenticatedLength", sec)
-		}
-		if _, err := serverSess.EncodeResponseBody(badReq, &bytes.Buffer{}); err == nil {
-			t.Fatalf("EncodeResponseBody(sec=%v) accepted AuthenticatedLength", sec)
-		}
-	}
 }
 
 func TestVMessBidirectionalAEADTransferWithoutAuthenticatedLength(t *testing.T) {

@@ -20,7 +20,6 @@ struct RoutingEditor: View {
   @State private var baseline: [String: Any]
   @State private var baselinePolicy: RoutingPolicyDocument?
   @State private var snapshot: PolicyEditingSnapshot?
-  @State private var openedRevision: UInt64 = 0
   @State private var section: String
   @State private var leaving = false
   @State private var overview: RoutingOverviewData?
@@ -60,7 +59,6 @@ struct RoutingEditor: View {
     _baseline = State(initialValue: draft.composed())
     _baselinePolicy = State(initialValue: draft.policy)
     _snapshot = State(initialValue: initialSnapshot)
-    _openedRevision = State(initialValue: initialSnapshot?.revision ?? 0)
     _section = State(initialValue: initialSection)
   }
 
@@ -76,7 +74,6 @@ struct RoutingEditor: View {
     _baseline = State(initialValue: draft.composed())
     _baselinePolicy = State(initialValue: nil)
     _snapshot = State(initialValue: nil)
-    _openedRevision = State(initialValue: 0)
     _section = State(initialValue: "dns")
   }
 
@@ -110,13 +107,8 @@ struct RoutingEditor: View {
   private var files: RoutingFiles { profile?.explainFiles ?? RoutingFiles() }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   private var composed: [String: Any] { draft.composed() }
-  private static func sameJSON(_ a: [String: Any], _ b: [String: Any]) -> Bool {
-    guard let left = try? JSONSerialization.data(withJSONObject: a, options: [.sortedKeys]),
-          let right = try? JSONSerialization.data(withJSONObject: b, options: [.sortedKeys]) else { return false }
-    return left == right
-  }
   private var activeSnapshot: PolicyEditingSnapshot { snapshot ?? model.policyEditingSnapshot() }
-  private var dirty: Bool { !Self.sameJSON(baseline, composed) || baselinePolicy != draft.policy }
+  private var dirty: Bool { !RoutingChanges.same(baseline, composed) || baselinePolicy != draft.policy }
   private var policyProblem: String? {
     draft.policy.flatMap {
       model.draftPolicyProblem(profileID: profile?.id, profileObject: composed, policy: $0, groups: activeSnapshot.policyGroups)
@@ -138,7 +130,7 @@ struct RoutingEditor: View {
     )
     let changes = (try? described.get()) ?? []
     let describeFailed = if case .failure = described { true } else { false }
-    let dirty = !Self.sameJSON(baseline, current) || baselinePolicy != draft.policy
+    let dirty = !RoutingChanges.same(baseline, current) || baselinePolicy != draft.policy
     AppForm {
       if custom {
         // Its scope, before Save: every server, while it is chosen.
@@ -212,10 +204,7 @@ struct RoutingEditor: View {
         .accessibilityIdentifier("routing.changes")
       }
     }
-    .confirmationDialog(String(localized: "Discard changes?"), isPresented: $leaving, titleVisibility: .visible) {
-      Button("Discard", role: .destructive) { dismiss() }
-      Button("Cancel", role: .cancel) {}
-    } message: { Text("Changes to \(title) are not saved yet.") }
+    .discardDialog($leaving, message: Text("Changes to \(title) are not saved yet.")) { dismiss() }
     .sheet(item: $chip) { selection in
       RoutingChipSheet(action: selection.action, rule: selection.rule,
                        view: RoutingWords.editorView(rule: selection.rule, sites: draft.sites(selection.action), labels: labels),
@@ -307,7 +296,6 @@ struct RoutingEditor: View {
       if !custom && snapshot == nil {
         let captured = model.policyEditingSnapshot()
         snapshot = captured
-        openedRevision = captured.revision
         if !dirty, let id = profile?.id, let freshProfile = captured.profile(id: id) {
           let freshDraft = RoutingDraft(freshProfile, policy: captured.policy(profileID: id))
           draft = freshDraft
@@ -692,7 +680,7 @@ struct RoutingEditor: View {
           .accessibilityIdentifier("routing.editor.dns.listsUnused")
       }
       Menu {
-        Button("Resolver") { draft.addDNSRow() }.disabled(rows.count >= RoutingDraft.maxDNSRows).accessibilityIdentifier("routing.editor.dns.addResolver")
+        Button("Resolver") { draft.addDNSRow() }.disabled(rows.count >= DNSDomain.maxRows).accessibilityIdentifier("routing.editor.dns.addResolver")
         Button { draft.system = [] } label: {
           Text("System DNS"); Text("Only these domains · DNS goes directly to your network")
         }.disabled(draft.system != nil).accessibilityIdentifier("routing.editor.dns.addSystem")
@@ -1004,7 +992,7 @@ struct RoutingEditor: View {
       return
     }
     takeRevision(of: model.policyEditingSnapshot())
-    let expectedRevision = snapshot?.revision ?? openedRevision
+    let expectedRevision = snapshot?.revision ?? 0
     model.launch {
       do {
         let text = try prettyJSON(draft.validated())
@@ -1017,7 +1005,6 @@ struct RoutingEditor: View {
         )
         let fresh = model.policyEditingSnapshot()
         snapshot = fresh
-        openedRevision = fresh.revision
         baseline = draft.composed()
         baselinePolicy = draft.policy
         draft.clearHistory()
@@ -1039,7 +1026,6 @@ struct RoutingEditor: View {
   private func reloadAtomically() {
     let fresh = model.policyEditingSnapshot()
     snapshot = fresh
-    openedRevision = fresh.revision
     conflictMessage = nil
     saveProblem = nil
     if let id = profile?.id {
@@ -1061,29 +1047,14 @@ struct RoutingEditor: View {
   @discardableResult private func takeRevision(of fresh: PolicyEditingSnapshot) -> Bool {
     guard let existing = snapshot, profile.map({ existing.same(in: fresh, profile: $0.id) }) ?? true else { return false }
     snapshot = fresh
-    openedRevision = fresh.revision
     return true
   }
 
   /// Takes the groups as they are after Server groups closes, and this profile when nothing in it was edited.
   private func followCatalog() {
-    let fresh = model.policyEditingSnapshot()
     if !dirty {
-      snapshot = fresh
-      openedRevision = fresh.revision
-      if let id = profile?.id {
-        if let reloaded = fresh.profile(id: id) {
-          let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
-          draft = next
-          baseline = next.composed()
-          baselinePolicy = next.policy
-          deletedRemotely = false
-        } else {
-          deletedRemotely = true
-          saveProblem = String(localized: "This routing profile was deleted.")
-        }
-      }
-    } else if snapshot != nil, !takeRevision(of: fresh) {
+      reloadAtomically()
+    } else if snapshot != nil, !takeRevision(of: model.policyEditingSnapshot()) {
       conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
     }
   }

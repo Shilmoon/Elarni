@@ -211,11 +211,16 @@ func (c *testClock) advance(d time.Duration) {
 
 func ownProxyRouter(t *testing.T, config *Config, resolver *countingDNS, serves func(net.Destination) (proxyProgram, bool), clock *testClock) *Router {
 	t.Helper()
+	return ownProxyRouterWith(t, config, ownProxyHandlers(), resolver, serves, clock)
+}
+
+func ownProxyRouterWith(t *testing.T, config *Config, handlers testHandlers, resolver *countingDNS, serves func(net.Destination) (proxyProgram, bool), clock *testClock) *Router {
+	t.Helper()
 	r := new(Router)
 	if resolver == nil {
 		resolver = &countingDNS{}
 	}
-	common.Must(r.Init(context.Background(), config, resolver, ownProxyHandlers(), nil))
+	common.Must(r.Init(context.Background(), config, resolver, handlers, nil))
 	if r.ownProxies == nil {
 		t.Fatal("a router with outbounds has no guard for its loopback proxies")
 	}
@@ -356,7 +361,7 @@ func TestOnlyProcessRulesToLoopbackProxiesCarryTheGuard(t *testing.T) {
 	r := ownProxyRouter(t, config, nil, newTestServers().serves, &testClock{})
 	check := func(when string) {
 		t.Helper()
-		for i, rule := range *r.rules.Load() {
+		for i, rule := range r.loadState().ownRules {
 			if guarded := rule.skip != nil; guarded != want[i] {
 				t.Errorf("%s: %s guarded: %t, want %t", when, names[i], guarded, want[i])
 			}
@@ -394,18 +399,14 @@ func TestOnlyProcessRulesToLoopbackProxiesCarryTheGuard(t *testing.T) {
 func TestTheGuardIsSettledWhenTheRouterStarts(t *testing.T) {
 	ownersByPort(t)
 	handlers := testHandlers{}
-	r := new(Router)
-	common.Must(r.Init(context.Background(), perAppRules(toTag("local-proxy")), &countingDNS{}, handlers, nil))
-	t.Cleanup(func() { r.Close() })
-	r.ownProxies.serves = newTestServers().serves
-	r.ownProxies.now = (&testClock{now: time.Unix(1_700_000_000, 0)}).Now
-	loaded := *r.rules.Load()
+	r := ownProxyRouterWith(t, perAppRules(toTag("local-proxy")), handlers, nil, newTestServers().serves, &testClock{now: time.Unix(1_700_000_000, 0)})
+	loaded := r.loadState().ownRules
 	if loaded[0].skip != nil {
 		t.Fatal("the process rule is guarded before its outbound exists")
 	}
 	maps.Copy(handlers, ownProxyHandlers())
 	common.Must(r.Start())
-	if (*r.rules.Load())[0].skip == nil {
+	if (r.loadState().ownRules)[0].skip == nil {
 		t.Fatal("the process rule is not guarded once the router started")
 	}
 	if loaded[0].skip != nil {
@@ -620,12 +621,7 @@ func TestConcurrentDecisionsShareOneProbe(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			route, err := r.PickRoute(connectionFrom(fromProxy, nil))
-			if err != nil {
-				tags <- err.Error()
-				return
-			}
-			tags <- route.GetOutboundTag()
+			tags <- routeTag(t, r, connectionFrom(fromProxy, nil))
 		}()
 	}
 	<-looked // every decision looked its owner up and waits for the one probe
@@ -774,15 +770,7 @@ func TestReloadPublishingGuardsAgainstThePublishedOutbounds(t *testing.T) {
 	parentsOf(t)
 	handlers := ownProxyHandlers()
 	handlers["local-proxy"] = testHandler{tag: "local-proxy"}
-	servers := newTestServers()
-	r := new(Router)
-	common.Must(r.Init(context.Background(), &Config{}, &countingDNS{}, handlers, nil))
-	r.ownProxies.serves = servers.serves
-	r.ownProxies.now = (&testClock{now: time.Unix(1_700_000_000, 0)}).Now
-	t.Cleanup(func() {
-		r.Close()
-		r.ownProxies.refreshes.Wait()
-	})
+	r := ownProxyRouterWith(t, &Config{}, handlers, nil, newTestServers().serves, &testClock{now: time.Unix(1_700_000_000, 0)})
 	broken := perAppRules(toTag("local-proxy"))
 	broken.Rule = append(broken.Rule, &RoutingRule{Networks: allNetworks, TargetTag: toBalancer("nowhere")})
 	published := 0
@@ -811,7 +799,6 @@ func TestReloadPublishingWithPolicyGuardsAgainstPublishedAndRemovedOutbounds(t *
 	handlers["elarni-policy-block"] = testHandler{tag: "elarni-policy-block"}
 	handlers["member-a"] = testHandler{tag: "member-a"}
 	handlers["local-proxy"] = testHandler{tag: "local-proxy", server: localProxy, loopback: true}
-	servers := newTestServers()
 
 	makePolicyPerApp := func(appTarget string) *Config {
 		cfg := perAppRules(toTag(appTarget))
@@ -822,14 +809,7 @@ func TestReloadPublishingWithPolicyGuardsAgainstPublishedAndRemovedOutbounds(t *
 		return cfg
 	}
 
-	r := new(Router)
-	common.Must(r.Init(context.Background(), makePolicyPerApp("local-proxy"), &countingDNS{}, handlers, nil))
-	r.ownProxies.serves = servers.serves
-	r.ownProxies.now = (&testClock{now: time.Unix(1_700_000_000, 0)}).Now
-	t.Cleanup(func() {
-		r.Close()
-		r.ownProxies.refreshes.Wait()
-	})
+	r := ownProxyRouterWith(t, makePolicyPerApp("local-proxy"), handlers, nil, newTestServers().serves, &testClock{now: time.Unix(1_700_000_000, 0)})
 	common.Must(r.Start())
 	common.Must2(r.InstallPolicyGroups(PolicyConfig{
 		Revision: 1,

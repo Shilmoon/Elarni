@@ -129,10 +129,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		request.Option.Set(protocol.RequestOptionGlobalPadding)
 	}
 
-	if account.AuthenticatedLengthExperiment {
-		return errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
-	}
-
 	input := link.Reader
 	output := link.Writer
 

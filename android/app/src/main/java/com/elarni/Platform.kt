@@ -68,13 +68,11 @@ class ElarniApplication : Application() {
     @Volatile var vpnServiceRuns = false
         private set
     private val serviceMarker get() = java.io.File(noBackupFilesDir, "service-running")
-    @Volatile internal var protectFdHook: ((Int) -> Boolean)? = null
     @Volatile internal var protectSocketHook: ((java.net.Socket) -> Boolean)? = null
     /** Protects a raw socket descriptor via `VpnService.protect` whenever VPN protection is required; denial fails closed. */
     fun protectFd(fd: Int): Boolean {
         if (!requiresProtection) return true
         if (fd < 0) return false
-        protectFdHook?.let { return it(fd) }
         return vpnOwner?.protect(fd) == true
     }
     /** Protects a JVM TCP socket via `VpnService.protect` whenever VPN protection is required; denial fails closed. */
@@ -827,8 +825,6 @@ internal class JobRunTracker {
         active.job.cancel()
         return true
     }
-
-    internal fun isTracked(jobId: Int): Boolean = runs.containsKey(jobId)
 }
 
 /**

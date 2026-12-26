@@ -320,15 +320,9 @@ func NewClient(
 		client.checkSystem = checkSystem
 		client.policyID = ns.PolicyID
 		client.endpoint = plainEndpoint(dest)
-		client.ownsServer = !isFakeDNS && !isLocalDNS
-		if isFakeDNS || isLocalDNS {
-			// Share the single FakeDNSEngine pool (and stateless localhost resolver) across all
-			// isolated F5 contexts instead of duplicating pools.
-			shared := server
-			client.newServer = func(context.Context) (Server, error) {
-				return shared, nil
-			}
-		} else {
+		// The single FakeDNSEngine pool (and stateless localhost resolver) is shared across all
+		// isolated F5 contexts instead of duplicating pools.
+		if !isFakeDNS && !isLocalDNS {
 			client.newServer = func(callCtx context.Context) (Server, error) {
 				return NewServer(callCtx, dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
 			}
@@ -348,22 +342,8 @@ func (c *Client) cloneForContext(ctx context.Context) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		cloned.server = server
-		cloned.ownsServer = server != c.server
-		return &cloned, nil
+		cloned.server, cloned.ownsServer = server, true
 	}
-	if cloner, ok := c.server.(interface {
-		cloneForContext(context.Context) (Server, error)
-	}); ok {
-		server, err := cloner.cloneForContext(ctx)
-		if err != nil {
-			return nil, err
-		}
-		cloned.server = server
-		cloned.ownsServer = server != c.server
-		return &cloned, nil
-	}
-	cloned.ownsServer = false
 	return &cloned, nil
 }
 

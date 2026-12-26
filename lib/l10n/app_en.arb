@@ -713,14 +713,6 @@
   "appListUnavailable": "The app list is unavailable. Choose an app file or edit executable rules.",
   "localProxyEllipsis": "Local proxy…",
   "targetMissingServer": "Missing server",
-  "targetServer": "Server · {name}",
-  "@targetServer": {
-    "placeholders": {
-      "name": {
-        "type": "Object"
-      }
-    }
-  },
   "serverInSubscription": "{name} ({subscription})",
   "@serverInSubscription": {
     "placeholders": {
@@ -867,20 +859,11 @@
   "routingAndDns": "Routing and DNS",
   "reduceRoutingDataHelp": "Applied when routing data refreshes. Keeps complete matching records and preserves originals; falls back to full files on failure.",
   "reduceRoutingDataSize": "Reduce routing-data size",
-  "resolveWhenNeeded": "Resolve when needed",
-  "resolveIfNoRuleMatches": "Resolve if no rule matches",
-  "keepDomainNames": "Keep domain names",
   "resolveDomainsForRouting": "Resolve domains for routing",
-  "ruleGroupOrder": "Rule group order",
   "profileName": "Profile name",
-  "directDnsDomainsHint": "One domain, domain: suffix, full: name, or geosite: tag per line.",
   "domainsUsingDirectDns": "Domains using direct DNS",
-  "explicitDomainRulesHelp": "Matching domains use direct DNS; all others use remote DNS. Off preserves legacy ordered fallback. DoH bootstrap connects through the selected proxy.",
-  "useExplicitDomainRules": "Use explicit domain rules",
-  "chooseDnsByDomain": "Choose DNS by domain",
   "resolverIp": "Resolver IP",
   "bootstrapIp": "Bootstrap IP",
-  "resolverType": "Resolver type",
   "remoteDns": "Remote DNS",
   "directDns": "Direct DNS",
   "keepDomainIdentityHelp": "Uses Fake DNS. With real DNS, domain rules depend on supported HTTP/TLS/QUIC sniffing; encrypted hostnames and other protocols may require IP rules.",
@@ -893,7 +876,6 @@
   "russianSitesPresetHelp": ".ru, .рф, .su and these services' other domains",
   "russianSitesDirect": "Russian sites direct",
   "connectDirectly": "Connect directly",
-  "unmatchedTraffic": "Unmatched traffic",
   "routingChangeFailed": "Routing change failed. The last working profile was kept.",
   "routingIpTargetsInvalid": "{field} needs IP addresses, valid CIDRs, or geoip: references.",
   "@routingIpTargetsInvalid": {
@@ -919,10 +901,6 @@
       }
     }
   },
-  "domesticDns": "Domestic DNS",
-  "directRules": "Direct rules",
-  "proxyRules": "Proxy rules",
-  "blockRules": "Block rules",
   "ruleGroupBlock": "Block",
   "ruleGroupDirect": "Direct",
   "ruleGroupProxy": "Proxy",
@@ -1543,7 +1521,6 @@
   "open": "Open",
   "openInTelegram": "Open in Telegram",
   "checkExit": "Check exit",
-  "checking": "Checking…",
   "serverConfig": "Server config",
   "exitMismatch": "{server}'s name says {named}, but its exit is in {exit}.",
   "@exitMismatch": {
@@ -1868,15 +1845,6 @@
       }
     }
   },
-  "profileCount": "{count, plural, =1{1 profile} other{{count} profiles}}",
-  "@profileCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "exhausted": "Exhausted",
   "profileFromSubscription": "Subscription",
   "profileCustom": "Custom",
   "profileEdited": "Edited",
@@ -2538,17 +2506,12 @@
   },
   "geoipUrl": "GeoIP URL",
   "geositeUrl": "GeoSite URL",
-  "managedDomainLists": "Managed domain lists",
   "managedDomainListsHelp": "Use a trusted public HTTPS source with one domain per line, a hosts file, or supported domain rules. A DNS list chooses domains for direct DNS. Private-network URLs are rejected.",
   "listUrl": "List URL",
-  "useDomainsFor": "Use domains for",
-  "managedMatch": "Match",
   "exactDomains": "Exact domains",
   "includeSubdomains": "Include subdomains",
   "removeList": "Remove list",
-  "addDomainList": "Add domain list",
   "staticDnsHosts": "Static DNS hosts",
-  "hostname": "Hostname",
   "ipv4OrIpv6Address": "IPv4 or IPv6 address",
   "removeHost": "Remove host",
   "addDnsHost": "Add DNS host",
@@ -3191,7 +3154,6 @@
   "policyChooseReplacement": "Choose a replacement",
   "policyUsingPreviousConfiguration": "Using previous configuration",
   "policyConfirmServerChange": "Confirm server change",
-  "policyManageGroups": "Manage server groups",
   "policyNewGroup": "New server group",
   "policyEditGroup": "Edit server group",
   "policyGroupName": "Group name",
@@ -3257,7 +3219,6 @@
   "policyRepairConfirmCandidate": "Confirm server change to {name}",
   "@policyRepairConfirmCandidate": {"placeholders": {"name": {"type": "String"}}},
   "policyRepairNoPending": "All routing targets are valid.",
-  "policyImpactTitle": "Affected routing rules",
   "policyImpactSummary": "This change affects saved routing rules or server groups.",
   "policyImpactAffectedProfiles": "{count, plural, =1{1 routing profile affected} other{{count} routing profiles affected}}",
   "@policyImpactAffectedProfiles": {"placeholders": {"count": {"type": "int"}}},
@@ -3334,9 +3295,6 @@
   "policyLiveStateBlocked": "Blocked",
   "policyLiveStateInactive": "Inactive",
   "policyLiveStateUnknown": "Unknown",
-  "policyMemberStateActive": "Active",
-  "policyMemberStateAvailable": "Available",
-  "policyMemberStateUnavailable": "Unavailable",
   "policyLiveLatencyMs": "{ms} ms",
   "@policyLiveLatencyMs": {"placeholders": {"ms": {"type": "int"}}},
   "policyRuleOriginBuiltin": "Built-in",

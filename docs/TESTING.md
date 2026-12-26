@@ -91,7 +91,7 @@ For Go concurrency changes, also run `sh scripts/check-tests race` (needs cgo).
 Subscription and link parsing reads provider bytes. The normal suites replay the
 fuzz seeds: `go test` runs the `Fuzz*` targets in `Vendor/libXray/share` over the
 package's test fixtures and `testdata/fuzz`, and `cargo test` runs a short
-mutation pass over the hy2, routing and profile parsers (`fuzz_tests.rs`). To
+mutation pass over the routing and profile parsers (`fuzz_tests.rs`). To
 fuzz longer, for example after changing a parser:
 
 ```sh

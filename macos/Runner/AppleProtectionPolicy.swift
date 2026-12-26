@@ -8,24 +8,6 @@ enum AppleKillSwitchLevel: String, Codable, Equatable, CaseIterable {
   case off
   case standard
   case strict
-
-  static func level(includeAllNetworks: Bool, protectOnFailure: Bool?) -> AppleKillSwitchLevel {
-    AppleProtectionPolicy.level(
-      includeAllNetworks: includeAllNetworks,
-      protectOnFailure: protectOnFailure
-    )
-  }
-
-  static func flags(for level: AppleKillSwitchLevel) -> (includeAllNetworks: Bool, protectOnFailure: Bool?) {
-    AppleProtectionPolicy.flags(for: level)
-  }
-
-  static func retainsProtection(includeAllNetworks: Bool, protectOnFailure: Bool?) -> Bool {
-    AppleProtectionPolicy.retainsProtection(
-      includeAllNetworks: includeAllNetworks,
-      protectOnFailure: protectOnFailure
-    )
-  }
 }
 
 /// Shared protection, route-enforcement, sleep, and On Demand settings projected identically onto

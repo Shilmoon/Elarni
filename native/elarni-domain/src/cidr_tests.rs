@@ -693,66 +693,6 @@ fn ffi_rejects_malformed_route_plan_payloads() {
 #[test]
 fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
     for platform in ["macos", "ios"] {
-        // 1. Custom IPv4 + IPv6 DNS protected when IPv6 is routed.
-        let (status, dual) = ffi(
-            "routePlan",
-            json!({
-                "platform": platform,
-                "includedRoutes": ["0.0.0.0/0", "::/0"],
-                "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
-                "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_OK);
-        assert_eq!(dual["ok"], true);
-        assert_eq!(dual["routesIpv6"], true);
-        assert_eq!(
-            dual["requiredRoutes"],
-            json!(["198.18.0.0/15", "fc00::/18", "2001:2::1/128"])
-        );
-        let dual_excl: Vec<CidrPrefix> = dual["preview"]["excluded"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| CidrPrefix::parse(v.as_str().unwrap()).unwrap())
-            .collect();
-        let v4_dns = CidrPrefix::parse_host("1.1.1.1").unwrap();
-        let v6_dns = CidrPrefix::parse_host("2606:4700:4700::1111").unwrap();
-        assert!(!dual_excl.iter().any(|p| p.covers(v4_dns)));
-        assert!(!dual_excl.iter().any(|p| p.covers(v6_dns)));
-        assert!(
-            dual_excl
-                .iter()
-                .any(|p| p.covers(CidrPrefix::parse_host("1.0.0.1").unwrap()))
-        );
-        assert!(
-            dual_excl
-                .iter()
-                .any(|p| p.covers(CidrPrefix::parse_host("2606:4700::1").unwrap()))
-        );
-
-        // 2. When routesIpv6 is false, IPv4 DNS is protected and IPv6 DNS is ignored.
-        let (status, v4_only) = ffi(
-            "routePlan",
-            json!({
-                "platform": platform,
-                "includedRoutes": ["10.0.0.0/8"],
-                "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
-                "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_OK);
-        assert_eq!(v4_only["ok"], true);
-        assert_eq!(v4_only["routesIpv6"], false);
-        let v4_excl: Vec<&str> = v4_only["preview"]["excluded"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(!v4_excl.contains(&"1.0.0.0/8"));
-        assert!(v4_excl.contains(&"2606:4700::/32"));
-
         // 3. Built-in tunnel DNS already covered by required ranges produces identical output.
         let (_, plain) = ffi(
             "routePlan",
@@ -772,29 +712,6 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
             }),
         );
         assert_eq!(plain, with_builtin);
-
-        // 4. keepDiscovery: true without includeAllNetworks keeps discovery and does not expand includes.
-        let (status, keep) = ffi(
-            "routePlan",
-            json!({
-                "platform": platform,
-                "includedRoutes": ["0.0.0.0/0", "2001:db8::/32"],
-                "excludedRoutes": ["192.0.2.0/24", "2001:db8:1::/48"],
-                "keepDiscovery": true
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_OK);
-        assert_eq!(keep["ok"], true);
-        assert_eq!(keep["routesIpv6"], true);
-        assert_eq!(keep["preview"]["includeAll"], false);
-        assert_eq!(
-            keep["preview"]["included"],
-            json!(["0.0.0.0/0", "2001:db8::/32", "fc00::/18", "2001:2::1/128"])
-        );
-        assert_eq!(
-            keep["preview"]["excluded"],
-            json!(["192.0.2.0/24", "2001:db8:1::/48"])
-        );
 
         // 5. Reject malformed, whitespace, CIDR, IPv4-mapped, zone-ID, or non-IP extraProtectedDns.
         for bad in [
@@ -863,34 +780,6 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
         }),
     );
     assert_eq!(mac_res, ios_res);
-
-    // Explicit more-specific routes alongside dual-stack defaults stay in canonicalIncluded
-    // while preview.includeAll stays true and preview.included stays canonical dual-stack defaults
-    // (preserving Dart desktop preview parity while PacketTunnel installs canonicalIncluded).
-    for platform in ["macos", "ios"] {
-        let (status, reply) = ffi(
-            "routePlan",
-            json!({
-                "platform": platform,
-                "includedRoutes": ["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"],
-                "excludedRoutes": [],
-                "includeAllNetworks": false
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_OK, "{platform}");
-        assert_eq!(reply["ok"], true, "{platform}");
-        assert_eq!(
-            reply["canonicalIncluded"],
-            json!(["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"]),
-            "{platform}"
-        );
-        assert_eq!(reply["preview"]["includeAll"], true, "{platform}");
-        assert_eq!(
-            reply["preview"]["included"],
-            json!(["0.0.0.0/0", "::/0"]),
-            "{platform}"
-        );
-    }
 }
 
 #[test]

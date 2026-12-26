@@ -155,7 +155,6 @@ func startAdapter(options *Config) (*wintun.Adapter, wintun.Session, error) {
 	if err != nil {
 		return nil, wintun.Session{}, err
 	}
-	// start the interface with ring buffer capacity of 16 MiB
 	session, err := adapter.StartSession(wintunRingCapacity)
 	if err != nil && reused {
 		// Elarni: a parked adapter that was disabled (by the user, or with its tunnel's loss) cannot
@@ -961,19 +960,7 @@ func (t *WindowsTun) allocateSendPacket(size int) ([]byte, error) {
 
 // WritePacket implements Tun: the two parts are copied into the ring of Wintun
 func (t *WindowsTun) WritePacket(header, payload []byte) error {
-	size := len(header) + len(payload)
-	packet, err := t.allocateSendPacket(size)
-	if err != nil {
-		return err
-	}
-	copy(packet[copy(packet, header):], payload)
-	t.session.SendPacket(packet)
-	t.writeMu.RUnlock()
-	if t.diagnosticStop != nil {
-		t.packetsWritten.Add(1)
-		t.bytesWritten.Add(int64(size))
-	}
-	return nil
+	return t.WritePacketParts(header, [][]byte{payload})
 }
 
 // WritePacketParts implements partsWriter: header and payload slices are copied directly into the Wintun ring.

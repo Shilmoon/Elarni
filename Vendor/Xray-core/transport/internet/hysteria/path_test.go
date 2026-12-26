@@ -102,19 +102,46 @@ func newRelay(t *testing.T, server net.Addr) *relay {
 	return r
 }
 
-// echoServer echoes every TCP request stream after its frame type.
-func echoServer(t *testing.T) *quic.Listener {
+// listenQUIC listens on loopback for protocol until the test ends.
+func listenQUIC(t *testing.T, protocol string, config *quic.Config) *quic.Listener {
+	t.Helper()
 	certificate, _ := cert.MustGenerate(nil, cert.DNSNames("localhost"))
 	certPEM, keyPEM := certificate.ToPEM()
 	pair, err := gotls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := quic.ListenAddr("127.0.0.1:0", &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"h3"}}, &quic.Config{})
+	listener, err := quic.ListenAddr("127.0.0.1:0", &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{protocol}}, config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { listener.Close() })
+	return listener
+}
+
+// dialQUIC is a client, in no pool, with a connection to a listener of listenQUIC until the test ends.
+func dialQUIC(t *testing.T, ctx context.Context, server net.Addr, protocol string, config *quic.Config) *client {
+	t.Helper()
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &quic.Transport{Conn: socket}
+	conn, err := tr.Dial(ctx, server, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{protocol}}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket}}
+	t.Cleanup(func() { c.clean(true) })
+	return c
+}
+
+// echoServer echoes every TCP request stream after its frame type.
+func echoServer(t *testing.T) *quic.Listener { return limitedEchoServer(t, 0) }
+
+// limitedEchoServer is echoServer capped at maxStreams concurrent bidirectional streams, 0 for quic-go's default.
+func limitedEchoServer(t *testing.T, maxStreams int64) *quic.Listener {
+	listener := listenQUIC(t, "h3", &quic.Config{MaxIncomingStreams: maxStreams})
 	go func() {
 		for {
 			conn, err := listener.Accept(context.Background())
@@ -140,7 +167,7 @@ func echoServer(t *testing.T) *quic.Listener {
 	return listener
 }
 
-// pooledClient is a client in the pool whose connection reaches the server through r.
+// pooledClient is a client in a pool whose connection reaches the server through r.
 func pooledClient(t *testing.T, r *relay) *client {
 	return pooledClientWith(t, r, &internet.QuicParams{DisableChromeParrot: true})
 }
@@ -170,17 +197,13 @@ func pooledClientWith(t *testing.T, r *relay, params *internet.QuicParams) *clie
 	conn.SetNetworkGapHold(func() bool { return r.route() == internet.RouteMissing })
 	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket, route: r.route}}
 	key := dialerConf{xnet.DestinationFromAddr(socket.LocalAddr()), &internet.MemoryStreamConfig{}}
-	initmanager.Do(manager.start)
-	for manager.watchPathPending() {
-		time.Sleep(5 * time.Millisecond)
-	}
-	manager.Lock()
-	manager.m[key] = c
-	manager.Unlock()
+	// A pool of its own: a path change of an earlier test, whose pass may still be due, does not reach c.
+	pool := &clientManager{m: map[dialerConf]*client{key: c}}
+	pool.start()
 	t.Cleanup(func() {
-		manager.Lock()
-		delete(manager.m, key)
-		manager.Unlock()
+		pool.Lock()
+		delete(pool.m, key)
+		pool.Unlock()
 		c.clean(true)
 	})
 	return c
@@ -192,14 +215,7 @@ func (c *client) state() (current *connection, retired, moves int) {
 	return c.current, len(c.retired), c.moves
 }
 
-func echoes(conn stat.Connection) error {
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := conn.Write([]byte{1}); err != nil {
-		return err
-	}
-	_, err := io.ReadFull(conn, make([]byte, 1))
-	return err
-}
+func echoes(conn stat.Connection) error { return echoesAgain(conn, 2*time.Second) }
 
 // retired waits until the socket path signal moved c off its connection, and returns that connection.
 func retired(t *testing.T, c *client) *connection {
@@ -222,14 +238,7 @@ func retired(t *testing.T, c *client) *connection {
 // answers must keep the streams on it.
 func TestSpuriousPathChangeKeepsAHealthyConnectionsStreams(t *testing.T) {
 	c := pooledClient(t, newRelay(t, echoServer(t).Addr()))
-	stream, err := c.tcp(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stream.Close()
-	if err := echoes(stream); err != nil {
-		t.Fatal(err)
-	}
+	stream := openEchoing(t, c)
 	old := retired(t, c)
 	time.Sleep(3 * probeBound) // the check has run
 	if !old.active() {
@@ -249,14 +258,7 @@ func TestSpuriousPathChangeKeepsAHealthyConnectionsStreams(t *testing.T) {
 func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	r := newRelay(t, echoServer(t).Addr())
 	c := pooledClient(t, r)
-	stream, err := c.tcp(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stream.Close()
-	if err := echoes(stream); err != nil {
-		t.Fatal(err)
-	}
+	stream := openEchoing(t, c)
 	r.cut.Store(true)
 	old := retired(t, c)
 	select {
@@ -275,8 +277,7 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
 	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
 	dialTimeout = 150 * time.Millisecond
-	failingDials := func(r *relay) *client { return failingDialsClient(t, r) }
-	c := failingDials(newRelay(t, echoServer(t).Addr()))
+	c := failingDialsClient(t, newRelay(t, echoServer(t).Addr()))
 	old := retired(t, c)
 	for deadline := time.Now().Add(2*probeBound + time.Second); !old.watch.Proven(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -296,7 +297,7 @@ func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
 	}
 	// A connection that stopped answering is closed, and new streams do not wait on it.
 	r := newRelay(t, echoServer(t).Addr())
-	c = failingDials(r)
+	c = failingDialsClient(t, r)
 	r.cut.Store(true)
 	old = retired(t, c)
 	select {
@@ -321,16 +322,9 @@ func TestFallbackRefusesUnprovenOrAuthRejectedDials(t *testing.T) {
 	defer func() { dialTimeout = limit }()
 	dialTimeout = 150 * time.Millisecond // for the server of case 1, which never answers
 
-	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer silent.Close()
-
 	// Case 1: old connection's path died and check is still running (unanswered).
 	r := newRelay(t, echoServer(t).Addr())
-	c := pooledClient(t, r)
-	c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(silent.LocalAddr()), &Config{}, &gotls.Config{InsecureSkipVerify: true}
+	c := failingDialsClient(t, r)
 	r.cut.Store(true)
 	old := retired(t, c)
 	started := time.Now()

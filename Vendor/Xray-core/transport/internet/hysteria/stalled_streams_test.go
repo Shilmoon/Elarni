@@ -2,14 +2,11 @@ package hysteria
 
 import (
 	"context"
-	gotls "crypto/tls"
 	"io"
-	"net"
 	"testing"
 	"time"
 
 	"github.com/apernet/quic-go"
-	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -24,17 +21,7 @@ func TestStalledDownloadsLeaveTheConnectionUsable(t *testing.T) {
 		{"no parrot", &internet.QuicParams{DisableChromeParrot: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			certificate, _ := cert.MustGenerate(nil, cert.DNSNames("localhost"))
-			certPEM, keyPEM := certificate.ToPEM()
-			pair, err := gotls.X509KeyPair(certPEM, keyPEM)
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := quic.ListenAddr("127.0.0.1:0", &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"t"}}, &quic.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
+			listener := listenQUIC(t, "t", &quic.Config{})
 			go func() {
 				conn, err := listener.Accept(context.Background())
 				if err != nil {
@@ -58,19 +45,9 @@ func TestStalledDownloadsLeaveTheConnectionUsable(t *testing.T) {
 					}()
 				}
 			}()
-			socket, err := net.ListenPacket("udp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			tr := &quic.Transport{Conn: socket}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			conn, err := tr.Dial(ctx, listener.Addr(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"t"}}, newQuicConfig(c.params))
-			if err != nil {
-				t.Fatal(err)
-			}
-			client := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket}}
-			defer client.clean(true)
+			client := dialQUIC(t, ctx, listener.Addr(), "t", newQuicConfig(c.params))
 
 			for range 3 {
 				stalled, err := client.tcp(ctx)

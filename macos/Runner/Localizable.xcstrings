@@ -61,40 +61,6 @@
         }
       }
     },
-    "%lld subscription(s) expire within three days. Open Elarni for details." : {
-      "localizations" : {
-        "ru" : {
-          "variations" : {
-            "plural" : {
-              "few" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "%lld подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
-                }
-              },
-              "many" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "%lld подписок заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
-                }
-              },
-              "one" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "%lld подписка заканчивается в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "%lld подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "A link asks Elarni to connect." : {
       "localizations" : {
         "ru" : {
@@ -479,16 +445,6 @@
         }
       }
     },
-    "server not used" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "сервер не используется"
-          }
-        }
-      }
-    },
     "Show Elarni" : {
       "localizations" : {
         "ru" : {
@@ -505,16 +461,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Некоторые назначения в правилах маршрутизации изменились или стали недоступны. Подключение сохраняет предыдущую конфигурацию, пока вы не проверите и не исправите их."
-          }
-        }
-      }
-    },
-    "Subscription expires soon" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Подписка скоро закончится"
           }
         }
       }
@@ -585,126 +531,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "и ещё %lld"
-          }
-        }
-      }
-    },
-    "connected" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "подключено"
-          }
-        }
-      }
-    },
-    "connected, no traffic" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "подключено, нет трафика"
-          }
-        }
-      }
-    },
-    "connected, transfers cut off" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "подключено, передача обрывается"
-          }
-        }
-      }
-    },
-    "connecting" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "подключение"
-          }
-        }
-      }
-    },
-    "disconnected" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "отключено"
-          }
-        }
-      }
-    },
-    "disconnecting" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "отключение"
-          }
-        }
-      }
-    },
-    "failed" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ошибка подключения"
-          }
-        }
-      }
-    },
-    "invalid" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "требуется настройка"
-          }
-        }
-      }
-    },
-    "prepared" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "подготовлено"
-          }
-        }
-      }
-    },
-    "preparing" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "подготовка"
-          }
-        }
-      }
-    },
-    "reasserting" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "восстановление связи"
-          }
-        }
-      }
-    },
-    "reconnecting" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "переподключение"
           }
         }
       }

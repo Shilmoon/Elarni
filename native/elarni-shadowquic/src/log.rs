@@ -96,11 +96,7 @@ impl Visit for Line {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        let _ = if field.name() == "message" {
-            write!(self.0, " {value}")
-        } else {
-            write!(self.0, " {}={value}", field.name())
-        };
+        self.record_debug(field, &format_args!("{value}"));
     }
 }
 

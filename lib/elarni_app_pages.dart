@@ -423,15 +423,10 @@ extension _HomePages on _ElarniHomeState {
   };
 
   String? _shortExpiry(SubscriptionGroup group) {
-    final expire = group.metadata['expire'];
-    if (expire is! num || expire <= 0 || expire > 253402300799) return null;
-    final date = DateTime.fromMillisecondsSinceEpoch(
-      (expire * 1000).toInt(),
-    ).toLocal();
-    final day = _shortDay(date);
-    return date.isBefore(DateTime.now())
-        ? l10n.expiredOn(day)
-        : l10n.expiresOn(day);
+    final usage = SubscriptionUsage(group.metadata, DateTime.now());
+    if (usage.expiresAt == null) return null;
+    final day = _shortDay(usage.expiresAt!);
+    return usage.expired ? l10n.expiredOn(day) : l10n.expiresOn(day);
   }
 
   /// "28 Nov", with the year when it is not this one.
@@ -505,6 +500,10 @@ extension _HomePages on _ElarniHomeState {
       final String count => int.tryParse(count),
       _ => null,
     };
+    final (staleTitle, staleWarning) = staleFiguresNotice(
+      group.status,
+      refreshFailed: failed,
+    );
     return [
       if (account['enabled'] == false)
         DetailNotice(
@@ -514,24 +513,14 @@ extension _HomePages on _ElarniHomeState {
         ),
       if (_staleDetails(group))
         DetailNotice(
-          icon: failed || group.status == 'refresh_failed'
-              ? CupertinoIcons.exclamationmark_triangle
-              : group.status == 'refreshing'
-              ? CupertinoIcons.arrow_2_circlepath
-              : group.status == 'pending'
-              ? CupertinoIcons.info
-              : CupertinoIcons.exclamationmark_triangle,
-          title: failed || group.status == 'refresh_failed'
-              ? l10n.refreshFailedLastReported
-              : group.status == 'refreshing'
-              ? l10n.refreshingLastReported
-              : group.status == 'pending'
-              ? l10n.notDownloadedYet
-              : l10n.providerAttentionLastReported,
+          icon: switch ((staleWarning, group.status)) {
+            (false, 'refreshing') => CupertinoIcons.arrow_2_circlepath,
+            (false, _) => CupertinoIcons.info,
+            _ => CupertinoIcons.exclamationmark_triangle,
+          },
+          title: staleTitle,
           body: fetched == null ? null : l10n.valuesFrom(_dayAndTime(fetched)),
-          warning:
-              failed ||
-              (group.status != 'refreshing' && group.status != 'pending'),
+          warning: staleWarning,
         ),
       // The stored text is English; its presence says which notice (H-10).
       if (info['directiveNotice'] is String)
@@ -1239,7 +1228,6 @@ extension _HomePages on _ElarniHomeState {
   static InputDecoration _searchDecoration() => InputDecoration(
     hintText: l10n.searchServers,
     prefixIcon: const Icon(CupertinoIcons.search, size: 18),
-    prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
   );
 
   Widget _providerNotice(SubscriptionGroup group, {bool compact = false}) =>
@@ -1294,24 +1282,11 @@ extension _HomePages on _ElarniHomeState {
       case ProfileAction.export:
         _saveFile('json', utf8.encode(profile.json));
       case ProfileAction.duplicate:
-        final before = {for (final other in _routing.profiles) other.id};
         if (await _runRouting(
               () => control.duplicateRoutingProfile(profile.id),
             ) &&
             mounted) {
-          // Prefer the exact copy ID returned by the backend; fall back to
-          // matching a newly added custom copy for fakes that omit it.
-          final targetId =
-              _routing.duplicatedId ??
-              _routing.profiles
-                  .where(
-                    (other) =>
-                        !before.contains(other.id) &&
-                        !other.fromSubscription &&
-                        other.name.startsWith(profile.name),
-                  )
-                  .lastOrNull
-                  ?.id;
+          final targetId = _routing.duplicatedId;
           if (targetId != null &&
               _routing.profiles.any((other) => other.id == targetId)) {
             _set(() => _viewedRoutingProfile = targetId);
@@ -1623,136 +1598,51 @@ extension _HomePages on _ElarniHomeState {
     unawaited(_openUpdateLink(url));
   }
 
-  /// Settings > General > Updates row for an available, staged, or installed
-  /// update, shown even after "Not now" so the user is never locked out.
-  Widget? _settingsUpdateTile(BuildContext context) {
+  /// The update that Settings and the Home notice offer, in the form its stage
+  /// gives it. Both read it here, so they cannot disagree.
+  ({
+    String version,
+    String title,
+    String? note,
+    String? label,
+    VoidCallback? onPressed,
+    bool progress,
+    bool showsRunning,
+  })?
+  get _updateOffer {
     final desktop = widget.desktop, found = desktop.availableUpdate;
     final stage = desktop.updateStage, staged = desktop.updateVersion;
     final reconnect = _updateReconnects;
-    Widget row({
-      required String title,
-      Widget? subtitle,
-      String? label,
-      VoidCallback? onPressed,
-    }) => label == null
-        ? ListTile(
-            key: const Key('settings-update-action'),
-            title: Text(title),
-            subtitle: subtitle,
-          )
-        : ElarniSelectTile(
-            key: const Key('settings-update-action'),
-            title: Text(title),
-            subtitle: subtitle,
-            onTap: onPressed,
-            trailing: FilledButton(onPressed: onPressed, child: Text(label)),
-          );
-    if (staged != null && stage == UpdateStage.downloading) {
-      return row(
-        title: l10n.updateAvailable(staged),
-        subtitle: Text(l10n.updateDownloading),
-      );
-    }
-    if (staged != null && stage == UpdateStage.installing) {
-      return row(
-        title: l10n.updateInstalling(staged),
-        subtitle: const Padding(
-          padding: EdgeInsets.only(top: 6),
-          child: LinearProgressIndicator(minHeight: 3),
-        ),
-      );
-    }
-    if (staged != null && stage == UpdateStage.installed) {
-      return row(
-        title: l10n.updateInstalled(staged),
-        subtitle: Text(l10n.updateRestartToUse),
-        label: l10n.updateRestart,
-        onPressed: () => unawaited(desktop.restartForUpdate(reconnect: reconnect)),
-      );
-    }
-    final ready = stage == UpdateStage.ready && staged != null;
-    if (ready ||
-        found != null &&
-            stage == UpdateStage.none &&
-            desktop.updateInstallable) {
-      final version = ready ? staged : found!.version;
-      return row(
-        title: ready ? l10n.updateReady(version) : l10n.updateAvailable(version),
-        subtitle: reconnect ? Text(l10n.updateReconnects) : null,
-        label: l10n.updateInstall,
-        onPressed: () => unawaited(desktop.installUpdate(reconnect: reconnect)),
-      );
-    }
-    if (found == null) return null;
-    return row(
-      title: l10n.updateAvailable(found.version),
-      subtitle: stage == UpdateStage.failed
-          ? Text(l10n.updateFailed(staged ?? found.version))
-          : null,
-      label: l10n.download,
-      onPressed: () => _openUpdateDownload(found.url),
-    );
-  }
-
-  Widget? _updateNotice(BuildContext context) {
-    final desktop = widget.desktop, found = desktop.availableUpdate;
-    final stage = desktop.updateStage, staged = desktop.updateVersion;
-    final reconnect = _updateReconnects;
-    final currentVersion = '${_systemInfo['appVersion'] ?? ''}'.trim();
-    final running = currentVersion.isEmpty
-        ? null
-        : l10n.youHaveVersion(currentVersion);
-    Widget notNow(String version) => TextButton(
-      onPressed: desktop.saving
-          ? null
-          : () => unawaited(
-              desktop
-                  .update(dismissedUpdate: version)
-                  .catchError((Object _) {}),
-            ),
-      child: Text(l10n.notNow),
-    );
-    // Not now hides the version the notice names, whichever form it takes.
-    Widget? notice(
-      String version, {
-      required String title,
-      String? body,
-      List<Widget> actions = const [],
-      bool progress = false,
-    }) => version == desktop.dismissedUpdate
-        ? null
-        : _homeNotice(
-            context,
-            title: title,
-            body: body,
-            // A running installer cannot be put off.
-            actions: progress ? const [] : [...actions, notNow(version)],
-            progress: progress,
-          );
     if (staged != null && stage == UpdateStage.downloading)
-      return notice(
-        staged,
+      return (
+        version: staged,
         title: l10n.updateAvailable(staged),
-        body: l10n.updateDownloading,
+        note: l10n.updateDownloading,
+        label: null,
+        onPressed: null,
+        progress: false,
+        showsRunning: false,
       );
     if (staged != null && stage == UpdateStage.installing)
-      return notice(
-        staged,
+      return (
+        version: staged,
         title: l10n.updateInstalling(staged),
+        note: null,
+        label: null,
+        onPressed: null,
         progress: true,
+        showsRunning: false,
       );
     if (staged != null && stage == UpdateStage.installed)
-      return notice(
-        staged,
+      return (
+        version: staged,
         title: l10n.updateInstalled(staged),
-        body: l10n.updateRestartToUse,
-        actions: [
-          TextButton(
-            onPressed: () =>
-                unawaited(desktop.restartForUpdate(reconnect: reconnect)),
-            child: Text(l10n.updateRestart),
-          ),
-        ],
+        note: l10n.updateRestartToUse,
+        label: l10n.updateRestart,
+        onPressed: () =>
+            unawaited(desktop.restartForUpdate(reconnect: reconnect)),
+        progress: false,
+        showsRunning: false,
       );
     final ready = stage == UpdateStage.ready && staged != null;
     if (ready ||
@@ -1761,38 +1651,86 @@ extension _HomePages on _ElarniHomeState {
             stage == UpdateStage.none &&
             desktop.updateInstallable) {
       final version = ready ? staged : found!.version;
-      return notice(
-        version,
-        title: ready
-            ? l10n.updateReady(version)
-            : l10n.updateAvailable(version),
-        body: reconnect
-            ? (running == null
-                  ? l10n.updateReconnects
-                  : '$running ${l10n.updateReconnects}')
-            : running,
-        actions: [
-          TextButton(
-            onPressed: () =>
-                unawaited(desktop.installUpdate(reconnect: reconnect)),
-            child: Text(l10n.updateInstall),
-          ),
-        ],
+      return (
+        version: version,
+        title: ready ? l10n.updateReady(version) : l10n.updateAvailable(version),
+        note: reconnect ? l10n.updateReconnects : null,
+        label: l10n.updateInstall,
+        onPressed: () => unawaited(desktop.installUpdate(reconnect: reconnect)),
+        progress: false,
+        showsRunning: true,
       );
     }
     if (found == null) return null;
-    return notice(
-      found.version,
+    final failed = stage == UpdateStage.failed;
+    return (
+      version: found.version,
       title: l10n.updateAvailable(found.version),
-      body: stage == UpdateStage.failed
-          ? l10n.updateFailed(staged ?? found.version)
-          : running,
+      note: failed ? l10n.updateFailed(staged ?? found.version) : null,
+      label: l10n.download,
+      onPressed: () => _openUpdateDownload(found.url),
+      progress: false,
+      showsRunning: !failed,
+    );
+  }
+
+  /// Settings > General > Updates row for an available, staged, or installed
+  /// update, shown even after "Not now" so the user is never locked out.
+  Widget? _settingsUpdateTile(BuildContext context) {
+    final offer = _updateOffer;
+    if (offer == null) return null;
+    const key = Key('settings-update-action');
+    final title = Text(offer.title);
+    final subtitle = offer.progress
+        ? const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: LinearProgressIndicator(minHeight: 3),
+          )
+        : offer.note == null
+        ? null
+        : Text(offer.note!);
+    final label = offer.label, onPressed = offer.onPressed;
+    return label == null
+        ? ListTile(key: key, title: title, subtitle: subtitle)
+        : ElarniSelectTile(
+            key: key,
+            title: title,
+            subtitle: subtitle,
+            onTap: onPressed,
+            trailing: FilledButton(onPressed: onPressed, child: Text(label)),
+          );
+  }
+
+  Widget? _updateNotice(BuildContext context) {
+    final desktop = widget.desktop, offer = _updateOffer;
+    // Not now hides the version the notice names, whichever form it takes.
+    if (offer == null || offer.version == desktop.dismissedUpdate) return null;
+    final running = '${_systemInfo['appVersion'] ?? ''}'.trim();
+    final body = [
+      if (offer.showsRunning && running.isNotEmpty) l10n.youHaveVersion(running),
+      ?offer.note,
+    ].join(' ');
+    return _homeNotice(
+      context,
+      title: offer.title,
+      body: body.isEmpty ? null : body,
       actions: [
-        TextButton(
-          onPressed: () => _openUpdateDownload(found.url),
-          child: Text(l10n.download),
-        ),
+        if (offer.label case final label?)
+          TextButton(onPressed: offer.onPressed, child: Text(label)),
+        // A running installer cannot be put off.
+        if (!offer.progress)
+          TextButton(
+            onPressed: desktop.saving
+                ? null
+                : () => unawaited(
+                    desktop
+                        .update(dismissedUpdate: offer.version)
+                        .catchError((Object _) {}),
+                  ),
+            child: Text(l10n.notNow),
+          ),
       ],
+      progress: offer.progress,
     );
   }
 
@@ -2043,10 +1981,22 @@ extension _HomePages on _ElarniHomeState {
         : _pingUnavailable.containsKey(node.id)
         ? l10n.unavailable
         : l10n.ping;
+    Widget favorite({bool compact = false}) => IconButton(
+      key: ValueKey('favorite:${node.id}'),
+      tooltip: node.favorite ? l10n.removeFavorite : l10n.addFavorite,
+      isSelected: node.favorite,
+      padding: compact ? EdgeInsets.zero : null,
+      constraints: compact
+          ? const BoxConstraints(minWidth: 32, minHeight: 32)
+          : null,
+      onPressed: _busy ? null : () => _toggleFavorite(node),
+      icon: const Icon(CupertinoIcons.star, size: 18),
+      selectedIcon: const Icon(CupertinoIcons.star_fill, size: 18),
+    );
     // Rename any server; remove any but the selected or last one. A
     // provider's server is hidden, so that its refresh keeps it out.
     Future<void> serverMenu(Offset position) async {
-      if (_busy || _profileEditsDisabled) return;
+      if (_busy) return;
       final action = await showMenu<String>(
         context: context,
         position: RelativeRect.fromLTRB(
@@ -2163,21 +2113,7 @@ extension _HomePages on _ElarniHomeState {
                               message: named?.name ?? l10n.unknownLocation,
                               child: LocationFlag(location: named),
                             )
-                          : IconButton(
-                              key: ValueKey('favorite:${node.id}'),
-                              tooltip: node.favorite
-                                  ? l10n.removeFavorite
-                                  : l10n.addFavorite,
-                              isSelected: node.favorite,
-                              onPressed: _busy
-                                  ? null
-                                  : () => _toggleFavorite(node),
-                              icon: const Icon(CupertinoIcons.star, size: 18),
-                              selectedIcon: const Icon(
-                                CupertinoIcons.star_fill,
-                                size: 18,
-                              ),
-                            ),
+                          : favorite(),
                       // A table row keeps its name on one line and marks
                       // the selected server beside it.
                       title: subscriptionView
@@ -2305,7 +2241,7 @@ extension _HomePages on _ElarniHomeState {
                       ),
                       onTap: selecting
                           ? (node.selected ? null : toggleSelected)
-                          : _profileEditsDisabled
+                          : _busy
                           ? null
                           : node.isVPN
                           ? () => _selectNode(node.id)
@@ -2353,8 +2289,6 @@ extension _HomePages on _ElarniHomeState {
                                 child:
                                     node.isVPN &&
                                         result != null &&
-                                        result.status == 'success' &&
-                                        result.latencyMs >= 0 &&
                                         _probeFresh(result)
                                     ? LatencyBadge(result.latencyMs)
                                     : Text(
@@ -2372,26 +2306,7 @@ extension _HomePages on _ElarniHomeState {
                               color: scheme.primary,
                             ),
                           if (subscriptionView && !selecting)
-                            IconButton(
-                              key: ValueKey('favorite:${node.id}'),
-                              tooltip: node.favorite
-                                  ? l10n.removeFavorite
-                                  : l10n.addFavorite,
-                              isSelected: node.favorite,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                minWidth: 32,
-                                minHeight: 32,
-                              ),
-                              onPressed: _busy
-                                  ? null
-                                  : () => _toggleFavorite(node),
-                              icon: const Icon(CupertinoIcons.star, size: 18),
-                              selectedIcon: const Icon(
-                                CupertinoIcons.star_fill,
-                                size: 18,
-                              ),
-                            ),
+                            favorite(compact: true),
                           // The same menu as a right click or long press, for those who never try one.
                           if (!selecting &&
                               (subscriptionView || constraints.maxWidth >= 360))
@@ -2404,7 +2319,7 @@ extension _HomePages on _ElarniHomeState {
                                   minWidth: 28,
                                   minHeight: 32,
                                 ),
-                                onPressed: _busy || _profileEditsDisabled
+                                onPressed: _busy
                                     ? null
                                     : () {
                                         final box =
@@ -2763,20 +2678,16 @@ extension _HomePages on _ElarniHomeState {
         () => _countryHeader(country),
         if (country.open) ...[
           for (final entry in country.nodes)
-            () => country.selected
-                ? ColoredBox(
-                    color: scheme.primary.withValues(alpha: .08),
-                    child: _serverRow(
-                      entry.node,
-                      entry.group,
-                      subscription: subscription == null,
-                    ),
-                  )
-                : _serverRow(
-                    entry.node,
-                    entry.group,
-                    subscription: subscription == null,
-                  ),
+            () => Container(
+              color: country.selected
+                  ? scheme.primary.withValues(alpha: .08)
+                  : null,
+              child: _serverRow(
+                entry.node,
+                entry.group,
+                subscription: subscription == null,
+              ),
+            ),
           () => Container(
             height: 8,
             decoration: BoxDecoration(
@@ -2798,9 +2709,7 @@ extension _HomePages on _ElarniHomeState {
       final result = _pingResults[entry.node.id];
       if (entry.node.isVPN &&
           result != null &&
-          result.status == 'success' &&
           _probeFresh(result) &&
-          result.latencyMs >= 0 &&
           (lowestLatency == null || result.latencyMs < lowestLatency)) {
         lowestLatency = result.latencyMs;
       }
@@ -2944,7 +2853,7 @@ extension _HomePages on _ElarniHomeState {
         case 'pin':
           final pins = {...widget.desktop.pinned};
           if (!pins.remove(group.id)) pins.add(group.id);
-          _saveDesktop(pinned: pins);
+          _saveDesktop(widget.desktop.update(pinned: pins));
         case 'account':
         case 'support':
           _openProviderLink(group.id, action);
@@ -3036,7 +2945,7 @@ extension _HomePages on _ElarniHomeState {
       PopupMenuItem(value: 'rename', enabled: !_busy, child: Text(l10n.rename)),
       PopupMenuItem(
         value: 'delete',
-        enabled: !_profileEditsDisabled,
+        enabled: !_busy,
         child: Text(
           l10n.delete,
           style: TextStyle(color: Theme.of(context).colorScheme.error),
@@ -3227,7 +3136,6 @@ extension _HomePages on _ElarniHomeState {
                       pingUnreachable(
                         result: _pingResults[node.id],
                         failure: _pingUnavailable[node.id],
-                        revision: node.revision,
                         now: now,
                       ))
                     node.id,
@@ -3554,9 +3462,11 @@ extension _HomePages on _ElarniHomeState {
       // The menu was built from the preferences of the moment it opened.
       if (!widget.desktop.available || widget.desktop.saving) return;
       if (value == 'favoritesFirst') {
-        _saveDesktop(favoritesFirst: !widget.desktop.favoritesFirst);
+        _saveDesktop(
+          widget.desktop.update(favoritesFirst: !widget.desktop.favoritesFirst),
+        );
       } else if (value != widget.desktop.sort) {
-        _saveDesktop(sort: value);
+        _saveDesktop(widget.desktop.update(sort: value));
       }
     },
     itemBuilder: (context) => [
@@ -3707,7 +3617,7 @@ extension _HomePages on _ElarniHomeState {
                 message: ServerLocation.displayNameOf(last),
                 child: TextButton.icon(
                   key: const Key('use-last-successful'),
-                  onPressed: _profileEditsDisabled
+                  onPressed: _busy
                       ? null
                       : () => _selectNode(last.id),
                   icon: const Icon(CupertinoIcons.clock, size: 18),

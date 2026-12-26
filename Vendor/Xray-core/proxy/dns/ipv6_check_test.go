@@ -41,7 +41,7 @@ type fakeRoute struct {
 	dials map[string]int
 }
 
-func (f *fakeRoute) route(tag string, dest net.Destination, name string) string {
+func (f *fakeRoute) route(_ context.Context, tag string, dest net.Destination, name string) string {
 	if f.via == nil {
 		return "proxy"
 	}
@@ -116,13 +116,29 @@ func withoutIPv6(address string, _ int) string {
 
 func dead(c *ipv6Check, tag string) bool { return c.deadOutbound(tag) != "" }
 
-// settled waits for the check of tag that is running to end, and returns its result
+// idle says whether no check of c runs: one that does may still add to the dials that a test waits for. The caller
+// holds c.mu.
+func idle(c *ipv6Check) bool {
+	for _, r := range c.routes {
+		if r.running {
+			return false
+		}
+	}
+	for _, r := range c.contextRoutes {
+		if r.running {
+			return false
+		}
+	}
+	return true
+}
+
+// settled waits for the checks that are running to end, and returns the result of tag's
 func settled(t *testing.T, c *ipv6Check, tag string) ipv6State {
 	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		c.mu.Lock()
 		r := c.routes[tag]
-		if r != nil && !r.running && !r.checked.IsZero() {
+		if r != nil && !r.checked.IsZero() && idle(c) {
 			state := r.state
 			c.mu.Unlock()
 			c.probes.Wait() // the dials it did not wait for are counted too
@@ -178,7 +194,7 @@ func TestIPv6CheckTellsAServerWithoutIPv6FromEveryOtherFailure(t *testing.T) {
 	} {
 		route := &fakeRoute{meets: c.meets}
 		check := testIPv6Check(t, route)
-		if got := check.check("apps"); got != c.want {
+		if got := check.checkWith(check.ctx, "apps"); got != c.want {
 			t.Errorf("%s: IPv6 is %v, want %v", c.name, got, c.want)
 		}
 		// check returns at the first address that answers; the other dial may start after that
@@ -260,7 +276,7 @@ func answersFor(t *testing.T, h *Handler, qType dnsmessage.Type, name, tag strin
 	t.Helper()
 	messages := make(capturedMessages, 1)
 	timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
-	h.handleIPQuery(7, qType, name, tag, dnsAsker{}, messages, timer, 0)
+	h.answerIPQuery(context.Background(), context.Background(), 7, qType, name, tag, dnsAsker{}, messages, timer, 0)
 	timer.SetTimeout(0)
 	var msg dnsmessage.Message
 	common.Must(msg.Unpack((<-messages).Bytes()))
@@ -435,7 +451,7 @@ func TestANewSocketPathForgetsTheResults(t *testing.T) {
 	check.routes["late"] = r
 	check.mu.Unlock()
 	internet.SocketPathChanged()
-	check.run("late", r)
+	check.runContext(check.ctx, func() {}, "late", routing.DNSContextKey{}, r)
 	check.mu.Lock()
 	_, kept := check.routes["late"]
 	check.mu.Unlock()
@@ -789,7 +805,7 @@ func TestIPv6ChecksOfGroupsSurviveManyRuleSets(t *testing.T) {
 			return nil, errors.New("network is unreachable")
 		}
 		return tlsServerConn(t), nil
-	}, func(string, net.Destination, string) string { return "default" }, nil,
+	}, func(context.Context, string, net.Destination, string) string { return "default" }, nil,
 		[]ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
 	t.Cleanup(check.close)
 	for _, set := range []string{"own", "backup-1", "backup-2", "backup-3", "backup-4"} {
@@ -824,12 +840,10 @@ func TestPolicyDivergentAAAAAndPerMemberPreferredIP(t *testing.T) {
 		}
 		return tlsServerConn(t), nil
 	}
-	check := newIPv6Check(dialByMember, func(string, net.Destination, string) string { return "default" }, nil,
-		[]ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
-	check.routePinned = func(ctx context.Context, _ string, _ net.Destination, _ string) string {
+	check := newIPv6Check(dialByMember, func(ctx context.Context, _ string, _ net.Destination, _ string) string {
 		key, _ := routing.DNSContextFromContext(ctx)
 		return key.Member
-	}
+	}, nil, []ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
 	check.timeout = time.Second
 	t.Cleanup(check.close)
 
@@ -847,24 +861,8 @@ func TestPolicyDivergentAAAAAndPerMemberPreferredIP(t *testing.T) {
 	// Trigger both probes and wait until each context route finishes checking.
 	_ = check.deadOutboundContext("elarni-tun", keyAlive)
 	_ = check.deadOutboundContext("elarni-tun", keyDead)
-	waitSettled := func(key routing.DNSContextKey) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		ck := ipv6ContextKey{inbound: "elarni-tun", ctx: key}
-		for time.Now().Before(deadline) {
-			check.mu.Lock()
-			r := check.contextRoutes[ck]
-			done := r != nil && !r.running && !r.checked.IsZero()
-			check.mu.Unlock()
-			if done {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for IPv6 probe on %s", key.Member)
-	}
-	waitSettled(keyAlive)
-	waitSettled(keyDead)
+	settledContextIPv6(t, check, "elarni-tun", keyAlive)
+	settledContextIPv6(t, check, "elarni-tun", keyDead)
 
 	if dead := check.deadOutboundContext("elarni-tun", keyAlive); dead != "" {
 		t.Fatalf("exit-v6-alive marked dead: %q", dead)

@@ -25,9 +25,6 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 	maxConcurrentTry := sockopt.HappyEyeballs.MaxConcurrentTry
 
 	ips = sortIPs(ips, prioritizeIPv6, interleave)
-	if isScheduledProbe(ctx) && len(ips) > 1 {
-		ips = ips[:1]
-	}
 	newCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	resultCh := make(chan *result, len(ips))

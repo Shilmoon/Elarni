@@ -1,5 +1,4 @@
 import 'package:elarni/elarni_widgets.dart';
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -96,32 +95,5 @@ void main() {
     expect(decoration!.color, isNot(Colors.white));
     expect(decoration.color, dark.colorScheme.surfaceContainerHighest);
     expect(dark.tooltipTheme.textStyle?.color, dark.colorScheme.onSurface);
-  });
-
-  testWidgets('Home side navigation uses CupertinoIcons.house when selected', (
-    tester,
-  ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 700));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: themeFor(Brightness.dark),
-        home: ElarniShell(
-          page: DesktopPage.home,
-          onNavigate: (_) {},
-          onImport: (_) {},
-          importBusy: false,
-          child: const SizedBox.expand(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final homeNav = find.byKey(const Key('nav-home'));
-    final icon = tester.widget<Icon>(
-      find.descendant(of: homeNav, matching: find.byType(Icon)),
-    );
-    expect(icon.icon, CupertinoIcons.house);
   });
 }

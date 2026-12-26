@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -96,16 +97,6 @@ func startTestCore(t *testing.T, config string) {
 	t.Cleanup(func() { _ = instance.Close() })
 }
 
-func freeLoopbackPort(t *testing.T) int {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
-}
-
 type pingReply struct {
 	Success bool         `json:"success"`
 	Error   string       `json:"error"`
@@ -146,10 +137,10 @@ func TestTransferCheckSeesAServerWhosePathFreezes(t *testing.T) {
 	go server.Serve(target)
 	defer server.Close()
 	local := "http://" + target.Addr().String()
-	refused := fmt.Sprintf("http://127.0.0.1:%d/big", freeLoopbackPort(t))
+	refused := fmt.Sprintf("http://127.0.0.1:%d/big", freePort(t))
 
 	const id = "11111111-2222-4333-8444-555555555555"
-	serverPort := freeLoopbackPort(t)
+	serverPort := freePort(t)
 	startTestCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
 	  "inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"clients":[{"id":%q}],"decryption":"none"}}],
 	  "outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.0/8"]}]}}]}`, serverPort, id))
@@ -159,24 +150,20 @@ func TestTransferCheckSeesAServerWhosePathFreezes(t *testing.T) {
 	direct := startFreezingRelay(t, target.Addr().String())
 	directURL := fmt.Sprintf("http://127.0.0.1:%d", direct.port())
 
-	socks := freeLoopbackPort(t)
+	socks := freePort(t)
 	temporary := map[string]any{
 		"configJSON": fmt.Sprintf(`{"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks"}],"outbounds":[%s]}`, socks, vless),
 		"proxy":      fmt.Sprintf("socks5://127.0.0.1:%d", socks),
 	}
 	latency := func(path map[string]any, url string) pingReply {
 		request := map[string]any{"url": url, "method": "GET", "mode": "default", "timeout": 3, "expectedStatus": 204, "expectedBody": ""}
-		for key, value := range path {
-			request[key] = value
-		}
+		maps.Copy(request, path)
 		return invokePingJSON(t, request)
 	}
 	transfer := func(path map[string]any, url string) pingReply {
 		// Tests do not wait out the 4 s idle limit.
 		request := map[string]any{"transfer": true, "url": url, "method": "GET", "timeout": 3, "transferIdleMs": 300}
-		for key, value := range path {
-			request[key] = value
-		}
+		maps.Copy(request, path)
 		return invokePingJSON(t, request)
 	}
 	expectVerdict := func(name string, reply pingReply, verdict string) {
@@ -228,9 +215,7 @@ func TestTransferCheckSeesAServerWhosePathFreezes(t *testing.T) {
 	// A transfer check is a GET with a bounded idle limit.
 	for _, bad := range []map[string]any{{"method": "HEAD"}, {"trace": true}, {"transferIdleMs": 50}, {"transferIdleMs": 3000}} {
 		request := map[string]any{"transfer": true, "url": local + "/big", "method": "GET", "timeout": 3, "packetPath": true}
-		for key, value := range bad {
-			request[key] = value
-		}
+		maps.Copy(request, bad)
 		if reply := invokePingJSON(t, request); reply.Success || reply.Error != "invalid_transfer_check" {
 			t.Fatalf("%v was accepted: %+v", bad, reply)
 		}

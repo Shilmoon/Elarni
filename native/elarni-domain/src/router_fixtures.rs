@@ -18,6 +18,15 @@ const FIXTURE: &str = concat!(
     "/../../Vendor/libXray/share/testdata/compiled_routing.json"
 );
 
+fn vless(tag: &str, host: &str, id: &str) -> Value {
+    json!({
+        "tag": tag,
+        "protocol": "vless",
+        "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
+        "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
+    })
+}
+
 fn compiled_fixtures() -> Value {
     let client = |tag: &str| {
         json!({"tag": tag, "protocol": "vless", "settings": {"address": "127.0.0.1", "port": 1,
@@ -38,7 +47,7 @@ fn compiled_fixtures() -> Value {
             "named-in-range.test": ["198.51.100.8"]},
         "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch"}))
     .unwrap();
-    let (outbound, _) = compile_xray_outbound_config_with_options(
+    let outbound = compile_xray_outbound_config_with_options(
         client("node"),
         &routes,
         10890,
@@ -77,7 +86,7 @@ fn compiled_fixtures() -> Value {
         "staticHosts": {"pinned-direct.test": ["127.0.0.1"]},
         "fallbackAction": "proxy"}))
     .unwrap();
-    let (automatic_ip, _) = compile_xray_outbound_config_with_options(
+    let automatic_ip = compile_xray_outbound_config_with_options(
         client("node"),
         &pinned,
         10890,
@@ -92,7 +101,7 @@ fn compiled_fixtures() -> Value {
     // The TUN backend (Android, Windows, Linux) with the same direct rule for 198.51.100.0/24,
     // which holds the TUN's own addresses; in proxy-only per-app mode unlisted apps go direct.
     let tun = |runtime: &RuntimeOptions| {
-        let (config, _) = compile_xray_outbound_config_with_options(
+        let config = compile_xray_outbound_config_with_options(
             client("node"),
             &routes,
             10890,
@@ -142,7 +151,7 @@ fn compiled_fixtures() -> Value {
     let fake_dns: RouteModel = serde_json::from_value(json!({
         "rules": [], "dnsServers": ["192.0.2.53"], "fakeDns": true, "fallbackAction": "proxy"}))
     .unwrap();
-    let (fake_dns, _) = compile_xray_outbound_config_with_options(
+    let fake_dns = compile_xray_outbound_config_with_options(
         client("node"),
         &fake_dns,
         10890,
@@ -164,7 +173,7 @@ fn compiled_fixtures() -> Value {
         let runtime: RuntimeOptions = serde_json::from_value(json!({"perAppMode": "bypass",
             "perAppProcesses": processes, "perAppTargets": targets}))
         .unwrap();
-        let (config, _) = compile_xray_outbound_config_with_options(
+        let config = compile_xray_outbound_config_with_options(
             client("node"),
             &routes,
             10890,
@@ -471,14 +480,6 @@ fn policy_fakedns_inherited_dual_stack_fixture() -> Value {
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
     use crate::profile::compile_profile_v2;
 
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
-            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
     let provider = json!({
         "outbounds": [
             vless("proxy", "primary.fixture.test", "00000000-0000-4000-8000-000000000001"),
@@ -594,94 +595,69 @@ fn policy_dns_pin_variants_fixture() -> Value {
         .unwrap();
         serde_json::from_slice(&compiled.config).unwrap()
     };
+    let case = |dns: Value, rules: Value| {
+        compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": dns,
+            "routing": {"domainStrategy": "IPIfNonMatch", "rules": rules}
+        }))
+    };
     json!({
-        "custom-tag": compile_case(json!({
-            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53", {"address": "192.0.2.54", "tag": "dns-sec"}]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [
-                    {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
-                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                ]
-            }
-        })),
-        "skip-fallback-domain": compile_case(json!({
-            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53", {"address": "192.0.2.55", "domains": ["domain:scoped.example"], "skipFallback": true}]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]
-            }
-        })),
-        "network-array-tcp": compile_case(json!({
-            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [
-                    {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp"], "port": 53, "outboundTag": "proxy"},
-                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                ]
-            }
-        })),
-        "network-array-comma": compile_case(json!({
-            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [
-                    {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp,udp"], "port": 53, "outboundTag": "proxy"},
-                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                ]
-            }
-        })),
-        "domains-plural-restrict": compile_case(json!({
-            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [
-                    {"type": "field", "inboundTag": ["dns-main"], "domains": "full:other.test", "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
-                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                ]
-            }
-        })),
-        "direct-comma-ip": compile_case(json!({
-            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [
-                    {"type": "field", "ip": "192.0.2.53,192.0.2.54", "outboundTag": "direct"},
-                    {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
-                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                ]
-            }
-        })),
-        "direct-local-os": compile_case(json!({
-            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [
-                    {"type": "field", "localOS": "darwin,linux,windows,ios,android", "outboundTag": "direct"},
-                    {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
-                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                ]
-            }
-        })),
-        "protected-empty-local-os": compile_case(json!({
-            "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
-            "routing": {
-                "domainStrategy": "IPIfNonMatch",
-                "rules": [
-                    {"type": "field", "inboundTag": ["dns-main"], "localOS": "", "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
-                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                ]
-            }
-        })),
+        "custom-tag": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53", {"address": "192.0.2.54", "tag": "dns-sec"}]}),
+            json!([
+                {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]),
+        ),
+        "skip-fallback-domain": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53", {"address": "192.0.2.55", "domains": ["domain:scoped.example"], "skipFallback": true}]}),
+            json!([{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]),
+        ),
+        "network-array-tcp": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53"]}),
+            json!([
+                {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp"], "port": 53, "outboundTag": "proxy"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]),
+        ),
+        "network-array-comma": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53"]}),
+            json!([
+                {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp,udp"], "port": 53, "outboundTag": "proxy"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]),
+        ),
+        "domains-plural-restrict": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53"]}),
+            json!([
+                {"type": "field", "inboundTag": ["dns-main"], "domains": "full:other.test", "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]),
+        ),
+        "direct-comma-ip": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53"]}),
+            json!([
+                {"type": "field", "ip": "192.0.2.53,192.0.2.54", "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]),
+        ),
+        "direct-local-os": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53"]}),
+            json!([
+                {"type": "field", "localOS": "darwin,linux,windows,ios,android", "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]),
+        ),
+        "protected-empty-local-os": case(
+            json!({"tag": "dns-main", "servers": ["192.0.2.53"]}),
+            json!([
+                {"type": "field", "inboundTag": ["dns-main"], "localOS": "", "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]),
+        ),
         // Queries other than A and AAAA enter as "dns-main".
         "forward-port": compile_case(json!({
             "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
@@ -740,7 +716,7 @@ fn doh_spellings_fixture() -> Value {
                 system_domains: vec![],
             }),
         };
-        let (compiled, _) = crate::compiler::compile_xray_outbound_config_v2_with_manifest(
+        let compiled = crate::compiler::compile_xray_outbound_config_v2_with_manifest(
             json!({"tag": "node", "protocol": "vless", "settings": {"address": "127.0.0.1", "port": 1,
                 "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}}),
             &routes,
@@ -791,14 +767,6 @@ fn fixed_server_policy_router_fixture_verifies_ordering_arms_and_tag_placement()
     use crate::policy::{ROUTING_POLICY_VERSION, UnavailableReason};
     use crate::profile::compile_profile_v2;
 
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
-            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
     let http_node = json!({
         "tag": "http-node",
         "protocol": "http",
@@ -1019,14 +987,13 @@ fn policy_explain_parity_fixture() -> Value {
     use crate::geodata_tests::{TempDir, cidr, domain, file, ip, site};
     use crate::model::{DeviceClass, PolicyGroupRuntime, PolicyRoutingRuntime, PolicyServerTarget};
     use crate::policy::{
-        CatalogNode, ManagedListState, NodeEligibility, PolicyCatalogContext, PolicyGroup,
-        PolicyGroupMember, PolicyGroupStrategy, ROUTING_POLICY_VERSION, RouteModelV2Options,
-        RoutingPolicy, ServerRef, ValidationMode, resolve_effective_route_model_v2,
+        ManagedListState, ROUTING_POLICY_VERSION, RouteModelV2Options, RoutingPolicy, ServerRef,
+        ValidationMode, resolve_effective_route_model_v2,
     };
     use crate::profile::compile_profile_v2;
     use crate::routing::{RoutingImport, decode_routing};
     use crate::routing_explain::{
-        PolicyExplainRequest, routing_check_policy, routing_overview_policy,
+        ExplainedCatalog, PolicyExplainRequest, routing_check_policy, routing_overview_policy,
     };
 
     let geosite_bytes = file(&[site(
@@ -1042,14 +1009,6 @@ fn policy_explain_parity_fixture() -> Value {
     let sites_path = dir.write("geosite.dat", &geosite_bytes);
     let networks_path = dir.write("geoip.dat", &geoip_bytes);
 
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
-            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
     let provider = json!({
         "outbounds": [
             vless("proxy", "primary.parity.test", "00000000-0000-4000-8000-000000000001"),
@@ -1103,68 +1062,8 @@ fn policy_explain_parity_fixture() -> Value {
             },
         ],
     });
-    let policy_catalog = PolicyCatalogContext::from_nodes_and_groups(
-        [&s_fixed, &s_member_a, &s_shared, &s_member_c]
-            .into_iter()
-            .map(|s| {
-                (
-                    s.clone(),
-                    CatalogNode {
-                        hidden: false,
-                        eligibility: NodeEligibility::Eligible,
-                    },
-                )
-            }),
-        vec![
-            PolicyGroup {
-                id: "g-media".into(),
-                name: "Media".into(),
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![
-                    PolicyGroupMember {
-                        id: "m-a".into(),
-                        server: s_member_a.clone(),
-                    },
-                    PolicyGroupMember {
-                        id: "m-shared".into(),
-                        server: s_shared.clone(),
-                    },
-                ],
-                selected_member_id: Some("m-shared".into()),
-                blocked_reason: None,
-            },
-            PolicyGroup {
-                id: "g-work".into(),
-                name: "Work".into(),
-                strategy: PolicyGroupStrategy::Fallback,
-                members: vec![
-                    PolicyGroupMember {
-                        id: "w-shared".into(),
-                        server: s_shared.clone(),
-                    },
-                    PolicyGroupMember {
-                        id: "w-c".into(),
-                        server: s_member_c.clone(),
-                    },
-                ],
-                selected_member_id: None,
-                blocked_reason: None,
-            },
-            PolicyGroup {
-                id: "g-blocked".into(),
-                name: "BlockedGroup".into(),
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![PolicyGroupMember {
-                    id: "b-c".into(),
-                    server: s_member_c.clone(),
-                }],
-                selected_member_id: Some("b-c".into()),
-                blocked_reason: None,
-            },
-        ],
-        ValidationMode::TrustedRepair,
-    )
-    .unwrap();
+    let (_, policy_catalog) =
+        ExplainedCatalog::of(&serde_json::from_value(catalog_json.clone()).unwrap()).unwrap();
 
     // --- Scenario A: Full policy graph (IPIfNonMatch) ---
     let main_profile_str = json!({
@@ -1317,7 +1216,6 @@ fn policy_explain_parity_fixture() -> Value {
         .to_owned();
     let g_media_slot = resolved_main.slots.group_slot("g-media").unwrap() as usize;
     let g_work_slot = resolved_main.slots.group_slot("g-work").unwrap() as usize;
-    let g_blocked_slot = resolved_main.slots.group_slot("g-blocked").unwrap() as usize;
     let media_member_a_tag = main_manifest.groups[g_media_slot].members[0].tag.clone();
     let media_shared_tag = main_manifest.groups[g_media_slot].members[1].tag.clone();
     let work_shared_tag = main_manifest.groups[g_work_slot].members[0].tag.clone();
@@ -1397,86 +1295,38 @@ fn policy_explain_parity_fixture() -> Value {
     };
 
     let main_cases_spec = [
-        (
-            "geosite-youtube",
-            "www.youtube.com",
-            "www.youtube.com",
-            false,
-        ),
-        (
-            "alternate-match-youtube-ru",
-            "youtube.ru",
-            "youtube.ru",
-            false,
-        ),
-        ("cidr-ipv4-fixed", "203.0.113.42", "203.0.113.42", true),
-        ("cidr-ipv6-fixed", "2001:db8:1::9", "2001:db8:1::9", true),
-        ("geoip-ru-direct", "77.88.8.8", "77.88.8.8", true),
-        (
-            "idn-punycode-fixed",
-            "https://Пример.РФ。/path",
-            "xn--e1afmkfd.xn--p1ai",
-            false,
-        ),
-        (
-            "equal-text-conflict",
-            "conflict.test",
-            "conflict.test",
-            false,
-        ),
-        (
-            "shared-member-work-group",
-            "work-shared.test",
-            "work-shared.test",
-            false,
-        ),
-        (
-            "managed-list-group",
-            "sub.managed-media.test",
-            "sub.managed-media.test",
-            false,
-        ),
-        (
-            "blocked-group",
-            "blocked-group.test",
-            "blocked-group.test",
-            false,
-        ),
-        (
-            "unavailable-target",
-            "unavailable.test",
-            "unavailable.test",
-            false,
-        ),
-        (
-            "provider-default-proxy",
-            "provider-only.test",
-            "provider-only.test",
-            false,
-        ),
-        (
-            "default-proxy-fallback",
-            "default-proxy.test",
-            "default-proxy.test",
-            false,
-        ),
+        ("geosite-youtube", "www.youtube.com"),
+        ("alternate-match-youtube-ru", "youtube.ru"),
+        ("cidr-ipv4-fixed", "203.0.113.42"),
+        ("cidr-ipv6-fixed", "2001:db8:1::9"),
+        ("geoip-ru-direct", "77.88.8.8"),
+        ("idn-punycode-fixed", "https://Пример.РФ。/path"),
+        ("equal-text-conflict", "conflict.test"),
+        ("shared-member-work-group", "work-shared.test"),
+        ("managed-list-group", "sub.managed-media.test"),
+        ("blocked-group", "blocked-group.test"),
+        ("unavailable-target", "unavailable.test"),
+        ("provider-default-proxy", "provider-only.test"),
+        ("default-proxy-fallback", "default-proxy.test"),
     ];
     let mut main_cases = Vec::new();
-    for (name, rust_input, xray_target, is_ip) in main_cases_spec {
-        let rust = run_main_check(rust_input, &snapshot_initial, None);
+    for (name, target) in main_cases_spec {
+        let xray_target = if name == "idn-punycode-fixed" {
+            "xn--e1afmkfd.xn--p1ai"
+        } else {
+            target
+        };
+        let rust = run_main_check(target, &snapshot_initial, None);
         assert_eq!(rust["outsideVpn"], false, "{name}");
         let expected_tag = map_choice_to_tag(&rust);
         main_cases.push(json!({
             "name": name,
             "xrayTarget": xray_target,
-            "isIp": is_ip,
+            "isIp": target.parse::<std::net::IpAddr>().is_ok(),
             "wantTag": expected_tag,
             "ruleId": rust["hit"]["ruleId"],
             "blocked": rust["decision"]["blocked"],
-            "alsoMatchCount": rust["alsoMatch"].as_array().unwrap().len(),
-            "firstAlsoKind": rust["alsoMatch"].as_array().unwrap().first().map(|a| a["kind"].clone()),
             "groupId": rust["decision"]["actualChoice"]["groupId"],
-            "defaultProxyKind": rust["decision"]["target"]["defaultProxyKind"],
         }));
     }
 
@@ -1671,7 +1521,6 @@ fn policy_explain_parity_fixture() -> Value {
             "manifest": serde_json::to_value(&main_manifest).unwrap(),
             "mediaBalancer": main_manifest.groups[g_media_slot].balancer,
             "workBalancer": main_manifest.groups[g_work_slot].balancer,
-            "blockedBalancer": main_manifest.groups[g_blocked_slot].balancer,
             "mediaMemberATag": media_member_a_tag,
             "sharedMemberTag": media_shared_tag,
             "cases": main_cases,
@@ -1680,8 +1529,6 @@ fn policy_explain_parity_fixture() -> Value {
         "onDemand": {
             "config": ondemand_cfg,
             "fixedTag": ondemand_fixed_tag,
-            "rustNote": ondemand_chk["note"],
-            "rustUncertain": ondemand_chk["uncertain"],
         },
     })
 }

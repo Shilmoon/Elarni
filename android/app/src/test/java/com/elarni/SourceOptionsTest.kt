@@ -97,13 +97,7 @@ class SourceOptionsTest {
             } else {
                 val issue = response.string("issue")
                 val expectedCode = if (issue == "tooManyFallbackHosts" || issue == "invalidFallbackHost") "invalid_target" else "invalid_settings"
-                val failure = try {
-                    Catalog.validateFetchOptions(options, fallbackHosts, domain)
-                    fail("$name: expected AppFailure($expectedCode)")
-                    return
-                } catch (error: AppFailure) {
-                    error
-                }
+                val failure = assertThrows(name, AppFailure::class.java) { Catalog.validateFetchOptions(options, fallbackHosts, domain) }
                 assertEquals(name, "subscriptionFetchOptions", seenOp)
                 assertEquals(name, Catalog.canonical(payload), Catalog.canonical(seenPayload))
                 assertEquals(name, expectedCode, failure.code)
@@ -114,13 +108,7 @@ class SourceOptionsTest {
 
     @Test fun validateFetchOptionsHandlesDomainFailuresAndMalformedReplies() {
         fun expectCode(expected: String, domain: (String, JSONObject) -> JSONObject) {
-            val error = try {
-                Catalog.validateFetchOptions(JSONObject(), emptyList(), domain)
-                fail("expected AppFailure($expected)")
-                return
-            } catch (failure: AppFailure) {
-                failure
-            }
+            val error = assertThrows(AppFailure::class.java) { Catalog.validateFetchOptions(JSONObject(), emptyList(), domain) }
             assertEquals(expected, error.code)
         }
         expectCode("invalid_settings") { _, _ -> throw AppFailure("invalid_input") }

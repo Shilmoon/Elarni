@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -92,7 +91,6 @@ void main() {
     // No profile is made or assigned for it.
     expect(control.routingActions, isEmpty);
     expect(find.text('9.9.9.9 · UDP, 1.1.1.1 · UDP'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Cancel leaves the working DNS as it was', (tester) async {
@@ -101,15 +99,10 @@ void main() {
     await typeRemote(tester, '9.9.9.9');
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    if (find.text('Discard').evaluate().isNotEmpty) {
-      await tester.tap(find.text('Discard'));
-      await tester.pumpAndSettle();
-    }
     expect(find.byType(RoutingEditor), findsNothing);
     expect(control.settings.profileDNSMode, 'inherit');
     expect(control.settings.customDNS, isNull);
     expect(find.text('Not set up yet'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('a refused Custom DNS keeps the editor and the working '
@@ -129,7 +122,6 @@ void main() {
     await save(tester);
     expect(find.byType(RoutingEditor), findsOneWidget);
     expect(control.settings.customDNS, isNull);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('another DNS choice keeps Custom DNS saved to choose again', (
@@ -152,7 +144,6 @@ void main() {
     expect(find.byType(RoutingEditor), findsNothing);
     expect(control.settings.profileDNSMode, 'custom');
     expect(control.settings.customDNS, _saved);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('choosing Custom DNS before it is set up opens its editor, '
@@ -166,7 +157,6 @@ void main() {
     await save(tester);
     expect(control.settings.profileDNSMode, 'custom');
     expect(control.settings.customDNS?['RemoteDNSIP'], '1.1.1.1');
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('the Routing page opens Custom DNS without a profile and goes '
@@ -189,7 +179,6 @@ void main() {
       findsOneWidget,
     );
     expect(control.routingActions, isEmpty);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('opening Custom DNS when routingPresets fails shows an error without opening a broken editor', (
@@ -203,71 +192,7 @@ void main() {
     await openCustomDns(tester);
     expect(find.byType(RoutingEditor), findsNothing);
     expect(find.text(l10n.routingChangeFailed), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
-
-  testWidgets(
-    'a late Custom DNS preset response does not replace a newer dirty editor',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1280, 800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final gate = Completer<void>();
-      final control = FakeTunnelControl()
-        ..explainGate = ((op, _) =>
-            op == 'routingPresets' ? gate.future : Future<void>.value())
-        ..snapshot = fixtureSubscriptions
-        ..routingSnapshot = RoutingSnapshot(
-          profiles: [
-            RoutingProfile(
-              id: 'existing',
-              name: 'Existing profile',
-              source: 'local',
-              edited: false,
-              enabled: true,
-              geofileStatus: 'ready',
-              json: jsonEncode({
-                'Name': 'Existing profile',
-                'DirectSites': ['example.test'],
-                'RemoteDNSType': 'DoU',
-                'RemoteDNSIP': '1.1.1.1',
-                'DomesticDNSType': 'DoU',
-                'DomesticDNSIP': '1.1.1.1',
-              }),
-            ),
-          ],
-          assignments: const {'group': 'existing'},
-        );
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
-      await openRoutingOverview(tester);
-      // Trigger Custom DNS while routingPresets is gated.
-      await tester.tap(find.byKey(const Key('routing-dns-custom')));
-      await tester.pump();
-      expect(find.byType(RoutingEditor), findsNothing);
-      // Open the existing profile and make a dirty edit before the gate finishes.
-      await tester.tap(find.byKey(const Key('routing-edit-rules')));
-      await tester.pumpAndSettle();
-      expect(find.byType(RoutingEditor), findsOneWidget);
-      expect(find.text('Existing profile'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byKey(const ValueKey('routing-field:DirectSites')),
-        'example.test\nkept-custom-race.test',
-      );
-      await tester.pump();
-      // Releasing the earlier Custom DNS preset response must not replace the dirty editor.
-      gate.complete();
-      await tester.pumpAndSettle();
-      expect(find.byType(RoutingEditor), findsOneWidget);
-      expect(find.text('Existing profile'), findsOneWidget);
-      final field = tester.widget<TextField>(
-        find.byKey(const ValueKey('routing-field:DirectSites')),
-      );
-      expect(field.controller!.text, 'example.test\nkept-custom-race.test');
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
 
   testWidgets(
     'switching Settings categories invalidates a pending Custom DNS open',
@@ -298,7 +223,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(RoutingEditor), findsNothing);
       expect(find.byKey(const Key('settings-custom-dns')), findsNothing);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 }

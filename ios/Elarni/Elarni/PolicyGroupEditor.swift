@@ -263,51 +263,38 @@ struct PolicyGroupDraft: Equatable {
 
 enum PolicyDeleteResolution: Equatable {
   case block
-  case replaceWithServer(PolicyServerRef)
   case replaceWithTarget(PolicyTarget)
 
   /// The `resolution` of a `PolicyEdit` (native/elarni-domain/src/policy_edit.rs).
   var payload: [String: Any] {
-    let target: PolicyTarget
     switch self {
-    case .block: return ["action": "block"]
-    case .replaceWithServer(let server): target = .server(server)
-    case .replaceWithTarget(let other): target = other
+    case .block: ["action": "block"]
+    case .replaceWithTarget(let target):
+      ["action": "replaceWith", "target": (try? RoutingDomainDecoder.encodeJSONObject(target)) ?? [:]]
     }
-    return ["action": "replaceWith", "target": (try? RoutingDomainDecoder.encodeJSONObject(target)) ?? [:]]
   }
 }
 
 struct PolicyImpactPreview: Equatable {
   struct AffectedRuleItem: Identifiable, Equatable {
     let id: String
-    let profileID: String
     let profileName: String
     let profileEnabled: Bool
     let ruleKind: String
     let ruleID: String?
-    let sourceID: String?
-    let referenceKind: String
     let consequence: String
-    let requiresDecision: Bool
   }
 
   struct AffectedGroupItem: Identifiable, Equatable {
     let id: String
     let groupName: String
-    let strategy: PolicyGroupStrategy
-    let affectedMemberCount: Int
     let remainingMemberCount: Int
-    let selectedMemberAffected: Bool
     let wouldEmptyGroup: Bool
     let wouldBlockGroup: Bool
-    let consequence: String
   }
 
   let revision: UInt64
   let hasImpact: Bool
-  let requiresResolution: Bool
-  let blockingError: String?
   let affectedRules: [AffectedRuleItem]
   let affectedGroups: [AffectedGroupItem]
   let affectedAssignmentCount: Int
@@ -315,14 +302,11 @@ struct PolicyImpactPreview: Equatable {
 
 struct PolicyPendingIdentityItem: Identifiable, Equatable {
   let id: String
-  let expectedRevision: UInt64
   let locator: PolicyBindingLocator
   let previousLabel: String
   let candidateServer: PolicyServerRef
   let candidateIdentityDigest: String
   let candidateLabel: String
-  let reason: String
-  let detectedRevision: UInt64
 }
 
 struct PolicyUnavailableRuleItem: Identifiable, Equatable {
@@ -416,10 +400,8 @@ struct RoutingExportPreview: Equatable {
   let strippedSystemDNSDomains: Int
   let requiresLossConsent: Bool
   let requiresManagedSnapshotConsent: Bool
-  let refusalCode: String?
   let refusalReason: String?
   let exportedContent: String?
-  let exportedFormat: String?
 }
 
 // MARK: - Localized Copy & Reusable Badges
@@ -666,16 +648,17 @@ struct PolicyDestinationPickerSheet: View {
     .accessibilityLabel("\(choice.name), \(choice.subscriptionName)\(choice.eligibility.isEligible ? "" : ", \(choice.eligibility.localizedReason)")")
     .accessibilityIdentifier("policy.server.\(choice.ref.subscriptionId).\(choice.ref.nodeId)")
   }
+}
 
-  private func serverLabels(_ choice: PolicyServerChoice) -> some View {
-    VStack(alignment: .leading, spacing: 3) {
-      Text(choice.name).foregroundStyle(AppPalette.text).fixedSize(horizontal: false, vertical: true)
-      Text("\(choice.subscriptionName) · \(choice.protocolName.uppercased())")
-        .font(.caption).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
-      if !choice.eligibility.isEligible {
-        Text(choice.eligibility.localizedReason)
-          .font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
-      }
+/// A server in a picker: its name, subscription and protocol, and why it cannot be picked.
+@MainActor private func serverLabels(_ choice: PolicyServerChoice) -> some View {
+  VStack(alignment: .leading, spacing: 3) {
+    Text(choice.name).foregroundStyle(AppPalette.text).fixedSize(horizontal: false, vertical: true)
+    Text("\(choice.subscriptionName) · \(choice.protocolName.uppercased())")
+      .font(.caption).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
+    if !choice.eligibility.isEligible {
+      Text(choice.eligibility.localizedReason)
+        .font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
     }
   }
 }
@@ -706,15 +689,7 @@ struct PolicyServerPickerSheet: View {
               } label: {
                 HStack(spacing: 10) {
                   LocationFlag(location: choice.location)
-                  VStack(alignment: .leading, spacing: 3) {
-                    Text(choice.name).foregroundStyle(AppPalette.text).fixedSize(horizontal: false, vertical: true)
-                    Text("\(choice.subscriptionName) · \(choice.protocolName.uppercased())")
-                      .font(.caption).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
-                    if !choice.eligibility.isEligible {
-                      Text(choice.eligibility.localizedReason)
-                        .font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
-                    }
-                  }
+                  serverLabels(choice)
                   Spacer(minLength: 8)
                 }.frame(minHeight: 44).contentShape(Rectangle())
               }
@@ -747,19 +722,11 @@ struct PolicyGroupsListSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var snapshot: PolicyEditingSnapshot
   @State private var editingDraft: GroupEditorRoute?
-  @State private var deletingImpact: GroupDeletePrompt?
-  @State private var conflictMessage: String?
 
   struct GroupEditorRoute: Identifiable {
     let id = UUID()
     let group: PolicyGroup?
     let snapshot: PolicyEditingSnapshot
-  }
-
-  struct GroupDeletePrompt: Identifiable {
-    let id = UUID()
-    let group: PolicyGroup
-    let impact: PolicyImpactPreview
   }
 
   init(snapshot: PolicyEditingSnapshot) {
@@ -771,15 +738,6 @@ struct PolicyGroupsListSheet: View {
   var body: some View {
     NavigationStack {
       AppList {
-        if let conflictMessage {
-          Section {
-            VStack(alignment: .leading, spacing: 8) {
-              Text(conflictMessage).font(.footnote).foregroundStyle(AppPalette.warning)
-              Button("Reload") { reloadAtomically() }
-                .buttonStyle(.bordered).accessibilityIdentifier("policy.groups.reload")
-            }
-          }
-        }
         Section {
           if snapshot.policyGroups.isEmpty {
             AppEmptyState(
@@ -846,23 +804,6 @@ struct PolicyGroupsListSheet: View {
       .sheet(item: $editingDraft, onDismiss: { reloadAtomically() }) { route in
         PolicyGroupEditorView(group: route.group, snapshot: route.snapshot)
       }
-      .sheet(item: $deletingImpact, onDismiss: { reloadAtomically() }) { prompt in
-        PolicyImpactSheet(
-          title: String(localized: "Delete \(prompt.group.name)?"),
-          subjectDescription: String(localized: "Deleting this server group affects the routing profiles below."),
-          impact: prompt.impact,
-          snapshot: snapshot,
-          excludedServers: [],
-          excludedGroupIDs: [prompt.group.id],
-          allowGroupTargetReplacement: true
-        ) { expectedRevision, resolution in
-          try await model.deletePolicyGroupWithResolution(id: prompt.group.id, expectedRevision: expectedRevision, resolution: resolution)
-        } reloadImpact: {
-          let fresh = model.policyEditingSnapshot()
-          let impact = try model.previewPolicyImpact(mutations: [.deleteGroup(prompt.group.id)])
-          return (fresh, impact)
-        }
-      }
       .appErrors()
     }
     .accessibilityIdentifier("policy.groupsList")
@@ -870,7 +811,6 @@ struct PolicyGroupsListSheet: View {
 
   private func reloadAtomically() {
     snapshot = model.policyEditingSnapshot()
-    conflictMessage = nil
   }
 }
 
@@ -1055,12 +995,7 @@ struct PolicyGroupEditorView: View {
             .accessibilityIdentifier("policy.groupEditor.save")
         }
       }
-      .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
-        Button("Discard", role: .destructive) { dismiss() }
-        Button("Cancel", role: .cancel) {}
-      } message: {
-        Text("Changes to this server group are not saved yet.")
-      }
+      .discardDialog($discarding, message: Text("Changes to this server group are not saved yet.")) { dismiss() }
       .confirmationDialog(
         "Delete this server group?",
         isPresented: Binding(get: { confirmingUnusedDeleteRevision != nil }, set: { if !$0 { confirmingUnusedDeleteRevision = nil } }),
@@ -1253,10 +1188,7 @@ struct PolicyImpactSheet: View {
 
   private var chosenResolution: PolicyDeleteResolution? {
     if mode == "block" { return .block }
-    guard let replacementTarget else { return nil }
-    if allowGroupTargetReplacement { return .replaceWithTarget(replacementTarget) }
-    if case .server(let ref) = replacementTarget { return .replaceWithServer(ref) }
-    return nil
+    return replacementTarget.map { .replaceWithTarget($0) }
   }
 
   var body: some View {
@@ -1754,7 +1686,6 @@ struct RoutingExportSheet: View {
     do {
       let result = try model.performRoutingExport(
         profileID: profileID,
-        format: "json",
         acceptLoss: acceptLoss,
         allowManagedSnapshot: allowManagedSnapshot
       )

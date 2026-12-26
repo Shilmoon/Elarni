@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/system_proxy.dart';
 
 /// A loopback port that was free a moment ago.
 Future<int> freeLoopbackPort() async {
@@ -16,7 +17,9 @@ Future<int> freeLoopbackPort() async {
 /// A desktop backend in VPN mode over one server, node-a, with its SOCKS
 /// inbound on [socksPort], as the kill-switch tests use it: [startProcess]
 /// starts the stand-in core, and [stale] tells whether a kill-switch guard was
-/// left behind.
+/// left behind. Without [tunnel] it is a local proxy, with an HTTP inbound on
+/// [httpPort] and [systemProxy] pointed at it where given. [onSave] runs before
+/// each save of the catalog.
 final class TunGuardFixture {
   TunGuardFixture({
     required int socksPort,
@@ -28,6 +31,10 @@ final class TunGuardFixture {
     bool ownerEnds = false,
     DomainRequest? domainSync,
     DateTime Function()? clock,
+    bool tunnel = true,
+    int? httpPort,
+    SystemProxySession? systemProxy,
+    Future<void> Function()? onSave,
   }) {
     catalog.putSource({
       'id': 'source',
@@ -47,18 +54,20 @@ final class TunGuardFixture {
     catalog.data['selectedNodeId'] = 'node-a';
     catalog.data['settings'] = catalog.settings
         .copyWith(
-          xrayTunEnabled: true,
+          xrayTunEnabled: tunnel,
           blockWithoutVPN: blockWithoutVPN,
           disconnectOnSleep: disconnectOnSleep,
           socksPort: socksPort,
-          httpInboundEnabled: false,
+          httpInboundEnabled: httpPort != null,
+          httpPort: httpPort,
+          systemProxyEnabled: systemProxy != null,
         )
         .toMap();
     committed = copyCatalog(catalog.data);
     var revision = 1;
     final compiledConfig = {
       'inbounds': [
-        {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
+        if (tunnel) {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
         {
           'tag': 'socks-in',
           'protocol': 'socks',
@@ -84,6 +93,7 @@ final class TunGuardFixture {
       replyTimeout: const Duration(seconds: 2),
       helperExitGrace: helperExitGrace,
       clock: clock,
+      systemProxy: systemProxy,
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') {
           return {
@@ -92,6 +102,7 @@ final class TunGuardFixture {
           };
         }
         if (method == 'saveCatalog') {
+          await onSave?.call();
           committed = copyCatalog(
             catalogMap(catalogMap(payload['catalog'])['committed']),
           );

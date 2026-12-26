@@ -264,22 +264,11 @@ struct IOSQuotaPresentation {
   }
 
   private static func counter(_ value: Any?) -> Int64? {
-    if let number = value as? Int64 { return number }
-    if let number = value as? Int { return Int64(number) }
-    if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
-      let doubleValue = number.doubleValue
-      guard doubleValue.isFinite, doubleValue >= 0, doubleValue == doubleValue.rounded(), doubleValue <= Double(Int64.max) else { return nil }
-      return number.int64Value
-    }
-    return nil
+    (value as? NSNumber) as? Int64
   }
 
   static func expireSeconds(_ metadata: [String: Any]) -> Double? {
-    if let value = metadata["expire"] as? Double { return value }
-    if let value = metadata["expire"] as? Int64 { return Double(value) }
-    if let value = metadata["expire"] as? Int { return Double(value) }
-    if let value = metadata["expire"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() { return value.doubleValue }
-    return nil
+    (metadata["expire"] as? NSNumber)?.doubleValue
   }
 
   init(metadata: [String: Any]) {
@@ -315,7 +304,7 @@ struct QuotaView: View {
   var body: some View {
     let metadata = IOSQuotaPresentation.mergedMetadata(source.metadata, fallbackUsage: fallbackUsage)
     let quota = IOSQuotaPresentation(metadata: metadata)
-    let expire = IOSQuotaPresentation.expireSeconds(metadata) ?? source.expireSeconds
+    let expire = IOSQuotaPresentation.expireSeconds(metadata)
     VStack(spacing: 12) {
       LabeledContent("Time") {
         if let expires = expire, expires.isFinite, expires >= 0 {
@@ -373,6 +362,15 @@ private struct AppConfirmButton: ViewModifier {
   @Environment(IOSAppModel.self) private var model
   func body(content: Content) -> some View {
     content.buttonStyle(.borderedProminent).tint(appFill(model.preferences.accent))
+  }
+}
+extension View {
+  /// Asks before a page with unsaved changes closes.
+  func discardDialog(_ isPresented: Binding<Bool>, message: Text, discard: @escaping () -> Void) -> some View {
+    confirmationDialog(String(localized: "Discard changes?"), isPresented: isPresented, titleVisibility: .visible) {
+      Button("Discard", role: .destructive, action: discard)
+      Button("Cancel", role: .cancel) {}
+    } message: { message }
   }
 }
 extension View { func appConfirmButton() -> some View { modifier(AppConfirmButton()) } }

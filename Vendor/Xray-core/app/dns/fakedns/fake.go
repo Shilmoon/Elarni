@@ -152,11 +152,7 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 	ipBytes := make([]byte, ipWidth)
 	var ip net.Address
 	for {
-		if bigIntIP.BitLen() > bits {
-			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
-		}
-		bigIntIP.FillBytes(ipBytes)
-		ip = net.IPAddress(ipBytes)
+		ip = net.IPAddress(bigIntIP.FillBytes(ipBytes))
 
 		// if we run for a long time, we may go back to beginning and start seeing the IP in use
 		if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
@@ -164,12 +160,7 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 		}
 
 		bigIntIP = bigIntIP.Add(bigIntIP, big.NewInt(1))
-		if bigIntIP.BitLen() > bits {
-			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
-			continue
-		}
-		bigIntIP.FillBytes(ipBytes)
-		if !fkdns.ipRange.Contains(net.IP(ipBytes)) {
+		if bigIntIP.BitLen() > bits || !fkdns.ipRange.Contains(bigIntIP.FillBytes(ipBytes)) {
 			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
 		}
 	}

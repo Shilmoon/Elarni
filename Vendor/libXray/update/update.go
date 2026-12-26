@@ -202,15 +202,11 @@ func Staged(directory string, kind Kind, current string) (Package, error) {
 // maxPackage bounds what an installer copies; the largest package is under 60 MB.
 const maxPackage = 512 * 1024 * 1024
 
-// Stage copies a download from source, which its user can still change, into the new
+// StageWith copies a download from source, which its user can still change, into the new
 // directory target, which only the installer can, and verifies the copies. It returns the
-// copied package's path. A refused download leaves no target.
-func Stage(source, target string, kind Kind, current string) (string, Package, error) {
-	return StageWith(source, target, kind, current, nil)
-}
-
-// StageWith behaves like Stage, running source directory and source file opens inside
-// asCaller when non-nil (for example to impersonate the calling user on Windows).
+// copied package's path. A refused download leaves no target. Source directory and source
+// file opens run inside asCaller when non-nil (for example to impersonate the calling user
+// on Windows).
 func StageWith(source, target string, kind Kind, current string, asCaller func(func() error) error) (string, Package, error) {
 	// Mkdir fails on an existing target, so nothing another program put there is trusted.
 	if err := os.Mkdir(target, 0o700); err != nil {

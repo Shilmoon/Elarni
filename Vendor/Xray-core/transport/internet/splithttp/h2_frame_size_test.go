@@ -149,48 +149,6 @@ func TestMaxFrameClampSurvivesSplitReads(t *testing.T) {
 	}
 }
 
-// loopConn reads the same frames forever and discards writes.
-type loopConn struct {
-	gonet.Conn
-	frames []byte
-	off    int
-}
-
-func (c *loopConn) Read(p []byte) (int, error) {
-	n := copy(p, c.frames[c.off:])
-	c.off = (c.off + n) % len(c.frames)
-	return n, nil
-}
-
-func (c *loopConn) Write(p []byte) (int, error) { return len(p), nil }
-
-// The wrapper sits on every HTTP/2 byte in both directions.
-func BenchmarkMaxFrameClamp(b *testing.B) {
-	var frames bytes.Buffer
-	framer := http2.NewFramer(&frames, nil)
-	for range 16 {
-		framer.WriteData(1, false, make([]byte, 16384))
-	}
-	data := frames.Bytes()
-	b.Run("read", func(b *testing.B) {
-		conn := &maxFrameClamp{Conn: &loopConn{frames: data}}
-		buf := make([]byte, 32<<10)
-		b.SetBytes(int64(len(buf)))
-		for b.Loop() {
-			conn.Read(buf)
-		}
-	})
-	b.Run("write", func(b *testing.B) {
-		conn := &maxFrameClamp{Conn: &loopConn{frames: data}}
-		conn.Write([]byte(http2.ClientPreface))
-		frame := data[:9+16384]
-		b.SetBytes(int64(len(frame)))
-		for b.Loop() {
-			conn.Write(frame)
-		}
-	})
-}
-
 type recordingConn struct {
 	gonet.Conn
 	written bytes.Buffer

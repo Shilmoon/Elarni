@@ -94,12 +94,27 @@ func askedTypes(asked chan dnsmessage.Type) []dnsmessage.Type {
 	}
 }
 
+// expectLookup checks what d answers for a name: want, or an empty answer for nil. An answer that takes 5 s
+// waited for the next resolver or group.
+func expectLookup(t *testing.T, d *DNS, option dns.IPOption, want []string) {
+	t.Helper()
+	var ips []net.IP
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ips, _, err = d.LookupIP("example.test", option)
+	}()
+	receive(t, done, "answer within 5 s: the lookup waited for the next resolver or group")
+	if got := addresses(ips); want == nil && !go_errors.Is(err, dns.ErrEmptyResponse) || want != nil && err != nil || !slices.Equal(got, want) {
+		t.Fatalf("got %v, %v; want %v", got, err, want)
+	}
+}
+
 // Elarni: a resolver that answered an AAAA query without records was taken as a failure, so the
 // lookup went on to the next resolver and, when that one did not answer (it often has no IPv6 route
 // either), waited out its timeout before the app got the empty answer it already had (N2-47).
 func TestAnEmptyAAAAAnswerEndsTheLookup(t *testing.T) {
-	ipv6Only := dns.IPOption{IPv6Enable: true, FakeEnable: true}
-	ipv4Only := dns.IPOption{IPv4Enable: true, FakeEnable: true}
 	both := dns.IPOption{IPv4Enable: true, IPv6Enable: true, FakeEnable: true}
 	engine, err := fakedns.NewFakeDNSHolder() // an IPv4 pool only
 	common.Must(err)
@@ -162,28 +177,7 @@ func TestAnEmptyAAAAAnswerEndsTheLookup(t *testing.T) {
 			})
 			allowed := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
 			d := &DNS{ctx: udpTestContext(t), clients: []*Client{c.first(), second}, ipOption: &allowed, hosts: &StaticHosts{}}
-			type result struct {
-				ips []net.IP
-				err error
-			}
-			done := make(chan result, 1)
-			go func() {
-				ips, _, err := d.LookupIP("example.test", c.option)
-				done <- result{ips, err}
-			}()
-			var got result
-			select {
-			case got = <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("no answer within 5 s: the lookup waited for the next resolver")
-			}
-			var addresses []string
-			for _, ip := range got.ips {
-				addresses = append(addresses, ip.String())
-			}
-			if c.want == nil && !go_errors.Is(got.err, dns.ErrEmptyResponse) || c.want != nil && got.err != nil || !slices.Equal(addresses, c.want) {
-				t.Fatalf("got %v, %v; want %v", addresses, got.err, c.want)
-			}
+			expectLookup(t, d, c.option, c.want)
 			types := askedTypes(asked)
 			slices.Sort(types)
 			if !slices.Equal(types, c.asked) {
@@ -197,8 +191,6 @@ func TestAnEmptyAAAAAnswerEndsTheLookup(t *testing.T) {
 // for the next group, often without an IPv6 route, until its timeout although the first group had
 // answered an AAAA query cleanly without records. The same answer ends it there too.
 func TestAnEmptyAAAAAnswerEndsAParallelLookup(t *testing.T) {
-	ipv6Only := dns.IPOption{IPv6Enable: true, FakeEnable: true}
-	ipv4Only := dns.IPOption{IPv4Enable: true, FakeEnable: true}
 	empty := func(query []byte) []byte { return reply(query, dnsmessage.RCodeSuccess) }
 	for _, c := range []struct {
 		name   string
@@ -224,28 +216,7 @@ func TestAnEmptyAAAAAnswerEndsAParallelLookup(t *testing.T) {
 			first.policyID, second.policyID = 1, 2 // two groups
 			allowed := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
 			d := &DNS{ctx: udpTestContext(t), clients: []*Client{first, second}, ipOption: &allowed, hosts: &StaticHosts{}, enableParallelQuery: true}
-			type result struct {
-				ips []net.IP
-				err error
-			}
-			done := make(chan result, 1)
-			go func() {
-				ips, _, err := d.LookupIP("example.test", c.option)
-				done <- result{ips, err}
-			}()
-			var got result
-			select {
-			case got = <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("no answer within 5 s: the lookup waited for the next group")
-			}
-			var addresses []string
-			for _, ip := range got.ips {
-				addresses = append(addresses, ip.String())
-			}
-			if c.want == nil && !go_errors.Is(got.err, dns.ErrEmptyResponse) || c.want != nil && got.err != nil || !slices.Equal(addresses, c.want) {
-				t.Fatalf("got %v, %v; want %v", addresses, got.err, c.want)
-			}
+			expectLookup(t, d, c.option, c.want)
 		})
 	}
 }

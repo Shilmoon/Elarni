@@ -9,69 +9,36 @@ import 'package:elarni/headless_transport.dart' show windowsPowerShell;
 import 'elarni_app_test.dart' show openSettings, selectCategory;
 import 'support/fake_tunnel_control.dart';
 
-class VersionedControl extends FakeTunnelControl {
-  VersionedControl(this.version, {this.coreVersion = '26.7.28'});
-  final String? version;
-  final String coreVersion;
-
-  @override
-  Future<Map<String, Object?>> systemInfo() async => {
-    'os': 'Fixture OS',
-    'appVersion': ?version,
-    'coreVersion': coreVersion,
-    'physicalMemoryBytes': 34230763520,
-  };
-}
-
 void main() {
-  for (final version in ['0.2.0+2', null]) {
+  for (final (version, coreVersion, line) in [
+    ('0.2.0+2', '26.7.28', 'Elarni 0.2.0+2 · Xray core 26.7.28'),
+    // A platform that reports no app version shows no placeholder for it.
+    (null, '26.7.28', 'Xray core 26.7.28'),
+    // A core version that already starts with Xray prints it once.
+    ('0.6.6', 'Xray 26.11.9', 'Elarni 0.6.6 · Xray core 26.11.9'),
+  ]) {
     testWidgets('System info shows the build version ($version)', (
       tester,
     ) async {
       await tester.binding.setSurfaceSize(const Size(1280, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
-        ElarniApp(tunnelControl: VersionedControl(version), windows: true),
-      );
+      final control = FakeTunnelControl()
+        ..systemInfoValue = {
+          'os': 'Fixture OS',
+          'appVersion': ?version,
+          'coreVersion': coreVersion,
+          'physicalMemoryBytes': 34230763520,
+        };
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
       await openSettings(tester);
       await selectCategory(tester, SettingsCategory.system);
       await tester.pumpAndSettle();
       expect(find.text('Fixture OS'), findsOneWidget);
       expect(find.text('31.9 GB'), findsOneWidget);
-      // A platform that reports no app version shows no placeholder for it.
-      expect(
-        find.text(
-          version == null
-              ? 'Xray core 26.7.28'
-              : 'Elarni $version · Xray core 26.7.28',
-        ),
-        findsOneWidget,
-      );
+      expect(find.text(line), findsOneWidget);
     });
   }
-
-  testWidgets('core version already starting with Xray prints Xray once', (
-    tester,
-  ) async {
-    await tester.binding.setSurfaceSize(const Size(1280, 800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      ElarniApp(
-        tunnelControl: VersionedControl('0.6.6', coreVersion: 'Xray 26.11.9'),
-        windows: true,
-      ),
-    );
-    await tester.pumpAndSettle();
-    await openSettings(tester);
-    await selectCategory(tester, SettingsCategory.system);
-    await tester.pumpAndSettle();
-    final line = find.textContaining('26.11.9');
-    expect(line, findsOneWidget);
-    final text = tester.widget<Text>(line).data!;
-    expect('Xray'.allMatches(text).length, 1, reason: text);
-    expect(text, 'Elarni 0.6.6 · Xray core 26.11.9');
-  });
 
   // Regression: System info and diagnostics named Windows 11 "Windows 10".
   test('Windows 11 is named by its build number', () {

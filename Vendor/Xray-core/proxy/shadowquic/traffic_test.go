@@ -5,81 +5,14 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
-	mrand "math/rand/v2"
 	"net"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/internal/coretest"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy/shadowquic"
 )
-
-// freePort picks a port below the ephemeral ranges (Linux 32768 and up, Windows and macOS 49152 and
-// up), free for TCP and UDP, as the splithttp tests do: a port the system handed out and this test freed
-// could go to another test process's outgoing connection before the core binds it ("bind: address
-// already in use" under CI load, 2026-12-04).
-func freePort(t *testing.T) int {
-	t.Helper()
-	for range 64 {
-		port := 20000 + mrand.IntN(12000)
-		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		tcp, err := net.Listen("tcp", address)
-		if err != nil {
-			continue
-		}
-		udp, err := net.ListenPacket("udp", address)
-		tcp.Close()
-		if err == nil {
-			udp.Close()
-			return port
-		}
-	}
-	t.Fatal("no free port below the ephemeral range")
-	return 0
-}
-
-func tcpEcho(t *testing.T) int {
-	t.Helper()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go func() { defer conn.Close(); io.Copy(conn, conn) }()
-		}
-	}()
-	return listener.Addr().(*net.TCPAddr).Port
-}
-
-func udpEcho(t *testing.T) int {
-	t.Helper()
-	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { socket.Close() })
-	go func() {
-		packet := make([]byte, 4096)
-		for {
-			n, from, err := socket.ReadFromUDP(packet)
-			if err != nil {
-				return
-			}
-			socket.WriteToUDP(packet[:n], from)
-		}
-	}()
-	return socket.LocalAddr().(*net.UDPAddr).Port
-}
 
 // startCore runs a core with a SOCKS5 inbound and the ShadowQUIC outbound and returns
 // the inbound's port.
@@ -91,27 +24,12 @@ func startCore(t *testing.T, settings string) int {
 // startCoreWith is startCore with any outbound.
 func startCoreWith(t *testing.T, outbound string) int {
 	t.Helper()
-	inbound := freePort(t)
-	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
+	inbound := coretest.FreePort(t)
+	coretest.Start(t, fmt.Sprintf(`{
 		"log": {"loglevel": "warning"},
 		"inbounds": [{"listen": "127.0.0.1", "port": %d, "protocol": "socks", "settings": {"udp": true}}],
 		"outbounds": [%s]
-	}`, inbound, outbound)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	built, err := config.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	instance, err := core.New(built)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { instance.Close() })
+	}`, inbound, outbound))
 	return inbound
 }
 
@@ -185,7 +103,7 @@ func udpRoundTrip(t *testing.T, inbound, echo int, size int) {
 func TestTrafficThroughTheOutbound(t *testing.T) {
 	shadowquic.UseClientProgram(t)
 	server := shadowquic.StartTestServer(t)
-	tcp, udp := tcpEcho(t), udpEcho(t)
+	tcp, udp := int(shadowquic.TCPEcho(t)), int(shadowquic.UDPEcho(t))
 	for name, options := range map[string]string{
 		"datagram": `"alpn": ["h3"], "zeroRtt": true, "udpOverStream": false`,
 		"stream":   `"zeroRtt": false, "udpOverStream": true, "congestionControl": "cubic", "initialMtu": 1280, "minMtu": 1280`,
@@ -207,7 +125,7 @@ func TestTrafficThroughAServerBehindSOCKS(t *testing.T) {
 	shadowquic.UseClientProgram(t)
 	behind := startCoreWith(t, `{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}`)
 	server := shadowquic.StartTestServerBehind(t, fmt.Sprintf("127.0.0.1:%d", behind))
-	tcp, udp := tcpEcho(t), udpEcho(t)
+	tcp, udp := int(shadowquic.TCPEcho(t)), int(shadowquic.UDPEcho(t))
 	for name, overStream := range map[string]bool{"datagram": false, "stream": true} {
 		t.Run(name, func(t *testing.T) {
 			inbound := startCore(t, fmt.Sprintf(`{"address": "localhost", "port": %d, "username": "user", "password": "pass", "serverName": "localhost", "udpOverStream": %t}`, server, overStream))
@@ -222,7 +140,7 @@ func TestWrongPasswordCarriesNothing(t *testing.T) {
 	shadowquic.UseClientProgram(t)
 	server := shadowquic.StartTestServer(t)
 	inbound := startCore(t, fmt.Sprintf(`{"address": "127.0.0.1", "port": %d, "username": "user", "password": "wrong", "serverName": "localhost"}`, server))
-	conn, _ := socks(t, inbound, 1, tcpEcho(t))
+	conn, _ := socks(t, inbound, 1, int(shadowquic.TCPEcho(t)))
 	conn.Write([]byte("hello"))
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if n, err := io.ReadFull(conn, make([]byte, 5)); err == nil {

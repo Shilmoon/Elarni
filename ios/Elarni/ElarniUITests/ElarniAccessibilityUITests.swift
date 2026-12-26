@@ -77,10 +77,7 @@ final class ElarniAccessibilityUITests: XCTestCase {
   // At the largest text sizes a label on the field's line would push the field off the screen.
   @MainActor
   func testServerTestFieldsStayUsableAtAccessibilityTextSize() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"]
-    app.launch()
+    let app = launchApp(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"])
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "Server tests")
     let body = app.textFields["Expected response body"]
@@ -98,10 +95,7 @@ final class ElarniAccessibilityUITests: XCTestCase {
   @MainActor
   func testAccessibilityAuditOnEveryScreen() throws {
     executionTimeAllowance = 600
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     var voiceOver: [String] = [], visual: [String] = []
     func audit(_ screen: String) throws {
       try app.performAccessibilityAudit(for: .all) { issue in
@@ -148,10 +142,7 @@ final class ElarniAccessibilityUITests: XCTestCase {
 
   @MainActor
   func testAuditInactiveControlsAndLabels() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     func shot(_ name: String) {
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = name; image.lifetime = .keepAlways; add(image)
     }

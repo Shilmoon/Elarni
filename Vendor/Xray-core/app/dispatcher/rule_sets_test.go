@@ -12,7 +12,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
@@ -52,11 +51,14 @@ type arrival struct {
 // flowHandlers hands every flow to arrived, but for the outbounds in again, which run their own
 // work with it first.
 type flowHandlers struct {
+	outbound.Manager // nil: nothing asks for its other methods
+
 	arrived chan arrival
 	again   map[string]func(ctx context.Context, link *transport.Link)
 }
 
 type flowHandler struct {
+	idleHandler
 	tag      string
 	handlers *flowHandlers
 }
@@ -71,21 +73,11 @@ func (h flowHandler) Dispatch(ctx context.Context, link *transport.Link) {
 	common.Interrupt(link.Reader)
 	common.Close(link.Writer)
 }
-func (flowHandler) Start() error                         { return nil }
-func (flowHandler) Close() error                         { return nil }
-func (flowHandler) SenderSettings() *serial.TypedMessage { return nil }
-func (flowHandler) ProxySettings() *serial.TypedMessage  { return nil }
 
-func (*flowHandlers) Type() interface{} { return outbound.ManagerType() }
-func (*flowHandlers) Start() error      { return nil }
-func (*flowHandlers) Close() error      { return nil }
 func (m *flowHandlers) GetHandler(tag string) outbound.Handler {
 	return flowHandler{tag: tag, handlers: m}
 }
-func (m *flowHandlers) GetDefaultHandler() outbound.Handler              { return m.GetHandler("default") }
-func (*flowHandlers) AddHandler(context.Context, outbound.Handler) error { return nil }
-func (*flowHandlers) RemoveHandler(context.Context, string) error        { return nil }
-func (*flowHandlers) ListHandlers(context.Context) []outbound.Handler    { return nil }
+func (m *flowHandlers) GetDefaultHandler() outbound.Handler { return m.GetHandler("default") }
 
 func flowRules(proxied, direct string) *router.Config {
 	servers, err := geodata.ParseIPRules([]string{proxied})
@@ -282,7 +274,7 @@ func TestAQuestionAboutAPeerIsAnsweredByWhatItsContextIsPinnedTo(t *testing.T) {
 	flow.Read(func() *routing_session.Context {
 		return &routing_session.Context{Inbound: &session.Inbound{Tag: "again"}}
 	})
-	flow.Settle("a1")
+	flow.SettleWithOwnership("a1", routing.FlowOwnership{Role: routing.FlowOwnerRecovery, Balancer: "servers"})
 	site := siteDestination()
 	before, began := sets.dispatcher.InUse(sets.ctx)
 	if began == 0 || began != sets.dispatcher.Moves() {
@@ -350,11 +342,7 @@ func TestAPerAppChangeAsksAnOpenConnectionByTheRulesItWasRoutedBy(t *testing.T) 
 		ended <- struct{}{}
 	}
 	go sets.enter(sets.ctx, "app")
-	select {
-	case <-held:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the app's connection did not reach the server in use")
-	}
+	soon(t, held, "the app's connection did not reach the server in use")
 	asked := func(what string, want int) {
 		t.Helper()
 		if n := sets.dispatcher.CloseMovedPerAppConnections(); n != want {
@@ -369,18 +357,14 @@ func TestAPerAppChangeAsksAnOpenConnectionByTheRulesItWasRoutedBy(t *testing.T) 
 		t.Fatal(err)
 	}
 	asked("after a move to a server with other rules", 0)
-	common.Must(sets.router.ReloadRuleSets(rules(""), map[string]*router.Config{"other": rules("other-block")}))
+	common.Must(sets.router.ReloadPublishingWithPolicy(rules(""), map[string]*router.Config{"other": rules("other-block")}, nil, nil))
 	asked("after a change of the rules of another rule set", 0)
 	select {
 	case <-ended:
 		t.Fatal("the connection was ended")
 	default:
 	}
-	common.Must(sets.router.ReloadRuleSets(rules("own-direct"), map[string]*router.Config{"other": rules("other-block")}))
+	common.Must(sets.router.ReloadPublishingWithPolicy(rules("own-direct"), map[string]*router.Config{"other": rules("other-block")}, nil, nil))
 	asked("after a change of the rule it was routed by", 1)
-	select {
-	case <-ended:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the connection its rules now send elsewhere stayed open")
-	}
+	soon(t, ended, "the connection its rules now send elsewhere stayed open")
 }

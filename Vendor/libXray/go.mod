@@ -44,7 +44,6 @@ require (
 	github.com/pires/go-proxyproto v0.16.0 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/refraction-networking/utls v1.8.3-0.20261118233537-360383f893fb // indirect
-	github.com/robfig/cron/v3 v3.0.1 // indirect
 	github.com/rogpeppe/go-internal v1.16.0 // indirect
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.6 // indirect
 	github.com/sagernet/sing-shadowsocks v0.2.7 // indirect

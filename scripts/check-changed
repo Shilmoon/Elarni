@@ -133,6 +133,7 @@ def select(paths, platform=sys.platform):
                 'native/elarni-domain/tests/fixtures/route_plans.json',
                 'native/elarni-domain/tests/fixtures/subscription_fetch_options.json',
                 'native/elarni-domain/tests/fixtures/catalog_backup.json',
+                'native/elarni-domain/tests/fixtures/catalog_backup_writers.json',
                 'native/elarni-domain/tests/fixtures/geodata_requirements.json',
                 'native/elarni-domain/tests/fixtures/policy_backup.json',
             ):
@@ -147,6 +148,9 @@ def select(paths, platform=sys.platform):
             # scripts/version_folder_test.py compiles native/shared/version_folder.h against version_folder_cases.json.
             if path.startswith('native/shared/') or path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
                 hits.add('scripts')
+            # test/update_check_contract_test.dart compiles it.
+            if path == 'native/shared/open_url_guard.h':
+                hits.add('flutter')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml', 'l10n.yaml'):
             hits |= {'flutter', 'windows'}
             # The core's tests and the packaging tests read the version from it.
@@ -313,8 +317,8 @@ def ci_needs(path):
     if 'android' in checks['linux']:
         needs['linux-release'] = {'release'}
     if path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
-        # The release jobs also run the runners' native tests, which read it.
-        needs |= {job: needs.get(job, set()) | {'release'} for job in ('linux-release', 'windows')}
+        # The Linux release job also runs the runner's native tests, which read it.
+        needs['linux-release'] = {'release'}
     if not (script or only_tests(path)):
         needs |= {job: needs.get(job, set()) | {'release'} for job in ('linux-release', 'windows', 'macos-release')}
     return needs

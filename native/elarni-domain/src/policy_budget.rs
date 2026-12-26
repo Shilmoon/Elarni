@@ -315,26 +315,13 @@ fn policy_reach<'a>(
 
 struct CountingWriter {
     bytes: u64,
-    limit: Option<u64>,
-    overflowed: bool,
-    exceeded: bool,
+    limit: u64,
 }
 
 impl io::Write for CountingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Ok(added) = u64::try_from(buf.len()) else {
-            self.overflowed = true;
-            return Err(io::Error::other("serialized length overflow"));
-        };
-        let Some(next) = self.bytes.checked_add(added) else {
-            self.overflowed = true;
-            return Err(io::Error::other("serialized length overflow"));
-        };
-        self.bytes = next;
-        if let Some(limit) = self.limit
-            && next > limit
-        {
-            self.exceeded = true;
+        self.bytes += buf.len() as u64;
+        if self.bytes > self.limit {
             return Err(io::Error::other("serialized length limit exceeded"));
         }
         Ok(buf.len())
@@ -345,28 +332,10 @@ impl io::Write for CountingWriter {
     }
 }
 
-fn serialized_json_len_for<T: Serialize + ?Sized>(
-    value: &T,
-    dimension: BudgetDimension,
-    allowed: u64,
-) -> Result<u64, BudgetError> {
-    let mut writer = CountingWriter {
-        bytes: 0,
-        limit: None,
-        overflowed: false,
-        exceeded: false,
-    };
-    match serde_json::to_writer(&mut writer, value) {
-        Ok(()) => Ok(writer.bytes),
-        Err(_) if writer.overflowed => Err(BudgetError::Overflow { dimension, allowed }),
-        Err(_) => Err(BudgetError::Policy(PolicyError::InvalidField("payload"))),
-    }
-}
-
 /// Measures the exact compact UTF-8 serialized JSON byte length of `value` without allocating
-/// an intermediate JSON buffer, using checked arithmetic throughout.
+/// an intermediate JSON buffer.
 pub fn serialized_json_len<T: Serialize + ?Sized>(value: &T) -> Result<u64, BudgetError> {
-    serialized_json_len_for(value, BudgetDimension::FinalConfigBytes, u64::MAX)
+    serialized_json_len_within(value, u64::MAX, BudgetDimension::FinalConfigBytes)
 }
 
 /// Early-stopping streaming JSON length check used strictly for FFI response-size refusal
@@ -377,19 +346,10 @@ pub(crate) fn serialized_json_len_within<T: Serialize + ?Sized>(
     limit: u64,
     dimension: BudgetDimension,
 ) -> Result<u64, BudgetError> {
-    let mut writer = CountingWriter {
-        bytes: 0,
-        limit: Some(limit),
-        overflowed: false,
-        exceeded: false,
-    };
+    let mut writer = CountingWriter { bytes: 0, limit };
     match serde_json::to_writer(&mut writer, value) {
         Ok(()) => Ok(writer.bytes),
-        Err(_) if writer.overflowed => Err(BudgetError::Overflow {
-            dimension,
-            allowed: limit,
-        }),
-        Err(_) if writer.exceeded => Err(BudgetError::Exceeded {
+        Err(_) if writer.bytes > limit => Err(BudgetError::Exceeded {
             dimension,
             actual: writer.bytes,
             allowed: limit,
@@ -422,27 +382,16 @@ pub const fn checked_add_within(
 
 /// Checked `current + serialized_json_len(value) <= limit` helper used by `rule_sets.rs` and
 /// downstream compiler stages. Computes the exact streaming serialized byte count (zero heap
-/// buffer allocation) and fails closed on both `u64` and `usize` overflow.
+/// buffer allocation) and fails closed on overflow.
 pub fn checked_add_serialized_json_bytes<T: Serialize + ?Sized>(
     current: usize,
     value: &T,
     limit: usize,
     dimension: BudgetDimension,
 ) -> Result<usize, BudgetError> {
-    let current_u64 = u64::try_from(current).map_err(|_| BudgetError::Overflow {
-        dimension,
-        allowed: limit as u64,
-    })?;
-    let limit_u64 = u64::try_from(limit).map_err(|_| BudgetError::Overflow {
-        dimension,
-        allowed: u64::MAX,
-    })?;
-    let added = serialized_json_len_for(value, dimension, limit_u64)?;
-    let total = checked_add_within(current_u64, added, limit_u64, dimension)?;
-    usize::try_from(total).map_err(|_| BudgetError::Overflow {
-        dimension,
-        allowed: limit_u64,
-    })
+    let added = serialized_json_len(value)?;
+    let total = checked_add_within(current as u64, added, limit as u64, dimension)?;
+    Ok(total as usize)
 }
 
 /// The size of a compiled Xray configuration within its limits.
@@ -469,8 +418,7 @@ pub fn check_final_xray_config_budget(
         .ok_or(BudgetError::Policy(PolicyError::InvalidField("outbounds")))?
         .len() as u64;
     checked_add_within(0, outbounds, max_outbounds, BudgetDimension::FinalOutbounds)?;
-    let config_bytes =
-        serialized_json_len_for(config, BudgetDimension::FinalConfigBytes, max_config_bytes)?;
+    let config_bytes = serialized_json_len(config)?;
     checked_add_within(
         0,
         config_bytes,
@@ -519,12 +467,6 @@ pub fn check_failover_config_budget(
 pub fn check_ffi_request_size(len: usize) -> Result<(), BudgetError> {
     let allowed = crate::ffi::MAX_REQUEST_BYTES as u64;
     checked_add_within(0, len as u64, allowed, BudgetDimension::FfiRequestBytes).map(drop)
-}
-
-/// Checked FFI response size admission (`<= 12 MiB`).
-pub fn check_ffi_response_size(len: usize) -> Result<(), BudgetError> {
-    let allowed = crate::ffi::MAX_RESPONSE_BYTES as u64;
-    checked_add_within(0, len as u64, allowed, BudgetDimension::FfiResponseBytes).map(drop)
 }
 
 /// Checked serialized `PolicyManifest` byte size admission (`<= 1 MiB`) without allocating.

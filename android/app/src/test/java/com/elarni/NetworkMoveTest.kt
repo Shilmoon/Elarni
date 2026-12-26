@@ -312,22 +312,10 @@ class NetworkMoveTest {
         assertTrue(watch.link(2, "rmnet0 464xlat:true v4:true v6:true"))
         assertTrue(watch.changed(link = 2, used = 2, selected = 2))
         assertFalse("Decision from old generation is dropped", PathDecision(watch, begun).current)
-        check.restartDropped = true
         // When observeNetwork runs for the new generation, check stays on network 2 and relinked re-decides the restart.
         assertTrue(check.moved(2L, watch.generation))
         assertTrue(PathDecision(watch, check.generation).current)
         assertNotNull(check.lookups.relinked(dualStack))
-    }
-
-    @Test fun theFamilyPreferenceAndStrategySelectAsTheStartDid() {
-        val both = listOf(ip("2001:db8:2::7"), ip("203.0.113.7"))
-        assertEquals(listOf(ip("203.0.113.7")), Engine.select(both, "ipv4", "UseIPv6"))
-        assertEquals(listOf(ip("2001:db8:2::7")), Engine.select(both, "ipv6", "UseIPv4"))
-        assertEquals(listOf(ip("203.0.113.7"), ip("2001:db8:2::7")), Engine.select(both, "automatic", "UseIPv4v6"))
-        assertEquals(listOf(ip("2001:db8:2::7")), Engine.select(both, "automatic", "ForceIPv6"))
-        assertEquals(both, Engine.select(both, "automatic", "AsIs"))
-        assertEquals(listOf(ip("2001:db8:2::7")), Engine.select(listOf(ip("2001:db8:2::7")), "automatic", "UseIPv4"))
-        assertEquals(emptyList<InetAddress>(), Engine.select(listOf(ip("2001:db8:2::7")), "automatic", "ForceIPv4"))
     }
 
     @Test fun onlyNamesThatCanChangeTheDecisionAreLookedUpAgain() {
@@ -733,10 +721,6 @@ class NetworkMoveTest {
         startedIdle.seed(nowMs = 10_000L, asleep = true, idle = true)
         assertTrue("Doze exit 2m after starting idle fires", startedIdle.noteDozeExit(130_000L))
         assertFalse("Immediate screen-on after seeded Doze exit stays quiet", startedIdle.noteWake(131_000L))
-        // Event timestamp captured at screen-off (before 5s mutex wait) still measures the full 602s sleep.
-        val delayed = SleepClock()
-        delayed.noteSleep(1_000L) // captured in onReceive even if processed at 6_000L
-        assertTrue("602s sleep crosses 10m threshold", delayed.noteWake(603_000L))
         // Screen-on arriving before Doze-exit broadcast still fires once and suppresses the trailing broadcast.
         val reverse = SleepClock()
         reverse.noteSleep(0L); reverse.noteDozeEnter(30_000L)

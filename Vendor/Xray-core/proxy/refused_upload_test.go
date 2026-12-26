@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	stdnet "net"
 	"strings"
 	"sync"
@@ -22,10 +21,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/internal/coretest"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
@@ -34,23 +32,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
 )
-
-func startCore(t *testing.T, config string) *core.Instance {
-	t.Helper()
-	parsed, err := serial.LoadJSONConfig(strings.NewReader(config))
-	if err != nil {
-		t.Fatal(err)
-	}
-	instance, err := core.New(parsed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { instance.Close() })
-	return instance
-}
 
 // answers is a server that answers a part of an upload, ends its side once given is closed, and reads no more.
 func answers(t *testing.T, given chan struct{}) string {
@@ -72,34 +53,6 @@ func answers(t *testing.T, given chan struct{}) string {
 		_ = conn.(*stdnet.TCPConn).CloseWrite()
 	}()
 	return listener.Addr().String()
-}
-
-// givenPorts are the ports freePort returned: tests that run at once would share one that is given twice.
-var givenPorts sync.Map
-
-// freePort picks a port below the ephemeral ranges: one that the system handed out could go to another process
-// before the core listens on it.
-func freePort(t *testing.T) int {
-	t.Helper()
-	for range 64 {
-		port := 20000 + rand.IntN(12000)
-		address := fmt.Sprintf("127.0.0.1:%d", port)
-		tcp, err := stdnet.Listen("tcp4", address)
-		if err != nil {
-			continue
-		}
-		udp, err := stdnet.ListenPacket("udp4", address)
-		tcp.Close()
-		if err != nil {
-			continue
-		}
-		udp.Close()
-		if _, given := givenPorts.LoadOrStore(port, true); !given {
-			return port
-		}
-	}
-	t.Fatal("no free port")
-	return 0
 }
 
 // A proxy server closes the connection with the upload unread once the answer has gone through.
@@ -144,12 +97,12 @@ func TestARefusedUploadAndAWholeReply(t *testing.T) {
 				inStream, outStream = "{"+test.stream+serverTLS+"}", "{"+test.stream+clientTLS+"}"
 			}
 			refusaltest.Run(t, func(t *testing.T, given chan struct{}) (net.Destination, func(context.Context, *transport.Link) error) {
-				port := freePort(t)
-				startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0}}},
+				port := coretest.FreePort(t)
+				coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0}}},
 				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s","settings":%s,"streamSettings":%s}],
 				"outbounds":[{"protocol":"freedom","settings":{"redirect":"%s","finalRules":[{"action":"allow"}]}}]}`,
 					port, test.protocol, test.server, inStream, answers(t, given)))
-				client := startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0,"downlinkOnly":0}}},
+				client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0,"downlinkOnly":0}}},
 				"outbounds":[{"tag":"out","protocol":"%s","settings":%s,"streamSettings":%s}]}`, test.protocol, fmt.Sprintf(test.client, port), outStream))
 				handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out").(*proxyman.Handler)
 				return net.TCPDestination(net.ParseAddress("192.0.2.1"), 80), func(ctx context.Context, link *transport.Link) error {
@@ -197,11 +150,11 @@ func TestARefusedEndOfAnUploadStillHasItsReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer target.Close()
-	port := freePort(t)
-	startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
+	port := coretest.FreePort(t)
+	coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vmess","settings":{"clients":[{"id":"%s"}]}}],
 		"outbounds":[{"protocol":"freedom","settings":{"redirect":"%s","finalRules":[{"action":"allow"}]}}]}`, port, id, target.Addr()))
-	client := startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0,"downlinkOnly":0}}},
+	client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0,"downlinkOnly":0}}},
 		"outbounds":[{"tag":"out","protocol":"vmess","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"%s","security":"aes-128-gcm"}]}]}}]}`, port, id))
 	handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out").(*proxyman.Handler)
 	dialer := &refusingDialer{Dialer: handler, refuses: make(chan struct{}), refused: make(chan struct{})}
@@ -275,7 +228,7 @@ func TestAServerThatEndsTheHandshakeGivesNoEmptyReply(t *testing.T) {
 			"uuid":"00000000-0000-4000-8000-000000000001","texturesValue":"fixture","texturesSignature":"fixture"}]}}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			client := startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"downlinkOnly":0}}},
+			client := coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"downlinkOnly":0}}},
 				"outbounds":[{"tag":"out","protocol":"vless","streamSettings":{%s},"settings":{"vnext":[{"address":"127.0.0.1","port":%d,
 				"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}}]}`, stream, listener.Addr().(*stdnet.TCPAddr).Port))
 			handler := client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out")

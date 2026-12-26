@@ -15,14 +15,14 @@ Paths are relative to this folder, except those that start with `native/`, `thir
 
 - The packet bridge is the only caller, so what it never runs is gone: the command-line programs,
   the HTTP and SOCKS4 proxies and the mode without a proxy, virtual DNS, the UDP gateway, socket
-  transfer between namespaces, the Android and Windows service entry points, the C API and the build
-  script. Upstream's workflows, README, Docker files, build scripts and test scripts are not copied
+  transfer between namespaces, the Android and Windows service entry points, the C API with its
+  traffic counters, and the build script. Upstream's workflows, README, Docker files, build scripts and test scripts are not copied
   either.
 - `Cargo.toml`: the programs, the `udpgw` feature and the dependencies of the removed parts are
   gone. `ipstack` is the copy in `ipstack/`, `tokio` is 1.53.3 for RUSTSEC-2026-0386, and
   `tproxy-config` is only a dev-dependency, for the test that compares `is_private_ip` with it.
 - `src/args.rs`: `Args` keeps the options the bridge sets, without the command-line parser. A proxy
-  URL must be `socks5://`, and the DNS strategies are `OverTcp` and `Direct`.
+  URL must be `socks5://`. DNS always goes over TCP, and IPv6 is always on.
 - `src/{dns,error,proxy_handler,socks}.rs`: the code for virtual DNS answers, the errors of the
   removed crates, the domain names virtual DNS supplied and SOCKS4 are gone.
 
@@ -55,9 +55,8 @@ Paths are relative to this folder, except those that start with `native/`, `thir
 - `src/lib.rs`: a DNS-over-TCP session ends with the answer to its last open query, or after 10
   seconds without traffic. It held a proxy connection for the whole UDP timeout. Test:
   `native/elarni-packet-bridge/src/tests.rs`.
-- `src/lib.rs`: a DNS answer is forwarded as received. It is parsed and rebuilt only to drop its
-  IPv6 records when IPv6 is off, and over TCP also for the trace log. Rebuilding every answer ended
-  the session without a reply when the parser rejected one.
+- `src/lib.rs`: a DNS answer is forwarded as received. It is parsed and rebuilt only for the trace
+  log. Rebuilding every answer ended the session without a reply when the parser rejected one.
 - `src/lib.rs`: `is_private_ip` uses standard library checks instead of `tproxy_config`, which
   compiled nine regular expressions per call, a cost of every DNS session to an IPv6 or a public
   IPv4 server. Test: `src/lib.rs`.

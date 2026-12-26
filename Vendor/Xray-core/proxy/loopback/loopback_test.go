@@ -10,13 +10,13 @@ import (
 	"github.com/xtls/xray-core/transport"
 )
 
-type contentDispatcher struct {
+type contextDispatcher struct {
 	routing.Dispatcher
-	content *session.Content
+	ctx context.Context
 }
 
-func (d *contentDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
-	d.content = session.ContentFromContext(ctx)
+func (d *contextDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
+	d.ctx = ctx
 	return nil
 }
 
@@ -24,7 +24,7 @@ func (d *contentDispatcher) DispatchLink(ctx context.Context, _ net.Destination,
 // pass's silent-client mark, a server-first protocol on an unlisted port waited 500 ms more.
 func TestSecondPassKeepsTheSilentClientMark(t *testing.T) {
 	for _, silent := range []bool{true, false} {
-		dispatcher := &contentDispatcher{}
+		dispatcher := &contextDispatcher{}
 		l := &Loopback{inboundTag: "provider", dispatcherInstance: dispatcher}
 		target := net.TCPDestination(net.DomainAddress("mail.example"), 2525)
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
@@ -32,20 +32,10 @@ func TestSecondPassKeepsTheSilentClientMark(t *testing.T) {
 		if err := l.Process(ctx, &transport.Link{}, nil); err != nil {
 			t.Fatal(err)
 		}
-		if dispatcher.content == nil || dispatcher.content.ClientSilent != silent {
-			t.Fatalf("second pass ClientSilent = %v, want %v", dispatcher.content != nil && dispatcher.content.ClientSilent, silent)
+		if content := session.ContentFromContext(dispatcher.ctx); content == nil || content.ClientSilent != silent {
+			t.Fatalf("second pass ClientSilent = %v, want %v", content != nil && content.ClientSilent, silent)
 		}
 	}
-}
-
-type inboundDispatcher struct {
-	routing.Dispatcher
-	inbound *session.Inbound
-}
-
-func (d *inboundDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
-	d.inbound = session.InboundFromContext(ctx)
-	return nil
 }
 
 // Elarni: per-app routing re-enters the ordinary rules through a loopback, so the DNS outbound
@@ -57,22 +47,23 @@ func TestLoopbacksKeepTheTagTheConnectionFirstCameInBy(t *testing.T) {
 	origin := &session.Inbound{Tag: "tun", Source: source}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
 	ctx = session.ContextWithInbound(ctx, origin)
-	first := &inboundDispatcher{}
+	first := &contextDispatcher{}
 	if err := (&Loopback{inboundTag: "apps", dispatcherInstance: first}).Process(ctx, &transport.Link{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := first.inbound; got == nil || got.Tag != "apps" || got.OriginTag != "tun" || got.Source != source {
+	kept := session.InboundFromContext(first.ctx)
+	if got := kept; got == nil || got.Tag != "apps" || got.OriginTag != "tun" || got.Source != source {
 		t.Fatalf("after the first loopback the inbound is %+v, want tag apps, origin tun, source %v", got, source)
 	}
-	second := &inboundDispatcher{}
-	if err := (&Loopback{inboundTag: "provider", dispatcherInstance: second}).Process(session.ContextWithInbound(ctx, first.inbound), &transport.Link{}, nil); err != nil {
+	second := &contextDispatcher{}
+	if err := (&Loopback{inboundTag: "provider", dispatcherInstance: second}).Process(session.ContextWithInbound(ctx, kept), &transport.Link{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := second.inbound; got == nil || got.Tag != "provider" || got.OriginTag != "tun" || got.Source != source {
+	if got := session.InboundFromContext(second.ctx); got == nil || got.Tag != "provider" || got.OriginTag != "tun" || got.Source != source {
 		t.Fatalf("after the second loopback the inbound is %+v, want tag provider, origin tun, source %v", got, source)
 	}
-	if origin.Tag != "tun" || origin.OriginTag != "" || first.inbound.Tag != "apps" {
-		t.Fatalf("the loopbacks changed the inbounds they came from: %+v, %+v", origin, first.inbound)
+	if origin.Tag != "tun" || origin.OriginTag != "" || kept.Tag != "apps" {
+		t.Fatalf("the loopbacks changed the inbounds they came from: %+v, %+v", origin, kept)
 	}
 }
 

@@ -2,9 +2,7 @@ package xray
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -56,9 +54,9 @@ type ProbeDiagnostics struct {
 // The HTTP timeout still measures the original request; cleanup retains ownership.
 // prepare installs platform assets until configuration construction completes.
 // samples, when not 0, measures as nodep.MeasureContext does and fills delays.
-func PingJSONWithPreparation(parent context.Context, configJSON string, timeout int, targetURL, proxyURL, method, mode, variant string, samples int, prepare func() (func(), error), expected ...*nodep.ExpectedResponse) (delay int64, delays []int64, diagnostic *ProbeDiagnostics, err error) {
+func PingJSONWithPreparation(parent context.Context, configJSON string, timeout int, targetURL, proxyURL, method, mode string, samples int, prepare func() (func(), error), expected ...*nodep.ExpectedResponse) (delay int64, delays []int64, diagnostic *ProbeDiagnostics, err error) {
 	delay = nodep.PingDelayError
-	diagnostic, err = runProbeCore(parent, configJSON, nodep.ProbeLimit(timeout, samples, mode), targetURL, method, mode, variant, prepare, func(ctx context.Context) error {
+	diagnostic, err = runProbeCore(parent, configJSON, nodep.ProbeLimit(timeout, samples, mode), targetURL, prepare, func(ctx context.Context) error {
 		var measured error
 		delay, delays, measured = nodep.MeasureContext(ctx, timeout, targetURL, proxyURL, method, mode, samples, expected...)
 		return measured
@@ -71,7 +69,7 @@ func PingJSONWithPreparation(parent context.Context, configJSON string, timeout 
 // A check that ran returns its verdict and no error; err is the core's own failure.
 func TransferJSONWithPreparation(parent context.Context, configJSON string, timeout int, targetURL, proxyURL string, limits nodep.TransferLimits, prepare func() (func(), error)) (result nodep.TransferResult, diagnostic *ProbeDiagnostics, err error) {
 	result = nodep.TransferResult{Verdict: nodep.TransferInconclusive}
-	diagnostic, err = runProbeCore(parent, configJSON, time.Duration(timeout)*time.Second, targetURL, "GET", "default", "", prepare, func(ctx context.Context) error {
+	diagnostic, err = runProbeCore(parent, configJSON, time.Duration(timeout)*time.Second, targetURL, prepare, func(ctx context.Context) error {
 		result = nodep.MeasureTransferContext(ctx, targetURL, proxyURL, limits)
 		return nil
 	})
@@ -80,7 +78,7 @@ func TransferJSONWithPreparation(parent context.Context, configJSON string, time
 
 // runProbeCore starts a temporary core from configJSON, runs measure through it and closes it,
 // all within limit.
-func runProbeCore(parent context.Context, configJSON string, limit time.Duration, targetURL, method, mode, variant string, prepare func() (func(), error), measure func(context.Context) error) (diagnostic *ProbeDiagnostics, err error) {
+func runProbeCore(parent context.Context, configJSON string, limit time.Duration, targetURL string, prepare func() (func(), error), measure func(context.Context) error) (diagnostic *ProbeDiagnostics, err error) {
 	diagnostic = &ProbeDiagnostics{CleanupState: "not_started", Stage: "admission"}
 	if err = share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
 		diagnostic.Code = "invalid_configuration"
@@ -144,10 +142,6 @@ func runProbeCore(parent context.Context, configJSON string, limit time.Duration
 		}
 	}()
 	probe.Emit(ctx, "instance_admitted", nil, 0)
-	configJSON, err = probeControl(ctx, configJSON, targetURL, method, mode, variant)
-	if err != nil {
-		return
-	}
 	diagnostic.Stage = "instance_start"
 	probe.Emit(ctx, "instance_start_begin", nil, 0)
 	config, err := core.LoadConfig("json", strings.NewReader(configJSON))
@@ -238,64 +232,4 @@ func awaitProbeCleanup(ctx context.Context, closeInstance func() error, join fun
 	case <-ctx.Done():
 		return false, probeCleanupResult{err: ctx.Err()}, done
 	}
-}
-
-// Controls modify only a disposable compiled config, never saved settings.
-func probeControl(ctx context.Context, configJSON, targetURL, method, mode, variant string) (string, error) {
-	if variant == "" || variant == "baseline" {
-		return configJSON, nil
-	}
-	if targetURL != "https://www.gstatic.com/generate_204" || method != "GET" || mode != "default" {
-		return "", errors.New("invalid_diagnostic_control")
-	}
-	var config map[string]any
-	if err := json.Unmarshal([]byte(configJSON), &config); err != nil {
-		return "", err
-	}
-	switch variant {
-	case "target_hosts":
-		lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		addresses, err := net.DefaultResolver.LookupIP(lookupCtx, "ip4", "www.gstatic.com")
-		probe.Emit(ctx, "control_system_resolution", err, 0)
-		if err != nil {
-			return "", err
-		}
-		if len(addresses) == 0 {
-			return "", errors.New("control_no_ipv4")
-		}
-		dns, ok := config["dns"].(map[string]any)
-		if !ok {
-			return "", errors.New("control_missing_dns")
-		}
-		hosts, _ := dns["hosts"].(map[string]any)
-		if hosts == nil {
-			hosts = map[string]any{}
-			dns["hosts"] = hosts
-		}
-		hosts["full:www.gstatic.com"] = addresses[0].String()
-	case "as_is":
-		outbounds, _ := config["outbounds"].([]any)
-		found := false
-		for _, value := range outbounds {
-			outbound, _ := value.(map[string]any)
-			if outbound["tag"] == "elarni-proxy" {
-				outbound["targetStrategy"] = "AsIs"
-				found = true
-			}
-		}
-		if !found {
-			return "", errors.New("control_missing_outbound")
-		}
-	case "tcp_dns":
-		dns, ok := config["dns"].(map[string]any)
-		if !ok {
-			return "", errors.New("control_missing_dns")
-		}
-		dns["servers"] = []string{"tcp://1.1.1.1:53"}
-	default:
-		return "", errors.New("invalid_diagnostic_control")
-	}
-	data, err := json.Marshal(config)
-	return string(data), err
 }

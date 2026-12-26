@@ -103,15 +103,7 @@ func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*upstr
 		return c.current, nil
 	}
 	if c.unwatch == nil {
-		moves, done := make(chan struct{}, 1), make(chan struct{})
-		remove := internet.OnSocketPathChange(func() {
-			select {
-			case moves <- struct{}{}:
-			default:
-			}
-		})
-		c.unwatch = func() { remove(); close(done) }
-		go coalesce(moves, done, c.moved)
+		c.unwatch = internet.WatchSocketPath(probeBound, c.moved)
 	}
 	destination := xnet.UDPDestination(c.config.Address.AsAddress(), xnet.Port(c.config.Port))
 	owner := &session.Outbound{Target: destination, Name: "tuic"}
@@ -191,19 +183,6 @@ func (u *upstream) check() {
 func (u *upstream) any(ok func(*internet.CarrierWatch) bool) bool {
 	for _, socket := range u.sockets.open() {
 		if ok(&socket.watch) {
-			return true
-		}
-	}
-	return false
-}
-
-// liveAnswered reports whether u has an open QUIC connection proven alive since the move.
-func (u *upstream) liveAnswered() bool {
-	for _, socket := range u.sockets.open() {
-		if !socket.watch.Proven() {
-			continue
-		}
-		if conn := socket.quic.Load(); conn != nil && conn.Context().Err() == nil {
 			return true
 		}
 	}
@@ -350,23 +329,6 @@ func (c *Client) fallback(ctx context.Context) *upstream {
 		}
 	}
 	return nil
-}
-
-// coalesce runs pass once for a burst of signals on moves, at most once per probeBound.
-func coalesce(moves, done <-chan struct{}, pass func()) {
-	for {
-		select {
-		case <-moves:
-		case <-done:
-			return
-		}
-		pass()
-		select {
-		case <-time.After(probeBound):
-		case <-done:
-			return
-		}
-	}
 }
 
 func (c *Client) Close() error {
@@ -745,10 +707,6 @@ func (c *ownedSocket) SetQUICConn(conn *quicgo.Conn) {
 // acknowledgement (no datagram queue to wait in), and packets received count as answers. The probe
 // went out once the packet with the PING was written, not when it was queued.
 func (c *ownedSocket) carrier() internet.CarrierProbe {
-	route := c.route
-	if route == nil {
-		route = func() internet.RouteState { return internet.RouteUnknown }
-	}
 	return internet.CarrierProbe{
 		Probe: func() bool {
 			conn := c.quic.Load()
@@ -768,7 +726,7 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			}
 			return 0
 		},
-		Route: route,
+		Route: c.route,
 		Done:  c.closed,
 		Fail: func() {
 			if conn := c.quic.Load(); conn != nil {
@@ -784,9 +742,7 @@ func (c *ownedSocket) Close() error {
 	var err error
 	c.once.Do(func() {
 		err = c.Conn.Close()
-		if c.closed != nil {
-			close(c.closed)
-		}
+		close(c.closed)
 		c.done()
 	})
 	return err

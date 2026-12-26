@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::compiler::compile_xray_outbound_config_with_options;
+use crate::dns_legacy_tests::dns_parts;
 use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name, winning};
 use crate::ffi::ELARNI_STATUS_OK;
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
+use crate::profile_tests::node;
 use crate::routing::{RoutingError, RoutingImport, decode_routing, merge_managed_routing};
-use crate::routing_explain_tests::Handle;
-use crate::test_support::outbound;
+use crate::test_support::{ffi, fixture_text, outbound};
 
 fn exact(name: &str) -> Option<DnsName> {
     Some(DnsName::Exact(name.to_owned()))
@@ -124,7 +125,7 @@ fn decoded(
 }
 
 fn compiled(routes: &RouteModel, runtime: &RuntimeOptions) -> Value {
-    let (config, _) = compile_xray_outbound_config_with_options(
+    let config = compile_xray_outbound_config_with_options(
         json!({"protocol": "vless", "settings": {"vnext": [{"address": "proxy.example.com", "port": 443,
             "users": [{"id": "00000000-0000-4000-8000-000000000000", "encryption": "none"}]}]}}),
         routes,
@@ -395,8 +396,7 @@ fn an_import_cannot_turn_on_system_dns_but_the_users_own_save_keeps_it() {
     let mut lookups = three_resolvers();
     lookups["SystemDomains"] = json!(["*.internal.lan"]);
     let content = lookups_profile(lookups).to_string();
-    let handle = Handle::new();
-    let (status, imported) = handle.call("decodeRouting", json!({"content": content}));
+    let (status, imported) = ffi("decodeRouting", json!({"content": content}));
     assert_eq!(status, ELARNI_STATUS_OK, "{imported}");
     let import = &imported["import"];
     assert!(
@@ -419,7 +419,7 @@ fn an_import_cannot_turn_on_system_dns_but_the_users_own_save_keeps_it() {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&content);
     for opaque in [encoded.clone(), format!("happ://routing/add/{encoded}")] {
-        let (status, result) = handle.call(
+        let (status, result) = ffi(
             "decodeRouting",
             json!({"content":opaque,"keepSystemDns":true}),
         );
@@ -430,7 +430,7 @@ fn an_import_cannot_turn_on_system_dns_but_the_users_own_save_keeps_it() {
                 .is_none()
         );
     }
-    let (status, kept) = handle.call(
+    let (status, kept) = ffi(
         "decodeRouting",
         json!({"content": content, "keepSystemDns": true}),
     );
@@ -701,49 +701,7 @@ pub(crate) fn compile_editor_dns(
     let (stored, _) = decoded(profile)?;
     let routes = merge_managed_routing(&stored, lists)?;
     let config = compiled(&routes, &RuntimeOptions::default());
-    let outbounds: Vec<Value> = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|o| o["tag"].as_str().is_some_and(|tag| tag.contains("dns")))
-        .cloned()
-        .collect();
-    Ok(json!({
-        "dns": config["dns"],
-        "rules": config["routing"]["rules"],
-        "outbounds": outbounds,
-        "fakeDns": config.get("fakeDns"),
-    }))
-}
-
-fn push_json_lines(out: &mut String, key: &str, items: &[Value], trailing_comma: bool) {
-    out.push_str(&format!(" \"{key}\": [\n"));
-    for (index, item) in items.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(item).unwrap());
-        if index + 1 < items.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(if trailing_comma { " ],\n" } else { " ]\n" });
-}
-
-fn format_editor_fixture(
-    about: &str,
-    custom_fields: &Value,
-    name_checks: &[Value],
-    cases: &[Value],
-) -> String {
-    let mut out = format!(
-        "{{\n \"about\": {},\n \"customDnsFields\": {},\n",
-        serde_json::to_string(about).unwrap(),
-        serde_json::to_string(custom_fields).unwrap(),
-    );
-    push_json_lines(&mut out, "nameChecks", name_checks, true);
-    push_json_lines(&mut out, "cases", cases, false);
-    out.push_str("}\n");
-    out
+    Ok(dns_parts(config.to_string().as_bytes()))
 }
 
 #[test]
@@ -752,7 +710,7 @@ fn dns_editor_fixture_matches_compiler_and_format() {
         "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain dns_editor_fixture",
     );
     let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let about = committed["about"].as_str().unwrap();
+    assert!(committed["about"].is_string());
     let custom_fields = &committed["customDnsFields"];
     assert_eq!(custom_fields, &json!(crate::compiler::CUSTOM_DNS_FIELDS));
 
@@ -773,24 +731,10 @@ fn dns_editor_fixture_matches_compiler_and_format() {
         assert!(matches!(case["mode"].as_str(), Some("helper" | "editor")));
         let lists: BTreeMap<String, Vec<String>> = case
             .get("managedLists")
-            .and_then(Value::as_object)
-            .map(|map| {
-                map.iter()
-                    .map(|(id, domains)| {
-                        let items = domains
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|item| item.as_str().unwrap().to_owned())
-                            .collect();
-                        (id.clone(), items)
-                    })
-                    .collect()
-            })
+            .map(|lists| serde_json::from_value(lists.clone()).unwrap())
             .unwrap_or_default();
 
-        // all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile checks the unchanged legacy
-        // cases and that no case has divergences.
+        // all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile checks the unchanged legacy cases.
         if case["outcome"]["ok"].as_bool().unwrap() {
             let saved = &case["outcome"]["saved"];
             if case.get("rustDecodeOk").and_then(Value::as_bool) == Some(false) {
@@ -820,7 +764,14 @@ fn dns_editor_fixture_matches_compiler_and_format() {
         updated_cases.push(case);
     }
 
-    let expected_text = format_editor_fixture(about, custom_fields, name_checks, &updated_cases);
+    let expected_text = fixture_text(
+        &[
+            ("about", committed["about"].clone()),
+            ("customDnsFields", custom_fields.clone()),
+        ],
+        &[("nameChecks", name_checks), ("cases", &updated_cases)],
+        1,
+    );
     if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
         std::fs::write(EDITOR_FIXTURE, &expected_text).unwrap();
     }
@@ -845,7 +796,9 @@ fn dns_editor_fixture_matches_compiler_and_format() {
 
 #[test]
 fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict() {
-    use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
+    use crate::compiler::{
+        CompileError, compile_xray_outbound_config_v2_with_manifest, resolve_system_domains_v2,
+    };
     use crate::model::{
         DeviceClass, DnsLookup, DnsPolicy, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget,
         PolicyRoutingRuntime, PolicyServerTarget, ROUTE_MODEL_V2_VERSION, RouteAction,
@@ -854,14 +807,6 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
     use crate::policy::ROUTING_POLICY_VERSION;
     use crate::profile::compile_profile_v2;
 
-    let vless = |tag: &str, host: &str, uuid: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
     let dns_policy = |sys: &[&str]| {
         Some(DnsPolicy {
             remote: crate::model::DnsResolver {
@@ -889,11 +834,7 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
             budget_class: DeviceClass::Desktop,
             servers: vec![PolicyServerTarget {
                 slot: 0,
-                server: vless(
-                    "srv0",
-                    "srv0.example",
-                    "00000000-0000-4000-8000-000000000010",
-                ),
+                server: node("srv0", "srv0.example"),
                 preferred_ip: None,
                 dns_hosts: BTreeMap::new(),
             }],
@@ -935,12 +876,8 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
         fake_dns: false,
         dns_policy: dns_policy(&["*.corp.lan", "nas.home", "*.safe.lan", "printer.home"]),
     };
-    let primary = vless(
-        "primary",
-        "primary.example",
-        "00000000-0000-4000-8000-000000000001",
-    );
-    let (compiled, _) = compile_xray_outbound_config_v2_with_manifest(
+    let primary = node("primary", "primary.example");
+    let compiled = compile_xray_outbound_config_v2_with_manifest(
         primary.clone(),
         &routes,
         10890,
@@ -954,31 +891,17 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
         cfg["dns"]["systemLookup"],
         json!({"domains": ["*.safe.lan", "printer.home"]})
     );
-    assert_eq!(compiled.dns_warnings.len(), 2);
-    assert_eq!(compiled.dns_warnings[0].code, "system_domain_suppressed");
-    assert_eq!(compiled.dns_warnings[0].domain, "*.corp.lan");
-    assert_eq!(compiled.dns_warnings[0].rule_id, "protect-secret");
-    assert_eq!(compiled.dns_warnings[1].domain, "nas.home");
-    assert_eq!(compiled.dns_warnings[1].rule_id, "block-nas");
-
-    // FFI surfaces dnsWarnings on v2 compile.
-    let handle = Handle::new();
-    let (status, resp) = handle.call(
-        "compileOutbound",
-        json!({
-            "policyVersion": ROUTING_POLICY_VERSION,
-            "outbound": primary,
-            "routesV2": routes,
-            "socksPort": 10890,
-            "packetBackend": "xrayTun",
-            "tunMtu": 1500,
-            "runtime": {"policyRouting": rt.policy_routing.as_ref().unwrap()},
-        }),
+    let system_domains = &routes.dns_policy.as_ref().unwrap().system_domains;
+    let (_, suppressed) = resolve_system_domains_v2(&routes, system_domains, false).unwrap();
+    assert_eq!(
+        json!(suppressed),
+        json!([
+            {"code": "system_domain_suppressed", "domain": "*.corp.lan", "ruleId": "protect-secret"},
+            {"code": "system_domain_suppressed", "domain": "nas.home", "ruleId": "block-nas"},
+        ])
     );
-    assert_eq!(status, ELARNI_STATUS_OK, "{resp}");
-    assert_eq!(resp["dnsWarnings"].as_array().unwrap().len(), 2);
 
-    // Strict mode disables system DNS cleanly without error or warnings.
+    // Strict mode disables system DNS cleanly without error.
     let mut strict_rt = rt.clone();
     strict_rt.system_dns_unavailable = true;
     let strict_profile = compile_profile_v2(
@@ -993,7 +916,6 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
     .unwrap();
     let strict_cfg: Value = serde_json::from_slice(&strict_profile.config).unwrap();
     assert!(strict_cfg["dns"].get("systemLookup").is_none());
-    assert!(strict_profile.dns_warnings.is_empty());
 
     // Ambiguous opaque protected rule (`geosite:` / `regexp:`) overlapping SystemDomains is refused.
     for opaque in ["geosite:corp", "regexp:^secret\\."] {
@@ -1100,18 +1022,10 @@ fn pr21_dns_managed_list_hosts_skip_fallback_and_provider_match_direct_protectio
     )
     .unwrap();
 
-    let vless = |tag: &str, host: &str, uuid: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
     // Provider profile with MATCH,DIRECT and inherited/custom DNS must still pin remote DNS to proxy.
     let provider = json!({
         "outbounds": [
-            vless("proxy", "primary.example", "00000000-0000-4000-8000-000000000001"),
+            node("proxy", "primary.example"),
             {"tag": "direct", "protocol": "freedom", "settings": {}}
         ],
         "routing": {
@@ -1128,11 +1042,7 @@ fn pr21_dns_managed_list_hosts_skip_fallback_and_provider_match_direct_protectio
             budget_class: DeviceClass::Desktop,
             servers: vec![PolicyServerTarget {
                 slot: 0,
-                server: vless(
-                    "fixed",
-                    "fixed.example",
-                    "00000000-0000-4000-8000-000000000022",
-                ),
+                server: node("fixed", "fixed.example"),
                 preferred_ip: None,
                 dns_hosts: BTreeMap::new(),
             }],

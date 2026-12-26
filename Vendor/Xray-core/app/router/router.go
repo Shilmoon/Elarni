@@ -21,7 +21,6 @@ import (
 // Router is an implementation of routing.Router.
 type Router struct {
 	domainStrategy Config_DomainStrategy
-	rules          atomic.Pointer[[]*Rule]
 	script         *scriptEngine
 	balancers      atomic.Pointer[map[string]*Balancer]
 	dns            dns.Client
@@ -114,10 +113,8 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	emptyRules := []*Rule{}
-	r.rules.Store(&emptyRules)
 	r.balancers.Store(&map[string]*Balancer{})
-	r.state.Store(&routerState{ownRules: emptyRules})
+	r.state.Store(&routerState{})
 	if err := r.ReloadRules(config, false); err != nil {
 		return err
 	}
@@ -226,17 +223,11 @@ func (r *Router) matchRoute(ctx routing.Context, mode matchMode) (routing.Route,
 	st := r.loadState()
 	chosen := r.pinnedOf(ctx, st)
 	currentRules := mode == matchCurrentRules
-	if mode == matchFreshSnapshot {
-		if chosen == nil {
-			chosen = st.current
-		} else if chosen.explicitPin {
+	if mode == matchFreshSnapshot && chosen != nil {
+		if chosen.explicitPin {
 			currentRules = true
-		} else if chosen.set != nil {
-			chosen = st.latestOf(chosen.set.name)
-		} else if st.current == nil || st.current.set == nil {
-			chosen = st.current
 		} else {
-			chosen = st.latestOf("")
+			chosen = st.latestOf(chosen.RuleSet())
 		}
 	}
 	if decisionPinned != nil {
@@ -297,18 +288,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 func (r *Router) ReloadPublishing(base *Config, sets map[string]*Config, publish func()) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if publish != nil {
-		apply := publish
-		publish = func() {
-			r.publication.Add(1)
-			apply()
-		}
-		defer func() {
-			if r.publication.Load()&1 != 0 {
-				r.publication.Add(1)
-			}
-		}()
-	}
+	defer r.endPublication()
 	if sets != nil {
 		_, _, err := r.reloadRuleSets(base, sets, nil, publish)
 		return err
@@ -322,6 +302,7 @@ func (r *Router) published(publish func(), lists ...[]*Rule) {
 	if publish == nil {
 		return
 	}
+	r.publication.Add(1)
 	publish()
 	if r.ownProxies == nil {
 		return
@@ -330,6 +311,13 @@ func (r *Router) published(publish func(), lists ...[]*Rule) {
 		for _, rule := range rules {
 			r.ownProxies.guard(rule)
 		}
+	}
+}
+
+// endPublication ends the publication that published began, if it ran. Holds r.mu.
+func (r *Router) endPublication() {
+	if r.publication.Load()&1 != 0 {
+		r.publication.Add(1)
 	}
 }
 
@@ -372,7 +360,6 @@ func (r *Router) reloadRules(config *Config, shouldAppend bool, publish func()) 
 	r.published(publish, newRules[len(newRules)-len(config.Rule):])
 
 	r.balancers.Store(&newBalancers)
-	r.rules.Store(&newRules)
 	r.commitRulesReloadLocked(st, newRules, nil, r.initialized)
 	r.holdOwnerPrefetch(r.everyRule())
 	if !shouldAppend {
@@ -492,7 +479,6 @@ func (r *Router) RemoveRule(tag string) error {
 			removed = append(removed, rule)
 		}
 	}
-	r.rules.Store(&newRules)
 	r.commitRulesReloadLocked(st, newRules, nil, len(removed) > 0 && r.initialized)
 	r.holdOwnerPrefetch(newRules)
 	closeWebhooks(removed)
@@ -501,7 +487,7 @@ func (r *Router) RemoveRule(tag string) error {
 
 // ListRule implements routing.Router
 func (r *Router) ListRule() []routing.Route {
-	rules := *r.rules.Load()
+	rules := r.loadState().ownRules
 	ruleList := make([]routing.Route, 0, len(rules))
 	for _, rule := range rules {
 		ruleList = append(ruleList, &Route{
@@ -644,7 +630,6 @@ func (r *Router) guardOwnProxies() {
 	anyChanged := false
 	if rules, changed := guarded(ownRules); changed {
 		ownRules = rules
-		r.rules.Store(&rules)
 		anyChanged = true
 	}
 	// Elarni: and of every rule set, in use or not.

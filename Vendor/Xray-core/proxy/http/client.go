@@ -88,28 +88,19 @@ func (c *Client) retireCachedH2() {
 	c.cachedH2Mutex.Lock()
 	conns := c.cachedH2Conns
 	c.cachedH2Conns = nil
-	if len(conns) > 0 && !c.closed {
-		if c.retiredH2 == nil {
-			c.retiredH2 = make(map[*http2.ClientConn]net.Conn)
-		}
-		for _, cached := range conns {
-			c.retiredH2[cached.h2Conn] = cached.rawConn
-		}
-	}
-	closed := c.closed
-	c.cachedH2Mutex.Unlock()
-
 	for _, cached := range conns {
-		if closed {
-			_ = cached.h2Conn.Close()
-			_ = cached.rawConn.Close()
-			continue
-		}
-		c.shutdownRetiredH2(cached)
+		c.retireLocked(cached)
 	}
+	c.cachedH2Mutex.Unlock()
 }
 
-func (c *Client) shutdownRetiredH2(cached h2Conn) {
+// retireLocked closes cached once its streams have ended; Close closes it before that. Hold
+// c.cachedH2Mutex. A cached connection means that c is not closed: Close empties the cache.
+func (c *Client) retireLocked(cached h2Conn) {
+	if c.retiredH2 == nil {
+		c.retiredH2 = make(map[*http2.ClientConn]net.Conn)
+	}
+	c.retiredH2[cached.h2Conn] = cached.rawConn
 	go func() {
 		_ = cached.h2Conn.Shutdown(context.Background())
 		_ = cached.h2Conn.Close()
@@ -122,27 +113,11 @@ func (c *Client) shutdownRetiredH2(cached h2Conn) {
 
 func (c *Client) evictH2Conn(key h2CacheKey, cc *http2.ClientConn) {
 	c.cachedH2Mutex.Lock()
-	cached, ok := c.cachedH2Conns[key]
-	if !ok || cached.h2Conn != cc {
-		c.cachedH2Mutex.Unlock()
-		return
+	defer c.cachedH2Mutex.Unlock()
+	if cached, ok := c.cachedH2Conns[key]; ok && cached.h2Conn == cc {
+		delete(c.cachedH2Conns, key)
+		c.retireLocked(cached)
 	}
-	delete(c.cachedH2Conns, key)
-	closed := c.closed
-	if !closed {
-		if c.retiredH2 == nil {
-			c.retiredH2 = make(map[*http2.ClientConn]net.Conn)
-		}
-		c.retiredH2[cached.h2Conn] = cached.rawConn
-	}
-	c.cachedH2Mutex.Unlock()
-
-	if closed {
-		_ = cached.h2Conn.Close()
-		_ = cached.rawConn.Close()
-		return
-	}
-	c.shutdownRetiredH2(cached)
 }
 
 func (c *Client) cacheH2Conn(key h2CacheKey, rawConn net.Conn, cc *http2.ClientConn) {
@@ -168,16 +143,9 @@ func (c *Client) cacheH2Conn(key h2CacheKey, rawConn net.Conn, cc *http2.ClientC
 		h2Conn:  cc,
 	}
 	if hadPrev && prev.h2Conn != cc {
-		if c.retiredH2 == nil {
-			c.retiredH2 = make(map[*http2.ClientConn]net.Conn)
-		}
-		c.retiredH2[prev.h2Conn] = prev.rawConn
+		c.retireLocked(prev)
 	}
 	c.cachedH2Mutex.Unlock()
-
-	if hadPrev && prev.h2Conn != cc {
-		c.shutdownRetiredH2(prev)
-	}
 }
 
 // NewClient create a new http client based on the given config.
@@ -430,26 +398,17 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			_ = pr.Close()
 			_ = pw.Close()
 			wg.Wait()
-			if closeRaw {
-				rawConn.Close()
-			}
 			return nil, isH2ConnectionError(err), err
 		}
 
 		wg.Wait()
 		if pErr != nil {
 			_ = resp.Body.Close()
-			if closeRaw {
-				rawConn.Close()
-			}
 			return nil, isH2ConnectionError(pErr), pErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
-			if closeRaw {
-				rawConn.Close()
-			}
 			return nil, false, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
 		return newHTTP2Conn(rawConn, pw, resp.Body, closeRaw), false, nil
@@ -538,9 +497,6 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 // retire the shared cached ClientConn, rather than a per-stream error (such as RST_STREAM /
 // REFUSED_STREAM) or caller context cancellation on an otherwise healthy connection.
 func isH2ConnectionError(err error) bool {
-	if err == nil {
-		return false
-	}
 	if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, io.ErrClosedPipe) {
 		return false
 	}

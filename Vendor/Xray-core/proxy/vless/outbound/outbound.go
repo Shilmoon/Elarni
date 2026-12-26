@@ -88,19 +88,17 @@ type Handler struct {
 	encryption    *encryption.ClientInstance
 	reverse       *Reverse
 
-	testpre    uint32
-	baseCtx    context.Context
-	preMu      sync.Mutex
-	preStarted bool
-	preClosed  bool
-	preCtx     context.Context
-	preCancel  context.CancelFunc
-	preConns   chan *ConnExpire
-	preWG      sync.WaitGroup
+	testpre   uint32
+	baseCtx   context.Context
+	preMu     sync.Mutex
+	preClosed bool
+	preCtx    context.Context
+	preCancel context.CancelFunc
+	preConns  chan *ConnExpire
+	preWG     sync.WaitGroup
 
 	reverseMu     sync.Mutex
 	reverseClosed bool
-	reverseCancel context.CancelFunc
 }
 
 type ConnExpire struct {
@@ -165,29 +163,23 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			Execute:  handler.reverse.monitor,
 			Interval: time.Second * 2,
 		}
-		rvsStartCtx, rvsStartCancel := context.WithCancel(context.Background())
-		handler.reverseCancel = rvsStartCancel
-		go func() {
-			timer := time.NewTimer(reverseStartDelay)
-			defer timer.Stop()
-			select {
-			case <-rvsStartCtx.Done():
-				return
-			case <-timer.C:
-			}
-			handler.reverseMu.Lock()
-			if handler.reverseClosed {
-				handler.reverseMu.Unlock()
-				return
-			}
-			_ = handler.reverse.Start()
-			handler.reverseMu.Unlock()
-		}()
+		handler.startReverseLater()
 	}
 
 	handler.testpre = min(a.Testpre, maxVLESSPreConns)
 
 	return handler, nil
+}
+
+// startReverseLater starts the reverse after reverseStartDelay, unless the handler is closed by then.
+func (h *Handler) startReverseLater() {
+	time.AfterFunc(reverseStartDelay, func() {
+		h.reverseMu.Lock()
+		defer h.reverseMu.Unlock()
+		if !h.reverseClosed {
+			_ = h.reverse.Start()
+		}
+	})
 }
 
 // Close implements common.Closable.Close().
@@ -201,9 +193,6 @@ func (h *Handler) Close() error {
 	}
 	h.preWG.Wait()
 
-	if h.reverseCancel != nil {
-		h.reverseCancel()
-	}
 	if h.reverse != nil {
 		h.reverseMu.Lock()
 		h.reverseClosed = true
@@ -220,18 +209,8 @@ func (h *Handler) ensurePreConns(flowCtx context.Context, dialer internet.Dialer
 	if h.preClosed {
 		return nil, nil, false
 	}
-	if !h.preStarted {
-		h.preStarted = true
-		parentCtx := h.baseCtx
-		if parentCtx == nil {
-			parentCtx = context.Background()
-			if flowCtx != nil {
-				if features := internet.SystemDialerFeatures(flowCtx); features != nil {
-					parentCtx = internet.ContextWithSystemDialerFeatures(parentCtx, features)
-				}
-			}
-		}
-		h.preCtx, h.preCancel = context.WithCancel(parentCtx)
+	if h.preConns == nil {
+		h.preCtx, h.preCancel = context.WithCancel(h.baseCtx)
 		h.preConns = make(chan *ConnExpire)
 		workers := min(h.testpre, maxVLESSPreConns)
 		for range workers {
@@ -347,9 +326,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 			case <-preCtx.Done():
 				return errors.New("closed handler")
 			case connTime := <-preCh:
-				if connTime == nil {
-					return errors.New("closed handler")
-				}
 				if time.Now().Before(connTime.Expire) {
 					conn = connTime.Conn
 					break

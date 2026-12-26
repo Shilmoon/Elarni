@@ -422,17 +422,19 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		}
 	}
 
-	// Elarni: a watched handler notes each dial and counts the connection's bytes into its account.
+	// Elarni: a watched handler notes each dial and counts the connection's bytes into its account,
+	// but for a probe's.
 	health := h.health.Load()
 	probe := session.IsProbe(ctx)
+	if probe {
+		health = nil
+	}
 	var dial uint64
 	dialCtx, release := ctx, context.CancelFunc(nil)
 	if health != nil {
-		if !probe {
-			// The failover ends a dial that waits in vain on a server it left (health.go).
-			dialCtx, release = context.WithCancel(ctx)
-		}
-		dial = health.dialBegan(ctx, probe, release)
+		// The failover ends a dial that waits in vain on a server it left (health.go).
+		dialCtx, release = context.WithCancel(ctx)
+		dial = health.dialBegan(ctx, release)
 	}
 	conn, err := internet.Dial(dialCtx, dest, h.streamSettings)
 	if health != nil {
@@ -447,11 +449,9 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		if err == nil {
 			// A transport may keep using dialCtx for the connection (a gRPC stream, WebSocket
 			// early data): it is released with the connection.
-			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe, release), nil
+			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, release), nil
 		}
-		if release != nil {
-			release()
-		}
+		release()
 	}
 	if err == nil && probe {
 		raw := conn

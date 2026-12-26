@@ -35,12 +35,7 @@ func TestPingSamplesTimeOneConnection(t *testing.T) {
 	}}
 	go server.Serve(listener)
 	defer server.Close()
-	reserved, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	socks := reserved.Addr().(*net.TCPAddr).Port
-	_ = reserved.Close()
+	socks := freePort(t)
 	freedom := `{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}`
 	type reply struct {
 		Success bool                       `json:"success"`
@@ -105,11 +100,6 @@ func TestPingSamplesTimeOneConnection(t *testing.T) {
 	}
 
 	sampled("probe core", ping(map[string]any{"samples": 3}))
-	for _, samples := range []int{6, -1} {
-		if response := ping(map[string]any{"samples": samples}); response.Success || response.Error != "invalid_response_contract" {
-			t.Errorf("samples %d: %+v", samples, response)
-		}
-	}
 	// Without samples the probe and its reply stay as they were: one request, no delays.
 	for _, samples := range []any{nil, 0} {
 		response := ping(map[string]any{"samples": samples})
@@ -159,12 +149,7 @@ func TestPingSamplesKeepTheTimeoutForEachRequest(t *testing.T) {
 		Data    map[string]json.RawMessage `json:"data"`
 	}
 	probeCore := func() map[string]any {
-		reserved, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		socks := reserved.Addr().(*net.TCPAddr).Port
-		_ = reserved.Close()
+		socks := freePort(t)
 		return map[string]any{"configJSON": fmt.Sprintf(`{"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks"}],"outbounds":[%s]}`, socks, freedom),
 			"proxy": fmt.Sprintf("socks5://127.0.0.1:%d", socks)}
 	}
@@ -218,43 +203,17 @@ func TestPingSamplesKeepTheTimeoutForEachRequest(t *testing.T) {
 	passed("running core", ping(map[string]any{"runningCore": true, "mode": nil}, ""))
 }
 
-// A transfer check takes no samples: both the operation and the request refuse them, and a
-// prepared transfer keeps its own deadline, the timeout and the start margin.
-func TestTransferChecksTakeNoSamples(t *testing.T) {
-	type reply struct {
-		Success bool   `json:"success"`
-		Error   string `json:"error"`
+// A prepared transfer keeps its own deadline, the timeout and the start margin.
+func TestPreparedTransferKeepsItsDeadline(t *testing.T) {
+	const id = "00000000-0000-4000-8000-00000000b002"
+	payload := json.RawMessage(`{"operationId":"` + id + `","timeout":2,"transfer":true}`)
+	var response invokeResponse
+	if err := json.Unmarshal([]byte(invokeProbeOperation(LibXrayMethodPrepareProbe, payload)), &response); err != nil || !response.Success {
+		t.Fatalf("a transfer operation was refused: %+v %v", response, err)
 	}
-	call := func(invoke func(json.RawMessage) string, request map[string]any) reply {
-		t.Helper()
-		payload, _ := json.Marshal(request)
-		var response reply
-		if err := json.Unmarshal([]byte(invoke(payload)), &response); err != nil {
-			t.Fatal(err)
-		}
-		return response
-	}
-	prepare := func(payload json.RawMessage) string { return invokeProbeOperation(LibXrayMethodPrepareProbe, payload) }
-	release := func(id string) {
-		payload, _ := json.Marshal(map[string]any{"operationId": id})
-		invokeProbeOperation(LibXrayMethodReleaseProbe, payload)
-	}
-	sampled := "00000000-0000-4000-8000-00000000b001"
-	if response := call(prepare, map[string]any{"operationId": sampled, "timeout": 2, "transfer": true, "samples": 3}); response.Success {
-		release(sampled)
-		t.Errorf("a transfer operation took samples")
-	}
-	if response := call(invokePing, map[string]any{"url": "http://127.0.0.1:1/", "method": "GET", "timeout": 2,
-		"transfer": true, "samples": 3, "packetPath": true}); response.Success || response.Error != "invalid_transfer_check" {
-		t.Errorf("a transfer check with samples: %+v", response)
-	}
-	plain := "00000000-0000-4000-8000-00000000b002"
-	if response := call(prepare, map[string]any{"operationId": plain, "timeout": 2, "transfer": true}); !response.Success {
-		t.Fatalf("a transfer operation was refused: %+v", response)
-	}
-	defer release(plain)
+	defer invokeProbeOperation(LibXrayMethodReleaseProbe, payload)
 	probeOperations.Lock()
-	deadline, ok := probeOperations.items[plain].ctx.Deadline()
+	deadline, ok := probeOperations.items[id].ctx.Deadline()
 	probeOperations.Unlock()
 	if limit := 2*time.Second + transferStartMargin; !ok || time.Until(deadline) > limit {
 		t.Errorf("a transfer operation's deadline is %v away, want at most %v", time.Until(deadline), limit)

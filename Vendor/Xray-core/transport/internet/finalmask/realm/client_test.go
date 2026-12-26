@@ -5,7 +5,6 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 type spyPacketConn struct {
@@ -17,11 +16,6 @@ func (s *spyPacketConn) Close() error {
 	s.closed.Store(true)
 	return nil
 }
-
-func (s *spyPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
-func (s *spyPacketConn) SetDeadline(t time.Time) error      { return nil }
-func (s *spyPacketConn) SetReadDeadline(t time.Time) error  { return nil }
-func (s *spyPacketConn) SetWriteDeadline(t time.Time) error { return nil }
 
 func TestRealmConnClientCloseClosesPacketConn(t *testing.T) {
 	spy := &spyPacketConn{}

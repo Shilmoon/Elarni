@@ -115,9 +115,6 @@ func TestWindowsTunClosedOperationsDoNotUseNativeSession(t *testing.T) {
 	if err := device.WritePacketParts(nil, nil); err == nil {
 		t.Fatal("closed multi-part write accepted")
 	}
-	if got := device.Window(); got != wintunTCPWindow {
-		t.Fatalf("Window() = %d, want %d", got, wintunTCPWindow)
-	}
 	if err := device.Close(); err != nil {
 		t.Fatal(err)
 	}

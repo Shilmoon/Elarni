@@ -2,8 +2,8 @@ package share
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -162,6 +162,53 @@ func (proxy ClashProxy) tuicOutbound() (*conf.OutboundDetourConfig, error) {
 	return outbound, nil
 }
 
+// clashValue is what a key of a strict Clash proxy may hold.
+type clashValue int
+
+const (
+	clashAny clashValue = iota + 1
+	clashText
+	clashFlag
+	clashOnlyTrue
+	clashOnlyFalse
+)
+
+var tuicClashFields = map[string]clashValue{"name": clashText, "type": clashAny, "server": clashText, "port": clashAny, "uuid": clashText, "password": clashText,
+	"sni": clashText, "servername": clashText, "alpn": clashAny, "skip-cert-verify": clashFlag, "congestion-controller": clashText, "udp-relay-mode": clashText,
+	"reduce-rtt": clashFlag, "heartbeat-interval": clashAny, "ip-version": clashText, "pin-sha256": clashText, "udp": clashOnlyTrue, "tls": clashOnlyTrue}
+
+// strictClashFields reads a proxy's keys and refuses one that allowed does not list or whose value
+// it does not take. The user key and the password must be there, or the error is missing.
+func strictClashFields(node *yaml.Node, protocol string, allowed map[string]clashValue, user, missing string) (map[string]any, error) {
+	var fields map[string]any
+	if err := node.Decode(&fields); err != nil {
+		return nil, err
+	}
+	for key := range fields {
+		if allowed[key] == 0 {
+			return nil, fmt.Errorf("unsupported %s Clash field", protocol)
+		}
+	}
+	for _, key := range []string{user, "password"} {
+		if _, ok := fields[key].(string); !ok {
+			return nil, errors.New(missing)
+		}
+	}
+	for key, value := range fields {
+		if _, ok := value.(string); !ok && allowed[key] == clashText {
+			return nil, fmt.Errorf("invalid %s text field", protocol)
+		}
+	}
+	for key, value := range fields {
+		want := allowed[key]
+		flag, ok := value.(bool)
+		if want >= clashFlag && !ok || want == clashOnlyTrue && !flag || want == clashOnlyFalse && flag {
+			return nil, fmt.Errorf("unsupported %s boolean field", protocol)
+		}
+	}
+	return fields, nil
+}
+
 // TUIC is strict even in the legacy converter: do not discard transport/security tuning.
 func (proxy *ClashProxy) UnmarshalYAML(node *yaml.Node) error {
 	type plain ClashProxy
@@ -175,35 +222,9 @@ func (proxy *ClashProxy) UnmarshalYAML(node *yaml.Node) error {
 	if proxy.Type != "tuic" {
 		return nil
 	}
-	var fields map[string]any
-	if err := node.Decode(&fields); err != nil {
+	fields, err := strictClashFields(node, "TUIC", tuicClashFields, "uuid", "TUIC v5 requires text UUID and password")
+	if err != nil {
 		return err
-	}
-	allowed := map[string]bool{"name": true, "type": true, "server": true, "port": true, "uuid": true, "password": true, "sni": true, "servername": true, "alpn": true, "skip-cert-verify": true, "congestion-controller": true, "udp-relay-mode": true, "reduce-rtt": true, "heartbeat-interval": true, "ip-version": true, "pin-sha256": true, "udp": true, "tls": true}
-	for key := range fields {
-		if !allowed[key] {
-			return fmt.Errorf("unsupported TUIC Clash field")
-		}
-	}
-	for _, key := range []string{"uuid", "password"} {
-		if _, ok := fields[key].(string); !ok {
-			return fmt.Errorf("TUIC v5 requires text UUID and password")
-		}
-	}
-	for _, key := range []string{"server", "sni", "servername", "congestion-controller", "udp-relay-mode", "name", "ip-version", "pin-sha256"} {
-		if value, exists := fields[key]; exists {
-			if _, ok := value.(string); !ok {
-				return fmt.Errorf("invalid TUIC text field")
-			}
-		}
-	}
-	for _, key := range []string{"skip-cert-verify", "reduce-rtt", "tls", "udp"} {
-		if value, exists := fields[key]; exists {
-			flag, ok := value.(bool)
-			if !ok || ((key == "tls" || key == "udp") && !flag) {
-				return fmt.Errorf("unsupported TUIC boolean field")
-			}
-		}
 	}
 	if proxy.Sni != "" && proxy.Servername != "" && proxy.Sni != proxy.Servername {
 		return fmt.Errorf("conflicting TUIC TLS names")
@@ -242,13 +263,7 @@ func tuicLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 			return fmt.Errorf("TUIC ALPN requires full profile")
 		}
 	}
-	var host string
-	if settings.Address.Family().IsIP() {
-		host = settings.Address.IP().String()
-	} else {
-		host = settings.Address.Domain()
-	}
-	link.Scheme, link.Host, link.User, link.Fragment = "tuic", net.JoinHostPort(host, strconv.Itoa(int(settings.Port))), url.UserPassword(settings.UUID, *settings.Password), shareName(proxy)
+	link.Scheme, link.Host, link.User, link.Fragment = "tuic", settings.Address.String()+":"+strconv.Itoa(int(settings.Port)), url.UserPassword(settings.UUID, *settings.Password), shareName(proxy)
 	query := url.Values{}
 	if tls.ServerName != "" {
 		query.Set("sni", tls.ServerName)

@@ -5,10 +5,7 @@ package quic
 import (
 	"context"
 	"crypto/tls"
-	"io"
 	"net"
-	"os"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,43 +14,10 @@ import (
 	"github.com/apernet/quic-go/internal/wire"
 )
 
-// rejectingPacketConn fails its writes with a full socket buffer (ENOBUFS) while reject is set, counting them.
-// It hides the socket's system-call interface, so quic-go sends every packet through WriteTo.
-type rejectingPacketConn struct {
-	net.PacketConn
-	reject   atomic.Bool
-	rejected atomic.Int32
-}
-
-func (c *rejectingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if c.reject.Load() {
-		c.rejected.Add(1)
-		return 0, &net.OpError{Op: "write", Net: "udp", Addr: addr, Err: os.NewSyscallError("sendto", noBufferSpaceErrno)}
-	}
-	return c.PacketConn.WriteTo(p, addr)
-}
-
 // dialEchoThrough dials a loopback echo server over pc and returns the connection with a stream that echoed.
 func dialEchoThrough(t *testing.T, pc net.PacketConn) (*Conn, *Stream) {
 	t.Helper()
-	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"t"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept(context.Background())
-			if err != nil {
-				return
-			}
-			go func() {
-				if str, err := conn.AcceptStream(context.Background()); err == nil {
-					io.Copy(str, str)
-				}
-			}()
-		}
-	}()
+	ln := listenEcho(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	conn, err := Dial(ctx, pc, ln.Addr(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"t"}}, &Config{})
@@ -78,13 +42,13 @@ func TestPingSentWaitsForAWriteTheSocketAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { socket.Close() })
-	pc := &rejectingPacketConn{PacketConn: socket}
+	pc := &flakyPacketConn{PacketConn: socket, err: noBufferSpaceErrno}
 	conn, str := dialEchoThrough(t, pc)
 
-	pc.reject.Store(true)
-	defer pc.reject.Store(false)
+	pc.fail.Store(1 << 30)
+	defer pc.fail.Store(0)
 	sent := conn.PingSent()
-	for deadline := time.Now().Add(5 * time.Second); pc.rejected.Load() == 0; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); pc.failed.Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("no write was attempted")
 		}
@@ -97,7 +61,7 @@ func TestPingSentWaitsForAWriteTheSocketAccepted(t *testing.T) {
 	if conn.Context().Err() != nil {
 		t.Fatal("rejected writes closed the connection")
 	}
-	pc.reject.Store(false)
+	pc.fail.Store(0)
 	select {
 	case <-sent:
 	case <-time.After(5 * time.Second):
@@ -161,14 +125,14 @@ func TestARefusedTrackedPingIsRetriedWithAPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { socket.Close() })
-	pc := &rejectingPacketConn{PacketConn: socket}
+	pc := &flakyPacketConn{PacketConn: socket, err: noBufferSpaceErrno}
 	conn, str := dialEchoThrough(t, pc)
 
-	pc.reject.Store(true)
+	pc.fail.Store(1 << 30)
 	sent := conn.PingSent()
 	time.Sleep(200 * time.Millisecond)
-	refused := pc.rejected.Load()
-	pc.reject.Store(false)
+	refused := pc.failed.Load()
+	pc.fail.Store(0)
 	// about 4 retries, and what loss recovery sends
 	if refused == 0 || refused > 30 {
 		t.Fatalf("%d writes in 200 ms while the socket refused them, want a few", refused)

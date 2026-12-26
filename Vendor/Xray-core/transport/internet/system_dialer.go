@@ -60,6 +60,34 @@ func OnSocketPathChange(f func()) (remove func()) {
 	}
 }
 
+// WatchSocketPath runs pass in a goroutine of its own after the socket path changed: once for a burst of
+// changes, at most once per gap. The result ends the watch; a pass under way still finishes (Elarni).
+func WatchSocketPath(gap time.Duration, pass func()) (stop func()) {
+	moves, done := make(chan struct{}, 1), make(chan struct{})
+	remove := OnSocketPathChange(func() {
+		select {
+		case moves <- struct{}{}:
+		default:
+		}
+	})
+	go func() {
+		for {
+			select {
+			case <-moves:
+			case <-done:
+				return
+			}
+			pass()
+			select {
+			case <-time.After(gap):
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() { remove(); close(done) }
+}
+
 // SocketPathChanged runs the functions registered with OnSocketPathChange, after forgetting
 // which address of each UDP server name answered last, asking for the check that ends the TCP
 // sockets left on a gone path, which runs on its own, and moving the UDP sockets whose interface

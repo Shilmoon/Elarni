@@ -63,9 +63,6 @@ var doubleModeGap = 500 * time.Millisecond
 // timeout means how long the http request will be cancelled if no response, in units of seconds.
 // proxy means the local http/socks5 proxy, like "socks5://[::1]:1080". If proxy is empty, it means no proxy.
 func MeasureDelayContext(ctx context.Context, timeout int, url string, proxy string, method string, mode string, expected ...*ExpectedResponse) (int64, error) {
-	if method == "" {
-		method = "HEAD"
-	}
 	if mode == "" {
 		mode = "default"
 	}
@@ -74,10 +71,7 @@ func MeasureDelayContext(ctx context.Context, timeout int, url string, proxy str
 	}
 	httpTimeout := time.Second * time.Duration(timeout)
 	keepAlive := mode == "keepalive"
-	c, err := coreHTTPClient(httpTimeout, proxy, keepAlive)
-	if err != nil {
-		return PingDelayError, err
-	}
+	c := coreHTTPClient(httpTimeout, proxy, keepAlive)
 	defer c.CloseIdleConnections()
 	request := func(reuse bool) (int64, error) {
 		return pingHTTPRequestContext(ctx, c, url, timeout, method, reuse, expected...)
@@ -102,7 +96,6 @@ func MeasureDelayContext(ctx context.Context, timeout int, url string, proxy str
 		}
 		return PingDelayError, ctx.Err()
 	}
-	gap.Stop()
 	second, secondErr := MeasureDelayContext(ctx, timeout, url, proxy, method, "default", expected...)
 	if secondErr != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -135,16 +128,10 @@ func MeasureContext(ctx context.Context, timeout int, url string, proxy string, 
 		delay, err := MeasureDelayContext(ctx, timeout, url, proxy, method, mode, expected...)
 		return delay, nil, err
 	}
-	if method == "" {
-		method = "HEAD"
-	}
 	if mode != "" && mode != "default" && mode != "double" && mode != "keepalive" {
 		return PingDelayError, nil, fmt.Errorf("unsupported ping mode")
 	}
-	c, err := coreHTTPClient(time.Second*time.Duration(timeout), proxy, true)
-	if err != nil {
-		return PingDelayError, nil, err
-	}
+	c := coreHTTPClient(time.Second*time.Duration(timeout), proxy, true)
 	defer c.CloseIdleConnections()
 	return PingHTTPSamplesContext(ctx, c, url, timeout, method, samples, expected...)
 }
@@ -159,18 +146,12 @@ const drainLimit = 64 << 10
 // closes, use the measurements it carried (or the warm-up if it carried only that).
 // Each request keeps the client's timeout; ctx bounds them all (see ProbeLimit).
 func PingHTTPSamplesContext(ctx context.Context, c *http.Client, url string, timeout int, method string, samples int, expected ...*ExpectedResponse) (int64, []int64, error) {
-	if samples < 1 {
-		return PingDelayError, nil, fmt.Errorf("unsupported sample count")
-	}
 	transport, ok := c.Transport.(*http.Transport)
 	if !ok {
 		return PingDelayError, nil, fmt.Errorf("unsupported sample transport")
 	}
 	dial := transport.DialContext
 	if dial == nil {
-		// Go offers HTTP/2 only to a transport with its own dialer when asked: the guard below must
-		// not turn a probe of an HTTP/2 target into an HTTP/1.1 one.
-		transport.ForceAttemptHTTP2 = true
 		dial = (&net.Dialer{}).DialContext
 	}
 	var dialed atomic.Bool
@@ -205,7 +186,7 @@ func PingHTTPSamplesContext(ctx context.Context, c *http.Client, url string, tim
 	return sorted[(len(sorted)-1)/2], delays, nil
 }
 
-func coreHTTPClient(timeout time.Duration, proxy string, keepAlive bool) (*http.Client, error) {
+func coreHTTPClient(timeout time.Duration, proxy string, keepAlive bool) *http.Client {
 	tr := &http.Transport{
 		DisableKeepAlives: !keepAlive,
 		// What Go offers a plain transport, kept when a caller sets its dialer or TLS.
@@ -224,7 +205,7 @@ func coreHTTPClient(timeout time.Duration, proxy string, keepAlive bool) (*http.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
-	return c, nil
+	return c
 }
 
 // PingHTTPRequestContext checks one request with the caller's client, such as one that dials through a running core.

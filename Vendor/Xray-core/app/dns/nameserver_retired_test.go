@@ -28,11 +28,7 @@ func TestWhatANameServerRetiredClosesWithIt(t *testing.T) {
 	held.after(time.Hour, func() { closed["waiting"]++ })
 	done := make(chan struct{})
 	held.after(time.Millisecond, func() { close(done) })
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("what was retired did not close after its grace")
-	}
+	receive(t, done, "close of what was retired after its grace")
 	if closed["waiting"] != 0 {
 		t.Fatal("what was retired closed before its grace and before the name server")
 	}
@@ -73,6 +69,21 @@ func TestWhatANameServerRetiredIsNotHeldByItsStoppedTimer(t *testing.T) {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// startedF5DNS is the started DNS of a core with the dispatcher disp: one name server at address, whose retired
+// contexts drain for grace.
+func startedF5DNS(t *testing.T, disp routing.Dispatcher, tag, address string, grace time.Duration) *DNS {
+	t.Helper()
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	common.Must(instance.AddFeature(disp))
+	root, err := New(context.WithValue(context.Background(), core.XrayKey(1), instance), makeF5DNSConfig(tag, address, false))
+	common.Must(err)
+	root.pool.drainGrace = grace
+	common.Must(root.Start())
+	t.Cleanup(func() { _ = root.Close() })
+	return root
 }
 
 // Elarni F5 (PR 20): retiring an active DNS context during in-flight DoH/UDP/TCP lookups drains
@@ -120,15 +131,7 @@ func TestF5DNSContextRetireDrainsInFlightAndReclaimsResources(t *testing.T) {
 				}
 			}
 
-			instance, err := core.New(&core.Config{})
-			common.Must(err)
-			common.Must(instance.AddFeature(disp))
-			ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-			root, err := New(ctx, makeF5DNSConfig("dns-drain", tc.serverAddr, false))
-			common.Must(err)
-			root.SetContextDrainGrace(150 * time.Millisecond)
-			common.Must(root.Start())
-			t.Cleanup(func() { _ = root.Close() })
+			root := startedF5DNS(t, disp, "dns-drain", tc.serverAddr, 150*time.Millisecond)
 
 			netGen := internet.PathGeneration()
 			g2Key := routing.DNSContextKey{
@@ -161,11 +164,7 @@ func TestF5DNSContextRetireDrainsInFlightAndReclaimsResources(t *testing.T) {
 				}
 				healthyRes <- ips[0].String()
 			}()
-			select {
-			case <-inFlightEntered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("in-flight G1 gen 1 query never reached dispatcher")
-			}
+			receive(t, inFlightEntered, "in-flight G1 gen 1 query at the dispatcher")
 
 			// Switch G1 to gen 2 while gen 1 is in flight.
 			if got := f5LookupIP(t, root, g1Key("exit-fast", 2), "healthy.test", false); got != "10.2.0.2" {
@@ -205,11 +204,7 @@ func TestF5DNSContextRetireDrainsInFlightAndReclaimsResources(t *testing.T) {
 				)
 				hungDone <- lerr
 			}()
-			select {
-			case <-hungEntered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("hung G1 gen 3 query never reached dispatcher")
-			}
+			receive(t, hungEntered, "hung G1 gen 3 query at the dispatcher")
 			// Proactive retirement (as Router.UpdatePolicySelections invokes) must enforce drain deadline.
 			root.RetirePolicyGroup("g1", 4)
 			select {
@@ -301,15 +296,7 @@ func TestRetiredF5DNSContextIsNotHeldByStoppedTimer(t *testing.T) {
 			})
 		}
 	}
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
-	common.Must(instance.AddFeature(disp))
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	root, err := New(ctx, makeF5DNSConfig("dns-gc", "192.0.2.53", false))
-	common.Must(err)
-	root.SetContextDrainGrace(time.Hour)
-	common.Must(root.Start())
-	defer root.Close()
+	root := startedF5DNS(t, disp, "dns-gc", "192.0.2.53", time.Hour)
 
 	netGen := internet.PathGeneration()
 	k1 := routing.DNSContextKey{
@@ -329,10 +316,9 @@ func TestRetiredF5DNSContextIsNotHeldByStoppedTimer(t *testing.T) {
 	<-entered
 
 	// Capture weak pointer to the active k1 context before superseding it.
-	pool := root.contextPool()
-	pool.mu.Lock()
-	weakCtx = weak.Make(pool.active[k1])
-	pool.mu.Unlock()
+	root.pool.mu.Lock()
+	weakCtx = weak.Make(root.pool.active[k1])
+	root.pool.mu.Unlock()
 
 	// Supersede k1 with k2 so k1 starts its 1-hour drain timer.
 	_ = f5LookupIP(t, root, k2, "gc.test", false)
@@ -383,19 +369,11 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 			)
 		}()
 
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("cacheCleanup.Execute never entered")
-		}
+		receive(t, entered, "run of cacheCleanup.Execute")
 		common.Must(cc.Close())
 		close(release)
 
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("updateRecord did not finish")
-		}
+		receive(t, done, "end of updateRecord")
 		select {
 		case p := <-panicCh:
 			t.Fatalf("updateRecord panicked during concurrent Close(): %v", p)
@@ -435,11 +413,7 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 			resCh <- ok
 		}()
 
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("requestsCleanup.Execute never entered")
-		}
+		receive(t, entered, "run of requestsCleanup.Execute")
 		common.Must(udpNS.Close())
 		close(release)
 
@@ -454,6 +428,23 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 			t.Fatal("addPendingRequest did not finish")
 		}
 	})
+}
+
+// waitDialing waits until ns is in a handshake, and returns the channel that the handshake's end closes.
+func waitDialing(t *testing.T, ns *QUICNameServer) chan struct{} {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ns.RLock()
+		dialing := ns.dialing
+		ns.RUnlock()
+		if dialing != nil {
+			return dialing
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("QUICNameServer never entered handshake")
+	return nil
 }
 
 // Regression for Round 1 Finding #5: QUICNameServer must not hold its mutex across handshakes,
@@ -488,22 +479,7 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 			queryErr <- qerr
 		}()
 
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			ns.RLock()
-			dialing := ns.dialing != nil
-			ns.RUnlock()
-			if dialing {
-				break
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-		ns.RLock()
-		dialing := ns.dialing != nil
-		ns.RUnlock()
-		if !dialing {
-			t.Fatal("QUICNameServer never entered handshake")
-		}
+		waitDialing(t, ns)
 
 		start := time.Now()
 		common.Must(ns.Close())
@@ -524,15 +500,7 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 		disp := newF5TestDispatcher(func(_, _ string) controlledDNSAnswer {
 			return controlledDNSAnswer{ip: [4]byte{10, 0, 0, 1}}
 		})
-		instance, err := core.New(&core.Config{})
-		common.Must(err)
-		common.Must(instance.AddFeature(disp))
-		ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-		root, err := New(ctx, makeF5DNSConfig("dns-quic", rawURL, false))
-		common.Must(err)
-		root.SetContextDrainGrace(20 * time.Millisecond)
-		common.Must(root.Start())
-		t.Cleanup(func() { _ = root.Close() })
+		root := startedF5DNS(t, disp, "dns-quic", rawURL, 20*time.Millisecond)
 
 		k1 := routing.DNSContextKey{
 			Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "g1"},
@@ -546,12 +514,11 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 			lookupDone <- lerr
 		}()
 
-		pool := root.contextPool()
 		var qns *QUICNameServer
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			pool.mu.Lock()
-			if dc := pool.active[k1]; dc != nil {
+			root.pool.mu.Lock()
+			if dc := root.pool.active[k1]; dc != nil {
 				for _, cl := range dc.clients {
 					if s, ok := cl.server.(*QUICNameServer); ok {
 						qns = s
@@ -559,7 +526,7 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 					}
 				}
 			}
-			pool.mu.Unlock()
+			root.pool.mu.Unlock()
 			if qns != nil {
 				qns.RLock()
 				dialing := qns.dialing != nil
@@ -607,20 +574,7 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 			q1Done <- qerr
 		}()
 
-		var oldDialing chan struct{}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			ns.RLock()
-			oldDialing = ns.dialing
-			ns.RUnlock()
-			if oldDialing != nil {
-				break
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-		if oldDialing == nil {
-			t.Fatal("QUICNameServer never started initial handshake")
-		}
+		oldDialing := waitDialing(t, ns)
 
 		start := time.Now()
 		ns.retire(20 * time.Millisecond)

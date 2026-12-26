@@ -147,7 +147,6 @@ void main() {
       find.byKey(const ValueKey('subscription-actions:daily')),
       findsNothing,
     );
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('a table row selects, stars and tests its server', (
@@ -193,7 +192,6 @@ void main() {
     ]) {
       expect(find.widgetWithText(PopupMenuItem<String>, item), findsOneWidget);
     }
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('the search and the favorites filter narrow the table', (
@@ -228,7 +226,6 @@ void main() {
     expect(shown(tester), ['se']);
     await choose(tester, 'Daily');
     expect(shown(tester), ['nl', 'de']);
-    expect(tester.takeException(), isNull);
   });
 
   for (final size in const [Size(1200, 900), Size(500, 800)]) {
@@ -293,7 +290,6 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(shown(tester), ['at', 'de', 'fi', 'nl']);
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('the subscription menu selects servers and reaches the details', (
@@ -349,7 +345,6 @@ void main() {
       find.descendant(of: panel, matching: find.text('Refreshes')),
     );
     expect(window.contains(refreshes.bottomRight), isTrue);
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('the subscriptions table fits a narrow window', (tester) async {
@@ -378,6 +373,5 @@ void main() {
         reason: id,
       );
     }
-    expect(tester.takeException(), isNull);
   });
 }

@@ -215,10 +215,6 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// build runs once the app starts again.
   Future<Map<String, Object?>> installUpdate({required bool relaunch});
 
-  /// Desktop core only: returns the active local tunnel listener proxy URL
-  /// (e.g. `socks5://127.0.0.1:<port>`) while connected, or null when idle.
-  Future<String?> fetchProxy();
-
   /// Desktop core only: atomically reserves an idle tunnel slot for a silent
   /// startup update so a concurrent Connect cannot race installer handoff.
   Future<bool> reserveIdleUpdate();
@@ -459,11 +455,6 @@ abstract interface class RoutingPolicyControl {
     String id,
   );
 
-  Future<Map<String, Object?>> validateRoutingPolicy(
-    String id,
-    RoutingPolicy policy,
-  );
-
   Future<Map<String, Object?>> updateRoutingPolicy(
     String id,
     RoutingPolicy policy, {
@@ -518,7 +509,6 @@ abstract interface class RoutingPolicyControl {
     String content, {
     RoutingPolicy? policy,
     int? expectedRevision,
-    bool overwritePolicy = false,
     bool discardPolicy = false,
   });
 
@@ -550,7 +540,6 @@ final class NativeTunnelControl
   final void Function(void Function(bool)?)? _waitingListenerRegistrar;
   void Function()? _stateListener;
   void Function(bool)? _waitingListener;
-  bool? _policySupported;
 
   @override
   Future<SubscriptionSnapshot> setNodeFavorite(
@@ -813,13 +802,6 @@ final class NativeTunnelControl
   @override
   Future<Map<String, Object?>> installUpdate({required bool relaunch}) =>
       _mapResult('installUpdate', <String, Object?>{'relaunch': relaunch});
-
-  @override
-  Future<String?> fetchProxy() async {
-    final result = await _mapResult('fetchProxy', <String, Object?>{});
-    final proxy = result['proxy'];
-    return proxy is String && proxy.isNotEmpty ? proxy : null;
-  }
 
   @override
   Future<bool> reserveIdleUpdate() async =>
@@ -1142,11 +1124,10 @@ final class NativeTunnelControl
   @override
   Future<DnsDraftData> dnsDraft({
     required Map<String, Object?> profile,
-    List<String>? managedListIds,
   }) async => DnsDraftData.fromMap(
     await _mapResult(
       'dnsDraft',
-      dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+      dnsDraftPayload(profile: profile),
     ),
   );
 
@@ -1246,34 +1227,13 @@ final class NativeTunnelControl
   @override
   Future<PolicyOverviewData> policyRoutingOverview(
     Map<String, Object?> payload,
-  ) async {
-    try {
-      return PolicyOverviewData.fromMap(
-        await _mapResult('routingOverview', payload),
-      );
-    } on MissingPluginException {
-      throw PlatformException(
-        code: 'policy_runtime_unsupported',
-        details: 'routingOverview',
-      );
-    }
-  }
+  ) async =>
+      PolicyOverviewData.fromMap(await _mapResult('routingOverview', payload));
 
   @override
   Future<PolicyCheckData> policyRoutingCheck(
     Map<String, Object?> payload,
-  ) async {
-    try {
-      return PolicyCheckData.fromMap(
-        await _mapResult('routingCheck', payload),
-      );
-    } on MissingPluginException {
-      throw PlatformException(
-        code: 'policy_runtime_unsupported',
-        details: 'routingCheck',
-      );
-    }
-  }
+  ) async => PolicyCheckData.fromMap(await _mapResult('routingCheck', payload));
 
   @override
   Future<List<DirectSource>?> directSources() async {
@@ -1433,66 +1393,9 @@ final class NativeTunnelControl
       if (item is Map) PolicyGroup.fromMap(Map<String, Object?>.from(item)),
   ];
 
-  /// Invokes a v2 routing-policy method channel call, translating unimplemented
-  /// host methods (`MissingPluginException`, e.g. macOS before PR 29) into a
-  /// structured `PlatformException(code: 'unsupported_operation')`.
-  Future<Map<String, Object?>> _policyMapResult(
-    String method, [
-    Map<String, Object?>? arguments,
-  ]) async {
-    try {
-      return await _mapResult(method, arguments);
-    } on MissingPluginException {
-      _policySupported = false;
-      throw PlatformException(
-        code: 'unsupported_operation',
-        details: method,
-      );
-    }
-  }
-
-  /// Confirms the native channel actually implements v2 policy handlers before
-  /// calling legacy-named write methods (`createRoutingProfile`,
-  /// `updateRoutingProfile`, `deleteNode`, `deleteNodes`, `deleteSubscription`)
-  /// that older native hosts (such as macOS before PR 29) accept while silently
-  /// ignoring extra policy arguments.
-  Future<void> _ensurePolicySupported(String method) async {
-    final supported = _policySupported;
-    if (supported == true) return;
-    if (supported == false) {
-      throw PlatformException(
-        code: 'unsupported_operation',
-        details: method,
-      );
-    }
-    try {
-      final reply = await _policyMapResult('policyGroups');
-      if (!reply.containsKey('groups') && !reply.containsKey('revision')) {
-        _policySupported = false;
-        throw PlatformException(
-          code: 'unsupported_operation',
-          details: method,
-        );
-      }
-      _policySupported = true;
-    } on PlatformException catch (e) {
-      if (e.code == 'unsupported_operation') {
-        _policySupported = false;
-        throw PlatformException(
-          code: 'unsupported_operation',
-          details: method,
-        );
-      }
-      rethrow;
-    }
-  }
-
   @override
   Future<({int revision, List<PolicyGroup> groups})> policyGroups() async {
-    final reply = await _policyMapResult('policyGroups');
-    if (reply.containsKey('groups') || reply.containsKey('revision')) {
-      _policySupported = true;
-    }
+    final reply = await _mapResult('policyGroups');
     return (
       revision: reply['revision'] as int? ?? 0,
       groups: _parsePolicyGroups(reply['groups']),
@@ -1508,7 +1411,7 @@ final class NativeTunnelControl
     String? selectedMemberId,
     int? expectedRevision,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'createPolicyGroup',
       <String, Object?>{
         'name': name,
@@ -1538,7 +1441,7 @@ final class NativeTunnelControl
     bool clearSelectedMember = false,
     int? expectedRevision,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'updatePolicyGroup',
       <String, Object?>{
         'id': id,
@@ -1568,7 +1471,7 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'deletePolicyGroup',
       <String, Object?>{
         'id': id,
@@ -1603,7 +1506,7 @@ final class NativeTunnelControl
     int? expectedGroupGeneration,
     String? requestId,
   }) async {
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'selectPolicyMember',
       <String, Object?>{
         'id': id,
@@ -1631,7 +1534,7 @@ final class NativeTunnelControl
 
   @override
   Future<LivePolicyGroupsSnapshot> policyGroupStatus() async {
-    final reply = await _policyMapResult('policyGroupStatus');
+    final reply = await _mapResult('policyGroupStatus');
     return LivePolicyGroupsSnapshot.decode(reply);
   }
 
@@ -1648,7 +1551,7 @@ final class NativeTunnelControl
         expectedGroupGeneration < 0) {
       throw PlatformException(code: 'policy_invalid');
     }
-    final reply = await _policyMapResult(
+    final reply = await _mapResult(
       'checkPolicyGroup',
       <String, Object?>{
         'id': id,
@@ -1664,7 +1567,7 @@ final class NativeTunnelControl
   Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
     String id,
   ) async {
-    final reply = await _policyMapResult('routingPolicy', <String, Object?>{
+    final reply = await _mapResult('routingPolicy', <String, Object?>{
       'id': id,
     });
     return (
@@ -1679,20 +1582,11 @@ final class NativeTunnelControl
   }
 
   @override
-  Future<Map<String, Object?>> validateRoutingPolicy(
-    String id,
-    RoutingPolicy policy,
-  ) => _policyMapResult('validateRoutingPolicy', <String, Object?>{
-    'id': id,
-    'policy': policy.toMap(),
-  });
-
-  @override
   Future<Map<String, Object?>> updateRoutingPolicy(
     String id,
     RoutingPolicy policy, {
     int? expectedRevision,
-  }) => _policyMapResult('updateRoutingPolicy', <String, Object?>{
+  }) => _mapResult('updateRoutingPolicy', <String, Object?>{
     'id': id,
     'policy': policy.toMap(),
     if (expectedRevision != null) 'expectedRevision': expectedRevision,
@@ -1701,14 +1595,14 @@ final class NativeTunnelControl
   @override
   Future<Map<String, Object?>> routingPolicyImpact(
     Map<String, Object?> mutation,
-  ) => _policyMapResult('routingPolicyImpact', <String, Object?>{
+  ) => _mapResult('routingPolicyImpact', <String, Object?>{
     'mutation': mutation,
   });
 
   @override
   Future<Map<String, Object?>> routingPolicyBatchImpact(
     List<Map<String, Object?>> mutations,
-  ) => _policyMapResult('routingPolicyImpact', <String, Object?>{
+  ) => _mapResult('routingPolicyImpact', <String, Object?>{
     'mutations': mutations,
   });
 
@@ -1719,7 +1613,7 @@ final class NativeTunnelControl
     String format = 'json',
     bool acceptLoss = false,
     bool allowManagedSnapshot = false,
-  }) => _policyMapResult('exportRoutingProfile', <String, Object?>{
+  }) => _mapResult('exportRoutingProfile', <String, Object?>{
     'id': id,
     'mode': mode,
     'format': format,
@@ -1729,20 +1623,20 @@ final class NativeTunnelControl
 
   @override
   Future<Map<String, Object?>> policyRepairState() =>
-      _policyMapResult('policyRepairState');
+      _mapResult('policyRepairState');
 
   @override
   Future<Map<String, Object?>> confirmRoutingTarget(
     List<Map<String, Object?>> confirmations, {
     int? expectedRevision,
-  }) => _policyMapResult('confirmRoutingTarget', <String, Object?>{
+  }) => _mapResult('confirmRoutingTarget', <String, Object?>{
     'confirmations': confirmations,
     if (expectedRevision != null) 'expectedRevision': expectedRevision,
   });
 
   @override
   Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
-      _policyMapResult('resetRoutingProfilePreview', <String, Object?>{
+      _mapResult('resetRoutingProfilePreview', <String, Object?>{
         'id': id,
       });
 
@@ -1752,9 +1646,8 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    await _ensurePolicySupported('deleteNode');
     return SubscriptionSnapshot.fromMap(
-      await _policyMapResult('deleteNode', <String, Object?>{
+      await _mapResult('deleteNode', <String, Object?>{
         'nodeId': nodeId,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
         if (policyResolution != null) 'policyResolution': policyResolution,
@@ -1768,9 +1661,8 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    await _ensurePolicySupported('deleteNodes');
     return SubscriptionSnapshot.fromMap(
-      await _policyMapResult('deleteNodes', <String, Object?>{
+      await _mapResult('deleteNodes', <String, Object?>{
         'nodeIds': nodeIds,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
         if (policyResolution != null) 'policyResolution': policyResolution,
@@ -1784,9 +1676,8 @@ final class NativeTunnelControl
     int? expectedRevision,
     Map<String, Object?>? policyResolution,
   }) async {
-    await _ensurePolicySupported('deleteSubscription');
     return SubscriptionSnapshot.fromMap(
-      await _policyMapResult('deleteSubscription', <String, Object?>{
+      await _mapResult('deleteSubscription', <String, Object?>{
         'id': id,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
         if (policyResolution != null) 'policyResolution': policyResolution,
@@ -1800,17 +1691,14 @@ final class NativeTunnelControl
     String content, {
     RoutingPolicy? policy,
     int? expectedRevision,
-    bool overwritePolicy = false,
     bool discardPolicy = false,
   }) async {
-    await _ensurePolicySupported('updateRoutingProfile');
     return RoutingSnapshot.fromMap(
-      await _policyMapResult('updateRoutingProfile', <String, Object?>{
+      await _mapResult('updateRoutingProfile', <String, Object?>{
         'id': id,
         'content': content,
         if (policy != null) 'policy': policy.toMap(),
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
-        if (overwritePolicy) 'overwritePolicy': true,
         if (discardPolicy) 'discardPolicy': true,
       }),
     );
@@ -1822,9 +1710,8 @@ final class NativeTunnelControl
     RoutingPolicy? policy,
     int? expectedRevision,
   }) async {
-    await _ensurePolicySupported('createRoutingProfile');
     return RoutingSnapshot.fromMap(
-      await _policyMapResult('createRoutingProfile', <String, Object?>{
+      await _mapResult('createRoutingProfile', <String, Object?>{
         'content': content,
         if (policy != null) 'policy': policy.toMap(),
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
@@ -1966,13 +1853,10 @@ final class RecentConnection {
     this.app = '',
     this.via = '',
     this.before = '',
-    this.ruleSet = '',
     this.policyRevision,
     this.policyGroupSlot,
     this.policyMemberSlot,
     this.policyRuleSlot,
-    this.policyGroupGeneration,
-    this.policyRouteGeneration,
     this.policyGroupLabel,
     this.policyMemberLabel,
     this.policyServerLabel,
@@ -2013,15 +1897,11 @@ final class RecentConnection {
       app: text('app'),
       via: text('via'),
       before: text('before'),
-      ruleSet: text('ruleSet'),
       policyRevision: nonNegativeInt('policyRevision'),
       policyGroupSlot: nonNegativeInt('policyGroupSlot'),
       policyMemberSlot: nonNegativeInt('policyMemberSlot'),
       policyRuleSlot: nonNegativeInt('policyRuleSlot'),
-      policyGroupGeneration: nonNegativeInt('policyGroupGeneration'),
-      policyRouteGeneration: nonNegativeInt('policyRouteGeneration'),
-      policyGroupLabel:
-          optText('policyGroupLabel') ?? optText('policyGroupName'),
+      policyGroupLabel: optText('policyGroupLabel'),
       policyMemberLabel: optText('policyMemberLabel'),
       policyServerLabel: optText('policyServerLabel'),
     );
@@ -2055,13 +1935,10 @@ final class RecentConnection {
   final String owner;
 
   /// Dispatch-time policy ownership slots and optional immutable revision labels.
-  final String ruleSet;
   final int? policyRevision;
   final int? policyGroupSlot;
   final int? policyMemberSlot;
   final int? policyRuleSlot;
-  final int? policyGroupGeneration;
-  final int? policyRouteGeneration;
   final String? policyGroupLabel;
   final String? policyMemberLabel;
   final String? policyServerLabel;
@@ -2092,7 +1969,6 @@ final class LivePolicyMemberStatus {
     required this.state,
     this.reason,
     this.latencyMs,
-    this.sampleAgeMs,
   });
 
   LivePolicyMemberStatus._read(Map map)
@@ -2102,7 +1978,6 @@ final class LivePolicyMemberStatus {
         state: map['state'] as String,
         reason: map['reason'] as String?,
         latencyMs: map['latencyMs'] as int?,
-        sampleAgeMs: map['sampleAgeMs'] as int?,
       );
 
   final String? id;
@@ -2110,7 +1985,6 @@ final class LivePolicyMemberStatus {
   final String state; // available | active | unavailable
   final String? reason;
   final int? latencyMs;
-  final int? sampleAgeMs;
 }
 
 final class LivePolicyGroupStatus {
@@ -3217,20 +3091,9 @@ const subscriptionFailures = <String, (String, String)>{
   ),
 };
 
-/// Canonical desktop wire statuses emitted by both macOS and Windows/Linux.
-const canonicalDesktopSubscriptionStatuses = <String>{
-  'ready',
-  'refreshing',
-  'pending',
-  'approval_required',
-  'refresh_failed',
-  'device_required',
-  'device_limit',
-};
-
 /// Normalizes a desktop subscription status to the canonical wire vocabulary.
-/// Legacy Windows/Linux status words (`needsApproval`, `failed` + `refreshError`)
-/// are accepted for backwards compatibility with older snapshots and fixtures.
+/// The Windows/Linux catalog stores its own words (`needsApproval`, `failed` +
+/// `refreshError`).
 String canonicalDesktopSubscriptionStatus(
   String status, [
   Object? refreshError,
@@ -3285,10 +3148,7 @@ final class SubscriptionGroup {
     return SubscriptionGroup(
       id: value['id']! as String,
       name: value['name']! as String,
-      status: canonicalDesktopSubscriptionStatus(
-        value['status']! as String,
-        value['refreshError'],
-      ),
+      status: value['status']! as String,
       risks: (value['riskCodes'] as List<Object?>? ?? const <Object?>[])
           .map(_subscriptionRisk)
           .toList(growable: false),
@@ -3376,18 +3236,6 @@ final class ParsedServerLocation {
         displayName: value['displayName'] as String?,
       );
 
-  static final _cache = <String, ParsedServerLocation>{};
-
-  static ParsedServerLocation? lookup(String name) => _cache[name];
-
-  static void remember(String name, ParsedServerLocation parsed) {
-    // shortcut: drops the whole cache at a cap, enough for provider lists.
-    if (_cache.length >= 8192) _cache.clear();
-    _cache[name] = parsed;
-  }
-
-  static void clearCache() => _cache.clear();
-
   final String? code;
   final bool russianEntry;
   final String? displayName;
@@ -3416,15 +3264,10 @@ final class SubscriptionNode {
   });
 
   factory SubscriptionNode.fromMap(Map<String, Object?> value) {
-    final name = value['name']! as String;
     final rawLocation = value['location'];
-    final location = rawLocation is Map
-        ? ParsedServerLocation.fromMap(Map<String, Object?>.from(rawLocation))
-        : null;
-    if (location != null) ParsedServerLocation.remember(name, location);
     return SubscriptionNode(
       id: value['id']! as String,
-      name: name,
+      name: value['name']! as String,
       protocol: value['protocol']! as String,
       transport: value['transport']! as String,
       security: value['security']! as String,
@@ -3447,7 +3290,9 @@ final class SubscriptionNode {
             ),
           )
           .toList(),
-      location: location,
+      location: rawLocation is Map
+          ? ParsedServerLocation.fromMap(Map<String, Object?>.from(rawLocation))
+          : null,
       eligibility: value['eligibility'] as String?,
       dnsTunnel: value['dnsTunnel'] == true,
     );
@@ -3557,18 +3402,6 @@ final class RoutingSnapshot {
   final List<PolicyGroup> policyGroups;
 }
 
-/// Per-list status of a routing profile's managed domain source.
-typedef ManagedSourceStatus = ({
-  String id,
-  double? lastSuccessfulFetch,
-  String? error,
-});
-
-const desktopManagedApprovalMessage =
-    'This source needs approval before it can be contacted.';
-const desktopManagedFetchFailedMessage =
-    'The download failed. Check this device’s network, then retry.';
-
 /// Normalizes a desktop routing profile origin to `'subscription'` or `'manual'`.
 String canonicalDesktopRoutingSource(
   Object? source, {
@@ -3579,56 +3412,6 @@ String canonicalDesktopRoutingSource(
             source == 'provider'
         ? 'subscription'
         : 'manual';
-
-List<ManagedSourceStatus> parseDesktopManagedStatus(Object? raw) => [
-  for (final item in raw as List? ?? const [])
-    if (item case {'id': final String id})
-      (
-        id: id,
-        lastSuccessfulFetch: (item['lastSuccessfulFetch'] as num?)?.toDouble(),
-        error: item['error'] is String && (item['error']! as String).isNotEmpty
-            ? item['error']! as String
-            : null,
-      ),
-];
-
-/// Resolves canonical managed-list error code and summary text, falling back to
-/// per-list `managedStatus` categories for older macOS snapshots.
-({String? code, String? message}) canonicalDesktopManagedError({
-  Object? code,
-  Object? message,
-  List<ManagedSourceStatus> managedStatus = const [],
-}) {
-  final text = message is String && message.isNotEmpty ? message : null;
-  final errorCode = code is String && code.isNotEmpty ? code : null;
-  if (text != null) {
-    return (code: errorCode, message: text);
-  }
-  if (errorCode != null) {
-    return (
-      code: errorCode,
-      message: switch (errorCode) {
-        'approval_required' => desktopManagedApprovalMessage,
-        'fetch_failed' => desktopManagedFetchFailedMessage,
-        _ =>
-          subscriptionFailures[errorCode]?.$2 ??
-              desktopManagedFetchFailedMessage,
-      },
-    );
-  }
-  final category = managedStatus
-      .map((item) => item.error)
-      .whereType<String>()
-      .firstOrNull;
-  return switch (category) {
-    null => (code: null, message: null),
-    'authorization' => (
-      code: 'approval_required',
-      message: desktopManagedApprovalMessage,
-    ),
-    _ => (code: 'fetch_failed', message: desktopManagedFetchFailedMessage),
-  };
-}
 
 final class RoutingProfile {
   const RoutingProfile({
@@ -3645,7 +3428,6 @@ final class RoutingProfile {
     this.reductionStatus = 'disabled',
     this.skippedGeodata = const [],
     this.providerSubscriptionId,
-    this.managedStatus = const [],
     this.managedError,
     this.managedErrorCode,
     this.managedLists = const {},
@@ -3653,23 +3435,13 @@ final class RoutingProfile {
     this.policy,
   });
 
-  bool get fromSubscription =>
-      canonicalDesktopRoutingSource(source) == 'subscription';
+  bool get fromSubscription => source == 'subscription';
 
   factory RoutingProfile.fromMap(Map<String, Object?> value) {
-    final managedStatus = parseDesktopManagedStatus(value['managedStatus']);
-    final managed = canonicalDesktopManagedError(
-      code: value['managedErrorCode'],
-      message: value['managedError'],
-      managedStatus: managedStatus,
-    );
     return RoutingProfile(
       id: value['id']! as String,
       name: value['name']! as String,
-      source: canonicalDesktopRoutingSource(
-        value['source'],
-        providerSubscriptionId: value['providerSubscriptionId'],
-      ),
+      source: value['source']! as String,
       edited: value['edited']! as bool,
       enabled: value['enabled']! as bool,
       geofileStatus: value['geofileStatus']! as String,
@@ -3684,9 +3456,8 @@ final class RoutingProfile {
         value['skippedGeodata'] as List? ?? const [],
       ),
       providerSubscriptionId: value['providerSubscriptionId'] as String?,
-      managedStatus: managedStatus,
-      managedError: managed.message,
-      managedErrorCode: managed.code,
+      managedError: value['managedError'] as String?,
+      managedErrorCode: value['managedErrorCode'] as String?,
       managedLists: _parseManagedLists(value['managedLists'] ?? value['lists']),
       managedRevisions: _parseManagedRevisions(
         value['managedRevisions'],
@@ -3766,7 +3537,6 @@ final class RoutingProfile {
   // Codes the geofiles lack, which Direct, Block and domestic DNS rules skip.
   final List<String> skippedGeodata;
   final String? providerSubscriptionId;
-  final List<ManagedSourceStatus> managedStatus;
   // Why the last managed list refresh failed; the lists in use are kept.
   final String? managedError;
   final String? managedErrorCode;

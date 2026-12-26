@@ -16,7 +16,6 @@ import release_draft  # noqa: E402
 from release_draft import (  # noqa: E402
     DraftError,
     SIGNED_FOR,
-    UPDATE_PUBLIC_KEYS,
     WORKFLOW,
     check_draft,
     ed25519_verify,
@@ -24,7 +23,6 @@ from release_draft import (  # noqa: E402
     parse_aapt_badging,
     parse_apksigner_output,
     parse_detached_provenance_bundle,
-    pubspec_version,
     run_sort_key,
     verify_sums_signature,
 )
@@ -175,10 +173,8 @@ class Ed25519AndParsers(unittest.TestCase):
             s_plus_l = (int.from_bytes(sig[32:], 'little') + release_draft._ED_L).to_bytes(32, 'little')
             self.assertFalse(ed25519_verify(pub, msg, sig[:32] + s_plus_l))
 
-    def test_pinned_update_public_keys_match_update_go(self):
-        update_go = ROOT / 'Vendor/libXray/update/update.go'
-        self.assertTrue(update_go.is_file())
-        self.assertEqual(load_update_public_keys(update_go), UPDATE_PUBLIC_KEYS)
+    def test_the_pinned_update_public_key_is_read_from_update_go(self):
+        self.assertEqual([len(base64.b64decode(key)) for key in load_update_public_keys()], [32])
         with self.assertRaises(DraftError) as raised:
             load_update_public_keys(ROOT / 'Vendor/libXray/update/does_not_exist.go')
         self.assertIn('does not exist', str(raised.exception))
@@ -203,7 +199,7 @@ class Ed25519AndParsers(unittest.TestCase):
         with self.assertRaises(DraftError):
             verify_sums_signature(b'x' * (64 * 1024 + 1), good, public_keys=(TEST_PUB_B64,))
 
-    def test_parse_apksigner_output_requires_pinned_cert_unless_explicitly_opted_out(self):
+    def test_parse_apksigner_output_requires_pinned_cert(self):
         valid = (
             'Verifies\n'
             'Verified using v1 scheme (JAR signing): false\n'
@@ -211,13 +207,11 @@ class Ed25519AndParsers(unittest.TestCase):
             'Verified using v3 scheme (APK Signature Scheme v3): true\n'
             f'Signer #1 certificate SHA-256 digest: {CERT_SHA256}\n'
         )
-        # Missing or blank expected cert MUST fail by default.
+        # Missing or blank expected cert MUST fail.
         for missing in (None, '', '   '):
             with self.subTest(expected=missing), self.assertRaises(DraftError) as raised:
                 parse_apksigner_output(valid, expected_cert_sha256=missing)
             self.assertIn('trusted APK signing certificate SHA-256 is required', str(raised.exception))
-        # Explicit opt-out allows unpinned dry-run inspection only.
-        self.assertEqual(parse_apksigner_output(valid, allow_unpinned=True), CERT_SHA256)
         colon_fp = ':'.join(CERT_SHA256[i:i + 2].upper() for i in range(0, 64, 2))
         self.assertEqual(parse_apksigner_output(valid, expected_cert_sha256=colon_fp), CERT_SHA256)
         with self.assertRaises(DraftError):
@@ -261,11 +255,6 @@ class Ed25519AndParsers(unittest.TestCase):
             parse_aapt_badging(good + 'application-debuggable\n', '0.7.0', '17')
         with self.assertRaises(DraftError):
             parse_aapt_badging("package: name='com.elarni.debug' versionCode='17' versionName='0.7.0'\n", '0.7.0', '17')
-
-    def test_pubspec_version_parses_repository_pubspec(self):
-        ver, bld = pubspec_version(ROOT / 'pubspec.yaml')
-        self.assertRegex(ver, r'^\d+\.\d+\.\d+$')
-        self.assertRegex(bld, r'^\d+$')
 
     def test_parse_detached_provenance_bundle_enforces_attempt_workflow_commit_and_subjects(self):
         subjects = {'elarni_0.7.0-17_amd64.deb': '1' * 64}
@@ -384,7 +373,7 @@ class Draft(unittest.TestCase):
         return {'package': 'com.elarni', 'version': ver, 'build': bld}
 
     def check(self, tag='v0.7.0', commit=COMMIT, public_keys=(TEST_PUB_B64,),
-              expected_apk_cert_sha256=CERT_SHA256, allow_unpinned_apk_cert=False):
+              expected_apk_cert_sha256=CERT_SHA256):
         return check_draft(
             self.draft, tag, commit, self.verify, self.unsigned,
             public_keys=public_keys,
@@ -392,7 +381,6 @@ class Draft(unittest.TestCase):
             verify_apk=self.verify_apk,
             verify_apk_meta=self.verify_apk_meta,
             expected_apk_cert_sha256=expected_apk_cert_sha256,
-            allow_unpinned_apk_cert=allow_unpinned_apk_cert,
         )
 
     def refused(self, text, **arguments):
@@ -552,30 +540,10 @@ class Draft(unittest.TestCase):
         attempt_10 = 'https://github.com/example/elarni/actions/runs/7/attempts/10'
         (self.draft / PROVENANCE).write_text(make_intoto_bundle(self.subjects, run=attempt_10))
         self.sums()
-        seen = []
-
-        def verify(path):
-            d = digest(path)
-            if d in self.subjects.values():
-                return [{'run': attempt_9, 'subjects': dict(self.subjects)},
-                        {'run': attempt_10, 'subjects': dict(self.subjects)}]
-            return []
-
-        def verify_bundle(bundle_path, _sample_path):
-            seen.append(bundle_path.name)
-            return [{'run': attempt_10, 'commit': COMMIT, 'subjects': dict(self.subjects)}]
-
-        checked = check_draft(
-            self.draft, 'v0.7.0', COMMIT, verify,
-            lambda run, name, _d: self.build / name,
-            verify_bundle=verify_bundle,
-            public_keys=(TEST_PUB_B64,),
-            expected_apk_cert_sha256=CERT_SHA256,
-            verify_apk=lambda _p: CERT_SHA256,
-            verify_apk_meta=lambda _p, _v, _b: {'version': '0.7.0', 'build': '17'},
-        )
-        self.assertEqual(checked['run'], attempt_10)
-        self.assertEqual(seen, [PROVENANCE])
+        self.runs = {value: [attempt_9, attempt_10] for value in self.subjects.values()}
+        self.bundle_verify_override = [{'run': attempt_10, 'commit': COMMIT, 'subjects': self.subjects}]
+        self.assertEqual(self.check()['run'], attempt_10)
+        self.assertEqual(self.verified_bundles, [(PROVENANCE, 'elarni_0.7.0-17_amd64.deb')])
 
     def test_the_apk_must_be_signed_and_alone(self):
         (self.draft / SIGNED).write_bytes((self.build / UNSIGNED).read_bytes())

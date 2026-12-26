@@ -93,10 +93,6 @@ impl<E> Default for ClientEndpoint<E> {
 }
 
 impl<E: QuicClient> ClientEndpoint<E> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Connects to the first of `addrs` that the endpoint can reach. `create`
     /// makes an endpoint for the addresses the server has now.
     pub async fn connect<F>(

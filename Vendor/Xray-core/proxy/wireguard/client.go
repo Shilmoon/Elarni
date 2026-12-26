@@ -412,15 +412,8 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 	watch := newSleepWatch(readClocks, dev.IpcGet, dev.ExpireKeys, peers)
 	bind.sleep, h.sleep = watch, watch
 	// The socket keeps the interface it was bound to; reopen it on the new one.
-	moves, done := make(chan struct{}, 1), make(chan struct{})
-	remove := internet.OnSocketPathChange(func() {
-		select {
-		case moves <- struct{}{}:
-		default:
-		}
-	})
-	h.stopWatchers = func() { remove(); close(done); watch.stop() }
-	go coalesce(moves, done, rebindGap, h.pathChanged)
+	stopPathWatch := internet.WatchSocketPath(rebindGap, h.pathChanged)
+	h.stopWatchers = func() { stopPathWatch(); watch.stop() }
 	return dev
 }
 
@@ -445,11 +438,7 @@ func (h *Handler) pathChanged() {
 	}
 	if down {
 		if dev.Up() == nil {
-			h.mu.Lock()
-			if h.dev == dev {
-				h.pathDown = false
-			}
-			h.mu.Unlock()
+			h.setPathDown(dev, false)
 		}
 		return
 	}
@@ -468,11 +457,7 @@ func (h *Handler) pathChanged() {
 	h.rebinding.Store(false)
 	if err != nil {
 		dev.Down()
-		h.mu.Lock()
-		if h.dev == dev {
-			h.pathDown = true
-		}
-		h.mu.Unlock()
+		h.setPathDown(dev, true)
 	}
 }
 
@@ -513,11 +498,7 @@ func (h *Handler) socketClosed(generation uint64) error {
 	h.mu.Unlock()
 	if retryUp {
 		if dev.Up() == nil {
-			h.mu.Lock()
-			if h.dev == dev {
-				h.pathDown = false
-			}
-			h.mu.Unlock()
+			h.setPathDown(dev, false)
 		}
 	}
 	return nil
@@ -526,21 +507,13 @@ func (h *Handler) socketClosed(generation uint64) error {
 // rebindGap is the shortest time between two rebinds; each loses the datagrams in flight.
 const rebindGap = time.Second
 
-// coalesce runs pass once for a burst of signals on moves, at most once per gap.
-func coalesce(moves, done <-chan struct{}, gap time.Duration, pass func()) {
-	for {
-		select {
-		case <-moves:
-		case <-done:
-			return
-		}
-		pass()
-		select {
-		case <-time.After(gap):
-		case <-done:
-			return
-		}
+// setPathDown records whether dev is down, unless Close took it meanwhile. The caller holds pathMu and not mu.
+func (h *Handler) setPathDown(dev tunnelDevice, down bool) {
+	h.mu.Lock()
+	if h.dev == dev {
+		h.pathDown = down
 	}
+	h.mu.Unlock()
 }
 
 func (h *Handler) init(ctx context.Context) error {
@@ -572,11 +545,7 @@ func (h *Handler) init(ctx context.Context) error {
 		if err := dev.Up(); err != nil {
 			return err
 		}
-		h.mu.Lock()
-		if h.dev == dev {
-			h.pathDown = false
-		}
-		h.mu.Unlock()
+		h.setPathDown(dev, false)
 		// Elarni: a dial after a long sleep waits for a new handshake instead of sending with keys
 		// the server may have dropped.
 		sleep.dialing()

@@ -37,10 +37,8 @@ func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, ha
 			return kept
 		})
 	}
-	if again, ok := handler.(reentering); ok {
-		if _, routed := again.NextInbound(); routed {
-			return
-		}
+	if isLoopbackHandler(handler) {
+		return
 	}
 	flow.SettleWithOwnership(handler.Tag(), ownership)
 }
@@ -110,27 +108,21 @@ func fakeDNSSniffingEnabled(content *session.Content) bool {
 	return false
 }
 
-func (d *DefaultDispatcher) fakeDNSDomain(content *session.Content, address net.Address) string {
+func (d *DefaultDispatcher) fakeDNSDomain(content *session.Content, address net.Address) (string, bool) {
 	if d.fdns == nil || address == nil || !address.Family().IsIP() || !fakeDNSSniffingEnabled(content) {
-		return ""
-	}
-	if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(address) {
-		return fkr0.GetDomainFromFakeDNS(address)
-	}
-	return ""
-}
-
-// FakeDNSDomain reports whether address belongs to the instance's FakeDNS pool when FakeDNS
-// sniffing is enabled on ctx, returning its mapped domain name (empty if unmapped) and whether
-// it is in the pool.
-func (d *DefaultDispatcher) FakeDNSDomain(ctx context.Context, address net.Address) (string, bool) {
-	if d.fdns == nil || address == nil || !address.Family().IsIP() || !fakeDNSSniffingEnabled(session.ContentFromContext(ctx)) {
 		return "", false
 	}
 	if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(address) {
 		return fkr0.GetDomainFromFakeDNS(address), true
 	}
 	return "", false
+}
+
+// FakeDNSDomain reports whether address belongs to the instance's FakeDNS pool when FakeDNS
+// sniffing is enabled on ctx, returning its mapped domain name (empty if unmapped) and whether
+// it is in the pool.
+func (d *DefaultDispatcher) FakeDNSDomain(ctx context.Context, address net.Address) (string, bool) {
+	return d.fakeDNSDomain(session.ContentFromContext(ctx), address)
 }
 
 // EvaluateFlowDecision resolves the terminal outbound and logical ownership that the rules ctx is
@@ -141,7 +133,7 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 		return routing.FlowOwnership{}, false
 	}
 	if original == target {
-		if domain := d.fakeDNSDomain(link.Content, target.Address); domain != "" {
+		if domain, _ := d.fakeDNSDomain(link.Content, target.Address); domain != "" {
 			target = net.UDPDestination(net.DomainAddress(domain), target.Port)
 		}
 	}
@@ -197,7 +189,7 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 // the rules it routes nothing: no rule's webhook is told, and the process rules see the program
 // the first decision looked up.
 func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
-	link, ended, settledOwner, hasOwner, ok := flow.WaitOwnership()
+	link, ended, settledOwner, ok := flow.WaitOwnership()
 	if !ok {
 		return false
 	}
@@ -205,8 +197,8 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 	// link for a different FakeDNS destination because secondary datagrams would reach the
 	// outbound as raw fake IPs without translation. Translating callers (proxy/tun and
 	// transport/internet/udp) pass target as the mapped FakeDNS domain (original != target).
-	if original == target && d.fakeDNSDomain(link.Content, original.Address) != "" {
-		if link.Outbound == nil || link.Outbound.OriginalTarget != original {
+	if original == target && (link.Outbound == nil || link.Outbound.OriginalTarget != original) {
+		if domain, _ := d.fakeDNSDomain(link.Content, original.Address); domain != "" {
 			return false
 		}
 	}
@@ -214,10 +206,7 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 	if !ok || candidate.SelectedTag != ended {
 		return false
 	}
-	if hasOwner {
-		return candidate.SameOwner(settledOwner)
-	}
-	return true
+	return candidate.SameOwner(settledOwner)
 }
 
 // pinnedRouteMatcher is a router that evaluates a flow's pinned snapshot coherently (both pinned

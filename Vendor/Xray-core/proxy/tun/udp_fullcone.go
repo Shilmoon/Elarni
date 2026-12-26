@@ -77,6 +77,8 @@ type udpConnectionHandler struct {
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
 	handler := &udpConnectionHandler{
 		udpConns:         make(map[udpFlowKey]*udpConn),
+		pending:          make(map[udpFlowKey]*pendingPeer),
+		socketPending:    make(map[net.Destination]int),
 		handleConnection: handleConnection,
 		writePacket:      writePacket,
 	}
@@ -272,22 +274,13 @@ type udpConn struct {
 	canceled bool
 }
 
-// attachCancel binds the flow's dispatch context cancel func. It returns false (and invokes cancel
-// immediately) if the flow was already evicted or closed before serve started.
+// attachCancel binds the flow's dispatch context cancel func. It returns false if the flow was already
+// evicted or closed before serve started; the caller then returns, which cancels the context.
 func (c *udpConn) attachCancel(cancel context.CancelFunc) bool {
 	c.cancelMu.Lock()
-	already := c.canceled
-	if !already {
-		c.cancel = cancel
-	}
-	c.cancelMu.Unlock()
-	if already {
-		if cancel != nil {
-			cancel()
-		}
-		return false
-	}
-	return true
+	defer c.cancelMu.Unlock()
+	c.cancel = cancel
+	return !c.canceled
 }
 
 // cancelDispatch marks the flow canceled and invokes any attached dispatch context cancel func.
@@ -485,8 +478,7 @@ func (c *udpConn) noteLiteralLocked(names *fakeNames, dst net.Destination) {
 	if first == nil && names.remoteFirst != nil && names.remoteFirst.Family().IsIP() {
 		first = names.remoteFirst
 	}
-	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
-		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
+	firstIsNamed := c.isFirstNamed()
 	if (first != nil && dst.Address != first) || (first == nil && !firstIsNamed) {
 		return
 	}
@@ -658,9 +650,7 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 	atFirst := first != nil && peer.Address == first
 	// A proxy outbound (Shadowsocks, Trojan, XUDP, ...) may resolve the flow's first FakeDNS or
 	// domain destination remotely and report the real server IP on replies without calling FlowRoute.Resolve.
-	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
-		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
-	remoteFirst := first == nil && firstIsNamed
+	remoteFirst := first == nil && c.isFirstNamed()
 	p := udpPeer{peer.Address, peer.Port}
 	names := c.names.Load()
 	if names == nil && remoteFirst {
@@ -705,9 +695,6 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 				return peer
 			}
 			if names.alike[udpPeer{c.dst.Address, peer.Port}] {
-				if names.remotePorts == nil {
-					names.remotePorts = make(map[net.Port]net.Address)
-				}
 				portAddr, ok := names.remotePorts[peer.Port]
 				if !ok {
 					portAddr = peer.Address

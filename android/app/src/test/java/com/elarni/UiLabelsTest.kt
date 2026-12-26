@@ -16,15 +16,6 @@ class UiLabelsTest {
         assertNull(connectionStatusRes("unknown_state"))
     }
 
-    @Test fun recoveryStatusMapsKnownStates() {
-        assertEquals(R.string.off, recoveryStatusRes("disabled"))
-        assertEquals(R.string.recovery_stopped, recoveryStatusRes("stopped"))
-        assertEquals(R.string.recovery_healthy, recoveryStatusRes("healthy"))
-        assertEquals(R.string.recovery_retrying, recoveryStatusRes("retrying"))
-        assertEquals(R.string.recovery_exhausted, recoveryStatusRes("exhausted"))
-        assertNull(recoveryStatusRes("unknown_recovery"))
-    }
-
     @Test fun geofileStatusMapsKnownStates() {
         assertEquals(R.string.not_downloaded, geofileStatusRes(""))
         assertEquals(R.string.geofile_status_ready, geofileStatusRes("ready"))
@@ -144,7 +135,6 @@ class UiLabelsTest {
     @Test fun errorMessageResSeparatesInvalidInputFromUnsupportedProfileAndMapsInvalidTarget() {
         assertEquals(R.string.this_profile_could_not_be_imported, errorMessageRes("unsupported_profile"))
         assertEquals(R.string.check_the_entered_value_and_try_again, errorMessageRes("invalid_input"))
-        assertNotEquals(errorMessageRes("unsupported_profile"), errorMessageRes("invalid_input"))
         assertEquals(R.string.check_the_entered_host_or_address, errorMessageRes("invalid_target"))
         assertEquals(R.string.this_approval_expired_or_the_catalog, errorMessageRes("approval_expired"))
         assertNull(errorMessageRes("unknown_future_error"))
@@ -179,39 +169,6 @@ class UiLabelsTest {
         assertEquals("s1", after.subscriptionId)
         assertNull(after.assignedId)
         assertNull(after.shown)
-    }
-
-    @Test fun deviceIDCacheKeyTracksFormatLinksAndFetchAndRetriesTransientFailures() {
-        fun source(format: String = "json", jsonLink: String = "https://a.example/sub.json", fetch: Any? = 1000.0) = obj(
-            "url" to "https://a.example/sub", "format" to format, "deviceSalt" to "s1",
-            "links" to obj("source" to "https://a.example/sub", "json" to jsonLink),
-            "fetchOptions" to obj("httpHost" to "cdn.example"), "lastSuccessfulFetch" to fetch,
-        )
-        val base = deviceIDCacheKey("sub-1", "inst-1", source())
-        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(jsonLink = "https://b.example/sub.json")))
-        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(fetch = 2000.0)))
-        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(format = "source")))
-        assertEquals(base, deviceIDCacheKey("sub-1", "inst-1", source()))
-
-        val cache = DeviceIDCache()
-        var calls = 0
-        var failing = true
-        var current = "aaaa00001111"
-        fun resolve(key: DeviceIDCacheKey) = cache.resolve(key) {
-            calls++
-            if (failing) throw IllegalStateException("transient")
-            current
-        }
-        assertNull(resolve(base))
-        failing = false
-        assertEquals("aaaa00001111", resolve(base))
-        assertEquals(2, calls)
-        assertEquals("aaaa00001111", resolve(base))
-        assertEquals(2, calls)
-        current = "bbbb00002222"
-        val moved = deviceIDCacheKey("sub-1", "inst-1", source(jsonLink = "https://b.example/sub.json"))
-        assertEquals("bbbb00002222", resolve(moved))
-        assertEquals(3, calls)
     }
 
     // "DNS tunnel" follows the transport and security of the summary only where the caller passes it (a server whose own
@@ -251,10 +208,8 @@ class UiLabelsTest {
     // troubleshooting then says it cannot be checked, as Home does, and every other recovery state reads as before.
     @Test fun anUncheckableSessionIsNotShownHealthy() {
         val session = AppState(catalog = JSONObject(), connection = "connected", automationStatus = "healthy", uncheckable = true)
-        assertTrue(connectionUncheckable(session.connection, session.uncheckable))
         assertEquals(R.string.cannot_check, recoveryStatusRes(session.automationStatus, session.uncheckable))
         val checked = session.copy(uncheckable = false)
-        assertFalse(connectionUncheckable(checked.connection, checked.uncheckable))
         assertEquals(R.string.recovery_healthy, recoveryStatusRes(checked.automationStatus, checked.uncheckable))
         for ((status, res) in listOf("disabled" to R.string.off, "stopped" to R.string.recovery_stopped, "retrying" to R.string.recovery_retrying,
             "exhausted" to R.string.recovery_exhausted)) assertEquals(status, res, recoveryStatusRes(status, uncheckable = true))

@@ -78,6 +78,11 @@ func TestBuildLinuxTunnelConfigPostTunDNSBudgetAndReservedTags(t *testing.T) {
 			"outbounds": stdOutbounds,
 			"routing":   map[string]any{"Balancers": []any{map[string]any{"tag": "b1", "Selector": []any{"elarni-exact:elarni-linux-dns"}}}},
 		},
+		"reserved balancer empty selector": {
+			"inbounds":  stdInbounds,
+			"outbounds": stdOutbounds,
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": []any{""}}}},
+		},
 		"reserved balancer FallbackTag alternate case": {
 			"inbounds":  stdInbounds,
 			"outbounds": stdOutbounds,

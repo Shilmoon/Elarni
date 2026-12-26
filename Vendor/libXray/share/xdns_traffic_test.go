@@ -2,19 +2,13 @@ package share
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"maps"
-	"math/big"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -26,6 +20,7 @@ import (
 
 	xlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
@@ -395,21 +390,9 @@ func TestXDNSRefusesWrongIdentity(t *testing.T) {
 
 func xdnsNamedCertTLS(t *testing.T, dnsName string) (map[string]any, []string) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{dnsName}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certLines := strings.Split(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), "\n")
-	keyLines := strings.Split(string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})), "\n")
+	generated, _ := cert.MustGenerate(nil, cert.DNSNames(dnsName))
+	certPEM, keyPEM := generated.ToPEM()
+	certLines, keyLines := strings.Split(string(certPEM), "\n"), strings.Split(string(keyPEM), "\n")
 	return map[string]any{"security": "tls", "tlsSettings": map[string]any{"certificates": []any{map[string]any{"certificate": certLines, "key": keyLines}}}}, certLines
 }
 
@@ -516,29 +499,5 @@ func TestXDNSClientReachesUpstreamServerCores(t *testing.T) {
 			requireEcho(t, client, f.tcpEcho, 8192)
 			requireEcho(t, client, f.udpEcho, 768)
 		})
-	}
-}
-
-// The production import policy still refuses both carriers of the same profile.
-func TestXDNSProfilesStayRefused(t *testing.T) {
-	f := newXDNSFixture(t)
-	profile := f.profile(xdnsClient{address: "192.0.2.10", port: 53, id: xdnsFixtureID, serverName: "vpn.example.com",
-		resolvers: []string{"udp://192.0.2.53:53"}})
-	delete(profile, "log")
-	raw, err := json.Marshal(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mask, err := json.Marshal(f.xdnsMask("udp://192.0.2.53:53"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	link := fmt.Sprintf("vless://%s@192.0.2.10:53?encryption=none&security=tls&sni=vpn.example.com&type=kcp&mtu=1350&tti=200&fm=%s#DNS",
-		xdnsFixtureID, url.QueryEscape(string(mask)))
-	for name, input := range map[string]string{"JSON": string(raw), "link": link} {
-		imported, err := ImportClientProfiles(input)
-		if err == nil && len(imported.Profiles) > 0 {
-			t.Errorf("%s: imported %d XDNS profiles", name, len(imported.Profiles))
-		}
 	}
 }

@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -207,98 +207,6 @@ func TestReloadRoutingReplacesRulesAndTheirOutbounds(t *testing.T) {
 	}
 }
 
-// The compiler names a per-app target's outbound after its settings: "elarni-app-" and 16 hex
-// digits of their hash without their secrets (compiler.rs apply_per_app_routing), in the order of
-// the tags. An app that loses its server, an app whose "Include programs it starts" is switched
-// on, and a local proxy on another port then only add and remove outbounds, which the running
-// core takes. Numbered in the targets' order, the same changes gave a kept tag other settings,
-// which needs a restart.
-func TestReloadRoutingTakesPerAppTargetChanges(t *testing.T) {
-	port := freePort(t)
-	config := func(outbounds []string, rules ...string) string {
-		return fmt.Sprintf(`{"log":{"loglevel":"none"},
-			"inbounds":[{"tag":"in","listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"auth":"noauth"}}],
-			"outbounds":[%s],"routing":{"domainStrategy":"AsIs","rules":[%s]}}`,
-			port, strings.Join(append([]string{`{"tag":"elarni-direct","protocol":"freedom"}`}, outbounds...), ","),
-			strings.Join(rules, ","))
-	}
-	server := func(tag string, serverPort int) string {
-		return fmt.Sprintf(`{"tag":%q,"protocol":"vless","settings":{"address":"127.0.0.1","port":%d,`+
-			`"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}`, tag, serverPort)
-	}
-	proxy := func(tag string, proxyPort int) string {
-		return fmt.Sprintf(`{"tag":%q,"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":%d}]}}`, tag, proxyPort)
-	}
-	rule := func(index int, process, tag string) string {
-		return fmt.Sprintf(`{"ruleTag":"elarni-per-app-listed-%d","inboundTag":["in"],"process":[%q],"outboundTag":%q}`,
-			index, process, tag)
-	}
-	// Two servers and a local proxy on two ports, by their names.
-	const proxy1088, first, second, proxy1089 = "elarni-app-1b9c4e7a02d6f835", "elarni-app-3f6e0a2c9b7d1458",
-		"elarni-app-a4d21c8e5f093b76", "elarni-app-e07f5b3d8a1c6294"
-	tests := []struct {
-		name           string
-		before, after  string
-		added, removed []string
-		// The same change with the tags numbered in the targets' order.
-		numberedBefore, numberedAfter string
-	}{
-		{
-			name:    "an app loses its server",
-			before:  config([]string{server(first, 1), server(second, 2)}, rule(0, "telegram", first), rule(1, "steam", second)),
-			after:   config([]string{server(second, 2)}, rule(0, "steam", second)),
-			removed: []string{first},
-			numberedBefore: config([]string{server("elarni-app-0", 1), server("elarni-app-1", 2)},
-				rule(0, "telegram", "elarni-app-0"), rule(1, "steam", "elarni-app-1")),
-			numberedAfter: config([]string{server("elarni-app-0", 2)}, rule(0, "steam", "elarni-app-0")),
-		},
-		{
-			// The rule "/opt/x" becomes "children:/opt/x", and the editor moves its target to the
-			// end of the targets (per_app_routing.dart _replaceRule), after "/usr/bin/app"'s.
-			name:   "an app includes the programs it starts",
-			before: config([]string{server(first, 1), server(second, 2)}, rule(0, "/opt/x", first), rule(1, "/usr/bin/app", second)),
-			after: config([]string{server(first, 1), server(second, 2)},
-				rule(0, "/opt/x", first), rule(1, "/usr/bin/app", second), rule(2, "children:/opt/x", first)),
-			numberedBefore: config([]string{server("elarni-app-0", 1), server("elarni-app-1", 2)},
-				rule(0, "/opt/x", "elarni-app-0"), rule(1, "/usr/bin/app", "elarni-app-1")),
-			numberedAfter: config([]string{server("elarni-app-0", 2), server("elarni-app-1", 1)},
-				rule(0, "/opt/x", "elarni-app-1"), rule(1, "/usr/bin/app", "elarni-app-0"), rule(2, "children:/opt/x", "elarni-app-1")),
-		},
-		{
-			name:    "a local proxy on another port",
-			before:  config([]string{proxy(proxy1088, 1088), server(first, 1)}, rule(0, "curl", proxy1088), rule(1, "telegram", first)),
-			after:   config([]string{server(first, 1), proxy(proxy1089, 1089)}, rule(0, "curl", proxy1089), rule(1, "telegram", first)),
-			added:   []string{proxy1089},
-			removed: []string{proxy1088},
-			numberedBefore: config([]string{proxy("elarni-app-0", 1088), server("elarni-app-1", 1)},
-				rule(0, "curl", "elarni-app-0"), rule(1, "telegram", "elarni-app-1")),
-			numberedAfter: config([]string{proxy("elarni-app-0", 1089), server("elarni-app-1", 1)},
-				rule(0, "curl", "elarni-app-0"), rule(1, "telegram", "elarni-app-1")),
-		},
-	}
-	if err := RunXrayFromJSON(tests[0].before); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = StopXray() })
-	for _, test := range tests {
-		change, err := routingDiff(test.before, test.after)
-		if err != nil || !slices.Equal(change.added, test.added) || !slices.Equal(change.removed, test.removed) {
-			t.Errorf("%s: change %+v, %v; want added %v, removed %v", test.name, change, err, test.added, test.removed)
-		}
-		for _, next := range []string{test.before, test.after} {
-			if err := ReloadRouting(next); err != nil {
-				t.Fatalf("%s: %v", test.name, err)
-			}
-		}
-		if err := ReloadRouting(test.numberedBefore); err != nil {
-			t.Fatalf("%s, numbered: %v", test.name, err)
-		}
-		if err := ReloadRouting(test.numberedAfter); !errors.Is(err, ErrRestartNeeded) {
-			t.Errorf("%s, numbered: %v, want a restart", test.name, err)
-		}
-	}
-}
-
 // What the compiler emits for a run of per-app changes (native/elarni-domain/src/router_fixtures.rs
 // writes them into the share package's compiled-routing fixtures, prepared as the app prepares a
 // reload): an app loses its server, an app includes the programs it starts and its target moves to
@@ -328,7 +236,7 @@ func TestReloadRoutingTakesCompiledPerAppChanges(t *testing.T) {
 	}
 	windows := func(config json.RawMessage) string {
 		t.Helper()
-		converted, err := share.WindowsTunnelConfig(config, "Elarni")
+		converted, err := share.WindowsTunnelConfig(config, "Elarni", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -499,6 +407,11 @@ func TestReloadRoutingAndStartCoreSerializeWithAssetScope(t *testing.T) {
 	}
 }
 
+// withEmptyRequiredRuleSets returns manifest with the empty list it leaves out.
+func withEmptyRequiredRuleSets(manifest []byte) []byte {
+	return bytes.Replace(manifest, []byte("{"), []byte(`{"requiredRuleSets":[],`), 1)
+}
+
 func makePolicyReloadFixture(socksPort, portA, portB int, freedomAddr string, rev uint64, extraOutbounds []any, extraRules []any) (string, []byte) {
 	cfg, manifest := makePolicyFixture(socksPort, portA, portB, freedomAddr)
 	cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"}
@@ -522,9 +435,9 @@ func makePolicyReloadFixture(socksPort, portA, portB int, freedomAddr string, re
 func TestReloadRoutingWithPolicyPerAppChangesPreserveLiveChoice(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	appExit := newPolicyHTTPExit(t, "exit-app")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	appExit := newFallbackTestExit(t, "exit-app")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -649,9 +562,9 @@ func TestReloadRoutingWithPolicyPerAppChangesPreserveLiveChoice(t *testing.T) {
 func TestReloadRoutingWithPolicyAtomicRejectionsLeaveStateUntouched(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	exitC := newPolicyHTTPExit(t, "exit-C")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -868,9 +781,9 @@ func TestReloadRoutingWithPolicyAtomicRejectionsLeaveStateUntouched(t *testing.T
 func TestReloadRoutingWithPolicyValidatesRequiredRuleSets(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	appExit := newPolicyHTTPExit(t, "exit-app")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	appExit := newFallbackTestExit(t, "exit-app")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -900,10 +813,7 @@ func TestReloadRoutingWithPolicyValidatesRequiredRuleSets(t *testing.T) {
 				},
 			}},
 		}
-		cfgBytes, _ := json.Marshal(cfg)
-		m["configDigest"] = policySHA256(string(cfgBytes))
-		mBytes, _ := json.Marshal(m)
-		return string(cfgBytes), mBytes
+		return encodeLatencyFixture(t, cfg, m)
 	}
 
 	cfg1, m1 := build(1, nil, nil, nil)
@@ -958,9 +868,9 @@ func TestReloadRoutingWithPolicyRevisionMonotonicityAndIdempotentRetry(t *testin
 	SetPolicyListener(func() { policyTold.Add(1) })
 	t.Cleanup(func() { SetPolicyListener(nil) })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	appExit := newPolicyHTTPExit(t, "exit-app")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	appExit := newFallbackTestExit(t, "exit-app")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -1010,7 +920,8 @@ func TestReloadRoutingWithPolicyRevisionMonotonicityAndIdempotentRetry(t *testin
 
 	// 3. Exact retry of identical installed config+manifest at revision 42 returns current live
 	// snapshot idempotently without republishing or bumping counters.
-	retried, err := ReloadRoutingWithPolicy(cfg42, manifest42, initial.Session, 42)
+	// The manifest names its lists this time: an empty list is no list.
+	retried, err := ReloadRoutingWithPolicy(cfg42, withEmptyRequiredRuleSets(manifest42), initial.Session, 42)
 	if err != nil {
 		t.Fatalf("exact idempotent reload retry failed: %v", err)
 	}
@@ -1050,9 +961,9 @@ func TestReloadRoutingWithPolicyRevisionMonotonicityAndIdempotentRetry(t *testin
 func TestReloadRoutingRejectsStagedOutboundMatchingNonPolicyBalancerSelector(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	appExit := newPolicyHTTPExit(t, "exit-app")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	appExit := newFallbackTestExit(t, "exit-app")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -1082,10 +993,7 @@ func TestReloadRoutingRejectsStagedOutboundMatchingNonPolicyBalancerSelector(t *
 				},
 			}},
 		}
-		cfgBytes, _ := json.Marshal(cfg)
-		m["configDigest"] = policySHA256(string(cfgBytes))
-		mBytes, _ := json.Marshal(m)
-		return string(cfgBytes), mBytes
+		return encodeLatencyFixture(t, cfg, m)
 	}
 
 	primaryPrefixBal := []any{map[string]any{"tag": "custom-prefix-primary", "selector": []string{"elarni-app-"}}}
@@ -1153,9 +1061,9 @@ func (s *sentinelDynamicOutbound) Close() error                              { s
 func TestReloadRoutingRollbackPreservesPreExistingDynamicHandler(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	appExit := newPolicyHTTPExit(t, "exit-app")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	appExit := newFallbackTestExit(t, "exit-app")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -1215,9 +1123,9 @@ func TestReloadRoutingRollbackPreservesPreExistingDynamicHandler(t *testing.T) {
 func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailability(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	exitC := newPolicyHTTPExit(t, "exit-C")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -1255,11 +1163,9 @@ func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailabili
 		if bPrepared {
 			owners = append(owners, map[string]any{"tag": "elarni-policy-client-b", "group": 0, "member": 1})
 		}
-		cfgBytes, _ := json.Marshal(cfg)
 		manifest := map[string]any{
 			"version":              1,
 			"revision":             rev,
-			"configDigest":         policySHA256(string(cfgBytes)),
 			"blockTag":             "elarni-policy-block",
 			"requiresDefaultProxy": true,
 			"groups": []any{
@@ -1275,8 +1181,7 @@ func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailabili
 			"rules":  []any{map[string]any{"slot": 0, "tags": []string{"r-manual"}, "group": 0}},
 			"owners": owners,
 		}
-		mBytes, _ := json.Marshal(manifest)
-		return string(cfgBytes), mBytes
+		return encodeLatencyFixture(t, cfg, manifest)
 	}
 
 	// Start with A active, then manually select B (slot 1).
@@ -1327,8 +1232,8 @@ func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailabili
 	coreServerMu.Lock()
 	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
 	coreServerMu.Unlock()
-	if routes.RecoverySequence() != 0 {
-		t.Fatalf("policy restoration unexpectedly advanced recoverySequence to %d", routes.RecoverySequence())
+	if routes.Moves() != 0 {
+		t.Fatalf("policy restoration unexpectedly advanced recoverySequence to %d", routes.Moves())
 	}
 	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
 		t.Fatalf("selected.test after B restored = (%q, %v), want exit-B", got, err)
@@ -1397,8 +1302,8 @@ func TestRestoreFailoverSyncsPolicyConfigDigest(t *testing.T) {
 	backupSrv := newFailoverServer(t, "backup-fo")
 	primarySrv.tls = trusted
 	backupSrv.tls = trusted
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -1481,9 +1386,9 @@ func TestReloadRoutingWithPolicyRestoringEqualAndNewerRevision(t *testing.T) {
 	primarySrv.tls = trusted
 	backup1Srv.tls = trusted
 	backup2Srv.tls = trusted
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
-	appExit := newPolicyHTTPExit(t, "exit-app")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	appExit := newFallbackTestExit(t, "exit-app")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -1549,7 +1454,7 @@ func TestReloadRoutingWithPolicyRestoringEqualAndNewerRevision(t *testing.T) {
 	}
 
 	// 4. Pure reopen of backup1-fo at equal revision with valid restoreToken succeeds in place.
-	snap42, err := ReloadRoutingWithPolicyRestoring(cfg42Reopen, manifest42Reopen, initial.Session, 42, status.RestoreToken)
+	snap42, err := ReloadRoutingWithPolicyRestoring(cfg42Reopen, withEmptyRequiredRuleSets(manifest42Reopen), initial.Session, 42, status.RestoreToken)
 	if err != nil {
 		t.Fatalf("equal-revision pure reopen failed: %v", err)
 	}

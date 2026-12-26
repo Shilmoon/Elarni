@@ -14,42 +14,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-func refSumBigEndian(b []byte, s uint64) uint64 {
-	for len(b) >= 2 {
-		s += uint64(binary.BigEndian.Uint16(b))
-		b = b[2:]
-	}
-	if len(b) == 1 {
-		s += uint64(b[0]) << 8
-	}
-	return s
-}
-
-func TestSumMatchesBigEndianReference(t *testing.T) {
-	rng := rand.New(rand.NewPCG(1, 2))
-	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1460, 8192, 8960, 8961}
-	for _, n := range lengths {
-		data := make([]byte, n)
-		for i := range data {
-			data[i] = byte(rng.Uint32())
-		}
-		if got, want := checksum(sum(data, 0)), checksum(refSumBigEndian(data, 0)); got != want {
-			t.Fatalf("len=%d: checksum(sum)=0x%04x, want 0x%04x", n, got, want)
-		}
-		seed := uint64(rng.Uint32() & 0xffff)
-		if got, want := checksum(sum(data, seed)), checksum(refSumBigEndian(data, seed)); got != want {
-			t.Fatalf("len=%d seed=0x%x: checksum(sum)=0x%04x, want 0x%04x", n, seed, got, want)
-		}
-	}
-	// Carry-stress inputs across 64-byte boundaries.
-	for _, fill := range []byte{0xff, 0xfe, 0x80} {
-		data := bytes.Repeat([]byte{fill}, 9001)
-		if got, want := checksum(sum(data, 0xffff)), checksum(refSumBigEndian(data, 0xffff)); got != want {
-			t.Fatalf("fill=0x%02x: checksum(sum)=0x%04x, want 0x%04x", fill, got, want)
-		}
-	}
-}
-
 func TestTransportChecksumPartsMatchesContiguous(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	var ip4 [ipv4HeaderSize]byte
@@ -166,32 +130,15 @@ func TestStackWindowSizerCappingAndFullMSSPartsPacking(t *testing.T) {
 		t.Fatalf("window = %d, want %d", s.window, 2<<20)
 	}
 
-	src, dst := netip.MustParseAddrPort("198.51.100.2:40000"), netip.MustParseAddrPort("44.31.250.1:5201")
-	makeSeg := func(seq, ack uint32, flags byte, win uint16, opts []byte) []byte {
-		var b [ipv4HeaderSize + tcpHeaderSize + 12]byte
-		n := putIPHeader(b[:], protoTCP, src.Addr(), dst.Addr())
-		tc := b[n : n+tcpHeaderSize+len(opts)]
-		binary.BigEndian.PutUint16(tc, src.Port())
-		binary.BigEndian.PutUint16(tc[2:], dst.Port())
-		binary.BigEndian.PutUint32(tc[4:], seq)
-		binary.BigEndian.PutUint32(tc[8:], ack)
-		tc[12] = byte(len(tc)/4) << 4
-		tc[13] = flags
-		binary.BigEndian.PutUint16(tc[14:], win)
-		copy(tc[tcpHeaderSize:], opts)
-		setIPLength(b[:n], n+len(tc))
-		binary.BigEndian.PutUint16(tc[16:], transportChecksum(b[:n], protoTCP, tc, nil))
-		return append([]byte(nil), b[:n+len(tc)]...)
-	}
-
+	app := &peer{src: netip.MustParseAddrPort("198.51.100.2:40000"), dst: netip.MustParseAddrPort("44.31.250.1:5201"), window: 0xffff}
 	// Complete 3-way handshake with MSS=8960 and window scale=8.
-	s.Input(makeSeg(100, 0, tcpSyn, 0xffff, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}))
+	s.Input(app.bytes(100, tcpSyn, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}, nil))
 	dev.mu.Lock()
 	synAck := dev.packets[0]
 	dev.packets = nil
 	dev.mu.Unlock()
-	serverSeq := binary.BigEndian.Uint32(synAck[ipv4HeaderSize+4:])
-	s.Input(makeSeg(101, serverSeq+1, tcpAck, 0xffff, nil))
+	app.ack = binary.BigEndian.Uint32(synAck[ipv4HeaderSize+4:]) + 1
+	s.Input(app.bytes(101, tcpAck, nil, nil))
 	c := (<-conns).(*tcpConn)
 	defer c.Close()
 

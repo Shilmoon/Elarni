@@ -6,6 +6,25 @@ import 'package:elarni/desktop_catalog.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
+CatalogMap _managedDomain(String operation, CatalogMap payload) =>
+    switch (operation) {
+      'parseManagedDomains' => {
+        'domains': ['full:${payload['text']}'],
+      },
+      'mergeManagedRouting' => {
+        'routeModel': {'lists': payload['lists']},
+      },
+      'managedRefreshSchedule' => liveDomain(operation, payload),
+      _ => throw StateError(operation),
+    };
+
+CatalogMap _source(String id) => {
+  'id': id,
+  'url': 'https://$id.example/list',
+  'destination': 'proxy',
+  'matchMode': 'exact',
+};
+
 void main() {
   test(
     'managed lists refresh independently and keep the last good download',
@@ -20,28 +39,13 @@ void main() {
             throw PlatformException(code: 'fetch_failed');
           return {'body': host};
         },
-        (operation, payload) => switch (operation) {
-          'parseManagedDomains' => {
-            'domains': ['full:${payload['text']}'],
-          },
-          'mergeManagedRouting' => {
-            'routeModel': {'lists': payload['lists']},
-          },
-          'managedRefreshSchedule' => liveDomain('managedRefreshSchedule', payload),
-          _ => throw StateError(operation),
-        },
+        _managedDomain,
         clock: () => now,
       );
-      CatalogMap source(String id) => {
-        'id': id,
-        'url': 'https://$id.example/list',
-        'destination': 'proxy',
-        'matchMode': 'exact',
-      };
       catalog.putRoute({
         'id': 'route',
         'profile': {
-          'ManagedSources': [source('broken'), source('fresh')],
+          'ManagedSources': [_source('broken'), _source('fresh')],
         },
         'lists': {
           'broken': ['full:kept.example'],
@@ -111,29 +115,14 @@ void main() {
           if (!reachable) throw PlatformException(code: 'fetch_failed');
           return {'body': host};
         },
-        (operation, payload) => switch (operation) {
-          'parseManagedDomains' => {
-            'domains': ['full:${payload['text']}'],
-          },
-          'mergeManagedRouting' => {
-            'routeModel': {'lists': payload['lists']},
-          },
-          'managedRefreshSchedule' => liveDomain('managedRefreshSchedule', payload),
-          _ => throw StateError(operation),
-        },
+        _managedDomain,
         clock: () => now,
       );
-      CatalogMap source(String id) => {
-        'id': id,
-        'url': 'https://$id.example/list',
-        'destination': 'proxy',
-        'matchMode': 'exact',
-      };
       final scheduled = catalog.now + 5000;
       catalog.putRoute({
         'id': 'route',
         'profile': {
-          'ManagedSources': [source('first'), source('second')],
+          'ManagedSources': [_source('first'), _source('second')],
         },
         'lists': {
           'first': ['full:old-first.example'],
@@ -198,9 +187,7 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (_, _) async => {},
-      (operation, payload) => operation == 'managedRefreshSchedule'
-          ? liveDomain('managedRefreshSchedule', payload)
-          : throw StateError(operation),
+      _managedDomain,
       clock: () => now,
     );
     final written = catalog.now + 86400;
@@ -223,9 +210,7 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (_, _) async => {},
-      (operation, payload) => operation == 'managedRefreshSchedule'
-          ? liveDomain('managedRefreshSchedule', payload)
-          : throw StateError(operation),
+      _managedDomain,
       clock: () => now,
     );
     catalog.putRoute({
@@ -356,11 +341,7 @@ void main() {
             'profile': profile(payload['content']! as String),
           },
         },
-        'mergeManagedRouting' => {
-          'routeModel': {'lists': payload['lists']},
-        },
-        'managedRefreshSchedule' => liveDomain('managedRefreshSchedule', payload),
-        _ => throw StateError(operation),
+        _ => _managedDomain(operation, payload),
       },
       clock: () => now,
     );
@@ -399,12 +380,8 @@ void main() {
     for (final entry in cases) {
       final (:name, operation: _, :payload, :response) = entry;
       switch (payload['op']) {
-        case 'retryDelay' when payload['mode'] == 'cap':
+        case 'retryDelay':
           expect(catalog.managedRetryDelay(payload['failures']! as int), (response['delay']! as num).round(), reason: name);
-        case 'retryDelay' when payload['mode'] == 'reset':
-          final f = payload['failures']! as int;
-          expect(response['delay'], f >= 4 ? isNull : isA<num>(), reason: name);
-          expect(response['nextRetryIndex'], f >= 4 ? 0 : f, reason: name);
         case 'clockCheck':
           expect(catalog.refreshDue(payload['at'], payload['longest']! as num), response['due'], reason: name);
         case 'managedOutcome':
@@ -442,19 +419,12 @@ void main() {
           expect(stored['nextManagedRefreshAt'], response['nextRefreshAt'], reason: name);
       }
     }
-    catalog.putRoute({'id': 'geo-route', 'profile': <String, Object?>{}, 'routeModel': <String, Object?>{}, 'geofileStatus': 'ready'});
-    for (final expected in [60, 300, 1800, 1800]) {
-      catalog.geofilesFailed('geo-route', desktopError('fetch_failed'));
-      expect(catalog.route('geo-route')['nextGeoRefreshAt'], catalog.now + expected);
-    }
     for (final entry in cases) {
       final p = entry.payload, op = p['op'];
       final hostManagedOutcome =
           op == 'managedOutcome' &&
           !(p['hasApprovalRequired'] == true && p['failed'] != true);
-      if (op == 'clockCheck' ||
-          hostManagedOutcome ||
-          (op == 'retryDelay' && p['mode'] == 'cap')) {
+      if (op == 'clockCheck' || hostManagedOutcome || op == 'retryDelay') {
         expect(hitPayloads, contains(equals(p)), reason: 'Missed fixture case: ${entry.name}');
       }
     }

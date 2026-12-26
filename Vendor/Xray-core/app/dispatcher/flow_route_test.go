@@ -42,11 +42,7 @@ func (f *openFixture) openFlow(t *testing.T, port net.Port) *routing_session.Flo
 		defer close(returned)
 		_ = f.d.DispatchLink(ctx, net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478), &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
 	}()
-	select {
-	case <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("no outbound took the flow from port %d", port)
-	}
+	soon(t, f.opened, "no outbound took the flow from port %d", port)
 	t.Cleanup(func() {
 		common.Interrupt(uplinkWriter)
 		common.Interrupt(downlinkReader)
@@ -191,18 +187,14 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 		defer close(returned)
 		_ = f.d.DispatchLink(ctx, firstFake, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
 	}()
-	select {
-	case <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatal("flow was not dispatched")
-	}
+	soon(t, f.opened, "flow was not dispatched")
 	t.Cleanup(func() {
 		common.Interrupt(uplinkWriter)
 		common.Interrupt(downlinkReader)
 		<-returned
 	})
 
-	link, _, ok := flow.Wait()
+	link, _, _, ok := flow.WaitOwnership()
 	if !ok {
 		t.Fatal("flow did not settle")
 	}

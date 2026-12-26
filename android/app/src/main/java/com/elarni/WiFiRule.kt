@@ -58,7 +58,6 @@ object WiFiRule {
     private val lock = Mutex()
     private var retry: Job? = null
     private var live: ConnectivityManager.NetworkCallback? = null
-    private var liveDefault: ConnectivityManager.NetworkCallback? = null
     private var held: Boolean? = null
     /** Who reports a change at once: this process's callback, and the watch service. Tests leave one out, or both to
      *  reach the reports a killed process gets. */
@@ -102,17 +101,12 @@ object WiFiRule {
         synced = on
         if (!on || "process" !in reports) {
             live?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }; live = null
-            liveDefault?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }; liveDefault = null
         } else {
             if (live == null) live = object : ConnectivityManager.NetworkCallback() {
                 // Registering reports the network joined now, which the code below handles anyway; that second look is harmless.
                 override fun onAvailable(network: Network) { app.repository.scope.launch { arm(app, callbackNetwork = network) } }
                 override fun onLost(network: Network) { app.repository.scope.launch { arm(app) } }
             }.takeIf { runCatching { connectivity.registerNetworkCallback(wifi, it) }.isSuccess }
-            if (liveDefault == null) liveDefault = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) { app.repository.scope.launch { arm(app) } }
-                override fun onLost(network: Network) { app.repository.scope.launch { arm(app) } }
-            }.takeIf { runCatching { connectivity.registerDefaultNetworkCallback(it) }.isSuccess }
         }
         hold(app, check)
         if (!on) {

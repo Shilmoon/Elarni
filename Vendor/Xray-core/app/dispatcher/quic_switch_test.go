@@ -7,13 +7,9 @@ import (
 
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // startedDispatcher is the started dispatcher of a core with these rules, whose outbounds tell which one picked
@@ -31,8 +27,6 @@ func startedDispatcher(t *testing.T, picked *string, rules ...*router.RoutingRul
 // and no name. The new core takes the names of the old one, those whose time ran out too, as their connections
 // may still run, and routes such a packet by its name as the old core did, also by a rule that asks for QUIC.
 func TestQUICNamesOutliveASwitchOfTheCore(t *testing.T) {
-	instance, err := core.New(&core.Config{})
-	common.Must(err)
 	listed, err := geodata.ParseDomainRules([]string{"full:video.test"}, geodata.Domain_Substr)
 	common.Must(err)
 	initial := quicInitial(t, "video.test")
@@ -40,16 +34,7 @@ func TestQUICNamesOutliveASwitchOfTheCore(t *testing.T) {
 	var picked string
 	routedBy := func(d *DefaultDispatcher, source, target net.Destination, payload []byte) string {
 		picked = ""
-		ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun", Source: source})
-		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
-		ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
-			Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"http", "tls", "quic"},
-		}})
-		reader, writer := pipe.New(pipe.WithoutSizeLimit())
-		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, payload)))
-		_, downlink := pipe.New(pipe.WithoutSizeLimit())
-		common.Must(d.DispatchLink(ctx, target, &transport.Link{Reader: reader, Writer: downlink}))
+		enterSniffed(d, session.Inbound{Tag: "tun", Source: source}, target, []string{"http", "tls", "quic"}, payload)
 		return picked
 	}
 	pairs := [][2]net.Destination{

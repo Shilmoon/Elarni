@@ -50,17 +50,8 @@ func NewConnServer(c *Config, raw net.PacketConn) (net.PacketConn, error) {
 func (c *noiseConn) buildPacket(item *Item) []byte {
 	if len(item.Segments) == 0 {
 		if item.RandMax > 0 {
-			minLen := item.RandMin
-			if minLen < 0 {
-				minLen = 0
-			}
-			maxLen := item.RandMax
-			if maxLen > finalmask.UDPSize {
-				maxLen = finalmask.UDPSize
-			}
-			if minLen > maxLen {
-				minLen = maxLen
-			}
+			maxLen := min(item.RandMax, finalmask.UDPSize)
+			minLen := min(max(item.RandMin, 0), maxLen)
 			n := crypto.RandBetween(minLen, maxLen)
 			if n <= 0 {
 				return nil
@@ -95,14 +86,8 @@ func (c *noiseConn) buildSegment(seg *Segment) []byte {
 		common.Must2(rand.Read(b))
 		return b
 	default:
-		minSize := seg.MinSize
-		if minSize < 0 {
-			minSize = 0
-		}
-		maxSize := seg.MaxSize
-		if maxSize > finalmask.UDPSize {
-			maxSize = finalmask.UDPSize
-		}
+		minSize := max(seg.MinSize, 0)
+		maxSize := min(seg.MaxSize, finalmask.UDPSize)
 		if minSize > maxSize {
 			return nil
 		}

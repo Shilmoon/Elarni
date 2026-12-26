@@ -9,53 +9,42 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/cache"
 	"golang.org/x/net/http2"
 )
 
+// freshECHCaches gives the test caches of its own.
+func freshECHCaches(t *testing.T) {
+	configs, clients := GlobalECHConfigCache, clientForECHDOH
+	GlobalECHConfigCache, clientForECHDOH = cache.NewLru(maxECHCacheEntries), cache.NewLru(maxECHDOHClients)
+	t.Cleanup(func() { GlobalECHConfigCache, clientForECHDOH = configs, clients })
+}
+
 func TestECHCacheAndClientMapsAreBounded(t *testing.T) {
-	// Reset global maps/orders after test to avoid polluting other tests.
-	echCacheMu.Lock()
-	origCacheOrder := append([]string(nil), echCacheOrder...)
-	echCacheMu.Unlock()
-	echClientMu.Lock()
-	origClientOrder := append([]string(nil), echClientOrder...)
-	echClientMu.Unlock()
-	t.Cleanup(func() {
-		echCacheMu.Lock()
-		for _, k := range echCacheOrder {
-			GlobalECHConfigCache.Delete(k)
+	freshECHCaches(t)
+	kept := func(c cache.Lru, name string, asked int) (n int) {
+		for i := range asked {
+			if _, ok := c.Get(fmt.Sprintf(name, i)); ok {
+				n++
+			}
 		}
-		echCacheOrder = origCacheOrder
-		echCacheMu.Unlock()
+		return n
+	}
 
-		echClientMu.Lock()
-		for _, k := range echClientOrder {
-			clientForECHDOH.Delete(k)
-		}
-		echClientOrder = origClientOrder
-		echClientMu.Unlock()
-	})
-
-	for i := 0; i < maxECHCacheEntries+20; i++ {
+	for i := range maxECHCacheEntries + 20 {
 		loadOrCreateECHCache(fmt.Sprintf("test-cache-key-%d", i))
 	}
-	echCacheMu.Lock()
-	gotCacheLen := len(echCacheOrder)
-	echCacheMu.Unlock()
-	if gotCacheLen > maxECHCacheEntries {
-		t.Fatalf("echCacheOrder len = %d, want <= %d", gotCacheLen, maxECHCacheEntries)
+	if n := kept(GlobalECHConfigCache, "test-cache-key-%d", maxECHCacheEntries+20); n != maxECHCacheEntries {
+		t.Fatalf("%d ECH configurations kept, want %d", n, maxECHCacheEntries)
 	}
 
-	for i := 0; i < maxECHDOHClients+10; i++ {
+	for i := range maxECHDOHClients + 10 {
 		loadOrCreateECHDOHClient(fmt.Sprintf("test-client-key-%d", i), func() *http.Client {
 			return &http.Client{Timeout: time.Second}
 		})
 	}
-	echClientMu.Lock()
-	gotClientLen := len(echClientOrder)
-	echClientMu.Unlock()
-	if gotClientLen > maxECHDOHClients {
-		t.Fatalf("echClientOrder len = %d, want <= %d", gotClientLen, maxECHDOHClients)
+	if n := kept(clientForECHDOH, "test-client-key-%d", maxECHDOHClients+10); n != maxECHDOHClients {
+		t.Fatalf("%d ECH DoH clients kept, want %d", n, maxECHDOHClients)
 	}
 }
 
@@ -82,19 +71,11 @@ func TestECHDoHRejectsOversizedResponseBody(t *testing.T) {
 	}()
 
 	server := "h2c://" + ln.Addr().String() + "/dns-query"
+	freshECHCaches(t)
 	t.Cleanup(func() {
-		key := ECHCacheKey(server, "", nil)
-		echClientMu.Lock()
-		if c, ok := clientForECHDOH.LoadAndDelete(key); ok && c != nil {
-			c.CloseIdleConnections()
+		if c, ok := clientForECHDOH.Get(ECHCacheKey(server, "", nil)); ok {
+			c.(*http.Client).CloseIdleConnections()
 		}
-		for i, k := range echClientOrder {
-			if k == key {
-				echClientOrder = append(echClientOrder[:i], echClientOrder[i+1:]...)
-				break
-			}
-		}
-		echClientMu.Unlock()
 	})
 
 	_, _, err = dnsQuery(server, "example.test", nil)

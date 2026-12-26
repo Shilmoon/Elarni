@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	gonet "net"
 	"slices"
 	"strings"
 	"testing"
@@ -174,11 +173,7 @@ func TestXDNSQueryBudgetBelongsToOneStream(t *testing.T) {
 // A retry sends the same data segment. Even an empty queue would reject
 // a full 1350-byte segment forever at 10 questions per second.
 func TestXDNSLowRateAdmitsFullKCPSegment(t *testing.T) {
-	resolver, err := gonet.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resolver.Close()
+	resolver := silentResolver(t)
 	mask := serial.ToTypedMessage(&xdns.Config{
 		QueriesPerSecond: 10,
 		Domains:          []*xdns.DomainProto{{Name: "t.example.com", LenLimit: 255, LabelLimit: 63}},

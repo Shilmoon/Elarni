@@ -116,10 +116,31 @@ void main() {
       }
     }
 
+    Finder tag(String title) => find.descendant(
+      of: find.widgetWithText(ElarniSwitchTile, title),
+      matching: find.text('Not saved'),
+    );
     Future<void> flipRoute(WidgetTester tester, String title) async {
       await reveal(tester, find.text(title));
       await tester.tap(find.text(title));
       await tester.pump();
+    }
+
+    // Opens the route list [title] and types [text] into it, unsaved.
+    Future<void> typeRoutes(
+      WidgetTester tester,
+      String title,
+      String text,
+    ) async {
+      await flipRoute(tester, title);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        text,
+      );
     }
 
     testWidgets(
@@ -368,36 +389,10 @@ void main() {
         expect(routesBar, findsOneWidget);
         control.reject = false;
         expect(await quit('save'), isTrue);
+        expect(quitGate.deciding, isFalse);
         expect(control.writes, 2);
         expect(control.settings.enforceRoutes, isTrue);
         expect(routesBar, findsNothing);
-      },
-    );
-
-    testWidgets(
-      'a quit stays when an in-flight route checkbox save is refused ($windows)',
-      (tester) async {
-        final inFlight = Completer<void>();
-        final control = RejectableEditors()
-          ..pending = inFlight
-          ..settings = const TunnelSettings(
-            xrayTunEnabled: true,
-            includedRoutes: ['10.0.0.0/8'],
-          );
-        final quitGate = QuitGate();
-        await mount(tester, control, quitGate: quitGate);
-        await openNetworkRoutes(tester);
-        await flipRoute(tester, 'Enforce tunnel routes');
-        // Save, so the settings save is already in flight.
-        await saveRoutes(tester, settle: false);
-        expect(control.writes, 1);
-        final refused = quitGate.allows();
-        await tester.pump();
-        // Rejecting the in-flight save must still refuse quit.
-        inFlight.complete();
-        await tester.pumpAndSettle();
-        expect(await refused, isFalse);
-        expect(control.settings.enforceRoutes, isFalse);
       },
     );
 
@@ -415,16 +410,7 @@ void main() {
         await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
         // Start an excluded-routes save so `_busy` is held while a checkbox is flipped.
-        await reveal(tester, find.text('Excluded routes'));
-        await tester.tap(find.text('Excluded routes'));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.descendant(
-            of: find.byType(AlertDialog),
-            matching: find.byType(TextField),
-          ),
-          '192.168.0.0/16',
-        );
+        await typeRoutes(tester, 'Excluded routes', '192.168.0.0/16');
         control.pending = firstWrite;
         await tester.tap(find.widgetWithText(FilledButton, 'Save'));
         await tester.pump();
@@ -471,16 +457,7 @@ void main() {
         await flipRoute(tester, 'Enforce tunnel routes');
         expect(control.writes, 0);
         // Open Excluded routes and start a save while Enforce is pending.
-        await reveal(tester, find.text('Excluded routes'));
-        await tester.tap(find.text('Excluded routes'));
-        await tester.pump();
-        await tester.enterText(
-          find.descendant(
-            of: find.byType(AlertDialog),
-            matching: find.byType(TextField),
-          ),
-          '192.168.0.0/16',
-        );
+        await typeRoutes(tester, 'Excluded routes', '192.168.0.0/16');
         control.pending = listWrite;
         await tester.tap(find.widgetWithText(FilledButton, 'Save'));
         await tester.pump();
@@ -542,6 +519,7 @@ void main() {
         write.complete();
         await tester.pumpAndSettle();
         expect(await quit, isTrue);
+        expect(quitGate.deciding, isFalse);
         expect(asked, findsNothing);
         expect(control.writes, 1);
         expect(control.settings.enforceRoutes, isTrue);
@@ -554,6 +532,8 @@ void main() {
         write.complete();
         await tester.pumpAndSettle();
         expect(await refusedQuit, isFalse);
+        expect(quitGate.deciding, isFalse);
+        expect(quitGate.confirming, isFalse);
         expect(asked, findsNothing);
         expect(control.writes, 2);
         expect(control.settings.enforceRoutes, isTrue);
@@ -708,10 +688,7 @@ void main() {
         Finder inDialog(Finder finder) =>
             find.descendant(of: find.byType(AlertDialog), matching: finder);
         Future<void> editRoutes(String title, String text) async {
-          await reveal(tester, find.text(title));
-          await tester.tap(find.text(title));
-          await tester.pumpAndSettle();
-          await tester.enterText(inDialog(find.byType(TextField)), text);
+          await typeRoutes(tester, title, text);
           await tester.tap(find.widgetWithText(FilledButton, 'Save'));
           await tester.pumpAndSettle();
         }
@@ -725,8 +702,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(checked('Enforce tunnel routes'), isFalse);
         expect(find.textContaining(needsRoutes), findsOneWidget);
+        expect(find.byKey(const Key('network-routes-notice')), findsOneWidget);
         expect(control.writes, 0);
         expect(routesBar, findsNothing);
+        expect(tag('Enforce tunnel routes'), findsNothing);
         // A route list saves with its dialog's Save.
         await editRoutes('Included routes', '10.0.0.0/8');
         expect(find.byType(AlertDialog), findsNothing);
@@ -784,70 +763,17 @@ void main() {
         await tester.pump();
         await saveRoutes(tester);
         expect(control.writes, 4);
+        expect(control.settings.enforceRoutes, isTrue);
         expect(checked('Enforce tunnel routes'), isFalse);
+        expect(routesBar, findsOneWidget);
+        expect(tag('Enforce tunnel routes'), findsOneWidget);
+        // The window says why, as for any refused settings save.
+        expect(find.textContaining('could not be applied'), findsOneWidget);
         await tester.tap(find.byKey(const Key('per-app-revert')));
         await tester.pumpAndSettle();
         expect(control.writes, 4);
         expect(checked('Enforce tunnel routes'), isTrue);
         expect(control.connectCalls + control.disconnectCalls, 0);
-        await tester.pumpWidget(const SizedBox());
-      },
-    );
-
-    testWidgets(
-      'a quit asks about a flipped route checkbox and Save saves it ($windows)',
-      (tester) async {
-        final control = RejectableEditors()
-          ..reject = false
-          ..settings = const TunnelSettings(
-            xrayTunEnabled: true,
-            includedRoutes: ['10.0.0.0/8'],
-          );
-        final quitGate = QuitGate();
-        await mount(tester, control, quitGate: quitGate);
-        await openNetworkRoutes(tester);
-        await reveal(tester, find.text('Enforce tunnel routes'));
-        await tester.tap(find.text('Enforce tunnel routes'));
-        await tester.pump();
-        expect(control.writes, 0);
-        final allowed = quitGate.allows();
-        await tester.pumpAndSettle();
-        await answer(tester, 'save');
-        expect(await allowed, isTrue);
-        expect(control.writes, 1);
-        expect(control.settings.enforceRoutes, isTrue);
-        expect(quitGate.deciding, isFalse);
-        await tester.pumpWidget(const SizedBox());
-      },
-    );
-
-    testWidgets(
-      'a quit sets deciding while awaiting an in-flight checkbox save and clears it on cancel ($windows)',
-      (tester) async {
-        final pending = Completer<void>();
-        final control = RejectableEditors()
-          ..reject = true
-          ..pending = pending
-          ..settings = const TunnelSettings(
-            xrayTunEnabled: true,
-            includedRoutes: ['10.0.0.0/8'],
-          );
-        final quitGate = QuitGate();
-        await mount(tester, control, quitGate: quitGate);
-        await openNetworkRoutes(tester);
-        await reveal(tester, find.text('Enforce tunnel routes'));
-        await tester.tap(find.text('Enforce tunnel routes'));
-        await tester.pump();
-        await saveRoutes(tester, settle: false);
-        expect(control.writes, 1);
-        final allowed = quitGate.allows();
-        await tester.pump();
-        expect(quitGate.deciding, isTrue);
-        pending.complete();
-        await tester.pumpAndSettle();
-        expect(await allowed, isFalse);
-        expect(quitGate.deciding, isFalse);
-        expect(quitGate.confirming, isFalse);
         await tester.pumpWidget(const SizedBox());
       },
     );
@@ -867,10 +793,6 @@ void main() {
             find.widgetWithText(ElarniSwitchTile, title),
           )
           .value;
-      Finder tag(String title) => find.descendant(
-        of: find.widgetWithText(ElarniSwitchTile, title),
-        matching: find.text('Not saved'),
-      );
       String summaryText(WidgetTester tester) =>
           tester.widget<Text>(summary).textSpan!.toPlainText();
       Future<void> confirmCompat(WidgetTester tester) async {
@@ -1024,46 +946,6 @@ void main() {
         }
       });
 
-      testWidgets('a flip the routes cannot take says why and has no bar', (
-        tester,
-      ) async {
-        // The default routes include 0.0.0.0/0, which enforcement refuses.
-        final control = RejectableEditors()
-          ..reject = false
-          ..settings = const TunnelSettings(xrayTunEnabled: true);
-        await mount(tester, control);
-        await openNetworkRoutes(tester);
-        await flipRoute(tester, enforce);
-        await tester.pumpAndSettle();
-        expect(find.byKey(const Key('network-routes-notice')), findsOneWidget);
-        expect(checked(tester, enforce), isFalse);
-        expect(routesBar, findsNothing);
-        expect(tag(enforce), findsNothing);
-        expect(control.writes, 0);
-        await tester.pumpWidget(const SizedBox());
-      });
-
-      testWidgets('a refused save keeps the flip and the bar', (tester) async {
-        final control = RejectableEditors()..settings = specificRoutes;
-        await mount(tester, control);
-        await openNetworkRoutes(tester);
-        await flipRoute(tester, enforce);
-        await saveRoutes(tester);
-        expect(control.writes, 1);
-        expect(control.settings.enforceRoutes, isFalse);
-        expect(checked(tester, enforce), isTrue);
-        expect(routesBar, findsOneWidget);
-        expect(tag(enforce), findsOneWidget);
-        // The window says why, as for any refused settings save.
-        expect(find.textContaining('could not be applied'), findsOneWidget);
-        control.reject = false;
-        await saveRoutes(tester);
-        expect(control.writes, 2);
-        expect(control.settings.enforceRoutes, isTrue);
-        expect(routesBar, findsNothing);
-        await tester.pumpWidget(const SizedBox());
-      });
-
       testWidgets(
         'leaving for another page or Routing view asks: Stay, Don\'t save and Save',
         (tester) async {
@@ -1134,16 +1016,7 @@ void main() {
           await mount(tester, control);
           await openNetworkRoutes(tester);
           await flipRoute(tester, enforce);
-          await reveal(tester, find.text('Excluded routes'));
-          await tester.tap(find.text('Excluded routes'));
-          await tester.pumpAndSettle();
-          await tester.enterText(
-            find.descendant(
-              of: find.byType(AlertDialog),
-              matching: find.byType(TextField),
-            ),
-            '192.168.0.0/16',
-          );
+          await typeRoutes(tester, 'Excluded routes', '192.168.0.0/16');
           await tester.tap(find.widgetWithText(FilledButton, 'Save'));
           await tester.pumpAndSettle();
           expect(find.byType(AlertDialog), findsNothing);
@@ -1155,16 +1028,7 @@ void main() {
           expect(tag(enforce), findsOneWidget);
           // A list the flip cannot go with saves on the saved switches; the
           // flip's Save then drops it and says why.
-          await reveal(tester, find.text('Included routes'));
-          await tester.tap(find.text('Included routes'));
-          await tester.pumpAndSettle();
-          await tester.enterText(
-            find.descendant(
-              of: find.byType(AlertDialog),
-              matching: find.byType(TextField),
-            ),
-            '0.0.0.0/0',
-          );
+          await typeRoutes(tester, 'Included routes', '0.0.0.0/0');
           await tester.tap(find.widgetWithText(FilledButton, 'Save'));
           await tester.pumpAndSettle();
           expect(control.writes, 2);
@@ -1182,16 +1046,7 @@ void main() {
           // With another flip pending, only the one in conflict goes: the
           // other stays in the bar, and Save then writes it.
           Future<void> saveIncluded(String routes) async {
-            await reveal(tester, find.text('Included routes'));
-            await tester.tap(find.text('Included routes'));
-            await tester.pumpAndSettle();
-            await tester.enterText(
-              find.descendant(
-                of: find.byType(AlertDialog),
-                matching: find.byType(TextField),
-              ),
-              routes,
-            );
+            await typeRoutes(tester, 'Included routes', routes);
             await tester.tap(find.widgetWithText(FilledButton, 'Save'));
             await tester.pumpAndSettle();
           }
@@ -1266,14 +1121,9 @@ void main() {
           ..settings = const TunnelSettings(xrayTunEnabled: true);
         await mount(tester, control);
         await openNetworkRoutes(tester);
-        await reveal(tester, find.text('Excluded routes'));
-        await tester.tap(find.text('Excluded routes'));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.descendant(
-            of: find.byType(AlertDialog),
-            matching: find.byType(TextField),
-          ),
+        await typeRoutes(
+          tester,
+          'Excluded routes',
           '203.0.113.7, 10.0.0.0/8  2001:db8::1,\n192.168.0.0/16,,'
           ' 203.0.113.7/32',
         );

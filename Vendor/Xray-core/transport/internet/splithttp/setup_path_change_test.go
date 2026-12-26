@@ -2,9 +2,8 @@ package splithttp_test
 
 import (
 	"context"
-	"io"
-	gonet "net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,105 +11,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
-
-// heldTCPRelay forwards connections to target, but holds what target sends until release: a TLS
-// handshake on it waits for the server's first flight. seen gets each connection it accepts.
-func heldTCPRelay(t *testing.T, target string) (addr string, seen <-chan struct{}, release func()) {
-	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	accepted, released := make(chan struct{}, 16), make(chan struct{})
-	var mu sync.Mutex
-	var open []gonet.Conn
-	t.Cleanup(func() {
-		ln.Close()
-		mu.Lock()
-		defer mu.Unlock()
-		for _, c := range open {
-			c.Close()
-		}
-	})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			up, err := gonet.Dial("tcp", target)
-			if err != nil {
-				c.Close()
-				continue
-			}
-			mu.Lock()
-			open = append(open, c, up)
-			mu.Unlock()
-			select {
-			case accepted <- struct{}{}:
-			default:
-			}
-			go func() { io.Copy(up, c); up.Close() }()
-			go func() { <-released; io.Copy(c, up); c.Close() }()
-		}
-	}()
-	return ln.Addr().String(), accepted, sync.OnceFunc(func() { close(released) })
-}
-
-// heldUDPRelay forwards datagrams between one client socket and target once release is called; until
-// then it drops them, and a QUIC handshake on it waits for a resend. seen gets the client's first one.
-func heldUDPRelay(t *testing.T, target string) (addr string, seen <-chan struct{}, release func()) {
-	pc, err := gonet.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, err := gonet.ResolveUDPAddr("udp", target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	up, err := gonet.DialUDP("udp", nil, server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pc.Close(); up.Close() })
-	first, released := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	var client sync.Map // the client's address under "client"
-	isReleased := func() bool {
-		select {
-		case <-released:
-			return true
-		default:
-			return false
-		}
-	}
-	go func() {
-		b := make([]byte, 65536)
-		for {
-			n, err := up.Read(b)
-			if err != nil {
-				return
-			}
-			if to, ok := client.Load("client"); ok && isReleased() {
-				pc.WriteTo(b[:n], to.(gonet.Addr))
-			}
-		}
-	}()
-	go func() {
-		b := make([]byte, 65536)
-		for {
-			n, from, err := pc.ReadFrom(b)
-			if err != nil {
-				return
-			}
-			client.Store("client", from)
-			once.Do(func() { close(first) })
-			if isReleased() {
-				up.Write(b[:n])
-			}
-		}
-	}()
-	return pc.LocalAddr().String(), first, sync.OnceFunc(func() { close(released) })
-}
 
 // The socket opens on one network and the change to the next comes while its TLS or QUIC handshake
 // runs: the change's pass over the open connections missed it, as it had not registered yet, and
@@ -121,12 +21,15 @@ func TestConnectionSetUpAcrossAChangeIsChecked(t *testing.T) {
 			t.Cleanup(splithttp.SetPathChangeTiming(500*time.Millisecond, 50*time.Millisecond))
 			server := echoServer(t, h3, nil)
 			var relay string
-			var seen <-chan struct{}
-			var release func()
+			var connections func() int
+			held := new(atomic.Bool)
+			held.Store(true) // the handshake waits: for the server's first flight, or over HTTP/3 for a resend
 			if h3 {
-				relay, seen, release = heldUDPRelay(t, server)
+				relay, connections = udpRelay(t, server, 0, held)
 			} else {
-				relay, seen, release = heldTCPRelay(t, server)
+				var accepted *atomic.Int32
+				relay, accepted = tcpRelay(t, server, nil, held)
+				connections = func() int { return int(accepted.Load()) }
 			}
 			client := xhttpClient(t, h3, `{"path":"/x","mode":"stream-one","xmux":{"maxConnections":1}}`)
 			dest := destination(t, relay)
@@ -139,14 +42,14 @@ func TestConnectionSetUpAcrossAChangeIsChecked(t *testing.T) {
 				conn, err := splithttp.Dial(context.Background(), dest, client)
 				result <- dialed{conn, err}
 			}()
-			select {
-			case <-seen:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the client opened no socket")
+			for deadline := time.Now().Add(5 * time.Second); connections() == 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the client opened no socket")
+				}
 			}
 			internet.SocketPathChanged()
 			time.Sleep(200 * time.Millisecond) // the change's pass and its coalescing window are over
-			release()
+			held.Store(false)
 			var conn stat.Connection
 			select {
 			case r := <-result:

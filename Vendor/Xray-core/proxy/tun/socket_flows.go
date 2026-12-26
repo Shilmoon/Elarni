@@ -98,24 +98,9 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 	}
 	udp := newUdpConnectionHandler(handle, write)
 	udp.numbers = new(xudp.FlowNumbers)
-	udp.checkPeers = true
-	udp.fake = func(address net.Address) bool { return fakeDNSAddress(f.fakeDNS.Load(), address) }
-	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {
-		return fakeDNSRealAddress(ctx, f.fakeDNS.Load(), fake)
-	}
-	udp.realDomain = domainRealAddress
-	udp.alike = func(ctx context.Context, route *routing_session.FlowRoute, dst net.Destination) bool {
-		return destinationSharesRoute(ctx, f.rules(), f.fakeDNS.Load(), route, dst)
-	}
-	udp.inUse = func() (context.Context, uint64) { return f.ctx, 0 }
-	if rules, ok := f.rules().(routeFlowRules); ok {
-		udp.moves = rules.RouteGeneration
-		udp.inUse = func() (context.Context, uint64) { return rules.InUseRoute(f.ctx) }
-	} else if rules, ok := f.rules().(flowRules); ok {
-		udp.moves = rules.Moves
-		udp.inUse = func() (context.Context, uint64) { return rules.InUse(f.ctx) }
-	}
-	if rules, ok := f.rules().(quicRules); ok {
+	rules := f.rules()
+	udp.attach(f.ctx, &f.fakeDNS, rules)
+	if rules, ok := rules.(quicRules); ok {
 		// ctx has the socket's address and what its inbound sniffs, as serve gives them to each flow
 		udp.noteQUIC = func(_, dst net.Destination, packets buf.MultiBuffer) bool {
 			return rules.NoteQUICPeer(ctx, dst, packets)

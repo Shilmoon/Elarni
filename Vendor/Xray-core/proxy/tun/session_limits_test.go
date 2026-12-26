@@ -132,25 +132,17 @@ func (f *udpFlowFixture) finished(t *testing.T, client net.Port, within time.Dur
 	}
 }
 
-func TestFullUDPTableAdmitsNewFlowByEvictingIdleOne(t *testing.T) {
-	handler := &Handler{udpAdmission: sessionAdmission{limit: 1, minIdle: 50 * time.Millisecond}}
-	f := newUDPFlowFixture(t, handler)
-	f.exchange(t, 40000, 50000)
-	time.Sleep(100 * time.Millisecond)
-	f.exchange(t, 40001, 50000)
-	f.finished(t, 40000, time.Second)
-}
-
-func TestFullTCPTableAdmitsNewConnectionByEvictingIdleOne(t *testing.T) {
+// openThrough returns what opens one more TCP connection of an app, whose other end handler serves until the
+// channel closes.
+func openThrough(t *testing.T, handler *Handler) func() (*stdnet.TCPConn, chan struct{}) {
+	t.Helper()
 	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	handler := &Handler{ctx: context.Background(), config: &Config{},
-		dispatcher:   &udpRoundTripDispatcher{dispatch: echoLink},
-		tcpAdmission: sessionAdmission{limit: 1, minIdle: 50 * time.Millisecond}}
-	open := func() (stdnet.Conn, chan struct{}) {
+	t.Cleanup(func() { listener.Close() })
+	return func() (*stdnet.TCPConn, chan struct{}) {
+		t.Helper()
 		client, err := stdnet.Dial("tcp", listener.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -165,23 +157,41 @@ func TestFullTCPTableAdmitsNewConnectionByEvictingIdleOne(t *testing.T) {
 			handler.HandleConnection(server, net.TCPDestination(net.LocalHostIP, 443))
 		}()
 		t.Cleanup(func() { client.Close(); <-done })
-		return client, done
+		return client.(*stdnet.TCPConn), done
 	}
-	echo := func(client stdnet.Conn) error {
-		client.SetDeadline(time.Now().Add(time.Second))
-		if _, err := client.Write([]byte("x")); err != nil {
-			return err
-		}
-		_, err := io.ReadFull(client, make([]byte, 1))
+}
+
+// echoWithin sends a byte on client, which must come back within d.
+func echoWithin(client stdnet.Conn, d time.Duration) error {
+	client.SetDeadline(time.Now().Add(d))
+	if _, err := client.Write([]byte("x")); err != nil {
 		return err
 	}
+	_, err := io.ReadFull(client, make([]byte, 1))
+	return err
+}
+
+func TestFullUDPTableAdmitsNewFlowByEvictingIdleOne(t *testing.T) {
+	handler := &Handler{udpAdmission: sessionAdmission{limit: 1, minIdle: 50 * time.Millisecond}}
+	f := newUDPFlowFixture(t, handler)
+	f.exchange(t, 40000, 50000)
+	time.Sleep(100 * time.Millisecond)
+	f.exchange(t, 40001, 50000)
+	f.finished(t, 40000, time.Second)
+}
+
+func TestFullTCPTableAdmitsNewConnectionByEvictingIdleOne(t *testing.T) {
+	handler := &Handler{ctx: context.Background(), config: &Config{},
+		dispatcher:   &udpRoundTripDispatcher{dispatch: echoLink},
+		tcpAdmission: sessionAdmission{limit: 1, minIdle: 50 * time.Millisecond}}
+	open := openThrough(t, handler)
 	first, firstDone := open()
-	if err := echo(first); err != nil {
+	if err := echoWithin(first, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
 	second, _ := open()
-	if err := echo(second); err != nil {
+	if err := echoWithin(second, time.Second); err != nil {
 		t.Fatalf("new connection refused while an idle one held the table: %v", err)
 	}
 	select {
@@ -287,51 +297,22 @@ func (lingerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, lin
 // Churning apps fill the table with connections they already closed (Elarni): a full table must replace
 // one of those at once instead of refusing new connections while they linger.
 func TestFullTCPTableReplacesConnectionTheAppClosed(t *testing.T) {
-	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
 	handler := &Handler{ctx: context.Background(), config: &Config{}, dispatcher: lingerDispatcher{},
 		tcpAdmission: sessionAdmission{limit: 1, minIdle: time.Minute, finishedIdle: 50 * time.Millisecond}}
-	open := func() (*stdnet.TCPConn, chan struct{}) {
-		client, err := stdnet.Dial("tcp", listener.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		server, err := listener.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			handler.HandleConnection(server, net.TCPDestination(net.LocalHostIP, 443))
-		}()
-		t.Cleanup(func() { client.Close(); <-done })
-		return client.(*stdnet.TCPConn), done
-	}
-	echo := func(client stdnet.Conn) error {
-		client.SetDeadline(time.Now().Add(300 * time.Millisecond))
-		if _, err := client.Write([]byte("x")); err != nil {
-			return err
-		}
-		_, err := io.ReadFull(client, make([]byte, 1))
-		return err
-	}
+	open := openThrough(t, handler)
 	first, firstDone := open()
-	if err := echo(first); err != nil {
+	if err := echoWithin(first, 300*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	busy, _ := open() // refused: the table holds the first, still open connection
-	if echo(busy) == nil {
+	if echoWithin(busy, 300*time.Millisecond) == nil {
 		t.Fatal("full table admitted a connection while its only session was open")
 	}
 	first.CloseWrite()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		next, _ := open()
-		if echo(next) == nil {
+		if echoWithin(next, 300*time.Millisecond) == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -513,32 +494,11 @@ func TestRefusedDatagramDoesNotRetireItsFlow(t *testing.T) {
 // An app that half-closes and keeps downloading is not finished while data still flows (Elarni):
 // a full table refuses new connections rather than cut that download.
 func TestFullTCPTableKeepsHalfClosedConnectionThatStillReceives(t *testing.T) {
-	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
 	streaming := make(chan struct{})
 	handler := &Handler{ctx: context.Background(), config: &Config{}, dispatcher: &streamDispatcher{done: streaming},
 		tcpAdmission: sessionAdmission{limit: 1, minIdle: time.Minute, finishedIdle: 300 * time.Millisecond}}
-	open := func() *stdnet.TCPConn {
-		client, err := stdnet.Dial("tcp", listener.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		server, err := listener.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			handler.HandleConnection(server, net.TCPDestination(net.LocalHostIP, 443))
-		}()
-		t.Cleanup(func() { client.Close(); <-done })
-		return client.(*stdnet.TCPConn)
-	}
-	first := open()
+	open := openThrough(t, handler)
+	first, _ := open()
 	// The table is full once the first connection holds its slot: a probe that got there before it
 	// would be the one admitted, and the download the one refused.
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
@@ -561,7 +521,7 @@ func TestFullTCPTableKeepsHalfClosedConnectionThatStillReceives(t *testing.T) {
 	// Margins for loaded runners: a refusal may take a while to close, and the last probe ends
 	// well before the download does (when the slot frees legitimately).
 	for deadline := time.Now().Add(1200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		next := open()
+		next, _ := open()
 		next.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 		if _, err := next.Read(make([]byte, 1)); err == nil || !isTimeout(err) {
 			// A refused connection is closed at once (EOF); an admitted one would wait on its echo.

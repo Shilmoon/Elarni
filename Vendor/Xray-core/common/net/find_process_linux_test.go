@@ -295,12 +295,8 @@ func port(addr net.Addr) int {
 	return n
 }
 
-// socketChild runs TestFindProcessChild, which holds a TCP and a UDP socket to address.
-func socketChild(t *testing.T, address string) (pid, tcpPort, udpPort int) {
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+// socketChild runs executable's TestFindProcessChild, which holds a TCP and a UDP socket to address.
+func socketChild(t *testing.T, executable, address string) (pid, tcpPort, udpPort int) {
 	cmd := exec.Command(executable, "-test.run=^TestFindProcessChild$")
 	cmd.Env = append(os.Environ(), "ELARNI_PROCESS_FIXTURE="+address)
 	cmd.Stderr = os.Stderr
@@ -352,8 +348,12 @@ func TestLinuxBurstSharesOneScanPerBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Nothing has to listen for UDP there: another process may hold that port.
-	childPID, childTCP, childUDP := socketChild(t, listener.Addr().String())
+	childPID, childTCP, childUDP := socketChild(t, executable, listener.Addr().String())
 	own := loopbackConns(t, 16)
 	ownUDP, err := net.Dial("udp", listener.Addr().String())
 	if err != nil {
@@ -484,25 +484,7 @@ func TestLinuxProcessOfAReplacedExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	cmd := exec.Command(app, "-test.run=^TestFindProcessChild$")
-	cmd.Env = append(os.Environ(), "ELARNI_PROCESS_FIXTURE="+listener.Addr().String())
-	cmd.Stderr = os.Stderr
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { in.Close(); cmd.Process.Kill(); cmd.Wait() })
-	var sources []string
-	if err := json.NewDecoder(out).Decode(&sources); err != nil || len(sources) != 2 {
-		t.Fatalf("child sockets %v: %v", sources, err)
-	}
+	childPID, childTCP, _ := socketChild(t, app, listener.Addr().String())
 	// Upgrade it as dpkg does: the new file takes the old one's name.
 	upgraded := app + ".dpkg-new"
 	if err := os.WriteFile(upgraded, program, 0o755); err != nil {
@@ -511,13 +493,12 @@ func TestLinuxProcessOfAReplacedExecutable(t *testing.T) {
 	if err := os.Rename(upgraded, app); err != nil {
 		t.Fatal(err)
 	}
-	if link, _ := os.Readlink("/proc/" + strconv.Itoa(cmd.Process.Pid) + "/exe"); link != app+" (deleted)" {
+	if link, _ := os.Readlink("/proc/" + strconv.Itoa(childPID) + "/exe"); link != app+" (deleted)" {
 		t.Fatalf("exe link %q, want the replaced form", link)
 	}
-	source, _ := net.ResolveTCPAddr("tcp", sources[0])
-	pid, name, path, err := FindProcess("tcp", "127.0.0.1", uint16(source.Port), "127.0.0.1", uint16(port(listener.Addr())))
-	if err != nil || pid != cmd.Process.Pid || name != "upgraded-app" || path != app {
-		t.Fatalf("lookup pid=%d name=%q path=%q err=%v; want pid=%d %q", pid, name, path, err, cmd.Process.Pid, app)
+	pid, name, path, err := FindProcess("tcp", "127.0.0.1", uint16(childTCP), "127.0.0.1", uint16(port(listener.Addr())))
+	if err != nil || pid != childPID || name != "upgraded-app" || path != app {
+		t.Fatalf("lookup pid=%d name=%q path=%q err=%v; want pid=%d %q", pid, name, path, err, childPID, app)
 	}
 }
 

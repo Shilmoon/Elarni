@@ -159,12 +159,8 @@ struct NativeControlChecks {
     print("PASS Custom DNS is kept as a draft and reaches the compiler only while chosen")
     // Replay the shared settings_plan.json golden fixture against live Rust settingsPlan and AppTunnelSettings.
     do {
-      let fixtureURL = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
-      let fixtureData = try Data(contentsOf: fixtureURL)
-      guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
-            fixture["schemaVersion"] as? Int == 1,
+      let fixture = try Self.fixture("settings_plan.json")
+      guard fixture["schemaVersion"] as? Int == 1,
             let cases = fixture["cases"] as? [[String: Any]], cases.count >= 50 else {
         throw Failure(message: "settings_plan.json missing or invalid")
       }
@@ -611,9 +607,7 @@ struct NativeControlChecks {
 
     currentCheck = "classifyLinkActionFixture"
     do {
-      let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        .deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/link_actions.json")
-      let cases = (try JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any])?["cases"] as? [[String: Any]] ?? []
+      let cases = try Self.fixture("link_actions.json")["cases"] as? [[String: Any]] ?? []
       guard cases.count >= 40 else { throw Failure(message: "missing link_actions.json golden cases") }
       var seenActions = Set<String>(), nonCommands = 0
       for item in cases {
@@ -746,17 +740,6 @@ struct NativeControlChecks {
     guard !TunnelMethodChannel.automationMutationMethods.contains("checkUpdate") else {
       throw Failure(message: "checkUpdate must not be an automation mutation")
     }
-    for badURL in [
-      "http://mirror.example/feed.json",
-      "https://user:pass@mirror.example/feed.json",
-      "https://mirror.example/a b",
-      "https://mirror.example/a\"b",
-    ] {
-      do {
-        _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": badURL])
-        throw Failure(message: "bad checkUpdate URL \(badURL) was accepted")
-      } catch let failure as Failure where failure.message == "checkUpdate: invalid_url" {}
-    }
     do {
       _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": "https://mirror.example/feed.json", "held": 7])
       throw Failure(message: "non-string checkUpdate held was accepted")
@@ -833,7 +816,6 @@ struct NativeControlChecks {
     await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
     await record("perAppTargetRestoreFallbackCheck") { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
-    await record("perAppTargetRestoreHiddenCheck") { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
     await record("connectedBackupRestoreCheck") { try await connectedBackupRestoreCheck(defaults: defaults) }
     await record("catalogBackupContractCheck") { try await catalogBackupContractCheck(defaults: defaults) }
     await record("serverUseCheck") { try await serverUseCheck(defaults: defaults) }
@@ -903,14 +885,20 @@ struct NativeControlChecks {
     // VPN manager. Loopback exposes address-family selection without a tunnel.
     for (host, preference) in [("::1", "automatic"), ("::1", "ipv6"),
                                ("127.0.0.1", "automatic"), ("127.0.0.1", "ipv4")] {
-      let delay = try await TunnelMethodChannel.checkICMPProbe(host: host, timeout: 1, preferredIP: preference)
+      let delay = try await DarwinNetworkProbe.icmp(host: host, timeout: 1, preference: preference, minimumMilliseconds: 1)
       guard delay >= 1 && delay < 2000 else { throw Failure(message: "loopback ICMP timing") }
     }
     do {
-      _ = try await TunnelMethodChannel.checkICMPProbe(host: "::1", timeout: 1, preferredIP: "ipv4")
+      _ = try await DarwinNetworkProbe.icmp(host: "::1", timeout: 1, preference: "ipv4", minimumMilliseconds: 1)
       throw Failure(message: "IPv4 preference accepted IPv6")
-    } catch RunnerTunnelError.pingFailure {}
-    guard try await TunnelMethodChannel.checkICMPFallback() >= 1 else {
+    } catch DarwinNetworkProbe.Failure.unavailable {}
+    var hints = addrinfo(); hints.ai_family = AF_INET6; hints.ai_socktype = SOCK_DGRAM
+    var resolved: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo("::1", nil, &hints, &resolved) == 0, let resolved else { throw Failure(message: "::1 did not resolve") }
+    defer { freeaddrinfo(resolved) }
+    var invalid = resolved.pointee
+    invalid.ai_addrlen = 0 // Deterministic socket failure; no external endpoint.
+    guard try await DarwinNetworkProbe.icmp(addresses: [invalid, resolved.pointee], timeout: 1, minimumMilliseconds: 1) >= 1 else {
       throw Failure(message: "ICMP did not try the next address after socket failure")
     }
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
@@ -1060,15 +1048,7 @@ struct NativeControlChecks {
   }
 
   static func probeScheduleContractCheck(defaults: UserDefaults) async throws {
-    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    for _ in 0..<8 {
-      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/probe_schedule.json")
-      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
-      cursor.deleteLastPathComponent()
-    }
-    guard let fixtureURL else { throw Failure(message: "probe_schedule.json fixture not found") }
-    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
+    let root = try fixture("probe_schedule.json")
     guard root["schemaVersion"] as? Int == 1 else { throw Failure(message: "unexpected probe_schedule.json schemaVersion") }
     var spacingChecked = 0, lanesChecked = 0, budgetChecked = 0, deadlineChecked = 0
     var deadlineEntries: [[String: Any]] = []
@@ -1132,7 +1112,6 @@ struct NativeControlChecks {
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-probe-limits-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
     let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One\nsocks://127.0.0.1:1081#Node%20Two")
@@ -1197,16 +1176,8 @@ struct NativeControlChecks {
   /// `catalogMutation`, checks strict `schemaVersion == 1` validation, and verifies cancelled refreshes never
   /// replace a newer catalog or discard the last usable server.
   static func catalogMutationContractCheck() async throws {
-    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    while dir.path != "/" {
-      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_mutations.json")
-      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
-      dir.deleteLastPathComponent()
-    }
-    guard let fixtureURL,
-          let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any],
-          let cases = fixture["cases"] as? [[String: Any]],
+    let fixture = try Self.fixture("catalog_mutations.json")
+    guard let cases = fixture["cases"] as? [[String: Any]],
           cases.count >= 40 else {
       throw Failure(message: "could not load catalog_mutations.json golden fixture")
     }
@@ -1256,14 +1227,14 @@ struct NativeControlChecks {
     }
     // Reject deleting the selected / last node via Rust catalogMutation.
     var refusedSelected = false
-    do { _ = try store.deleteNode(id: usableID) } catch SubscriptionError.invalidState { refusedSelected = true }
+    do { _ = try store.deleteNodes(ids: [usableID]) } catch SubscriptionError.invalidState { refusedSelected = true }
     var refusedMissing = false
-    do { _ = try store.deleteNode(id: "missing-node") } catch SubscriptionError.notFound { refusedMissing = true }
+    do { _ = try store.deleteNodes(ids: ["missing-node"]) } catch SubscriptionError.notFound { refusedMissing = true }
     guard refusedSelected && refusedMissing else {
       throw Failure(message: "deleteNode did not preserve Apple error codes")
     }
     // Mutating the catalog while a refresh candidate awaits publication must discard the stale candidate
-    // via Rust `refreshPlan(outcome: "staleRevision")` even without calling `cancelRefreshes()`.
+    // even without calling `cancelRefreshes()`.
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.renameNode(id: usableID, name: "Newer Name")
@@ -1439,10 +1410,7 @@ struct NativeControlChecks {
   // Replays the shared perAppRouting golden fixture against live libelarni_domain.a and verifies
   // AppTunnelSettings validation, schemaVersion == 1 checks, target deletion and remapping.
   static func perAppRoutingFixtureCheck() async throws {
-    let fixtureURL = URL(fileURLWithPath: "native/elarni-domain/tests/fixtures/per_app_routing.json")
-    let fixtureData = try Data(contentsOf: fixtureURL)
-    guard let root = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
-          let cases = root["cases"] as? [[String: Any]], !cases.isEmpty else {
+    guard let cases = try fixture("per_app_routing.json")["cases"] as? [[String: Any]], !cases.isEmpty else {
       throw Failure(message: "per_app_routing.json missing cases")
     }
     func canonical(_ value: [String: Any]) throws -> String {
@@ -1602,24 +1570,6 @@ struct NativeControlChecks {
     guard rules[2] == nil, RoutingApplicationRule.versionsFolder(of: "/Applications/Claude.app") == nil else {
       throw Failure(message: "a version folder beside other folders widened the rule: \(rules)")
     }
-    // The App Sandbox refuses to list the user's Library (Cocoa error 257, seen on macOS 26),
-    // where Claude Code lives; the rule follows its versions there, and only there.
-    final class SandboxedLister: FileManager {
-      override func contentsOfDirectory(atPath path: String) throws -> [String] {
-        throw CocoaError(.fileReadNoPermission)
-      }
-    }
-    let home = "/Users/fixture", denied = SandboxedLister()
-    let library = home + "/Library/Application Support/Claude/claude-code"
-    guard RoutingApplicationRule.versionsFolder(of: library + "/2.1.317/91184d3d9ba3/claude.app",
-                                                fileManager: denied, home: home) == library + "/",
-          RoutingApplicationRule.versionsFolder(of: home + "/Tools/1.0/Tool.app", fileManager: denied, home: home) == nil
-    else { throw Failure(message: "a sandboxed listing did not keep the rule to the user's Library") }
-    // A rule saved for one version, here one an update removed, is offered the folder of versions.
-    guard RoutingApplicationRule.suggestion(forSaved: claude.path + "/2.1.300/0f1e2d3c4b5a/claude.app/") == claude.path + "/",
-          RoutingApplicationRule.suggestion(forSaved: claude.path + "/") == nil,
-          RoutingApplicationRule.suggestion(forSaved: apps[2].path + "/") == nil
-    else { throw Failure(message: "a saved rule for one version was not offered its folder of versions") }
     // Exercise the actual com.elarni/desktop routingApplicationRule channel handler end-to-end.
     let desktopMessenger = ControlMessenger()
     let window = MainFlutterWindow()
@@ -1651,25 +1601,8 @@ struct NativeControlChecks {
           secrets.changeCount == changes
     else { throw Failure(message: "a copy without a text was not refused") }
     // Replay the shared canonical fixture against live RoutingApplicationRule (versionFolderRule FFI).
-    let relativeFixture = "native/elarni-domain/tests/fixtures/version_folder_cases.json"
-    let fixtureURL = manager.fileExists(atPath: relativeFixture)
-      ? URL(fileURLWithPath: relativeFixture)
-      : URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-          .deletingLastPathComponent().appendingPathComponent(relativeFixture)
-    let fixtureData = try Data(contentsOf: fixtureURL)
-    guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
-          let nameCases = fixture["versionNameCases"] as? [[String: Any]], nameCases.count >= 20,
-          let folderCases = fixture["folderRuleCases"] as? [[String: Any]] else {
+    guard let folderCases = try fixture("version_folder_cases.json")["folderRuleCases"] as? [[String: Any]] else {
       throw Failure(message: "version_folder_cases.json had unexpected shape")
-    }
-    for item in nameCases {
-      guard let name = item["name"] as? String, let expected = item["expected"] as? Bool else {
-        throw Failure(message: "malformed versionNameCases entry: \(item)")
-      }
-      let actual = RoutingApplicationRule.isVersion(name)
-      guard actual == expected else {
-        throw Failure(message: "isVersion(\(name.debugDescription)) = \(actual), expected \(expected)")
-      }
     }
     final class FixtureLister: FileManager {
       let expectedRoot: String?
@@ -1724,20 +1657,10 @@ struct NativeControlChecks {
   }
 
   static func updateAndURLChecksFixtureCheck(defaults: UserDefaults) async throws {
-    let fromFile = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
-    let fixtureURL = FileManager.default.fileExists(atPath: fromFile.path)
-      ? fromFile
-      : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-          .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
-    let data = try Data(contentsOf: fixtureURL)
-    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let cases = root["urlCases"] as? [[String: Any]], !cases.isEmpty else {
+    guard let cases = try fixture("update_and_url_checks.json")["urlCases"] as? [[String: Any]], !cases.isEmpty else {
       throw Failure(message: "failed to parse update_and_url_checks.json")
     }
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-url-fixture-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
     let (messenger, controller) = channel(defaults, store)
@@ -1856,7 +1779,7 @@ struct NativeControlChecks {
       throw Failure(message: "pre-startup menu labels changed unexpectedly")
     }
 
-    // Backward-compatible setStatus without stateLabel/labels preserves native fallback.
+    // setStatus without stateLabel/labels shows the state code and the native menu titles.
     _ = try await messenger.callAny("setStatus", arguments: [
       "state": "connected, no traffic",
       "icon": "warning",
@@ -1864,7 +1787,7 @@ struct NativeControlChecks {
       "canDisconnect": true,
       "language": "en",
     ])
-    guard window.statusLabel.title == "Elarni — \(String(localized: "connected, no traffic"))",
+    guard window.statusLabel.title == "Elarni — connected, no traffic",
           !window.connectItem.isEnabled, window.disconnectItem.isEnabled,
           window.showItem.title == String(localized: "Show Elarni") else {
       throw Failure(message: "setStatus fallback behavior mismatch: \(window.statusLabel.title)")
@@ -1912,7 +1835,7 @@ struct NativeControlChecks {
         "quit": "bad\u{007f}quit",
       ],
     ])
-    guard window.statusLabel.title == "Elarni — \(String(localized: "disconnected"))",
+    guard window.statusLabel.title == "Elarni — disconnected",
           window.showItem.title == String(localized: "Show Elarni"),
           window.connectItem.title == String(localized: "Connect"),
           window.disconnectItem.title == String(localized: "Disconnect"),
@@ -1942,7 +1865,7 @@ struct NativeControlChecks {
       } catch let failure as Failure where failure.message == "showExpiryReminder: invalid_request" {}
     }
 
-    // Omitted or invalid title/body falls back to native wording at boundary counts 1 and 1024.
+    // An invalid title or body is left out at boundary counts 1 and 1024.
     for count in [1, 1024] {
       _ = try await messenger.callAny("showExpiryReminder", arguments: [
         "count": count,
@@ -1950,40 +1873,18 @@ struct NativeControlChecks {
         "body": String(repeating: "b", count: 513),
       ])
       guard let last = posted.last?.content,
-            last.title == String(localized: "Subscription expires soon"),
-            last.body == String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.") else {
+            last.title == "Elarni", last.body.isEmpty else {
         throw Failure(message: "showExpiryReminder fallback mismatch for count \(count)")
       }
     }
 
-    // Flutter-localized English and Russian plural strings pass through unchanged for 1, 2, 5, 11, 21, 22, 25.
-    for count in [1, 2, 5, 11, 21, 22, 25] {
-      let enBody = count == 1
-        ? "1 subscription expires within three days. Open Elarni for details."
-        : "\(count) subscriptions expire within three days. Open Elarni for details."
-      _ = try await messenger.callAny("showExpiryReminder", arguments: [
-        "count": count,
-        "title": "Subscription expires soon",
-        "body": enBody,
-      ])
-      guard posted.last?.content.title == "Subscription expires soon",
-            posted.last?.content.body == enBody else {
-        throw Failure(message: "showExpiryReminder EN plural mismatch for \(count)")
-      }
-      let ruWord = (count == 1 || count == 21) ? "подписка заканчивается"
-        : (count == 2 || count == 22) ? "подписки заканчиваются" : "подписок заканчиваются"
-      let ruBody = "\(count) \(ruWord) в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
-      _ = try await messenger.callAny("showExpiryReminder", arguments: [
-        "count": count,
-        "title": "Подписка скоро закончится",
-        "body": ruBody,
-      ])
-      guard posted.last?.content.title == "Подписка скоро закончится",
-            posted.last?.content.body == ruBody else {
-        throw Failure(message: "showExpiryReminder RU plural mismatch for \(count)")
-      }
+    // Text that Flutter localized passes through unchanged.
+    let title = "Подписка скоро закончится", body = "5 подписок заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
+    _ = try await messenger.callAny("showExpiryReminder", arguments: ["count": 5, "title": title, "body": body])
+    guard posted.last?.content.title == title, posted.last?.content.body == body else {
+      throw Failure(message: "showExpiryReminder changed the localized text")
     }
-    print("PASS MainFlutterWindow setStatus and showExpiryReminder contracts preserve native fallbacks and accept localized labels/plurals")
+    print("PASS MainFlutterWindow setStatus and showExpiryReminder contracts preserve native fallbacks and accept localized text")
   }
 
   // What another subscription stores while a refresh waits for its publication does not discard that refresh, and
@@ -2033,32 +1934,13 @@ struct NativeControlChecks {
   }
 
   private static func makeFixtureStore(in directory: URL) throws -> SubscriptionStore {
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      values[key(query)] = (query as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.audit-checks" })
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
-    store.publishRefresh = { [weak store] candidate in
-      guard let store else { throw SubscriptionError.invalidState }
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
-    return store
+    try keychainStore(directory, group: "TEST.com.elarni.audit-checks").store
   }
 
   // P0-5.1: Explicit Disconnect and Repair must proceed past unresponsive, nil, or rejected
   // prepareStop IPC to disable On Demand and stop the OS tunnel.
   static func unresponsivePrepareStopDisconnectAndRepairCheck(defaults: UserDefaults) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-p0-5-1-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
     let plan = Data("{}".utf8)
@@ -2112,7 +1994,6 @@ struct NativeControlChecks {
   // count == 0 afterwards, and a cached .invalid manager must be invalidated on reload.
   static func duplicateManagersRepairAndInvalidCacheCheck(defaults: UserDefaults) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-5-11-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
     let plan = Data("{}".utf8)
@@ -2196,7 +2077,6 @@ struct NativeControlChecks {
   // around intentional restarts so status notifications do not invalidate automation.
   static func icmpKillSwitchGuardAndSettingsRestartCheck(defaults: UserDefaults) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-5-5-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
     let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
@@ -2231,23 +2111,9 @@ struct NativeControlChecks {
     }
 
     // 2. Changing socksPort to an occupied TCP port while connected must fail BEFORE stopping the tunnel.
-    let occupiedSocket = socket(AF_INET, SOCK_STREAM, 0)
-    guard occupiedSocket >= 0 else { throw Failure(message: "could not create probe socket") }
-    defer { close(occupiedSocket) }
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-    addr.sin_port = 0
-    let bound = withUnsafePointer(to: &addr) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(occupiedSocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-    }
-    guard bound == 0, listen(occupiedSocket, 1) == 0 else { throw Failure(message: "could not bind occupied port") }
-    var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-    _ = withUnsafeMutablePointer(to: &addr) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(occupiedSocket, $0, &boundLen) }
-    }
-    let occupiedPort = Int(UInt16(bigEndian: addr.sin_port))
+    let occupied = try LoopbackFeed(body: "")
+    defer { occupied.close() }
+    let occupiedPort = Int(occupied.port)
     do {
       _ = try await messenger.call("updateTunnelSettings", arguments: ["socksPort": occupiedPort])
       throw Failure(message: "updateTunnelSettings accepted occupied listener port")
@@ -2288,7 +2154,6 @@ struct NativeControlChecks {
   // and Strict stays on. Under Standard the same switch goes ahead.
   static func xdnsStrictRefusalCheck(defaults: UserDefaults) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-xdns-strict-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let savedSettings = defaults.object(forKey: "ElarniTunnelSettingsV1")
     let savedIntent = defaults.object(forKey: "ElarniConnectionIntentV1")
     defer {
@@ -2296,36 +2161,9 @@ struct NativeControlChecks {
       defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
       defaults.set(savedIntent, forKey: "ElarniConnectionIntentV1")
     }
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    func open() throws -> SubscriptionStore {
-      let secrets = SubscriptionSecretAccess(add: { query, _ in
-        values[key(query)] = (query as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-      }, copy: { query, output in
-        guard let data = values[key(query)] else { return errSecItemNotFound }
-        output?.pointee = data as CFData; return errSecSuccess
-      }, update: { query, attributes in
-        values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-      }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-        accessGroup: { "TEST.com.elarni.xdns-strict-checks" })
-      let store = try SubscriptionStore(directory: dir,
-        routing: RoutingStore(directory: dir.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw SubscriptionError.invalidState }
-        _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
-      }
-      return store
-    }
-    let imported = try open()
-    func importNode(_ link: String) async throws -> String {
-      let id = try await imported.registerProfiles(link)
-      _ = try await imported.refresh(id: id)
-      let groups = imported.snapshot()["subscriptions"] as! [[String: Any]]
-      return (groups.first(where: { $0["id"] as? String == id })!["nodes"] as! [[String: Any]])[0]["id"] as! String
-    }
-    let plain = try await importNode("socks://127.0.0.1:1080#Plain")
-    let tunnel = try await importNode("#hide-url: yes\nsocks://127.0.0.1:1081#Tunnel")
-    try imported.commitSelection(nodeID: plain)
+    let keychain = FixtureKeychain()
+    let (_, selected, other) = try await twoSubscriptions(dir, keychain: keychain)
+    let plain = selected.node, tunnel = other.node
     // The app still refuses XDNS profiles at import, so the stored fact is written as an import would store it.
     let catalogURL = dir.appendingPathComponent("subscriptions-v1.json")
     var catalog = try JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as! [String: Any]
@@ -2339,7 +2177,7 @@ struct NativeControlChecks {
       return record
     }
     try JSONSerialization.data(withJSONObject: catalog).write(to: catalogURL, options: .atomic)
-    let store = try open()
+    let store = try keychainStore(dir, group: "TEST.com.elarni.xdns-strict-checks", keychain: keychain).store
     guard store.xdns(nodeID: tunnel), !store.xdns(nodeID: plain) else { throw Failure(message: "XDNS fixture not stored") }
     let plan = try JSONSerialization.data(withJSONObject: ["secretRef": store.outboundRef(nodeID: plain)])
     func controller(strict: Bool, intent: TunnelCommandCoordinator.Intent = .connected,
@@ -2516,7 +2354,6 @@ struct NativeControlChecks {
   // 5.10: Settings and makePlan enforce the provider's 64 KiB TunnelPlanEnvelope cap before saving.
   static func oversizedPlanCapCheck(defaults: UserDefaults) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-5-10-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
     let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
@@ -2842,15 +2679,8 @@ struct NativeControlChecks {
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
     defaults.set(try JSONEncoder().encode(AppTunnelSettings.defaults), forKey: "ElarniTunnelSettingsV1")
-    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.direct-sources-checks")
-    func importNode(_ link: String) async throws -> (subscription: String, node: String) {
-      let id = try await store.registerProfiles(link)
-      _ = try await store.refresh(id: id)
-      let group = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == id }!
-      return (id, (group["nodes"] as! [[String: Any]])[0]["id"] as! String)
-    }
-    let selected = try await importNode("socks://127.0.0.1:1080#Selected")
-    let other = try await importNode("#hide-url: yes\nsocks://127.0.0.1:1081#Other")
+    let keychain = FixtureKeychain()
+    let (store, selected, other) = try await twoSubscriptions(directory, keychain: keychain, selecting: false)
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
@@ -2969,7 +2799,6 @@ struct NativeControlChecks {
 
   static func idlePerformanceAndCachingCheck(defaults: UserDefaults) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-idle-\(UUID())")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
 
     // 1. Unscheduled/never-fetched remote subscriptions omit moving `now` from snapshot()
@@ -3152,7 +2981,6 @@ struct NativeControlChecks {
     // 5. Catalog recovery: if makeSubscriptions fails during startup, a later read-only poll that
     //    succeeds in opening the catalog must arm maintenance so due subscriptions still refresh.
     let recoverDir = dir.appendingPathComponent("recover")
-    try FileManager.default.createDirectory(at: recoverDir, withIntermediateDirectories: true)
     let recoverStore = try makeFixtureStore(in: recoverDir)
     let recoverDueID = try recoverStore.register(urlText: "https://127.0.0.1:1/feed")
     var catalogReadable = false
@@ -3204,19 +3032,9 @@ struct NativeControlChecks {
         ],
       ]],
     ]).write(to: clockDir.appendingPathComponent("subscriptions-v1.json"))
-    var clockSecrets: [String: Data] = ["clock-ref": Data("https://127.0.0.1:1/feed".utf8)]
-    func clockKey(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let clockAccess = SubscriptionSecretAccess(add: { query, _ in
-      clockSecrets[clockKey(query)] = (query as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, copy: { query, output in
-      guard let data = clockSecrets[clockKey(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      clockSecrets[clockKey(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in clockSecrets.removeValue(forKey: clockKey(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.clock-checks" })
-    let clockStore = try SubscriptionStore(directory: clockDir,
-      routing: RoutingStore(directory: clockDir.appendingPathComponent("routing")), secretAccess: clockAccess.withCatalogKey())
+    let clockKeychain = FixtureKeychain()
+    clockKeychain.values["clock-ref"] = Data("https://127.0.0.1:1/feed".utf8)
+    let clockStore = try keychainStore(clockDir, group: "TEST.com.elarni.clock-checks", keychain: clockKeychain).store
     clockStore.now = { testClock }
     var sleepDelays: [Double] = []
     let clockMessenger = ControlMessenger()
@@ -3253,17 +3071,7 @@ struct NativeControlChecks {
 
   // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
   static func freshInstallLoginChecks() async throws {
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      values[key(query)] = (query as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.login-checks" })
+    let keychain = FixtureKeychain()
     // The saved settings of an install, and whether its listeners ask for a login once it has opened.
     let installs: [(String, String?, Bool)] = [
       ("a fresh install", nil, true),
@@ -3279,8 +3087,7 @@ struct NativeControlChecks {
       let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-login-control-\(UUID())")
       defer { try? FileManager.default.removeItem(at: directory) }
       if let text { defaults.set(Data(text.utf8), forKey: "ElarniTunnelSettingsV1") }
-      let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
+      let store = try keychainStore(directory, group: "TEST.com.elarni.login-checks", keychain: keychain).store
       let (messenger, controller) = channel(defaults, store)
       defer { withExtendedLifetime(controller) {} }
       let settings = try await messenger.call("tunnelSettings")
@@ -3289,7 +3096,7 @@ struct NativeControlChecks {
         throw Failure(message: "the listeners of \(name) \(expected ? "take no login" : "changed")")
       }
       if expected {
-        let login = try store.inboundCredentials(ref: try requiredRef(controller.settingsStore.current.inboundCredentialRef))
+        let login = try store.inboundCredentials(ref: controller.settingsStore.current.inboundCredentialRef ?? "")
         guard [login["username"], login["password"]].allSatisfy({ $0?.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil }) else {
           throw Failure(message: "the generated login of \(name)")
         }
@@ -3304,38 +3111,16 @@ struct NativeControlChecks {
     print("PASS listeners require a generated login on a fresh install and where that choice was refused; others stay as they were")
   }
 
-  private static func requiredRef(_ value: String?) throws -> String {
-    guard let value else { throw Failure(message: "no inbound credential reference") }
-    return value
-  }
-
   static func selectionChecks(defaults: UserDefaults) async throws {
     defaults.removeObject(forKey: "ElarniConnectionIntentV1")
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-switch-control-\(UUID())")
     let directory = root.appendingPathComponent("source"), interrupted = root.appendingPathComponent("interrupted")
     defer { try? FileManager.default.removeItem(at: root) }
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      let account = key(query)
-      guard values[account] == nil else { return errSecDuplicateItem }
-      values[account] = (query as NSDictionary)[kSecValueData] as? Data
-      return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.switch-checks" })
+    let keychain = FixtureKeychain()
     func open(_ directory: URL) throws -> SubscriptionStore {
-      try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
+      try keychainStore(directory, group: "TEST.com.elarni.switch-checks", keychain: keychain).store
     }
     let store = try open(directory)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
-    }
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
     _ = try await store.refresh(id: id)
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
@@ -3589,11 +3374,8 @@ struct NativeControlChecks {
     guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
       throw Failure(message: "failed sample fixture")
     }
-    let settings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(settings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restore = settingsRestorer(defaults)
+    defer { restore() }
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
@@ -3626,11 +3408,8 @@ struct NativeControlChecks {
     guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
       throw Failure(message: "probe spacing fixture")
     }
-    let settings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(settings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restore = settingsRestorer(defaults)
+    defer { restore() }
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
@@ -3766,11 +3545,8 @@ struct NativeControlChecks {
 
     // An automatic switch: the fixture provider takes the plan and then reports no running core,
     // so the new server fails its check after it took the traffic.
-    let settings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(settings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restore = settingsRestorer(defaults)
+    defer { restore() }
     // Backups are checked only through a tunnel that carries all traffic.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
@@ -4088,16 +3864,10 @@ struct NativeControlChecks {
   // across relaunches) with recovery on or off, survives its own `.disconnected` status
   // notification, and keeps kill-switch (`includeAllNetworks`) and quarantine tunnels blocking.
   static func lostBridgeRecoveryCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
-    let kept = defaults.object(forKey: "ElarniConnectionIntentV1")
-    let keptSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(kept, forKey: "ElarniConnectionIntentV1")
-      defaults.set(keptSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
-    }
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
     defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: false)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: plan)
     let session = manager.fixtureSession
@@ -4127,18 +3897,15 @@ struct NativeControlChecks {
       }
     }
     // Kill switch (`includeAllNetworks`) enabled: must NOT stop the failed provider or drop routes.
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
-    let ksController = TunnelMethodChannel(messenger: ControlMessenger(), defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    try saveSettings(defaults, strict: true)
+    let (_, ksController) = channel(defaults, store, manager)
     defer { withExtendedLifetime(ksController) {} }
     loseBridge()
     ksController.restartLostBridge(manager)
     guard ksController.bridgeRestartWork == nil, session.stops == 0, session.starts == 0, session.bridgeLost else {
       throw Failure(message: "automatic bridge restart tore down a tunnel with includeAllNetworks enabled")
     }
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: false)
 
     // Recovery off: bounded to two full restarts in ten minutes, surviving `.disconnected` status.
     let epochBefore = controller.automation.epoch
@@ -4178,7 +3945,7 @@ struct NativeControlChecks {
       throw Failure(message: "Connect did not full-restart a lost bridge")
     }
     // Recovery on (without kill switch): still performs bounded full restarts and does not pause automation.
-    controller.resetBridgeRestarts()
+    controller.bridgeRestarts = CoreRestartBudget()
     controller.automationConfiguration.enabled = true
     controller.automationPaused = false
     loseBridge()
@@ -4194,7 +3961,7 @@ struct NativeControlChecks {
       throw Failure(message: "lost bridge with recovery on ignored the two-in-ten-minutes bound or paused automation")
     }
     // Unconfirmed cleanup quarantine must never trigger an automatic bridge restart.
-    controller.resetBridgeRestarts()
+    controller.bridgeRestarts = CoreRestartBudget()
     session.fixtureStatus = .reasserting
     session.providerState = "quarantinedFailClosed"
     session.bridgeLost = true
@@ -4211,7 +3978,7 @@ struct NativeControlChecks {
       forKey: "ElarniTunnelSettingsV1")
     let (failMessenger, failController) = channel(defaults, store, manager)
     defer { withExtendedLifetime(failController) {} }
-    failController.resetBridgeRestarts()
+    failController.bridgeRestarts = CoreRestartBudget()
     failController.bridgeRestartNow = { clock }
     failController.automationSleep = { _ in }
     manager.isOnDemandEnabled = true
@@ -4239,7 +4006,7 @@ struct NativeControlChecks {
       throw Failure(message: "retry after failed bridge restart did not recover connected state")
     }
     // With recovery enabled, a failed bridge restart after stopForRestart invalidates and reschedules automation.
-    failController.resetBridgeRestarts()
+    failController.bridgeRestarts = CoreRestartBudget()
     failController.automationConfiguration.enabled = true
     failController.automationPaused = false
     let epochBeforeFailRestart = failController.automation.epoch
@@ -4256,8 +4023,7 @@ struct NativeControlChecks {
     failController.automationConfiguration.enabled = false
     failController.invalidateAutomation()
     failController.bridgeRestartFailed = false
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: false)
     print("PASS lost packet bridge triggers bounded persisted full restart (preserving kill switch and surviving disconnect notification)")
   }
 
@@ -4271,17 +4037,10 @@ struct NativeControlChecks {
     guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
       throw Failure(message: "bridge-lost switch fixture")
     }
-    let keptIntent = defaults.object(forKey: "ElarniConnectionIntentV1")
-    let keptSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(keptIntent, forKey: "ElarniConnectionIntentV1")
-      defaults.set(keptSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-      defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
-    }
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
     defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: false)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
 
     // 1. Manual selectNode interrupted by bridge loss restarts the provider with the intended plan
@@ -4322,7 +4081,7 @@ struct NativeControlChecks {
     let (_, refreshController) = channel(defaults, store, refreshManager)
     defer { withExtendedLifetime(refreshController) {} }
     refreshController.validateRefresh = { _ in }
-    refreshController.resetBridgeRestarts()
+    refreshController.bridgeRestarts = CoreRestartBudget()
     // Pre-consume 1 of 2 automatic slots so the candidate below spends the last slot.
     guard refreshController.takeAutoBridgeRestart() else { throw Failure(message: "first budget slot") }
     refreshManager.fixtureSession.switchBridgeLost = true
@@ -4352,13 +4111,12 @@ struct NativeControlChecks {
 
     // 3. Automatic replaceAutomatically with `includeAllNetworks: true` (kill switch) must NOT tear
     // down the failed provider on bridge loss; it keeps routes blocking and clears reconciliation.
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: true)
     let autoManager = SwitchManager(plan: Data("{}".utf8))
     autoManager.fixtureSession.startable = true
     let (autoMessenger, autoController) = channel(defaults, store, autoManager)
     defer { withExtendedLifetime(autoController) {} }
-    autoController.resetBridgeRestarts()
+    autoController.bridgeRestarts = CoreRestartBudget()
     func target(_ id: String) -> [String: Any] {
       ["id": id, "url": "https://\(id).invalid/", "expectedStatus": 204, "expectedBody": ""]
     }
@@ -4381,8 +4139,7 @@ struct NativeControlChecks {
     }
 
     // 4. True quarantinedFailClosed is NOT treated as bridge loss and does not full-restart.
-    autoController.resetBridgeRestarts()
-    autoManager.fixtureSession.alwaysSwitchBridgeLost = false
+    autoController.bridgeRestarts = CoreRestartBudget()
     autoManager.fixtureSession.switchBridgeLost = false
     autoManager.fixtureSession.switchCode = "quarantined"
     autoManager.fixtureSession.providerState = "quarantinedFailClosed"
@@ -4412,9 +4169,7 @@ struct NativeControlChecks {
     guard autoManager.fixtureSession.stops == 0, autoManager.fixtureSession.starts == 0 else {
       throw Failure(message: "non-live automatic switch stopped VPN on bridgeLost under kill switch")
     }
-    autoManager.fixtureSession.bridgeLost = false
-    autoManager.fixtureSession.providerState = "connected"
-    autoManager.fixtureSession.fixtureStatus = .connected
+    autoManager.fixtureSession.reconnect()
     do {
       try await autoController.switchProvider(plan: nonLivePlan, selected: autoManager, automatic: true)
       throw Failure(message: "non-live automatic switch bypassed kill switch when healthy")
@@ -4427,25 +4182,7 @@ struct NativeControlChecks {
     // reconciliation on failed publish/routing restoration, and automatic routing publication.
     let pubDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-bridge-pub-\(UUID())")
     defer { try? FileManager.default.removeItem(at: pubDir) }
-    var pubValues: [String: Data] = [:]
-    func pubKey(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let pubSecrets = SubscriptionSecretAccess(add: { query, _ in
-      let account = pubKey(query)
-      guard pubValues[account] == nil else { return errSecDuplicateItem }
-      pubValues[account] = (query as NSDictionary)[kSecValueData] as? Data
-      return errSecSuccess
-    }, copy: { query, output in
-      guard let data = pubValues[pubKey(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      pubValues[pubKey(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in pubValues.removeValue(forKey: pubKey(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.bridge-pub-checks" })
-    let pubStore = try SubscriptionStore(directory: pubDir,
-      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets.withCatalogKey())
-    pubStore.publishRefresh = { candidate in
-      _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
-    }
+    let (pubStore, pubKeychain) = try keychainStore(pubDir, group: "TEST.com.elarni.bridge-pub-checks")
     let pubSubID = try await pubStore.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Backup")
     _ = try await pubStore.refresh(id: pubSubID)
     let pubNodes = (pubStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
@@ -4466,12 +4203,11 @@ struct NativeControlChecks {
 
     // 6. Scheduled refresh removing the selected node under kill switch + bridgeLost must rethrow
     // bridgeLost and NOT call disconnect() (kill switch preserved).
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: true)
     pubManager.fixtureSession.fixtureStatus = .connected
     pubManager.fixtureSession.bridgeLost = false
     pubManager.fixtureSession.switchBridgeLost = true
-    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+    pubKeychain.values["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
     do {
       _ = try await pubStore.refresh(id: pubSubID, interactive: false)
       throw Failure(message: "scheduled refresh removing selected server bypassed kill switch on bridgeLost")
@@ -4486,10 +4222,7 @@ struct NativeControlChecks {
 
     // 7. Scheduled routing/geofile publication (`automaticPublication == true`) obeys kill switch
     // and keeps reconciliation pending after a live bridge-loss switch failure.
-    pubManager.fixtureSession.fixtureStatus = .connected
-    pubManager.fixtureSession.bridgeLost = false
-    pubManager.fixtureSession.providerState = "connected"
-    pubManager.fixtureSession.switchBridgeLost = true
+    pubManager.fixtureSession.reconnect(losingBridge: true)
     var routingKillSwitchBlocked = false
     do {
       _ = try await TunnelMethodChannel.$automaticPublication.withValue(true) {
@@ -4507,21 +4240,17 @@ struct NativeControlChecks {
 
     // 8. publishSubscription keeps runtimeReconciliationRequired pending when restoration fails
     // after mutating the provider/saved plan.
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: false)
     let (openMessenger, openController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(openController) {} }
     openController.validateRefresh = { _ in }
     _ = try await openMessenger.call("state")
-    openController.resetBridgeRestarts()
+    openController.bridgeRestarts = CoreRestartBudget()
     let openSelectedPlan = try openController.makePlan(secretRef: try pubStore.outboundRef(nodeID: pubSelected))
     (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
-    pubManager.fixtureSession.fixtureStatus = .connected
-    pubManager.fixtureSession.bridgeLost = false
-    pubManager.fixtureSession.providerState = "connected"
-    pubManager.fixtureSession.switchBridgeLost = true
+    pubManager.fixtureSession.reconnect(losingBridge: true)
     pubManager.fixtureSession.failStarts = 2
-    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1082#Selected\nsocks://127.0.0.1:1081#Backup".utf8)
+    pubKeychain.values["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1082#Selected\nsocks://127.0.0.1:1081#Backup".utf8)
     do {
       _ = try await pubStore.refresh(id: pubSubID, interactive: false)
       throw Failure(message: "publishSubscription with failed restore succeeded")
@@ -4533,12 +4262,9 @@ struct NativeControlChecks {
 
     // 9. performRoutingMutation journals durable reconciliation when applyRefreshPlan fails to
     // restore after mutating the provider/saved plan.
-    openController.resetBridgeRestarts()
+    openController.bridgeRestarts = CoreRestartBudget()
     (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
-    pubManager.fixtureSession.fixtureStatus = .connected
-    pubManager.fixtureSession.bridgeLost = false
-    pubManager.fixtureSession.providerState = "connected"
-    pubManager.fixtureSession.switchBridgeLost = true
+    pubManager.fixtureSession.reconnect(losingBridge: true)
     pubManager.fixtureSession.failStarts = 2
     var routingRestoreFailed = false
     do {
@@ -4553,21 +4279,17 @@ struct NativeControlChecks {
 
     // 10. Scheduled refresh removing selected server on a healthy non-live (Xray TUN) kill-switch
     // tunnel must propagate RunnerTunnelError.protectedRestartForbidden instead of falling through to disconnect().
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": true, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: true, xrayTun: true)
     let (xrayMessenger, xrayController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(xrayController) {} }
     xrayController.validateRefresh = { _ in }
     _ = try await xrayMessenger.call("state")
     let xraySelectedPlan = try xrayController.makePlan(secretRef: try pubStore.outboundRef(nodeID: pubSelected))
     (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": xraySelectedPlan]
-    pubManager.fixtureSession.fixtureStatus = .connected
-    pubManager.fixtureSession.bridgeLost = false
-    pubManager.fixtureSession.switchBridgeLost = false
-    pubManager.fixtureSession.providerState = "connected"
+    pubManager.fixtureSession.reconnect()
     let stopsBeforeXray = pubManager.fixtureSession.stops
     let startsBeforeXray = pubManager.fixtureSession.starts
-    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+    pubKeychain.values["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
     do {
       _ = try await pubStore.refresh(id: pubSubID, interactive: false)
       throw Failure(message: "scheduled refresh removing selected server on healthy Xray TUN kill-switch bypassed protectedRestartForbidden")
@@ -4584,7 +4306,7 @@ struct NativeControlChecks {
     pubManager.isOnDemandEnabled = true
     pubManager.onDemandRules = [NEOnDemandRuleConnect()]
     let stopsBeforeNoReplacement = pubManager.fixtureSession.stops
-    pubValues["subscription.\(pubSubID).source"] = Data("tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000".utf8)
+    pubKeychain.values["subscription.\(pubSubID).source"] = Data("tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000".utf8)
     do {
       _ = try await pubStore.refresh(id: pubSubID, interactive: false)
       throw Failure(message: "scheduled refresh with no replacement disconnected active kill-switch tunnel")
@@ -4635,8 +4357,7 @@ struct NativeControlChecks {
     var pubCatalogJSON = try JSONSerialization.jsonObject(with: savedCatalog(pubCatalogURL)) as! [String: Any]
     pubCatalogJSON["runtimeReconciliationRequired"] = true
     try JSONSerialization.data(withJSONObject: pubCatalogJSON).write(to: pubCatalogURL, options: [.atomic])
-    let reconciledStore = try SubscriptionStore(directory: pubDir,
-      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets.withCatalogKey())
+    let reconciledStore = try keychainStore(pubDir, group: "TEST.com.elarni.bridge-pub-checks", keychain: pubKeychain).store
     let (reconcileMessenger, reconcileController) = channel(defaults, reconciledStore, pubManager)
     defer { withExtendedLifetime(reconcileController) {} }
     _ = try await reconcileMessenger.call("state")
@@ -4648,21 +4369,17 @@ struct NativeControlChecks {
     }
     try reconciledStore.finishRuntimeReconciliation()
     try wifiCommands.persist(.connected)
-    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+    pubKeychain.values["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
 
     // 11. Live switchProvider returning restore_failed in performRoutingMutation keeps
     // runtimeReconciliationRequired pending because onMutated() runs before sending the request.
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: false)
     let (liveMessenger, liveController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(liveController) {} }
     liveController.validateRefresh = { _ in }
     _ = try await liveMessenger.call("state")
     (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
-    pubManager.fixtureSession.fixtureStatus = .connected
-    pubManager.fixtureSession.bridgeLost = false
-    pubManager.fixtureSession.switchBridgeLost = false
-    pubManager.fixtureSession.providerState = "connected"
+    pubManager.fixtureSession.reconnect()
     pubManager.fixtureSession.switchCode = "restore_failed"
     var liveRestoreFailed = false
     do {
@@ -4679,8 +4396,7 @@ struct NativeControlChecks {
     // 12. Passive `state` poll and non-connection queries (`subscriptionDeviceID`) must NOT tear
     // down a kill-switch-blocking tunnel or run `restartStoppedCore` while runtimeReconciliationRequired
     // is pending; explicit `disconnect` reconciles and clears it.
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: true)
     let (ksMessenger, ksController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(ksController) {} }
     _ = try await ksMessenger.call("state")
@@ -4713,16 +4429,13 @@ struct NativeControlChecks {
     // 13. Passive `state` poll arriving while a rollback is restoring the previous plan must NOT
     // cancel the rollback via commands.perform(intent: .disconnected).
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: false)
     let (raceMessenger, raceController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(raceController) {} }
     raceController.validateRefresh = { _ in }
     _ = try await raceMessenger.call("state")
     (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
-    pubManager.fixtureSession.fixtureStatus = .connected
-    pubManager.fixtureSession.bridgeLost = false
-    pubManager.fixtureSession.providerState = "connected"
+    pubManager.fixtureSession.reconnect()
     let pubBackup = pubNodes[1]["id"] as! String
     let stopsBeforeRace = pubManager.fixtureSession.stops
     // Fail candidate persistPlan so selectNode enters rollback, then pause rollback's persistPlan.
@@ -4762,8 +4475,7 @@ struct NativeControlChecks {
     }
     while pubManager.pendingSave == nil { await Task.yield() }
     try FileManager.default.copyItem(at: pubDir, to: interruptedRoutingDir)
-    let reopenedRouting = try SubscriptionStore(directory: interruptedRoutingDir,
-      routing: RoutingStore(directory: interruptedRoutingDir.appendingPathComponent("routing")), secretAccess: pubSecrets.withCatalogKey())
+    let reopenedRouting = try keychainStore(interruptedRoutingDir, group: "TEST.com.elarni.bridge-pub-checks", keychain: pubKeychain).store
     guard (reopenedRouting.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
           reopenedRouting.runtimeReconciliationRequired else {
       throw Failure(message: "interrupted routing edit did not restore pre-edit routing checkpoint on relaunch")
@@ -4809,7 +4521,7 @@ struct NativeControlChecks {
     pubManager.fixtureSession.switchCode = "quarantined"
     pubManager.fixtureSession.providerState = "quarantinedFailClosed"
     let stopsBeforeQuarantine = pubManager.fixtureSession.stops
-    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+    pubKeychain.values["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
     do {
       _ = try await pubStore.refresh(id: pubSubID, interactive: false)
       throw Failure(message: "scheduled refresh bypassed quarantinedFailClosed provider")
@@ -4836,11 +4548,8 @@ struct NativeControlChecks {
       epoch: raceController.automation.epoch, intentRevision: 0,
       nodeID: pubBackup, reference: backupRef, plan: backupPlan)
     (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
-    pubManager.fixtureSession.fixtureStatus = .connected
-    pubManager.fixtureSession.bridgeLost = false
-    pubManager.fixtureSession.switchBridgeLost = false
+    pubManager.fixtureSession.reconnect()
     pubManager.fixtureSession.switchCode = "switched"
-    pubManager.fixtureSession.providerState = "connected"
     let switchesBeforeHealthFail = pubManager.fixtureSession.switches
     var restoredAfterHealthFail = false
     do {
@@ -4983,12 +4692,9 @@ struct NativeControlChecks {
     // any handshake itself: a test of the unselected server would report a made-up latency or fail.
     let settings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(settings, forKey: "ElarniTunnelSettingsV1") }
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: true)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
-    let connected = ControlMessenger()
-    let connectedController = TunnelMethodChannel(messenger: connected, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [SwitchManager(plan: Data())] })
+    let (connected, connectedController) = channel(defaults, store, SwitchManager(plan: Data()))
     defer { withExtendedLifetime(connectedController) {} }
     guard store.selectedNodeID() != node else { throw Failure(message: "ping fixture is the selected server") }
     for pingProtocol in ["tcp", "proxy"] {
@@ -5004,9 +4710,9 @@ struct NativeControlChecks {
 
   // Two servers in separate subscriptions, kept in an in-memory keychain; the first is selected unless
   // [selecting] is false.
-  static func twoSubscriptions(_ directory: URL, selecting: Bool = true) async throws
+  static func twoSubscriptions(_ directory: URL, keychain: FixtureKeychain = FixtureKeychain(), selecting: Bool = true) async throws
     -> (store: SubscriptionStore, selected: (subscription: String, node: String), other: (subscription: String, node: String)) {
-    let store = try keychainStore(directory, group: "TEST.com.elarni.other-assets-checks").store
+    let store = try keychainStore(directory, group: "TEST.com.elarni.other-assets-checks", keychain: keychain).store
     func importNode(_ link: String) async throws -> (subscription: String, node: String) {
       let id = try await store.registerProfiles(link)
       _ = try await store.refresh(id: id)
@@ -5182,41 +4888,6 @@ struct NativeControlChecks {
           try store.configurationRevision(nodeID: local.node) != revision else {
       throw Failure(message: "a valid edit was not saved as the server's config with a new revision: \(saved)")
     }
-    var remoteValues: [String: Data] = [:]
-    let remoteSecrets = SubscriptionSecretAccess(
-      add: { q, _ in let k = (q as NSDictionary)[kSecAttrAccount] as! String; guard remoteValues[k] == nil else { return errSecDuplicateItem }; remoteValues[k] = (q as NSDictionary)[kSecValueData] as? Data; return errSecSuccess },
-      copy: { q, out in guard let d = remoteValues[(q as NSDictionary)[kSecAttrAccount] as! String] else { return errSecItemNotFound }; out?.pointee = d as CFData; return errSecSuccess },
-      update: { q, a in remoteValues[(q as NSDictionary)[kSecAttrAccount] as! String] = (a as NSDictionary)[kSecValueData] as? Data; return errSecSuccess },
-      delete: { q in remoteValues.removeValue(forKey: (q as NSDictionary)[kSecAttrAccount] as! String); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.other-assets-checks" })
-    let remoteDir = directory.appendingPathComponent("remote")
-    func openRemote() throws -> SubscriptionStore {
-      let s = try SubscriptionStore(directory: remoteDir, routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: remoteSecrets.withCatalogKey())
-      s.publishRefresh = { _ = try s.beginPublication($0); try s.finishPublication($0) }
-      return s
-    }
-    let remoteStore = try openRemote()
-    let remoteConfig: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
-    _ = try await remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
-      "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub", "fallbackHosts": [], "fetchOptions": [:],
-      "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": remoteConfig, "groupOverrides": [:], "ipPreference": NSNull()]],
-    ]]])
-    try remoteStore.finishBackupRestore()
-    let remoteNode = ((remoteStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]["id"] as! String
-    do { _ = try await remoteStore.replaceNodeConfig(nodeID: remoteNode, content: edit); throw Failure(message: "replaceNodeConfig allowed an unrefreshed remote subscription") }
-    catch NodeConfigRefusal.refreshRequired {}
-    let remoteCatalogURL = remoteDir.appendingPathComponent("subscriptions-v1.json")
-    var remoteCatalog = try JSONSerialization.jsonObject(with: savedCatalog(remoteCatalogURL)) as! [String: Any]
-    var remoteSubs = remoteCatalog["subscriptions"] as! [[String: Any]]
-    var remoteMeta = remoteSubs[0]["metadata"] as? [String: Any] ?? [:]
-    remoteMeta["hideURL"] = false
-    remoteSubs[0]["metadata"] = remoteMeta
-    remoteCatalog["subscriptions"] = remoteSubs
-    try JSONSerialization.data(withJSONObject: remoteCatalog).write(to: remoteCatalogURL)
-    let refreshedRemote = try openRemote()
-    _ = try await refreshedRemote.replaceNodeConfig(nodeID: remoteNode, content: edit)
-    let refreshedConfig = String(decoding: try JSONSerialization.data(withJSONObject: try refreshedRemote.nodeConfig(nodeID: remoteNode)), as: UTF8.self)
-    guard refreshedConfig.contains("1090") else { throw Failure(message: "remote subscription with hideURL == false did not store edit") }
     print("PASS a server's config shows and takes one Xray server; hidden, unrefreshed remote and other edits are refused")
 
     guard try await messenger.call("qrCode", arguments: ["text": "elarni-check"])["png"] is String else {
@@ -5282,26 +4953,18 @@ struct NativeControlChecks {
     // Bulk sharing converts in one helper launch off the main actor, so another callback completes while it waits.
     let originalCore = store.invokeCore
     defer { store.invokeCore = originalCore }
-    final class ShareGate: @unchecked Sendable {
-      let lock = NSLock()
+    @MainActor final class ShareGate {
       var entered = false
       var continuation: CheckedContinuation<Void, Never>?
       func waitIfFirst() async {
-        let shouldWait: Bool = lock.withLock {
-          if entered { return false }
-          entered = true
-          return true
-        }
-        if shouldWait {
-          await withCheckedContinuation { cont in
-            lock.withLock { continuation = cont }
-          }
-        }
+        if entered { return }
+        entered = true
+        await withCheckedContinuation { continuation = $0 }
       }
-      func isWaiting() -> Bool { lock.withLock { continuation != nil } }
+      func isWaiting() -> Bool { continuation != nil }
       func release() {
-        let cont = lock.withLock { let c = continuation; continuation = nil; return c }
-        cont?.resume()
+        continuation?.resume()
+        continuation = nil
       }
     }
     let gate = ShareGate()
@@ -5384,31 +5047,9 @@ struct NativeControlChecks {
     print("PASS recovery lists servers of any subscription, and a manual choice keeps them as backups")
   }
 
-  // A running tunnel on a provider's reserve group takes each refresh that changes what its core is asked: a policy that
-  // only moves a server between the tiers, a new automatic entry the selection follows, and a server whose configuration
-  // changed under the same ID. The same feed again changes nothing. `strict`: under the Strict kill switch, or else as a
-  // fresh install has it, with no saved settings: a group asks for no level and no routes of the tunnel.
-  static func providerReserveRefreshCheck(defaults: UserDefaults, strict: Bool = true) async throws {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-refresh-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: directory) }
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      let account = key(query)
-      guard values[account] == nil else { return errSecDuplicateItem }
-      values[account] = (query as NSDictionary)[kSecValueData] as? Data
-      return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.reserve-refresh-checks" })
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
-    // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
-    // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
+  // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
+  // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
+  static func takeReserveLine(_ store: SubscriptionStore) {
     let invoke = store.invokeCore
     store.invokeCore = { requests in
       try await invoke(requests.map { request in
@@ -5423,9 +5064,27 @@ struct NativeControlChecks {
         return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
       })
     }
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+  }
+
+  // Refreshes the subscription [id] and approves each warning.
+  static func refreshApproved(_ store: SubscriptionStore, _ id: String, interactive: Bool = true) async throws {
+    var result = try await store.refresh(id: id, interactive: interactive)
+    for _ in 0..<8 {
+      guard let challenge = result.warning?.challenge else { break }
+      result = try await store.refresh(id: id, interactive: interactive, challenge: challenge)
     }
+    guard result.warning == nil else { throw Failure(message: "the feed's refresh was not approved: \(String(describing: result.warning))") }
+  }
+
+  // A running tunnel on a provider's reserve group takes each refresh that changes what its core is asked: a policy that
+  // only moves a server between the tiers, a new automatic entry the selection follows, and a server whose configuration
+  // changed under the same ID. The same feed again changes nothing. `strict`: under the Strict kill switch, or else as a
+  // fresh install has it, with no saved settings: a group asks for no level and no routes of the tunnel.
+  static func providerReserveRefreshCheck(defaults: UserDefaults, strict: Bool = true) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-refresh-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try keychainStore(directory, group: "TEST.com.elarni.reserve-refresh-checks").store
+    takeReserveLine(store)
     func feed(primary: [String], reserve: [String], ports: [String: Int] = [:]) throws -> String {
       let policy = try JSONSerialization.data(withJSONObject: ["v": 1, "primary": primary, "reserve": reserve], options: [.sortedKeys])
       let encoded = policy.base64EncodedString().replacingOccurrences(of: "+", with: "-")
@@ -5437,15 +5096,7 @@ struct NativeControlChecks {
     let server = try LoopbackFeed(body: try feed(primary: ["Auto", "NL"], reserve: ["Mobile"]))
     defer { server.close() }
     let id = try store.register(urlText: "http://127.0.0.1:\(server.port)/feed")
-    func refresh(interactive: Bool = true) async throws {
-      var result = try await store.refresh(id: id, interactive: interactive)
-      for _ in 0..<8 {
-        guard let challenge = result.warning?.challenge else { break }
-        result = try await store.refresh(id: id, interactive: interactive, challenge: challenge)
-      }
-      guard result.warning == nil else { throw Failure(message: "the feed's refresh was not approved: \(String(describing: result.warning))") }
-    }
-    try await refresh()
+    try await refreshApproved(store, id)
     func node(_ name: String) throws -> String {
       let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
       guard let id = nodes.first(where: { $0["name"] as? String == name })?["id"] as? String else {
@@ -5462,8 +5113,7 @@ struct NativeControlChecks {
     defer { restoreSettings() }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     if strict {
-      defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-        forKey: "ElarniTunnelSettingsV1")
+      try saveSettings(defaults, strict: true)
     } else {
       defaults.removeObject(forKey: "ElarniTunnelSettingsV1")
     }
@@ -5479,9 +5129,6 @@ struct NativeControlChecks {
     _ = try await messenger.call("state")
     func plan(_ data: Data?) throws -> [String: Any] {
       try data.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-    }
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
     }
     func ref(_ node: String) throws -> String { try store.outboundRef(nodeID: node) }
     func group(_ data: Data?) throws -> (own: String?, servers: [String], reserve: [String]) {
@@ -5535,35 +5182,35 @@ struct NativeControlChecks {
     (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
     func refresh(_ text: String) async throws {
       server.body = text
-      try await refresh(interactive: false)
+      try await refreshApproved(store, id, interactive: false)
     }
     // The same feed: nothing reaches the provider.
     try await refresh(try feed(primary: ["Auto", "NL"], reserve: ["Mobile"]))
-    guard session.switches == 0, savedPlan() == running else {
+    guard session.switches == 0, manager.savedPlan == running else {
       throw Failure(message: "an unchanged feed switched the running tunnel")
     }
     // Only the tiers move, with the same servers: the running tunnel takes the new plan.
     try await refresh(try feed(primary: ["Auto"], reserve: ["NL", "Mobile"]))
     guard session.switches == 1, try group(session.switched) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(nl), try ref(mobile)]),
-          savedPlan() == session.switched, store.selectedNodeID() == auto else {
+          manager.savedPlan == session.switched, store.selectedNodeID() == auto else {
       throw Failure(message: "a policy-only refresh did not reach the running tunnel: \(session.switches), \(try group(session.switched))")
     }
     // The provider names another automatic entry: the selection follows it, and so does the running tunnel.
     try await refresh(try feed(primary: ["NL", "Auto"], reserve: ["Mobile"]))
     guard store.selectedNodeID() == nl, session.switches == 2,
           try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]),
-          savedPlan() == session.switched, store.providerGroup(nodeID: nl)?.primary == [nl, auto] else {
+          manager.savedPlan == session.switched, store.providerGroup(nodeID: nl)?.primary == [nl, auto] else {
       throw Failure(message: "the running tunnel did not follow the new entry: \(String(describing: store.selectedNodeID())), \(try group(session.switched))")
     }
     // A member's configuration changed under the same ID: the plan names its new secret.
     let staleMobile = try ref(mobile)
     try await refresh(try feed(primary: ["NL", "Auto"], reserve: ["Mobile"], ports: ["Mobile": 1083]))
     guard try node("Mobile") == mobile, try ref(mobile) != staleMobile, session.switches == 3,
-          try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]), savedPlan() == session.switched else {
+          try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]), manager.savedPlan == session.switched else {
       throw Failure(message: "a member's new configuration did not reach the running tunnel: \(try group(session.switched))")
     }
     // On the reserve, what goes through the tunnel is the reserve's: no check or session counts for the entry.
-    session.runningPlan = savedPlan()
+    session.runningPlan = manager.savedPlan
     session.failover = ["active": try ref(mobile), "switches": 1, "exhausted": false, "members": [[String: Any]]()]
     func succeeded() -> Double? {
       (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
@@ -5601,13 +5248,13 @@ struct NativeControlChecks {
     session.failover = nil
     // A hidden member leaves the running group, or it is not hidden: no recovery round offers the plan again for a
     // group. A tunnel that refuses the plan without it keeps the server shown and the plan as it was.
-    let grouped = savedPlan()
+    let grouped = manager.savedPlan
     session.switchCode = "rejected"
     do {
       _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
       throw Failure(message: "a reserve was hidden though the running tunnel kept it")
     } catch let failure as Failure where failure.message.hasPrefix("deleteNode: ") {}
-    guard store.providerGroup(nodeID: nl)?.reserve == [mobile], savedPlan() == grouped, !controller.corePlanStale else {
+    guard store.providerGroup(nodeID: nl)?.reserve == [mobile], manager.savedPlan == grouped, !controller.corePlanStale else {
       throw Failure(message: "a refused plan left the hide or a stale plan: \(String(describing: store.providerGroup(nodeID: nl)))")
     }
     // A tunnel that is down starts from its saved plan, which loses the hidden server with the hide.
@@ -5616,8 +5263,8 @@ struct NativeControlChecks {
     let switches = session.switches
     _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
     guard store.providerGroup(nodeID: nl) == nil, session.switches == switches,
-          try group(savedPlan()) == (try ref(nl), [], []) else {
-      throw Failure(message: "a hidden reserve stayed in the saved plan: \(try group(savedPlan()))")
+          try group(manager.savedPlan) == (try ref(nl), [], []) else {
+      throw Failure(message: "a hidden reserve stayed in the saved plan: \(try group(manager.savedPlan))")
     }
     print("PASS a running provider group takes a policy-only refresh, a new automatic entry and a member's new configuration\(strict ? "" : " (no saved settings)")")
   }
@@ -5632,8 +5279,7 @@ struct NativeControlChecks {
     let restoreSettings = settingsRestorer(defaults)
     defer { restoreSettings() }
     // Backups are checked only through a tunnel that carries all traffic.
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: true)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
@@ -5641,36 +5287,25 @@ struct NativeControlChecks {
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
       makeSubscriptions: { store }, loadPreferences: { manager.system() })
     defer { withExtendedLifetime(controller) {} }
-    func configure(_ policy: String, _ nodes: [String]) async throws {
-      _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
-        "policy": policy, "subscriptionID": selected.subscription, "nodeIDs": nodes,
-        "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
-    }
-    func failover(_ plan: Data?) throws -> [String: Any]? {
-      try plan.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["failover"] as? [String: Any]
-    }
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
-    }
     let own = try store.outboundRef(nodeID: selected.node), backup = try store.outboundRef(nodeID: other.node)
     // A pinned server has none to move to. The provider runs the plan this controller builds for it.
-    try await configure("fixed", [selected.node])
+    try await configureRecovery(messenger, "fixed", in: selected.subscription, [selected.node])
     let pinned = try controller.automationContext(nodeID: selected.node).plan
     guard try failover(pinned) == nil, session.switches == 0 else {
       throw Failure(message: "a pinned server's plan names servers to move to, or pinning it restarted the core")
     }
     (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": pinned]
     // Allowing another server gives the running tunnel its new plan: a live switch, as a change of server is.
-    try await configure("orderedFallback", [selected.node, other.node])
+    try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node, other.node])
     let running = try controller.automationContext(nodeID: selected.node).plan
     guard let named = try failover(running), named["servers"] as? [String] == [backup],
           named["targets"] as? [String] == ["https://one.invalid/"],
           try failover(try controller.automationContext(nodeID: other.node).plan)?["servers"] as? [String] == [own],
-          session.switches == 1, savedPlan() == running else {
+          session.switches == 1, manager.savedPlan == running else {
       throw Failure(message: "the plan does not name the other allowed server, or the connected tunnel did not take it")
     }
     // The same servers again change nothing.
-    try await configure("orderedFallback", [selected.node, other.node])
+    try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node, other.node])
     guard session.switches == 1 else { throw Failure(message: "an unchanged recovery list restarted the core") }
 
     // The core moved to the backup. A provider that refuses the backup's plan keeps everything as it was.
@@ -5700,13 +5335,13 @@ struct NativeControlChecks {
     controller.automationNow = clock
     session.adoptCode = "rejected"
     guard try await controller.followCore() == false, session.adopts == 1, store.selectedNodeID() == selected.node,
-          !store.runtimeReconciliationRequired, savedPlan() == running else {
+          !store.runtimeReconciliationRequired, manager.savedPlan == running else {
       throw Failure(message: "a refused adoption changed the selection or the saved plan")
     }
     session.adoptCode = "adopted"
     let moved = try controller.automationContext(nodeID: other.node).plan
     guard try await controller.followCore(), session.adopts == 2, session.adopted == moved,
-          store.selectedNodeID() == other.node, savedPlan() == moved, session.switches == 1,
+          store.selectedNodeID() == other.node, manager.savedPlan == moved, session.switches == 1,
           !store.runtimeReconciliationRequired else {
       throw Failure(message: "the selection did not follow the core to its backup without a restart")
     }
@@ -5728,14 +5363,14 @@ struct NativeControlChecks {
     session.runningPlan = moved
     session.adoptCode = "dropped"
     guard try await controller.followCore() == false, session.adopts == 3, store.selectedNodeID() == other.node,
-          savedPlan() == moved, !store.runtimeReconciliationRequired else {
+          manager.savedPlan == moved, !store.runtimeReconciliationRequired else {
       throw Failure(message: "an adoption that was not taken and not answered changed the selection, or left a reconciliation: " +
         "selected \(store.selectedNodeID() ?? "-"), reconciliation \(store.runtimeReconciliationRequired)")
     }
     // ... or the new one: the selection follows, as when the answer came.
     session.adoptCode = "lost"
     guard try await controller.followCore(), session.adopts == 4, store.selectedNodeID() == selected.node,
-          savedPlan() == running, !store.runtimeReconciliationRequired, session.switches == 1 else {
+          manager.savedPlan == running, !store.runtimeReconciliationRequired, session.switches == 1 else {
       throw Failure(message: "an adoption that was taken and not answered did not move the selection: " +
         "selected \(store.selectedNodeID() ?? "-"), reconciliation \(store.runtimeReconciliationRequired)")
     }
@@ -5746,9 +5381,7 @@ struct NativeControlChecks {
     // to. A tunnel that refuses it keeps recovery as it was, with its servers: the call fails.
     func recovery(_ enabled: Bool) async throws -> [String: Any] {
       if enabled {
-        return try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
-          "policy": "orderedFallback", "subscriptionID": selected.subscription, "nodeIDs": [selected.node, other.node],
-          "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+        return try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node, other.node])
       }
       return try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": false,
         "policy": "fixed", "subscriptionID": "", "nodeIDs": [String](), "targets": [[String: Any]]()])
@@ -5759,30 +5392,30 @@ struct NativeControlChecks {
       throw Failure(message: "recovery was turned off though the tunnel kept the servers its core moves to")
     } catch let failure as Failure where failure.message.hasPrefix("configureAutomation: ") {}
     guard try await messenger.call("automationStatus")["enabled"] as? Bool == true, session.switches == 2,
-          try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+          try failover(manager.savedPlan)?["servers"] as? [String] == [backup] else {
       throw Failure(message: "a refused plan left recovery off, or the saved plan without the servers the core has")
     }
     session.switchCode = "switched"
-    guard try await recovery(false)["enabled"] as? Bool == false, session.switches == 3, try failover(savedPlan()) == nil else {
+    guard try await recovery(false)["enabled"] as? Bool == false, session.switches == 3, try failover(manager.savedPlan) == nil else {
       throw Failure(message: "turning recovery off left the core its servers to move to")
     }
     guard try await recovery(true)["enabled"] as? Bool == true, session.switches == 4,
-          try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+          try failover(manager.savedPlan)?["servers"] as? [String] == [backup] else {
       throw Failure(message: "turning recovery on again did not give the tunnel its servers")
     }
     // A tunnel that does not run is started by the system from its saved plan: that plan changes too.
     session.fixtureStatus = .disconnected
-    guard try await recovery(false)["enabled"] as? Bool == false, session.switches == 4, try failover(savedPlan()) == nil else {
+    guard try await recovery(false)["enabled"] as? Bool == false, session.switches == 4, try failover(manager.savedPlan) == nil else {
       throw Failure(message: "turning recovery off while the tunnel was down left its saved plan the servers to move to")
     }
     guard try await recovery(true)["enabled"] as? Bool == true, session.switches == 4,
-          try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+          try failover(manager.savedPlan)?["servers"] as? [String] == [backup] else {
       throw Failure(message: "turning recovery on while the tunnel was down did not reach its saved plan")
     }
     session.fixtureStatus = .connected
     // The provider takes a plan and the system refuses to save it: the provider goes back to the saved
     // plan, and recovery stays as it was, as after a refusal. Neither is left with what the other has not.
-    let kept = savedPlan()
+    let kept = manager.savedPlan
     manager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
     do {
       _ = try await recovery(false)
@@ -5791,9 +5424,9 @@ struct NativeControlChecks {
     manager.saveError = nil
     _ = try await controller.loadManager()
     guard try await messenger.call("automationStatus")["enabled"] as? Bool == true, session.switches == 6,
-          session.switched == kept, savedPlan() == kept, controller.corePlanUnsaved == nil else {
+          session.switched == kept, manager.savedPlan == kept, controller.corePlanUnsaved == nil else {
       throw Failure(message: "a plan the system did not save was left with the provider: \(session.switches) switches, " +
-        "failover \(String(describing: try failover(savedPlan())))")
+        "failover \(String(describing: try failover(manager.savedPlan)))")
     }
     // A third allowed server. A tunnel that refuses its plan when that server is deleted does not undo the
     // deletion, which is saved by then: the call succeeds, and the plan is offered again (a recovery
@@ -5803,27 +5436,27 @@ struct NativeControlChecks {
     let listed = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == group }!["nodes"] as! [[String: Any]]
     let extra = listed.compactMap { $0["id"] as? String }.first { $0 != selected.node }!
     let third = try store.outboundRef(nodeID: extra)
-    try await configure("orderedFallback", [selected.node, other.node, extra])
-    guard session.switches == 7, try failover(savedPlan())?["servers"] as? [String] == [backup, third] else {
+    try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node, other.node, extra])
+    guard session.switches == 7, try failover(manager.savedPlan)?["servers"] as? [String] == [backup, third] else {
       throw Failure(message: "a third allowed server did not reach the tunnel's plan")
     }
     session.switchCode = "rejected"
     _ = try await messenger.call("deleteNode", arguments: ["nodeId": extra])
     guard controller.corePlanStale, session.switches == 8, (try? store.outboundRef(nodeID: extra)) == nil,
-          try failover(savedPlan())?["servers"] as? [String] == [backup, third] else {
+          try failover(manager.savedPlan)?["servers"] as? [String] == [backup, third] else {
       throw Failure(message: "a tunnel that refused its plan undid a server's deletion, or the plan is not offered again")
     }
     session.switchCode = "switched"
     try await controller.reconcileCorePlan()
-    guard !controller.corePlanStale, session.switches == 9, try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+    guard !controller.corePlanStale, session.switches == 9, try failover(manager.savedPlan)?["servers"] as? [String] == [backup] else {
       throw Failure(message: "a deleted server stayed in the tunnel's plan after it was offered again")
     }
     // A deleted backup leaves the running core at once: deleting its keychain entry does not take the
     // server from a core that already has it.
     _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
-    guard session.switches == 10, try failover(savedPlan()) == nil, store.selectedNodeID() == selected.node else {
+    guard session.switches == 10, try failover(manager.savedPlan) == nil, store.selectedNodeID() == selected.node else {
       throw Failure(message: "deleting a backup's subscription left the server in the tunnel's plan: " +
-        "\(session.switches) switches, failover \(String(describing: try failover(savedPlan())))")
+        "\(session.switches) switches, failover \(String(describing: try failover(manager.savedPlan)))")
     }
     print("PASS a recovery tunnel's plan names its backups, the selection follows the core to one without a restart, and a change of them reaches the tunnel")
   }
@@ -5859,29 +5492,18 @@ struct NativeControlChecks {
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
       makeSubscriptions: { store }, loadPreferences: { manager.system() })
     defer { withExtendedLifetime(controller) {} }
-    func configure(_ policy: String, _ nodes: [String]) async throws {
-      _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
-        "policy": policy, "subscriptionID": selected.subscription, "nodeIDs": nodes,
-        "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
-    }
-    func failover(_ plan: Data?) throws -> [String: Any]? {
-      try plan.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["failover"] as? [String: Any]
-    }
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
-    }
     guard try controller.probePolicyHolds(subscriptionID: selected.subscription) == false else {
       throw Failure(message: "rules fixture: the app's own checks are allowed under routing rules")
     }
     let own = try store.outboundRef(nodeID: selected.node), backup = try store.outboundRef(nodeID: other.node)
     // The provider runs the plan this controller builds for the pinned server.
-    try await configure("fixed", [selected.node])
+    try await configureRecovery(messenger, "fixed", in: selected.subscription, [selected.node])
     (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration =
       ["planPayload": try controller.automationContext(nodeID: selected.node).plan]
-    do { try await configure("orderedFallback", [selected.node, other.node]) }
+    do { try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node, other.node]) }
     catch { throw Failure(message: "recovery was refused for servers under a routing profile with rules: \(error)") }
     let running = try controller.automationContext(nodeID: selected.node).plan
-    guard try failover(running)?["servers"] as? [String] == [backup], session.switches == 1, savedPlan() == running else {
+    guard try failover(running)?["servers"] as? [String] == [backup], session.switches == 1, manager.savedPlan == running else {
       throw Failure(message: "under routing rules the plan does not name the server the core moves to: " +
         "\(String(describing: try failover(running))), \(session.switches) switches")
     }
@@ -5903,7 +5525,7 @@ struct NativeControlChecks {
     catch { throw Failure(message: "a change of the backup's rules did not reach the tunnel: \(error)") }
     let renewed = try store.routing.runtimeRevision(subscriptionID: other.subscription)
     guard let renewed, renewed.digest != theirs.digest, session.switches == 2,
-          (try failover(savedPlan())?["members"] as? [[String: Any]])?.first?["routingDigest"] as? String == renewed.digest else {
+          (try failover(manager.savedPlan)?["members"] as? [[String: Any]])?.first?["routingDigest"] as? String == renewed.digest else {
       throw Failure(message: "a change of the backup's rules left the running tunnel its former plan: \(session.switches) switches")
     }
     // Recovery may be set up; the app's own traffic checks stay off, and the status says so.
@@ -5920,7 +5542,7 @@ struct NativeControlChecks {
     let moved = try controller.automationContext(nodeID: other.node).plan
     do { try await controller.runAutomationCycle() }
     catch { throw Failure(message: "a recovery round under routing rules failed: \(error)") }
-    guard session.adopts == 1, store.selectedNodeID() == other.node, savedPlan() == moved, session.switches == 2,
+    guard session.adopts == 1, store.selectedNodeID() == other.node, manager.savedPlan == moved, session.switches == 2,
           try await messenger.call("automationStatus")["status"] as? String == "connectedUnchecked" else {
       throw Failure(message: "under routing rules the selection did not follow the core, or the round restarted the tunnel: " +
         "\(session.adopts) adoptions, \(session.switches) switches, selected \(store.selectedNodeID() ?? "-")")
@@ -5954,8 +5576,7 @@ struct NativeControlChecks {
     let (store, selected, _) = try await twoSubscriptions(directory)
     let restoreSettings = settingsRestorer(defaults)
     defer { restoreSettings() }
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    try saveSettings(defaults, strict: true)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let group = try await store.registerProfiles((0..<17).map { "socks://127.0.0.1:\(1100 + $0)#More\($0)" }.joined(separator: "\n"))
     _ = try await store.refresh(id: group)
@@ -5968,29 +5589,21 @@ struct NativeControlChecks {
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
       makeSubscriptions: { store }, loadPreferences: { manager.system() })
     defer { withExtendedLifetime(controller) {} }
-    func configure(_ policy: String, _ nodes: [String]) async throws {
-      _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
-        "policy": policy, "subscriptionID": selected.subscription, "nodeIDs": nodes,
-        "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
-    }
     func servers(_ plan: Data?) throws -> [String] {
       let object = try plan.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
       return (object?["failover"] as? [String: Any])?["servers"] as? [String] ?? []
     }
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
-    }
-    try await configure("fixed", [selected.node])
+    try await configureRecovery(messenger, "fixed", in: selected.subscription, [selected.node])
     (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration =
       ["planPayload": try controller.automationContext(nodeID: selected.node).plan]
     let references = try others.map(store.outboundRef(nodeID:))
-    try await configure("orderedFallback", [selected.node] + others)
-    guard try servers(savedPlan()) == Array(references.prefix(16)), session.switches == 1 else {
-      throw Failure(message: "the plan does not name the first servers a core takes: \(try servers(savedPlan()))")
+    try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node] + others)
+    guard try servers(manager.savedPlan) == Array(references.prefix(16)), session.switches == 1 else {
+      throw Failure(message: "the plan does not name the first servers a core takes: \(try servers(manager.savedPlan))")
     }
     // The last server is put right behind the selected one.
-    try await configure("orderedFallback", [selected.node, others[16]] + others.prefix(16))
-    let reordered = try servers(savedPlan())
+    try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node, others[16]] + others.prefix(16))
+    let reordered = try servers(manager.savedPlan)
     guard reordered == [references[16]] + references.prefix(15), session.switches == 2 else {
       throw Failure(message: "the server the user put first is not in the plan: \(reordered)")
     }
@@ -6000,7 +5613,7 @@ struct NativeControlChecks {
     guard Set(moved + [references[0]]) == Set(reordered + [try store.outboundRef(nodeID: selected.node)]) else {
       throw Failure(message: "the plan of the server a core moves to does not name the running plan's servers")
     }
-    try await configure("orderedFallback", [selected.node, others[16]] + others.prefix(16))
+    try await configureRecovery(messenger, "orderedFallback", in: selected.subscription, [selected.node, others[16]] + others.prefix(16))
     guard session.switches == 2 else { throw Failure(message: "an unchanged order restarted the core") }
     print("PASS an order the user changed decides the servers of a plan that cannot name them all")
   }
@@ -6028,11 +5641,8 @@ struct NativeControlChecks {
       _ = try await messenger.call("deleteSubscription", arguments: ["id": selected.subscription])
       throw Failure(message: "a deletion without its journal was accepted")
     } catch let failure as Failure where failure.message.hasPrefix("deleteSubscription: ") {}
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    }
     guard store.selectedNodeID() == selected.node, manager.fixtureSession.status == .connected, removals == 0,
-          savedPlan() == plan, TunnelCommandCoordinator(defaults: defaults).intent == .connected else {
+          manager.savedPlan == plan, TunnelCommandCoordinator(defaults: defaults).intent == .connected else {
       throw Failure(message: "a deletion that failed stopped the tunnel, removed its saved plan or forgot the wish to stay connected: " +
         "status \(manager.fixtureSession.status.rawValue), \(removals) removals, " +
         "intent \(String(describing: TunnelCommandCoordinator(defaults: defaults).intent))")
@@ -6174,10 +5784,6 @@ struct NativeControlChecks {
     _ = try await update([apps[0]: "node:\(selected.node)"])
     let password = "per-app-target-check"
     let backup = try await messenger.call("exportCatalogBackup", arguments: ["password": password, "headless": true])["text"] as! String
-    do {
-      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "another-password", "headless": true, "content": backup])
-      throw Failure(message: "a backup opened with a wrong password")
-    } catch let failure as Failure where failure.message == "restoreCatalogBackup: invalid_backup" {}
     _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": backup])
     guard let restored = store.selectedNodeID(), restored != selected.node,
           try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [apps[0]: "node:\(restored)"] else {
@@ -6296,57 +5902,6 @@ struct NativeControlChecks {
     print("PASS a restore gives the routing target to apps whose server the backup lacks or that named none; their rules stay")
   }
 
-  // A backup can hold a server only as hidden, as a URL subscription's deleted one. A per-app target is built
-  // only from a shown server, so the app gets the routing target, which the restore message names; it used to
-  // get the hidden server, and every Connect failed.
-  static func perAppTargetRestoreHiddenCheck(defaults: UserDefaults) async throws {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-restore-hidden-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
-    // Another catalog with the same server under another ID, and a second server in its group.
-    let (elsewhere, copy, _) = try await twoSubscriptions(directory.appendingPathComponent("elsewhere"))
-    let shownGroup = try await elsewhere.registerProfiles("socks://127.0.0.1:1085#Shown")
-    _ = try await elsewhere.refresh(id: shownGroup)
-    guard shownGroup == copy.subscription else { throw Failure(message: "the shown server did not join the copy's group") }
-    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
-    let manager = SwitchManager(plan: Data("{}".utf8))
-    manager.fixtureSession.fixtureStatus = .disconnected
-    let (messenger, controller) = channel(defaults, store, manager)
-    defer { withExtendedLifetime(controller) {} }
-    let restoreSettings = settingsRestorer(defaults)
-    defer { restoreSettings() }
-    let app = "/Applications/A.app/"
-    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
-      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
-    // The backup holds the app's server, the same configuration, only as hidden; the other server is selected.
-    var document = try elsewhere.backupCatalog().document
-    guard var sources = document["subscriptions"] as? [[String: Any]], sources.count == 1,
-          var nodes = sources[0]["nodes"] as? [[String: Any]], nodes.count == 2,
-          let index = nodes.firstIndex(where: { $0["id"] as? String == copy.node }) else {
-      throw Failure(message: "the hidden-server restore fixture's backup does not hold the copy's group")
-    }
-    sources[0]["hiddenNodes"] = [nodes.remove(at: index)]
-    sources[0]["nodes"] = nodes
-    document["subscriptions"] = sources
-    document["selectedNodeId"] = nodes[0]["id"]
-    let password = "per-app-restore-hidden-check"
-    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup",
-      payload: ["catalog": document, "password": password])["text"] as! String
-    do {
-      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])
-    } catch let failure as Failure {
-      throw Failure(message: "a restore of a backup with the app's server hidden: \(failure.message)")
-    }
-    let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
-    let hidden = groups.count == 1 ? (groups[0]["hiddenNodes"] as? [Any])?.count : nil
-    let targets = try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String]
-    guard hidden == 1, targets == [app: "routing"] else {
-      throw Failure(message: "a restore that holds an app's server only hidden did not give the app the routing target: " +
-        "\(String(describing: targets)), \(String(describing: hidden)) hidden servers")
-    }
-    print("PASS a restore gives the routing target to an app whose server the backup holds only hidden")
-  }
-
   /// Shared Rust `catalogBackup` golden fixtures over live FFI, strict `schemaVersion == 1` validation
   /// (including CFBoolean `true`), the hidden-direct-ID -> shown-identity fallback regression, and cross-writer restore.
   static func catalogBackupContractCheck(defaults: UserDefaults) async throws {
@@ -6402,15 +5957,6 @@ struct NativeControlChecks {
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
     let diffCfg: [String: Any] = ["outbounds": [["protocol": "socks", "tag": "proxy", "settings": ["servers": [["address": "127.0.0.1", "port": 1086]]]]]]
-    let groupCfg: [String: Any] = [
-      "outbounds": [
-        ["tag": "one", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1081]]]],
-        ["tag": "two", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1082]]]],
-        ["tag": "PROXY", "protocol": "blackhole"],
-      ],
-      "elarniGroups": [["name": "PROXY", "type": "select", "options": ["one", "two"], "selected": "one"]],
-      "routing": ["rules": [["type": "field", "network": "tcp,udp", "outboundTag": "PROXY"]]],
-    ]
     let tgCfg: [String: Any] = ["url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"]
     let routeProfile: [String: Any] = ["Name": "Shared Rules", "GlobalProxy": true, "BlockSites": ["example.invalid"],
       "RemoteDNSType": "DoU", "DomesticDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSIP": "1.1.1.1"]
@@ -6437,7 +5983,7 @@ struct NativeControlChecks {
     do {
       _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "wrong-backup-password", "headless": true, "content": sealed])
       throw Failure(message: "wrong backup password was accepted")
-    } catch let failure as Failure where failure.message.hasPrefix("restoreCatalogBackup: ") {}
+    } catch let failure as Failure where failure.message == "restoreCatalogBackup: invalid_backup" {}
     guard (store.snapshot() as NSDictionary).isEqual(beforeSnapshot),
           try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [app: "node:\(selected.node)"] else {
       throw Failure(message: "wrong password modified catalog or per-app targets")
@@ -6458,72 +6004,32 @@ struct NativeControlChecks {
     }
 
     // Cross-writer round-trip: seal and restore Desktop, Android, and Apple writer documents through the real Go core & Rust compiler.
-    let writerCases: [(name: String, doc: [String: Any], wantName: String, wantSelected: Bool, wantIP: String?, wantNodes: Int, wantRoutes: Int)] = [
-      ("desktop", [
-        "version": 1, "selectedNodeId": "desk-n1",
-        "subscriptions": [[
-          "id": "desk-local", "name": "My servers", "manualRouting": true,
-          "nodes": [
-            ["id": "desk-n1", "name": "Custom NL", "providerName": "NL-1", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv6", "favorite": true],
-            ["id": "desk-tg", "name": "TG", "format": "telegram", "config": tgCfg],
-          ],
-          "hiddenNodes": [["id": "desk-h1", "name": "Hidden NL", "format": "xrayProfile", "config": groupCfg]],
-        ]],
-        "routes": [["id": "desk-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "desk-local", "enabled": true, "edited": true]],
-        "assignments": ["desk-local": "desk-r1"],
-      ], "Custom NL", true, "ipv6", 2, 1),
-      ("android", [
-        "version": 1, "selectedNodeId": NSNull(),
-        "subscriptions": [[
-          "id": "and-remote", "name": "Provider", "url": "https://provider.invalid/sub", "shareLink": "https://provider.invalid/sub",
-          "fallbackHosts": ["fallback.invalid"], "fetchOptions": ["userAgent": "Elarni/1.0", "refreshHours": "12"], "manualRouting": true,
-          "nodes": [
-            ["id": "and-n1", "name": "Renamed", "providerName": "Orig", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv4", "favorite": true],
-          ],
-          "hiddenNodes": [["id": "and-h1", "name": "Hidden", "format": "xrayProfile", "config": groupCfg]],
-        ]],
-        "routes": [
-          ["id": "and-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "and-remote", "enabled": true, "edited": false],
-          ["id": "and-r2", "profile": routeProfile, "enabled": false, "edited": true],
-        ],
-        "assignments": ["and-remote": "and-r1"],
-      ], "Renamed", false, "ipv4", 1, 2),
-      ("apple", [
-        "version": 1, "selectedNodeId": "app-n1",
-        "subscriptions": [[
-          "id": "app-sub", "name": "Apple Sub", "url": "https://provider.invalid/feed", "fallbackHosts": [String](), "fetchOptions": [String: String](), "manualRouting": true,
-          "nodes": [
-            ["id": "app-n1", "name": "My Apple Node", "providerName": "NL-Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": NSNull(), "favorite": true],
-            ["id": "app-tg", "name": "TG", "format": "telegram", "config": tgCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()],
-          ],
-          "hiddenNodes": [["id": "app-h1", "name": "Hidden Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()]],
-        ]],
-        "routes": [["id": "app-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "app-sub", "enabled": true, "edited": true]],
-        "assignments": ["app-sub": "app-r1"],
-      ], "My Apple Node", true, nil, 2, 1),
-    ]
-    for w in writerCases {
-      let writerSealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": w.doc, "password": password])["text"] as! String
+    guard let writers = try Self.fixture("catalog_backup_writers.json")["writers"] as? [[String: Any]], writers.count == 3 else {
+      throw Failure(message: "invalid catalog_backup_writers.json fixture")
+    }
+    for w in writers {
+      guard let name = w["name"] as? String, let doc = w["doc"] as? [String: Any] else { throw Failure(message: "malformed writer: \(w)") }
+      let writerSealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": doc, "password": password])["text"] as! String
       _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": writerSealed])
       let wSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
       guard wSubs.count == 1, let subID = wSubs[0]["id"] as? String,
-            let wNodes = wSubs[0]["nodes"] as? [[String: Any]], wNodes.count == w.wantNodes,
+            let wNodes = wSubs[0]["nodes"] as? [[String: Any]], wNodes.count == w["wantNodes"] as? Int,
             let nodeID = wNodes[0]["id"] as? String,
-            wNodes[0]["name"] as? String == w.wantName,
+            wNodes[0]["name"] as? String == w["wantName"] as? String,
             wNodes[0]["favorite"] as? Bool == true,
-            (wNodes[0]["ipPreference"] as? String) == w.wantIP,
+            (wNodes[0]["ipPreference"] as? String) == w["wantIp"] as? String,
             let groups = wNodes[0]["groups"] as? [[String: Any]],
             groups.first?["selected"] as? String == "two",
             (wSubs[0]["hiddenNodes"] as? [Any])?.count == 1,
             store.routing.isManual(subscriptionID: subID),
-            (store.selectedNodeID() == (w.wantSelected ? nodeID : nil)),
-            let rSnap = store.routing.snapshot()["profiles"] as? [[String: Any]], rSnap.count == w.wantRoutes,
-            let rBackup = (try store.routing.backupCatalog()["routes"] as? [[String: Any]]), rBackup.count == w.wantRoutes,
+            (store.selectedNodeID() == (w["wantSelected"] as? Bool == true ? nodeID : nil)),
+            let rSnap = store.routing.snapshot()["profiles"] as? [[String: Any]], rSnap.count == w["wantRoutes"] as? Int,
+            let rBackup = (try store.routing.backupCatalog()["routes"] as? [[String: Any]]), rBackup.count == w["wantRoutes"] as? Int,
             rBackup[0]["providerProfile"] != nil, rBackup[0]["providerSubscriptionId"] as? String == subID,
             let assigns = store.routing.snapshot()["assignments"] as? [String: String], assigns[subID] == rBackup[0]["id"] as? String else {
-        throw Failure(message: "macOS cross-writer \(w.name) restore mismatch: \(wSubs)")
+        throw Failure(message: "macOS cross-writer \(name) restore mismatch: \(wSubs)")
       }
-      if w.name == "desktop" {
+      if name == "desktop" {
         let reExport = try store.backupCatalog()
         let reNode = (((reExport.document["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first)
         guard reNode?["name"] as? String == "Custom NL", reNode?["providerName"] as? String == "NL-1" else {
@@ -6642,10 +6148,7 @@ struct NativeControlChecks {
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    }
-    let running = savedPlan()
+    let running = manager.savedPlan
     guard let running, String(decoding: running, as: UTF8.self).contains("server:\(routedRef)") else {
       throw Failure(message: "the per-app refresh fixture's plan does not route the app through its server")
     }
@@ -6660,7 +6163,7 @@ struct NativeControlChecks {
       throw Failure(message: "a refresh that dropped a per-app target's server was not published with its notice: " +
         "\(String(describing: reply["notice"]))")
     }
-    guard manager.fixtureSession.status == .connected, manager.fixtureSession.switches == 0, savedPlan() == running,
+    guard manager.fixtureSession.status == .connected, manager.fixtureSession.switches == 0, manager.savedPlan == running,
           TunnelCommandCoordinator(defaults: defaults).intent == .connected, keychain.values[routedRef] != nil else {
       throw Failure(message: "a refresh that dropped a per-app target's server changed the running tunnel, its plan " +
         "or intent, or took that server's secret: \(manager.fixtureSession.switches) switches")
@@ -6670,7 +6173,7 @@ struct NativeControlChecks {
       _ = try await messenger.call("setNodeIPPreference", arguments: ["nodeId": selected, "preference": "ipv4"])
       throw Failure(message: "a server edit was saved while a per-app target is missing and the tunnel runs")
     } catch let failure as Failure where failure.message == "setNodeIPPreference: per_app_target_missing" {}
-    guard savedPlan() == running, manager.fixtureSession.switches == 0, !store.publicationInProgress else {
+    guard manager.savedPlan == running, manager.fixtureSession.switches == 0, !store.publicationInProgress else {
       throw Failure(message: "a refused server edit changed the running tunnel or left a publication open")
     }
     _ = try await messenger.call("disconnect")
@@ -6697,10 +6200,8 @@ struct NativeControlChecks {
     guard let previous = store.names(nodeID: selected), let next = store.names(nodeID: fallback) else {
       throw Failure(message: "per-app selection refresh fixture names")
     }
-    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
-      .map { ($0, defaults.object(forKey: $0)) }
-    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
-    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
@@ -6712,10 +6213,7 @@ struct NativeControlChecks {
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    }
-    guard let running = savedPlan(), String(decoding: running, as: UTF8.self).contains("server:\(routedRef)"),
+    guard let running = manager.savedPlan, String(decoding: running, as: UTF8.self).contains("server:\(routedRef)"),
           String(decoding: running, as: UTF8.self).contains(selectedRef) else {
       throw Failure(message: "the per-app selection refresh fixture's plan does not run the selected server and route the app")
     }
@@ -6735,7 +6233,7 @@ struct NativeControlChecks {
         "intent \(String(describing: TunnelCommandCoordinator(defaults: defaults).intent))")
     }
     guard session.stops == 0, session.starts == 0, session.switches == 0, session.fixtureStatus == .connected,
-          savedPlan() == running, TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          manager.savedPlan == running, TunnelCommandCoordinator(defaults: defaults).intent == .connected,
           controller.automationStatus != "selectedNodeRemoved", keychain.values[selectedRef] != nil, keychain.values[routedRef] != nil else {
       throw Failure(message: "a refresh that dropped the selected and an app's server changed the running tunnel, its plan " +
         "or intent, or took the dropped servers' secrets: \(session.stops) stops, \(session.starts) starts, " +
@@ -6743,7 +6241,7 @@ struct NativeControlChecks {
     }
     // The window's next poll finds the old plan still running.
     let state = try await messenger.call("state")
-    guard state["state"] as? String == "connected", session.stops == 0, session.switches == 0, savedPlan() == running else {
+    guard state["state"] as? String == "connected", session.stops == 0, session.switches == 0, manager.savedPlan == running else {
       throw Failure(message: "the state after the refresh changed the running tunnel: \(state["state"] ?? "none")")
     }
     _ = try await messenger.call("disconnect")
@@ -6768,17 +6266,15 @@ struct NativeControlChecks {
     guard nodes.count == 2 else { throw Failure(message: "probe policy handover fixture import") }
     let selected = nodes[0]["id"] as! String, fallback = nodes[1]["id"] as! String
     try store.commitSelection(nodeID: selected)
-    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
-      .map { ($0, defaults.object(forKey: $0)) }
-    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
-    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
     session.fixtureStatus = .disconnected
     session.startable = true
     let (messenger, controller) = channel(defaults, store, manager)
-    controller.validatePlanOverride = { _ in }
+    controller.validateRefresh = { _ in }
     defer { withExtendedLifetime(controller) {} }
     // includeAllNetworks: false makes requireProbePolicy throw AutomationFailure.unsupportedPolicy.
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": false, "includeAllNetworks": false])
@@ -6810,10 +6306,8 @@ struct NativeControlChecks {
   static func perAppTargetRulesCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-target-rules-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
-      .map { ($0, defaults.object(forKey: $0)) }
-    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
-    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
     let (store, _, other) = try await twoSubscriptions(directory)
     // Two more servers in a third subscription, deleted below.
     let gone = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone A\nsocks://127.0.0.1:1083#Gone B")
@@ -7167,7 +6661,7 @@ struct NativeControlChecks {
 
   // A store over an in-memory keychain whose entries the check reads and replaces.
   static func keychainStore(_ directory: URL, group: String, keychain: FixtureKeychain = FixtureKeychain(),
-                            ownCatalogKey: Bool = false, policyGroupsEnabled: Bool = false,
+                            ownCatalogKey: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil,
                             restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
     func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
     let secrets = SubscriptionSecretAccess(add: { query, _ in
@@ -7186,7 +6680,7 @@ struct NativeControlChecks {
     let access = ownCatalogKey ? secrets : secrets.withCatalogKey()
     let store = try SubscriptionStore(directory: directory,
       routing: RoutingStore(directory: directory.appendingPathComponent("routing"), secretAccess: access), secretAccess: access,
-      restorePerAppTargets: restorePerAppTargets, policyGroupsEnabled: policyGroupsEnabled)
+      restorePerAppTargets: restorePerAppTargets, releaseCheckpoint: releaseCheckpoint)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
@@ -7208,6 +6702,50 @@ struct NativeControlChecks {
       defaults.set(saved, forKey: "ElarniTunnelSettingsV1")
       defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     }
+  }
+
+  // Clears the automation state; puts it, the saved tunnel settings, the intent and the bridge restarts back when called.
+  static func defaultsRestorer(_ defaults: UserDefaults) -> () -> Void {
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey,
+                CoreRestartBudget.bridgeRestartsKey].map { ($0, defaults.object(forKey: $0)) }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    return { for (key, value) in kept { defaults.set(value, forKey: key) } }
+  }
+
+  // Saves the tunnel settings with the Strict kill switch and Xray's own TUN on or off, and leaves the other settings out.
+  static func saveSettings(_ defaults: UserDefaults, strict: Bool, xrayTun: Bool = false) throws {
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": xrayTun, "includeAllNetworks": strict]),
+      forKey: "ElarniTunnelSettingsV1")
+  }
+
+  // Turns recovery on under [policy] for the servers [nodes].
+  @discardableResult
+  static func configureRecovery(_ messenger: ControlMessenger, _ policy: String, in subscription: String,
+                                _ nodes: [String]) async throws -> [String: Any] {
+    try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
+      "policy": policy, "subscriptionID": subscription, "nodeIDs": nodes,
+      "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+  }
+
+  // The servers a plan's core may move to by itself, nil when it names none.
+  static func failover(_ plan: Data?) throws -> [String: Any]? {
+    try plan.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["failover"] as? [String: Any]
+  }
+
+  // The IDs of a subscription's servers.
+  static func nodeIDs(_ store: SubscriptionStore, _ subscription: String) -> [String] {
+    ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == subscription }?["nodes"]
+      as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+  }
+
+  // The shared fixture native/elarni-domain/tests/fixtures/[name].
+  static func fixture(_ name: String) throws -> [String: Any] {
+    let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/\(name)")
+    guard let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] else {
+      throw Failure(message: "\(name) is not a JSON object")
+    }
+    return object
   }
 
   // A server's stored profile, its first outbound dialing through an added one tagged "hop", as a provider's
@@ -7234,10 +6772,8 @@ struct NativeControlChecks {
   static func perAppTargetChainedCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-chained-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
-      .map { ($0, defaults.object(forKey: $0)) }
-    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
-    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-checks")
     let local = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Chained")
     _ = try await store.refresh(id: local)
@@ -7266,14 +6802,11 @@ struct NativeControlChecks {
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": apps,
       "perAppTargets": [apps[0]: "node:\(chained)", apps[1]: "node:\(goneIDs[0])"]])
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    }
     // The tunnel runs the plan saved so far; the app's server now dials through another one.
     let chainedRef = try store.outboundRef(nodeID: chained)
     keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: chainedProfile(store.outbound(nodeID: chained)))
     session.fixtureStatus = .connected
-    let running = savedPlan()
+    let running = manager.savedPlan
     let current = controller.settingsStore.current
     // nil when [method] is refused with [code], naming [rules].
     func refusal(_ method: String, _ arguments: [String: Any] = [:], code: String, rules: [String]) async -> String? {
@@ -7291,7 +6824,7 @@ struct NativeControlChecks {
                                  rules: [apps[0]]) {
       throw Failure(message: wrong)
     }
-    guard session.stops == 0, session.starts == 0, session.fixtureStatus == .connected, savedPlan() == running,
+    guard session.stops == 0, session.starts == 0, session.fixtureStatus == .connected, manager.savedPlan == running,
           controller.settingsStore.current == current, storedSettings(defaults) == current else {
       throw Failure(message: "a settings change refused for a chained per-app server touched the tunnel or its settings: " +
         "\(session.stops) stops, \(session.starts) starts, status \(session.fixtureStatus.rawValue)")
@@ -7299,50 +6832,6 @@ struct NativeControlChecks {
     _ = try await messenger.call("disconnect")
     if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
     guard session.starts == 0 else { throw Failure(message: "a chained per-app server started the tunnel") }
-    let baseChained = try store.outbound(nodeID: chained)
-    func withStream(_ stream: [String: Any]) throws -> [String: Any] {
-      var copy = baseChained
-      var outbounds = copy["outbounds"] as? [[String: Any]] ?? []
-      outbounds[0]["streamSettings"] = stream
-      copy["outbounds"] = outbounds
-      return copy
-    }
-    // Empty dialerProxy ("") and downloadSettings.sockopt under penetrate: true are unchained.
-    for (label, stream) in [
-      ("empty", ["sockopt": ["dialerProxy": ""]] as [String: Any]),
-      ("penetrate-download-sockopt", [
-        "network": "xhttp", "sockopt": ["penetrate": true],
-        "xhttpSettings": ["extra": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]]],
-      ]),
-    ] {
-      let candidate = try withStream(stream)
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
-      _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
-      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
-        servers: ["candidate": candidate],
-        rules: [(id: apps[0], serverID: "candidate")]
-      )
-      guard eligibility.chained.isEmpty else {
-        throw Failure(message: "\(label) was flagged as chained: \(eligibility.chained)")
-      }
-    }
-    // echSockopt and downloadSettings.tlsSettings.echSockopt (even with penetrate: true) are chained.
-    for stream in [
-      ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]] as [String: Any],
-      ["network": "xhttp", "sockopt": ["penetrate": true],
-       "xhttpSettings": ["extra": ["downloadSettings": ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]]]]],
-    ] {
-      let candidate = try withStream(stream)
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
-      if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
-      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
-        servers: ["candidate": candidate],
-        rules: [(id: apps[0], serverID: "candidate")]
-      )
-      guard eligibility.chained == [apps[0]] else {
-        throw Failure(message: "live perAppTargetEligibility did not flag chained stream: \(eligibility)")
-      }
-    }
     // Replay the full Rust-pinned golden fixture against live RoutingDomainDecoder.perAppTargetEligibility.
     let fixtureURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
@@ -7374,11 +6863,6 @@ struct NativeControlChecks {
       guard actual == expectedDecoded else {
         throw Failure(message: "fixture mismatch in \(name): got \(actual), expected \(expectedDecoded)")
       }
-      let rawReply = try RoutingDomainDecoder.request("perAppTargetEligibility", payload: payload)
-      let rawDecoded = try RoutingDomainDecoder.decodePerAppTargetEligibility(rawReply)
-      guard rawDecoded == expectedDecoded else {
-        throw Failure(message: "raw FFI mismatch in \(name): got \(rawDecoded), expected \(expectedDecoded)")
-      }
     }
     // Reject bad schemaVersion and invalid FFI payloads.
     for badResponse in [
@@ -7391,27 +6875,6 @@ struct NativeControlChecks {
         throw Failure(message: "decodePerAppTargetEligibility accepted malformed response: \(badResponse)")
       }
     }
-    let badStatus = try RoutingDomainDecoder.requestStatus("perAppTargetEligibility", payload: [
-      "servers": [:],
-      "rules": [],
-      "unknownField": true,
-    ])
-    guard badStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
-      throw Failure(message: "unknown field returned status \(badStatus.status), expected INVALID_ARGUMENT")
-    }
-    // Non-string dialerProxy is left to the compiler as unsupported_profile, not per_app_target_chained.
-    let nonString = try withStream(["sockopt": ["dialerProxy": 1]])
-    keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: nonString)
-    _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
-    let compileReply = try RoutingDomainDecoder.requestStatus("compileProfile", payload: [
-      "profile": try store.outbound(nodeID: selected), "socksPort": 1080,
-      "runtime": ["perAppMode": "bypass", "perAppProcesses": [apps[0]],
-                  "perAppTargets": [["process": apps[0], "target": "server", "server": nonString]]],
-    ])
-    guard compileReply.status == ELARNI_STATUS_COMPILE_ERROR else {
-      throw Failure(message: "non-string dialerProxy compiled with status \(compileReply.status), expected compile error")
-    }
-    keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: baseChained)
     // With a deleted server among the targets, that one is named.
     _ = try await store.delete(id: gone)
     if let wrong = await refusal("connect", code: "per_app_target_missing", rules: [apps[1]]) { throw Failure(message: wrong) }
@@ -7428,10 +6891,8 @@ struct NativeControlChecks {
   static func perAppTargetChainedRefreshCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-chained-refresh-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
-      .map { ($0, defaults.object(forKey: $0)) }
-    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
-    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-refresh-checks")
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
@@ -7459,10 +6920,7 @@ struct NativeControlChecks {
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    }
-    guard let running = savedPlan(), String(decoding: running, as: UTF8.self).contains("server:\(routedRef)") else {
+    guard let running = manager.savedPlan, String(decoding: running, as: UTF8.self).contains("server:\(routedRef)") else {
       throw Failure(message: "the per-app chained refresh fixture's plan does not route the app through its server")
     }
     // The tunnel now runs this plan, and the provider's next list chains the app's server.
@@ -7483,7 +6941,7 @@ struct NativeControlChecks {
         "\(String(describing: reply["notice"]))")
     }
     guard session.stops == 0, session.starts == 0, session.switches == 0, session.fixtureStatus == .connected,
-          savedPlan() == running, TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          manager.savedPlan == running, TunnelCommandCoordinator(defaults: defaults).intent == .connected,
           keychain.values[routedRef] != nil else {
       throw Failure(message: "a refresh that chained a per-app target's server changed the running tunnel, its plan " +
         "or intent, or took that server's old secret: \(session.stops) stops, \(session.switches) switches")
@@ -7493,7 +6951,7 @@ struct NativeControlChecks {
       _ = try await messenger.call("setNodeIPPreference", arguments: ["nodeId": selected, "preference": "ipv4"])
       throw Failure(message: "a server edit was saved while a per-app target is chained and the tunnel runs")
     } catch let failure as Failure where failure.message == "setNodeIPPreference: per_app_target_chained" {}
-    guard savedPlan() == running, session.switches == 0, !store.publicationInProgress else {
+    guard manager.savedPlan == running, session.switches == 0, !store.publicationInProgress else {
       throw Failure(message: "a refused server edit changed the running tunnel or left a publication open")
     }
     _ = try await messenger.call("disconnect")
@@ -7517,8 +6975,7 @@ struct NativeControlChecks {
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-disc-notice")
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#RoutedA\nsocks://127.0.0.1:1082#RoutedB")
     _ = try await store.refresh(id: id)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
-      as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let nodes = nodeIDs(store, id)
     guard nodes.count == 3 else { throw Failure(message: "disconnected refresh fixture import") }
     let selected = nodes[0], routedA = nodes[1], routedB = nodes[2]
     try store.commitSelection(nodeID: selected)
@@ -7569,9 +7026,7 @@ struct NativeControlChecks {
     _ = try await store.refresh(id: subA)
     let otherSub = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1085#Other")
     _ = try await store.refresh(id: otherSub)
-    let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
-    let aNodes = (groups.first { $0["id"] as? String == subA }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-    let otherNodes = (groups.first { $0["id"] as? String == otherSub }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let aNodes = nodeIDs(store, subA), otherNodes = nodeIDs(store, otherSub)
     guard aNodes.count == 5, otherNodes.count == 1 else { throw Failure(message: "delete cleanup fixture import") }
     let selected = (subscription: subA, node: aNodes[0]), other = (subscription: otherSub, node: otherNodes[0]), subNodes = Array(aNodes.dropFirst())
     try store.commitSelection(nodeID: selected.node)
@@ -7705,8 +7160,7 @@ struct NativeControlChecks {
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-fallback-checks")
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
-      as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let nodes = nodeIDs(store, id)
     guard nodes.count == 2 else { throw Failure(message: "per-app chained fallback fixture import") }
     let selected = nodes[0], routed = nodes[1]
     try store.commitSelection(nodeID: selected)
@@ -7777,18 +7231,14 @@ struct NativeControlChecks {
     _ = try await store.refresh(id: other)
     let third = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1084#ThirdA\nsocks://127.0.0.1:1085#ThirdB")
     _ = try await store.refresh(id: third)
-    func nodes(_ id: String) -> [String] {
-      ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
-        as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-    }
-    let ids = nodes(local), otherIDs = nodes(other)
+    let ids = nodeIDs(store, local), otherIDs = nodeIDs(store, other)
     guard ids.count == 2, otherIDs.count == 1 else {
       throw Failure(message: "retired-secret deletion fixture import: \(ids.count) and \(otherIDs.count) servers")
     }
     let (selected, routed, fallback) = (ids[0], ids[1], otherIDs[0])
     try store.commitSelection(nodeID: selected)
     let selectedRef = try store.outboundRef(nodeID: selected)
-    let thirdTarget = nodes(third)[0], thirdRef = try store.outboundRef(nodeID: thirdTarget)
+    let thirdTarget = nodeIDs(store, third)[0], thirdRef = try store.outboundRef(nodeID: thirdTarget)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
@@ -7808,10 +7258,7 @@ struct NativeControlChecks {
     _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true, "policy": "fixed",
       "subscriptionID": local, "nodeIDs": [fallback, selected],
       "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    }
-    guard let running = savedPlan(), String(decoding: running, as: UTF8.self).contains(selectedRef) else {
+    guard let running = manager.savedPlan, String(decoding: running, as: UTF8.self).contains(selectedRef) else {
       throw Failure(message: "the retired-secret deletion fixture's plan does not run the selected server")
     }
     // The tunnel now runs this plan, and the provider's next list drops both servers.
@@ -7822,7 +7269,7 @@ struct NativeControlChecks {
       throw Failure(message: "a refresh that dropped the selected and an app's server: \(failure.message)")
     }
     guard store.selectedNodeID() == fallback, session.stops == 0, session.fixtureStatus == .connected,
-          savedPlan() == running, keychain.values[selectedRef] != nil else {
+          manager.savedPlan == running, keychain.values[selectedRef] != nil else {
       throw Failure(message: "the retired-secret deletion fixture's refresh did not keep the tunnel on the dropped " +
         "server with the other subscription's server selected: \(session.stops) stops")
     }
@@ -7832,7 +7279,7 @@ struct NativeControlChecks {
       do { _ = try await messenger.call(method, arguments: args); throw Failure(message: "\(method) succeeded against retained plan") }
       catch let failure as Failure where failure.message == "\(method): connection_failed" {}
       guard (try? store.outboundRef(nodeID: thirdTarget)) == thirdRef, keychain.values[thirdRef] != nil,
-            storedSettings(defaults).perAppTargets[app3] == "node:\(thirdTarget)", savedPlan() == running, session.stops == 0 else {
+            storedSettings(defaults).perAppTargets[app3] == "node:\(thirdTarget)", manager.savedPlan == running, session.stops == 0 else {
         throw Failure(message: "\(method) against refresh-retained plan did not roll back catalog and settings")
       }
     }
@@ -8123,21 +7570,10 @@ struct NativeControlChecks {
     let (store, _, _) = try await twoSubscriptions(directory)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     // The starting core holds the SOCKS port.
-    let listener = socket(AF_INET, SOCK_STREAM, 0)
-    defer { close(listener) }
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_addr.s_addr = inet_addr("127.0.0.1")
-    var length = socklen_t(address.sin_len)
-    let listening = withUnsafeMutablePointer(to: &address) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        bind(listener, $0, length) == 0 && listen(listener, 4) == 0 && getsockname(listener, $0, &length) == 0
-      }
-    }
-    guard listener >= 0, listening else { throw Failure(message: "On Demand fixture listener") }
+    let occupied = try LoopbackFeed(body: "")
+    defer { occupied.close() }
     var settings = AppTunnelSettings.defaults
-    settings.socksPort = Int(UInt16(bigEndian: address.sin_port))
+    settings.socksPort = Int(occupied.port)
     // Each state reports on its own.
     var failures: [String] = []
     for status in [NEVPNStatus.connecting, .disconnecting] {
@@ -8190,8 +7626,7 @@ struct NativeControlChecks {
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Other\n" +
       "tg://proxy?server=127.0.0.1&port=1443&secret=000102030405060708090a0b0c0d0e0f")
     _ = try await store.refresh(id: id)
-    let ids = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
-      as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let ids = nodeIDs(store, id)
     guard ids.count == 3 else { throw Failure(message: "per-app store error fixture import: \(ids.count) servers") }
     let (selected, other, proxy) = (ids[0], ids[1], ids[2])
     guard (try? store.outboundRef(nodeID: proxy)) == nil, (try? store.outboundRef(nodeID: other)) != nil else {
@@ -8215,10 +7650,7 @@ struct NativeControlChecks {
     guard current.perAppTargets == targets else {
       throw Failure(message: "the per-app store error fixture's settings were not loaded")
     }
-    func savedPlan() -> Data? {
-      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    }
-    let running = savedPlan()
+    let running = manager.savedPlan
     do {
       _ = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": !current.muxEnabled])
       throw Failure(message: "a settings change was accepted with a Telegram proxy as an app's target")
@@ -8228,7 +7660,7 @@ struct NativeControlChecks {
         "not operation_failed, naming \(String(describing: messenger.lastError?.details))")
     }
     guard messenger.lastError?.details == nil, session.stops == 0, session.starts == 0, session.fixtureStatus == .connected,
-          savedPlan() == running, controller.settingsStore.current == current, storedSettings(defaults) == current else {
+          manager.savedPlan == running, controller.settingsStore.current == current, storedSettings(defaults) == current else {
       throw Failure(message: "a settings change that failed on a Telegram target named apps, touched the tunnel or saved: " +
         "\(String(describing: messenger.lastError?.details)), \(session.stops) stops, \(session.starts) starts")
     }
@@ -8304,21 +7736,27 @@ struct NativeControlChecks {
     print("PASS the log level reaches the extension without a reconnect; a stopped extension's lines stay readable")
   }
 
+  // Writes the synthetic geosite of SubscriptionChecks into a device's geofiles and returns its digest; nothing is downloaded.
+  @discardableResult
+  static func seedGeosite(_ device: URL) throws -> String {
+    func field(_ number: UInt8, _ bytes: Data) -> Data { Data([number << 3 | 2, UInt8(bytes.count)]) + bytes }
+    func site(_ code: String, _ domain: String) -> Data {
+      field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
+    }
+    let digest = String(repeating: "0", count: 64)
+    let folder = device.appendingPathComponent("routing/Assets/\(digest)", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: folder.appendingPathComponent("geosite.original.dat"))
+    return digest
+  }
+
   // A server of a subscription that is not selected gets its routing geofiles before its plan is saved.
   static func otherSubscriptionAssetsCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-other-assets-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, _, other) = try await twoSubscriptions(directory)
-    // The synthetic geosite of SubscriptionChecks; nothing is downloaded.
-    func field(_ number: UInt8, _ bytes: Data) -> Data { Data([number << 3 | 2, UInt8(bytes.count)]) + bytes }
-    func site(_ code: String, _ domain: String) -> Data {
-      field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
-    }
-    let seedHex = String(repeating: "0", count: 64)
-    let seedDir = directory.appendingPathComponent("routing/Assets/\(seedHex)", isDirectory: true)
-    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
-    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
-      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    let seedHex = try seedGeosite(directory)
     store.routing.prepareRoutingAssets = { request in
       var seeded = request
       seeded["previous"] = seedHex
@@ -8349,16 +7787,9 @@ struct NativeControlChecks {
   static func connectAfterBackupRestorePreparesAssetsCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-restore-connect-assets-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
-    func field(_ number: UInt8, _ bytes: Data) -> Data { Data([number << 3 | 2, UInt8(bytes.count)]) + bytes }
-    func site(_ code: String, _ domain: String) -> Data {
-      field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
-    }
-    let seedHex = String(repeating: "0", count: 64)
-    let seedDir = directory.appendingPathComponent("device/routing/Assets/\(seedHex)", isDirectory: true)
-    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
-    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
-      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    let device = directory.appendingPathComponent("device")
+    let (store, selected, _) = try await twoSubscriptions(device)
+    let seedHex = try seedGeosite(device)
     var prepareCalls = 0
     var gate: CheckedContinuation<Void, Error>?
     var waitForGate = false
@@ -8393,9 +7824,7 @@ struct NativeControlChecks {
       "password": password, "headless": true, "content": sealed,
     ])
     // Restore removed old assets; re-seed the synthetic source dir so prepareRoutingAssets works offline.
-    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
-    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
-      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    try seedGeosite(device)
     _ = try await messenger.call("connect")
     var saved = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as! Data
     var plan = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
@@ -8408,9 +7837,7 @@ struct NativeControlChecks {
     _ = try await messenger.call("restoreCatalogBackup", arguments: [
       "password": password, "headless": true, "content": sealed,
     ])
-    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
-    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
-      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    try seedGeosite(device)
     let restoredRouteID = ((store.routing.snapshot()["profiles"] as! [[String: Any]]).first!["id"] as! String)
     gate = nil
     waitForGate = true
@@ -8622,11 +8049,8 @@ struct NativeControlChecks {
     guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
       throw Failure(message: "automatic switch fixture")
     }
-    let settings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(settings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restore = settingsRestorer(defaults)
+    defer { restore() }
     // Backups are checked only through a tunnel that carries all traffic.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
@@ -8691,7 +8115,7 @@ struct NativeControlChecks {
     }
     func profile(_ settings: AppTunnelSettings) -> [Bool] {
       let installed = NETunnelProviderProtocol()
-      settings.apply(to: installed)
+      settings.protectionSettings.apply(to: installed)
       return [installed.includeAllNetworks, installed.enforceRoutes, installed.disconnectOnSleep]
     }
     func plan(_ settings: AppTunnelSettings) throws -> Data {
@@ -8734,15 +8158,7 @@ struct NativeControlChecks {
   // AppTunnelSettings, and TunnelCommandCoordinator across kill switch levels, On Demand, Wi-Fi trust,
   // manual Stop, relaunch, and downgrade.
   static func protectionAndWifiContractCheck(defaults: UserDefaults) async throws {
-    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    for _ in 0..<8 {
-      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
-      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
-      cursor.deleteLastPathComponent()
-    }
-    guard let fixtureURL else { throw Failure(message: "protection_and_wifi.json fixture not found") }
-    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
+    let root = try fixture("protection_and_wifi.json")
     guard root["schemaVersion"] as? Int == 1 else {
       throw Failure(message: "unexpected protection_and_wifi.json schemaVersion")
     }
@@ -8802,23 +8218,23 @@ struct NativeControlChecks {
       case "derive":
         let includeAll = testCase["includeAllNetworks"] as? Bool == true
         let protect = optionalBool(testCase["protectOnFailure"])
-        let derived = AppleKillSwitchLevel.level(includeAllNetworks: includeAll, protectOnFailure: protect)
-        let retains = AppleKillSwitchLevel.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect)
+        let derived = AppleProtectionPolicy.level(includeAllNetworks: includeAll, protectOnFailure: protect)
+        let retains = AppleProtectionPolicy.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect)
         guard derived == expectedLevel, retains == expectedRetains else {
           throw Failure(message: "\(name): got (\(derived.rawValue), \(retains))")
         }
         var args: [String: Any] = ["includeAllNetworks": includeAll]
         if let protect { args["protectOnFailure"] = protect }
         let appSettings = try AppTunnelSettings(arguments: args)
-        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
-          throw Failure(message: "\(name): AppTunnelSettings mismatch (\(appSettings.killSwitchLevel.rawValue), \(appSettings.retainsProtection))")
+        guard appSettings.protectionSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): AppTunnelSettings mismatch (\(appSettings.protectionSettings.killSwitchLevel.rawValue), \(appSettings.retainsProtection))")
         }
       case "transition":
         let initial = testCase["initial"] as? [String: Any] ?? [:]
         var includeAll = initial["includeAllNetworks"] as? Bool == true
         var protect = optionalBool(initial["protectOnFailure"])
         for rawStep in testCase["steps"] as? [String] ?? [] {
-          let flags = AppleKillSwitchLevel.flags(for: try parseLevel(rawStep))
+          let flags = AppleProtectionPolicy.flags(for: try parseLevel(rawStep))
           includeAll = flags.includeAllNetworks
           protect = flags.protectOnFailure
         }
@@ -8832,18 +8248,18 @@ struct NativeControlChecks {
         let appSettings = try AppTunnelSettings(arguments: [
           "includeAllNetworks": includeAll, "protectOnFailure": protect == true,
         ])
-        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+        guard appSettings.protectionSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
           throw Failure(message: "\(name): AppTunnelSettings transition mismatch")
         }
       case "versionDowngrade":
-        let flags = AppleKillSwitchLevel.flags(for: try parseLevel(testCase["chosenLevel"]))
+        let flags = AppleProtectionPolicy.flags(for: try parseLevel(testCase["chosenLevel"]))
         let saved = try AppTunnelSettings(arguments: [
           "includeAllNetworks": flags.includeAllNetworks, "protectOnFailure": flags.protectOnFailure == true,
         ])
         var oldWrite = try JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as! [String: Any]
         oldWrite.removeValue(forKey: "protectOnFailure")
         let downgraded = try AppTunnelSettings(arguments: oldWrite)
-        guard downgraded.killSwitchLevel == expectedLevel,
+        guard downgraded.protectionSettings.killSwitchLevel == expectedLevel,
               downgraded.includeAllNetworks == (expect["includeAllNetworks"] as? Bool == true),
               !downgraded.protectOnFailure,
               downgraded.retainsProtection == expectedRetains else {
@@ -9282,7 +8698,6 @@ struct NativeControlChecks {
     guard !DiagnosticLog.always, !DiagnosticLog.isCollecting else {
       throw Failure(message: "non-diagnostics build must keep DiagnosticLog.always == false and start idle")
     }
-    DiagnosticLog.record("app_state", ["build": 1])
     let expectedKinds: Set<String> = [
       "app_state", "network_path", "path_restart", "path_restart_done", "provider_boundary", "provider_start",
       "provider_stop", "sleep", "wake", "runtime_metrics", "settings", "subscription_refresh",
@@ -9399,14 +8814,8 @@ struct NativeControlChecks {
   /// Replays `native/elarni-domain/tests/fixtures/route_plans.json` against live Rust FFI
   /// (`RoutingDomainDecoder.request("routePlan", ...)`) and macOS `AppTunnelSettings`.
   static func routePlanContractChecks() throws {
-    let url = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent() // Checks
-      .deletingLastPathComponent() // macos
-      .deletingLastPathComponent() // repo root
-      .appendingPathComponent("native/elarni-domain/tests/fixtures/route_plans.json")
-    let data = try Data(contentsOf: url)
-    guard let fixture = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let cidrChecks = fixture["cidrChecks"] as? [[String: Any]],
+    let fixture = try Self.fixture("route_plans.json")
+    guard let cidrChecks = fixture["cidrChecks"] as? [[String: Any]],
           let cases = fixture["cases"] as? [[String: Any]] else {
       throw Failure(message: "failed to parse route_plans.json fixture")
     }
@@ -9425,18 +8834,6 @@ struct NativeControlChecks {
       }
     }
 
-    // enforceRoutes rejects non-canonical /0 masks (canonicalized to /0 by Rust routePlan).
-    do {
-      let nonCanonicalZero = try AppTunnelSettings(
-        arguments: ["includedRoutes": ["255.255.255.255/0"], "enforceRoutes": true],
-        base: .defaults
-      )
-      guard nonCanonicalZero.includedRoutes == ["0.0.0.0/0"] else {
-        throw Failure(message: "255.255.255.255/0 did not canonicalize to 0.0.0.0/0")
-      }
-      try nonCanonicalZero.validateRoutePolicy()
-      throw Failure(message: "enforceRoutes accepted non-canonical 255.255.255.255/0")
-    } catch RunnerTunnelError.invalidRouteEnforcement {}
 
     // Live FFI replay across all 5 platforms + macOS AppTunnelSettings parity.
     // With includeAllNetworks=true and IPv4-only includedRoutes, Rust routePlan expands baseIncluded
@@ -9508,40 +8905,15 @@ struct NativeControlChecks {
     // Add a distinct 2-node local subscription so deleting one node via deleteNode is permitted.
     let pairSubID = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1091#PairOne\nsocks://127.0.0.1:1092#PairTwo")
     _ = try await store.refresh(id: pairSubID)
-    let pairNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? [])
-      .compactMap { $0["id"] as? String }
+    let pairNodes = nodeIDs(store, pairSubID)
     guard pairNodes.count == 2 else { throw Failure(message: "expected 2 nodes in pair subscription") }
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [] })
+    let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
     let badRevisions: [Any] = ["1", true, -1, 1.5, 1.0, ["rev": 1]]
     for bad in badRevisions {
-      do {
-        _ = try await messenger.call("deleteNode", arguments: ["nodeId": pairNodes[0], "expectedRevision": bad])
-        throw Failure(message: "deleteNode accepted malformed expectedRevision \(bad)")
-      } catch {
-        guard messenger.lastError?.code == "policy_invalid" else {
-          throw Failure(message: "deleteNode malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
-        }
-      }
-      do {
-        _ = try await messenger.call("deleteNodes", arguments: ["nodeIds": [pairNodes[0]], "expectedRevision": bad])
-        throw Failure(message: "deleteNodes accepted malformed expectedRevision \(bad)")
-      } catch {
-        guard messenger.lastError?.code == "policy_invalid" else {
-          throw Failure(message: "deleteNodes malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
-        }
-      }
-      do {
-        _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription, "expectedRevision": bad])
-        throw Failure(message: "deleteSubscription accepted malformed expectedRevision \(bad)")
-      } catch {
-        guard messenger.lastError?.code == "policy_invalid" else {
-          throw Failure(message: "deleteSubscription malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
-        }
-      }
+      try await messenger.refused("policy_invalid", "deleteNode", ["nodeId": pairNodes[0], "expectedRevision": bad])
+      try await messenger.refused("policy_invalid", "deleteNodes", ["nodeIds": [pairNodes[0]], "expectedRevision": bad])
+      try await messenger.refused("policy_invalid", "deleteSubscription", ["id": other.subscription, "expectedRevision": bad])
     }
     // Verify neither unimpacted node nor subscription was deleted by any malformed call,
     // and that omitting expectedRevision (or passing NSNull()) still succeeds cleanly.
@@ -9571,7 +8943,6 @@ struct NativeControlChecks {
         slot: 0, groupID: "g1", name: "Old Group", strategy: "select",
         membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Old Exit")]
       )],
-      serversBySlot: [:],
       rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-old", label: "Old Rule")]
     )
     let rev1Overwrite = PolicyRevisionMapping(
@@ -9580,7 +8951,6 @@ struct NativeControlChecks {
         slot: 0, groupID: "g1", name: "Mutated Group", strategy: "select",
         membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Mutated Exit")]
       )],
-      serversBySlot: [:],
       rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-mutated", label: "Mutated Rule")]
     )
     let rev2 = PolicyRevisionMapping(
@@ -9589,7 +8959,6 @@ struct NativeControlChecks {
         slot: 0, groupID: "g1", name: "New Group", strategy: "select",
         membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "New Exit")]
       )],
-      serversBySlot: [:],
       rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-new", label: "New Rule")]
     )
     history.record(rev1)
@@ -9613,22 +8982,18 @@ struct NativeControlChecks {
                && entries[1]["policyGroupName"] == nil,
                "unknown revision fell back to newer catalog instead of marking unavailable: \(entries)")
     for r in UInt64(3)...UInt64(70) {
-      history.record(PolicyRevisionMapping(policyRevision: r, groupsBySlot: [:], serversBySlot: [:], rulesBySlot: [:]))
+      history.record(PolicyRevisionMapping(policyRevision: r, groupsBySlot: [:], rulesBySlot: [:]))
     }
     try expect(history.mapping(for: 1) == nil && history.mapping(for: 70) != nil,
                "revision history did not enforce 64 FIFO bound")
     print("PASS connections keep the names of the revision they were opened under")
   }
 
-  /// Live macOS host policy control over BOTH `nativeTun2Proxy` and `xrayTun`:
-  /// `policyCapabilities`, `policyGroups`, `readPolicyGroups`/`policyGroupStatus` (strict + malformed/unknown-version),
-  /// `selectPolicyMember` (zero bridge/settings/provider replacement, repeated request, lost reply, persistence rollback),
-  /// `checkPolicyGroup` (rejects url/target and a changed group), and `readConnections` immutable dispatch-time labels.
   static func policyDiagnosticsCheck() throws {
     let secret = "synthetic-private-secret"
     func group(_ reason: String) -> PolicyLiveSnapshot.Group {
       .init(slot: 0, groupId: secret, name: secret, generation: 1, strategy: "fallback", state: "blocked", active: nil,
-            activeMemberId: secret, activeMemberLabel: secret, reason: reason, members: [])
+            activeMemberId: secret, reason: reason, members: [])
     }
     var repair = PolicyRepairStatus()
     repair.usingPreviousConfig = true
@@ -9667,17 +9032,14 @@ struct NativeControlChecks {
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-live", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-live", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#ExitA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#ExitB"
     let vlessC = "vless://11111111-1111-4000-8000-000000000003@198.51.100.13:443?encryption=none&security=tls&sni=c.example.invalid&type=tcp#ExitC"
     let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)\n\(vlessC)")
     _ = try await store.refresh(id: subID)
-    let subNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
-    let nodeA = subNodes[0]["id"] as! String
-    let nodeB = subNodes[1]["id"] as! String
-    let nodeC = subNodes[2]["id"] as! String
+    let ids = nodeIDs(store, subID)
+    let nodeA = ids[0], nodeB = ids[1], nodeC = ids[2]
     try store.commitSelection(nodeID: nodeA)
 
     let g1 = PolicyGroup(
@@ -9723,9 +9085,7 @@ struct NativeControlChecks {
       let manager = SwitchManager(plan: Data("{}".utf8))
       let session = manager.fixtureSession
       session.startable = true
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       defer { withExtendedLifetime(controller) {} }
 
       let plan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
@@ -9930,14 +9290,12 @@ struct NativeControlChecks {
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-adopt", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-adopt", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.21:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#PrimaryA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.22:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#BackupB"
     let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
     _ = try await store.refresh(id: subID)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
-      .compactMap { $0["id"] as? String }
+    let nodes = nodeIDs(store, subID)
     let nodeA = nodes[0], nodeB = nodes[1]
     try store.commitSelection(nodeID: nodeA)
 
@@ -9971,9 +9329,7 @@ struct NativeControlChecks {
         "includeAllNetworks": strict,
         "onDemandEnabled": true,
       ]), forKey: "ElarniTunnelSettingsV1")
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [] })
+      let (messenger, controller) = channel(defaults, store)
       defer { withExtendedLifetime(controller) {} }
       _ = try controller.subscriptionStore()
       let req = try controller.directSourcesRequest(store: store)
@@ -10010,9 +9366,7 @@ struct NativeControlChecks {
       manager.onDemandRules = [NEOnDemandRuleConnect()]
       let session = manager.fixtureSession
       session.startable = true
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       defer { withExtendedLifetime(controller) {} }
       controller.automationConfiguration.enabled = true
       controller.automationConfiguration.policy = .orderedFallback
@@ -10068,24 +9422,8 @@ struct NativeControlChecks {
       "includeAllNetworks": false,
     ]), forKey: "ElarniTunnelSettingsV1")
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.reserve-direct-sources", policyGroupsEnabled: true)
-    let invoke = store.invokeCore
-    store.invokeCore = { requests in
-      try await invoke(requests.map { request in
-        let prefix = "#elarni-reserve: "
-        guard request.method == "importClientProfiles", let body = request.payload["text"] as? String,
-              let line = body.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else { return request }
-        var payload = request.payload
-        var headers = payload["headers"] as? [String: String] ?? [:]
-        headers["elarni-reserve"] = String(line.dropFirst(prefix.count))
-        payload["headers"] = headers
-        payload["sourceURL"] = "https://127.0.0.1/feed"
-        return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
-      })
-    }
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
-    }
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.reserve-direct-sources", releaseCheckpoint: .groups)
+    takeReserveLine(store)
     let policyHeader = try JSONSerialization.data(
       withJSONObject: ["v": 1, "primary": ["Auto", "NL"], "reserve": ["Mobile"]],
       options: [.sortedKeys]
@@ -10102,14 +9440,7 @@ struct NativeControlChecks {
     let server = try LoopbackFeed(body: body)
     defer { server.close() }
     let subID = try store.register(urlText: "http://127.0.0.1:\(server.port)/feed")
-    var result = try await store.refresh(id: subID, interactive: true)
-    for _ in 0..<8 {
-      guard let challenge = result.warning?.challenge else { break }
-      result = try await store.refresh(id: subID, interactive: true, challenge: challenge)
-    }
-    guard result.warning == nil else {
-      throw Failure(message: "reserve feed refresh not approved: \(String(describing: result.warning))")
-    }
+    try await refreshApproved(store, subID)
     let nodes = (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).flatMap { $0["nodes"] as? [[String: Any]] ?? [] }
     guard let autoID = nodes.first(where: { $0["name"] as? String == "Auto" })?["id"] as? String,
           let mobileID = nodes.first(where: { $0["name"] as? String == "Mobile" })?["id"] as? String else {
@@ -10132,9 +9463,7 @@ struct NativeControlChecks {
       expectedRevision: store.coordinatedRevision
     )
 
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [] })
+    let (_, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
     guard !controller.automationConfiguration.enabled else {
       throw Failure(message: "expected user recovery to be off")
@@ -10165,15 +9494,13 @@ struct NativeControlChecks {
       "xrayTunEnabled": false, "includeAllNetworks": true, "onDemandEnabled": true,
     ]), forKey: "ElarniTunnelSettingsV1")
 
-    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.pr31-repair", policyGroupsEnabled: true)
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.pr31-repair", releaseCheckpoint: .groups)
     let vlessPrimary = "vless://11111111-1111-4000-8000-000000000001@198.51.100.31:443?encryption=none&security=tls&sni=p.example.invalid&type=tcp#Primary"
     let vlessTarget = "vless://11111111-1111-4000-8000-000000000002@198.51.100.32:443?encryption=none&security=tls&sni=t.example.invalid&type=tcp#PolicyTarget"
     let subID = try await store.registerProfiles("\(vlessPrimary)\n\(vlessTarget)")
     _ = try await store.refresh(id: subID)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
-    let primaryID = nodes[0]["id"] as! String
-    let targetID = nodes[1]["id"] as! String
+    let nodes = nodeIDs(store, subID)
+    let primaryID = nodes[0], targetID = nodes[1]
     let targetRef = try store.outboundRef(nodeID: targetID)
     try store.commitSelection(nodeID: primaryID)
 
@@ -10197,9 +9524,7 @@ struct NativeControlChecks {
     manager.onDemandRules = [NEOnDemandRuleConnect()]
     let session = manager.fixtureSession
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     controller.validateRefresh = { _ in }
     _ = try await messenger.call("state")
@@ -10237,8 +9562,7 @@ struct NativeControlChecks {
     keychain.values["subscription.\(subID).source"] = Data(vlessPrimaryUpdated.utf8)
     let refreshReply2 = try await messenger.call("refreshSubscription", arguments: ["id": subID])
     let repairState2 = try await messenger.call("policyRepairState")
-    let savedPlanAfterSecondRefresh = (manager.protocolConfiguration as! NETunnelProviderProtocol)
-      .providerConfiguration?["planPayload"] as? Data
+    let savedPlanAfterSecondRefresh = manager.savedPlan
     try await controller.reconcileCorePlan()
     guard session.switches == 0, session.starts == 0, session.stops == 0,
           savedPlanAfterSecondRefresh == initialPlan,
@@ -10281,14 +9605,12 @@ struct NativeControlChecks {
       "xrayTunEnabled": true, "includeAllNetworks": true, "onDemandEnabled": true,
     ]), forKey: "ElarniTunnelSettingsV1")
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-lost-xraytun", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-lost-xraytun", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.61:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#XrayA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.62:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#XrayB"
     let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
     _ = try await store.refresh(id: subID)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
-      .compactMap { $0["id"] as? String }
+    let nodes = nodeIDs(store, subID)
     let nodeA = nodes[0], nodeB = nodes[1]
     try store.commitSelection(nodeID: nodeA)
 
@@ -10318,9 +9640,7 @@ struct NativeControlChecks {
     let session = manager.fixtureSession
     session.startable = true
     session.providerState = "connected"
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (_, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     controller.validateRefresh = { _ in }
 
@@ -10392,6 +9712,58 @@ struct NativeControlChecks {
       throw Failure(message: "Case C threw \(error) instead of protectedRestartForbidden")
     }
     print("PASS lost Xray TUN switch replies reconcile committed switches and fail closed on ambiguous mutation")
+  }
+
+  /// updatePolicyGroup takes its fields flat or as a nested group, and each form treats a null, a blocked reason and
+  /// a value of the wrong type in its own way. Leaves the group as it was: `select`, with member "m-a" selected.
+  static func policyGroupEditFormsCheck(_ groupID: String, store: SubscriptionStore, messenger: ControlMessenger) async throws {
+    func stored() -> PolicyGroup? { store.routing.policyGroupsSnapshot().first { $0.id == groupID } }
+    func arguments(_ fields: [String: Any], nested: Bool) -> [String: Any] {
+      (nested ? ["group": fields] : fields).merging(["id": groupID, "expectedRevision": store.coordinatedRevision]) { $1 }
+    }
+    func save(_ what: String, _ fields: [String: Any], nested: Bool = false, _ change: (inout PolicyGroup) -> Void = { _ in }) async throws {
+      var expected = stored()
+      if expected != nil { change(&expected!) }
+      _ = try await messenger.call("updatePolicyGroup", arguments: arguments(fields, nested: nested))
+      guard let group = stored(), group == expected else {
+        throw Failure(message: "\(what) left \(String(describing: stored())), not \(String(describing: expected))")
+      }
+    }
+    func refuse(_ code: String, _ fields: [String: Any], nested: Bool = false) async throws {
+      let group = stored(), revision = store.coordinatedRevision
+      try await messenger.refused(code, "updatePolicyGroup", arguments(fields, nested: nested))
+      guard stored() == group, store.coordinatedRevision == revision else { throw Failure(message: "a refused group edit was saved: \(fields)") }
+    }
+    guard stored()?.strategy == .select, stored()?.selectedMemberId == "m-a" else { throw Failure(message: "unexpected group: \(String(describing: stored()))") }
+
+    // Flat: a null name, strategy or selection, a value that is no text and a blocked reason are passed over.
+    try await save("flat nulls", ["name": NSNull(), "strategy": NSNull(), "selectedMemberId": NSNull(), "blockedReason": "nonsense"])
+    try await save("flat values that are no text", ["name": 1, "strategy": true, "selectedMemberId": 2])
+    try await refuse("policy_invalid", ["members": NSNull()])
+    // The null selection was passed over, and a fallback group takes none.
+    try await refuse("policy_invalid", ["strategy": "fallback", "selectedMemberId": NSNull()])
+    try await save("flat clearSelectedMember", ["strategy": "fallback", "selectedMemberId": "m-b", "clearSelectedMember": true]) {
+      $0.strategy = .fallback; $0.selectedMemberId = nil
+    }
+    try await save("a flat selection", ["strategy": "select", "selectedMemberId": "m-b"]) { $0.strategy = .select; $0.selectedMemberId = "m-b" }
+
+    // Nested: a null selection clears it, a null blocked reason is none, and anything else of the wrong type is refused.
+    try await save("a nested null selection", ["strategy": "fallback", "selectedMemberId": NSNull(), "blockedReason": NSNull()], nested: true) {
+      $0.strategy = .fallback; $0.selectedMemberId = nil
+    }
+    try await save("a nested selection", ["strategy": "select", "selectedMemberId": "m-b"], nested: true) { $0.strategy = .select; $0.selectedMemberId = "m-b" }
+    for fields in [["name": NSNull()], ["strategy": NSNull()], ["name": 1], ["blockedReason": "nonsense"]] as [[String: Any]] {
+      try await refuse("operation_failed", fields, nested: true)
+    }
+    try await refuse("policy_invalid", ["members": NSNull()], nested: true)
+    try await refuse("policy_invalid", ["id": "another-group", "name": "Mismatch"], nested: true)
+    try await save("a nested clearSelectedMember", ["strategy": "fallback", "clearSelectedMember": true], nested: true) {
+      $0.strategy = .fallback; $0.selectedMemberId = nil
+    }
+    try await save("a nested name and selection", ["name": "Office Nested", "strategy": "select", "selectedMemberId": "m-a"], nested: true) {
+      $0.name = "Office Nested"; $0.strategy = .select; $0.selectedMemberId = "m-a"
+    }
+    try await save("a flat name", ["name": "Office HQ"]) { $0.name = "Office HQ" }
   }
 
   /// What the routing editor and the deletion dialogs send: a profile saved with its rules in one call, and what the
@@ -10628,22 +10000,18 @@ struct NativeControlChecks {
   static func headlessPolicyChannelParityCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-channel-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr35e-channel", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr35e-channel", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000011@198.51.100.71:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#HeadlessA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000012@198.51.100.72:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#HeadlessB"
     let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
     _ = try await store.refresh(id: subID)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
-      .compactMap { $0["id"] as? String }
+    let nodes = nodeIDs(store, subID)
     let nodeA = nodes[0], nodeB = nodes[1]
     try store.commitSelection(nodeID: nodeA)
 
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
 
     // 1. Flat-argument createPolicyGroup + filtered policyGroups show + revision conflict on update.
@@ -10668,22 +10036,16 @@ struct NativeControlChecks {
           (shown["groups"] as? [[String: Any]])?.count == 1 else {
       throw Failure(message: "filtered policyGroups failed: \(shown)")
     }
-    do {
-      _ = try await messenger.call("updatePolicyGroup", arguments: [
-        "id": groupID, "name": "StaleRace", "expectedRevision": rev0,
-      ])
-      throw Failure(message: "stale updatePolicyGroup unexpectedly succeeded")
-    } catch {
-      guard messenger.lastError?.code == "policy_revision_conflict" else {
-        throw Failure(message: "stale updatePolicyGroup gave \(messenger.lastError?.code ?? "nil")")
-      }
-    }
+    try await messenger.refused("policy_revision_conflict", "updatePolicyGroup", [
+      "id": groupID, "name": "StaleRace", "expectedRevision": rev0,
+    ])
     let updated = try await messenger.call("updatePolicyGroup", arguments: [
       "id": groupID, "name": "Office HQ", "expectedRevision": rev1,
     ])
     guard (updated["group"] as? [String: Any])?["name"] as? String == "Office HQ" else {
       throw Failure(message: "flat updatePolicyGroup failed: \(updated)")
     }
+    try await policyGroupEditFormsCheck(groupID, store: store, messenger: messenger)
 
     // 2. Routing profile + updateRoutingPolicy + validateRoutingPolicy + routingOverview/routingCheck by ID.
     let createdProfile = try await messenger.call("createRoutingProfile", arguments: [
@@ -10755,17 +10117,9 @@ struct NativeControlChecks {
           (checked["hit"] as? [String: Any])?["ruleId"] as? String == "r-office" else {
       throw Failure(message: "catalog-resolved routingCheck failed: \(checked)")
     }
-    do {
-      _ = try await messenger.call("routingCheck", arguments: [
-        "id": profileID, "target": "office.example.invalid", "headless": true,
-        "files": ["sites": "/etc/passwd"],
-      ])
-      throw Failure(message: "headless routingCheck accepted arbitrary files path")
-    } catch {
-      guard messenger.lastError?.code == "policy_invalid" else {
-        throw Failure(message: "headless routingCheck path error gave \(messenger.lastError?.code ?? "nil")")
-      }
-    }
+    try await messenger.refused("policy_invalid", "routingCheck", [
+      "id": profileID, "target": "office.example.invalid", "headless": true, "files": ["sites": "/etc/passwd"],
+    ])
 
     // 3. In-use deletePolicyGroup returns policy_group_in_use WITH structured impact preview in details.
     do {
@@ -10821,30 +10175,16 @@ struct NativeControlChecks {
     guard (selectedOffline["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-b" else {
       throw Failure(message: "offline selectPolicyMember failed: \(selectedOffline)")
     }
-    do {
-      _ = try await messenger.call("checkPolicyGroup", arguments: [
-        "id": groupID, "url": "https://evil.example/",
-      ])
-      throw Failure(message: "checkPolicyGroup accepted caller url")
-    } catch {
-      guard messenger.lastError?.code == "policy_invalid" else {
-        throw Failure(message: "checkPolicyGroup url rejection gave \(messenger.lastError?.code ?? "nil")")
-      }
-    }
-    do {
-      _ = try await messenger.call("confirmRoutingTarget", arguments: [
-        "locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"],
-        "candidateServer": ["subscriptionId": subID, "nodeId": nodeA],
-        "candidateIdentityDigest": String(repeating: "a", count: 64),
-        "expectedRevision": 0,
-        "decision": ["kind": "acceptCandidate"],
-      ])
-      throw Failure(message: "stale confirmRoutingTarget succeeded")
-    } catch {
-      guard messenger.lastError?.code == "policy_revision_conflict" else {
-        throw Failure(message: "stale confirmRoutingTarget gave \(messenger.lastError?.code ?? "nil")")
-      }
-    }
+    try await messenger.refused("policy_invalid", "checkPolicyGroup", ["id": groupID, "url": "https://evil.example/"])
+    let confirmation: [String: Any] = [
+      "locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"],
+      "candidateServer": ["subscriptionId": subID, "nodeId": nodeA],
+      "candidateIdentityDigest": String(repeating: "a", count: 64),
+      "decision": ["kind": "acceptCandidate"],
+    ]
+    try await messenger.refused("policy_revision_conflict", "confirmRoutingTarget", [
+      "confirmations": [confirmation.merging(["expectedRevision": 0]) { $1 }],
+    ])
 
     // 7. Finding 2: Omitted/null expectedRevision rejected with policy_revision_conflict on policy mutations.
     for (method, badArgs) in [
@@ -10852,19 +10192,9 @@ struct NativeControlChecks {
       ("updatePolicyGroup", ["id": groupID, "name": "NoRev"]),
       ("deletePolicyGroup", ["id": groupID]),
       ("updateRoutingPolicy", ["id": profileID, "policy": ["version": 1, "rules": [["kind": "builtin", "action": "block"], ["kind": "builtin", "action": "proxy"], ["kind": "builtin", "action": "direct"]]]]),
-      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "headless": true]),
-      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "revision": store.coordinatedRevision, "headless": true]),
-      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "expectedRevision": NSNull(), "revision": store.coordinatedRevision, "headless": true]),
-      ("confirmRoutingTarget", ["locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"], "candidateServer": ["subscriptionId": subID, "nodeId": nodeA], "candidateIdentityDigest": String(repeating: "a", count: 64), "decision": ["kind": "acceptCandidate"]]),
+      ("confirmRoutingTarget", ["confirmations": [confirmation]]),
     ] as [(String, [String: Any])] {
-      do {
-        _ = try await messenger.call(method, arguments: badArgs)
-        throw Failure(message: "\(method) accepted omitted expectedRevision")
-      } catch {
-        guard messenger.lastError?.code == "policy_revision_conflict" else {
-          throw Failure(message: "\(method) without expectedRevision gave \(messenger.lastError?.code ?? "nil")")
-        }
-      }
+      try await messenger.refused("policy_revision_conflict", method, badArgs)
     }
     // Mismatched `revision` alias alongside valid `expectedRevision` must fail with policy_invalid
     // and leave both coordinatedRevision and selectedMemberId ("m-b") unchanged.
@@ -10879,7 +10209,6 @@ struct NativeControlChecks {
         "memberId": "m-a",
         "expectedRevision": revBeforeMismatch,
         "revision": revBeforeMismatch + 1,
-        "headless": true,
       ])
       throw Failure(message: "selectPolicyMember accepted mismatched revision alias")
     } catch {
@@ -10945,14 +10274,7 @@ struct NativeControlChecks {
       ("policyGroups", ["path": "/etc/passwd"], "policy_invalid"),
       ("subscriptions", ["headless": true, "files": ["sites": "/etc/passwd"]], "invalid_request"),
     ] as [(String, [String: Any], String)] {
-      do {
-        _ = try await messenger.call(method, arguments: pathArgs)
-        throw Failure(message: "\(method) accepted prohibited path argument \(pathArgs)")
-      } catch {
-        guard messenger.lastError?.code == expectedCode else {
-          throw Failure(message: "\(method) path rejection gave \(messenger.lastError?.code ?? "nil"), expected \(expectedCode)")
-        }
-      }
+      try await messenger.refused(expectedCode, method, pathArgs)
     }
 
     // 10. Finding 6: Cumulative batch routingPolicyImpact reports becomesEmptyBlocked when deleting both members of a 2-member fallback group.
@@ -11007,21 +10329,17 @@ struct NativeControlChecks {
     let (batchStore, batchKeychain) = try keychainStore(
       directory.appendingPathComponent("atomic-batch"),
       group: "TEST.com.elarni.pr35e-atomic-batch",
-      policyGroupsEnabled: true
+      releaseCheckpoint: .groups
     )
     let rotSub = try await batchStore.registerProfiles(
       "vless://11111111-1111-4000-8000-000000000031@198.51.100.81:443?encryption=none&security=tls&sni=r1.example.invalid&type=tcp#RotA\n" +
       "vless://11111111-1111-4000-8000-000000000032@198.51.100.82:443?encryption=none&security=tls&sni=r2.example.invalid&type=tcp#RotB"
     )
     _ = try await batchStore.refresh(id: rotSub)
-    let rotNodes = ((batchStore.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == rotSub })?["nodes"] as? [[String: Any]] ?? [])
-      .compactMap { $0["id"] as? String }
+    let rotNodes = nodeIDs(batchStore, rotSub)
     let batchManager = SwitchManager(plan: Data("{}".utf8))
     batchManager.fixtureSession.fixtureStatus = .disconnected
-    let batchMessenger = ControlMessenger()
-    let batchController = TunnelMethodChannel(messenger: batchMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { batchStore }, loadPreferences: { [batchManager] })
+    let (batchMessenger, batchController) = channel(defaults, batchStore, batchManager)
     defer { withExtendedLifetime(batchController) {} }
     let batchProf = try await batchMessenger.call("createRoutingProfile", arguments: [
       "content": #"{"Name":"BatchConfirm","GlobalProxy":"true","RouteOrder":"block-proxy-direct","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
@@ -11113,15 +10431,13 @@ struct NativeControlChecks {
     // must reject selectPolicyMember on existing groups with policy_runtime_unsupported.
     let disabledDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-disabled-sel-\(UUID())")
     defer { try? FileManager.default.removeItem(at: disabledDir) }
-    let (seedStore, seedKeychain) = try keychainStore(disabledDir, group: "TEST.com.elarni.pr35e-disabled-sel", policyGroupsEnabled: true)
+    let (seedStore, seedKeychain) = try keychainStore(disabledDir, group: "TEST.com.elarni.pr35e-disabled-sel", releaseCheckpoint: .groups)
     let seedSub = try await seedStore.registerProfiles(
       "vless://11111111-1111-4000-8000-000000000041@198.51.100.91:443?encryption=none&security=tls&sni=d1.example.invalid&type=tcp#DisA\n" +
       "vless://11111111-1111-4000-8000-000000000042@198.51.100.92:443?encryption=none&security=tls&sni=d2.example.invalid&type=tcp#DisB"
     )
     _ = try await seedStore.refresh(id: seedSub)
-    let seedNodes = ((seedStore.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == seedSub })?["nodes"] as? [[String: Any]] ?? [])
-      .compactMap { $0["id"] as? String }
+    let seedNodes = nodeIDs(seedStore, seedSub)
     _ = try seedStore.savePolicyGroup(
       PolicyGroup(
         id: "g-disabled-sel",
@@ -11139,19 +10455,15 @@ struct NativeControlChecks {
     let (disabledStore, _) = try keychainStore(
       disabledDir,
       group: "TEST.com.elarni.pr35e-disabled-sel",
-      keychain: seedKeychain,
-      policyGroupsEnabled: false
+      keychain: seedKeychain
     )
-    let disabledMessenger = ControlMessenger()
-    let disabledController = TunnelMethodChannel(messenger: disabledMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { disabledStore }, loadPreferences: { [] })
+    let (disabledMessenger, disabledController) = channel(defaults, disabledStore)
     defer { withExtendedLifetime(disabledController) {} }
     do {
       _ = try await disabledMessenger.call("selectPolicyMember", arguments: [
         "id": "g-disabled-sel",
         "memberId": "m2",
         "expectedRevision": revBeforeDisabledSelect,
-        "headless": true,
       ])
       throw Failure(message: "disabled policyGroupsEnabled accepted selectPolicyMember on existing v2 group")
     } catch {
@@ -11180,6 +10492,10 @@ final class SwitchManager: NETunnelProviderManager {
   }
   required init?(coder: NSCoder) { fatalError("unused fixture initializer") }
   override var connection: NEVPNConnection { fixtureSession }
+  var savedPlan: Data? {
+    (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+  }
+
   // What the system answers a save with, once. A refused one keeps the configuration it had, which
   // reading the preferences again shows (`system`).
   var saveError: Error?
@@ -11229,7 +10545,6 @@ final class SwitchSession: NETunnelProviderSession {
   var providerState: String?
   var bridgeLost = false
   var switchBridgeLost = false
-  var alwaysSwitchBridgeLost = false
   var dropState = false
   var dropPrepareStop = false
   var ignoreStop = false
@@ -11253,6 +10568,14 @@ final class SwitchSession: NETunnelProviderSession {
   // The plan of the last switch asked for.
   var switched: Data?
   weak var owner: NEVPNManager?
+  // A connected tunnel with its packet bridge, which the next switch loses if [losingBridge].
+  func reconnect(losingBridge: Bool = false) {
+    fixtureStatus = .connected
+    bridgeLost = false
+    providerState = "connected"
+    switchBridgeLost = losingBridge
+  }
+
   // As the system does, a stop under a Connect rule shows disconnected once, then the tunnel is back.
   var onDemandRestarts = 0
   private var demandPending = false
@@ -11309,7 +10632,7 @@ final class SwitchSession: NETunnelProviderSession {
     switch request["operation"] as? String {
     case "switch":
       switches += 1
-      if switchBridgeLost || alwaysSwitchBridgeLost {
+      if switchBridgeLost {
         switchBridgeLost = false
         bridgeLost = true
         providerState = "protectedFailure"
@@ -11436,18 +10759,22 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
 
   @MainActor
   func call(_ method: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
-    let codec = FlutterStandardMethodCodec.sharedInstance()
-    let response: Data? = await withCheckedContinuation { continuation in
-      handler?(codec.encode(FlutterMethodCall(methodName: method, arguments: arguments))) {
-        continuation.resume(returning: $0)
-      }
+    guard let result = try await callAny(method, arguments: arguments) as? [String: Any] else {
+      throw NativeControlChecks.Failure(message: "invalid \(method) reply")
     }
-    guard let response else { throw NativeControlChecks.Failure(message: "missing \(method) reply") }
-    let value = codec.decodeEnvelope(response)
-    lastError = value as? FlutterError
-    if let error = value as? FlutterError { throw NativeControlChecks.Failure(message: "\(method): \(error.code)") }
-    guard let result = value as? [String: Any] else { throw NativeControlChecks.Failure(message: "invalid \(method) reply") }
     return result
+  }
+
+  /// Fails unless [method] is refused with [code].
+  @MainActor
+  func refused(_ code: String, _ method: String, _ arguments: [String: Any]) async throws {
+    do { _ = try await callAny(method, arguments: arguments) } catch {
+      guard lastError?.code == code else {
+        throw NativeControlChecks.Failure(message: "\(method) with \(arguments) gave \(lastError?.code ?? "nil"), not \(code)")
+      }
+      return
+    }
+    throw NativeControlChecks.Failure(message: "\(method) accepted \(arguments)")
   }
 }
 

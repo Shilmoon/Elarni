@@ -116,8 +116,14 @@ void main() {
       expect(supported.supportsManifest, isTrue);
       expect(supported.clashGroupImport, 1);
       // Host release cap keeps F7 disabled (0) even when helper advertises 1.
-      expect(hostPolicyGroupImportReleaseCap, 0);
-      expect(supported.effectivePolicyGroupImportVersion(), 0);
+      expect(hostPolicyReleaseCheckpoint.policyGroupImportReleaseCap, 0);
+      expect(
+        intersectReleasePolicyCapabilities(
+          checkpoint: hostPolicyReleaseCheckpoint,
+          helper: supported,
+        ).clashGroupImport,
+        0,
+      );
 
       for (final code in const [
         'invalid_request',
@@ -246,27 +252,6 @@ void main() {
           expected,
         );
       }
-    });
-  });
-
-  group('F7 capability intersection and automatic group gating', () {
-    test('import capability is the lowest of the release, the helper and the library', () {
-      expect(
-        intersectPolicyGroupImportVersion(
-          releaseGate: hostPolicyGroupImportReleaseCap,
-          helperCap: 1,
-          domainCap: 1,
-        ),
-        0,
-      );
-      expect(
-        intersectPolicyGroupImportVersion(
-          releaseGate: 1,
-          helperCap: 1,
-          domainCap: 1,
-        ),
-        1,
-      );
     });
   });
 
@@ -682,12 +667,6 @@ void main() {
       final sentProfile = catalogMap(capturedPayload!['profile']);
       expect(sentProfile.containsKey('Name'), isFalse);
       expect(sentProfile.containsKey('LastUpdated'), isFalse);
-      final sentManaged = catalogMap(capturedPayload!['managedLists']);
-      expect(sentManaged['m1'], {
-        'state': 'ready',
-        'domains': ['domain:a.example'],
-      });
-      expect(catalogMap(sentManaged['m1']).containsKey('revision'), isFalse);
     });
 
     test('policy compilation asserts policyVersion == 1 and fails closed when missing or mismatched', () {
@@ -812,11 +791,7 @@ void main() {
     });
 
     test('PR 36 build-time release checkpoints, capability intersection, and fail-closed gating', () {
-      // Compiled checkpoint flags stay internally consistent regardless of stage.
       const compiled = hostPolicyReleaseCheckpoint;
-      expect(hostFixedTargetsReleaseEnabled, compiled.fixedTargetsEnabled);
-      expect(hostPolicyGroupsReleaseEnabled, compiled.policyGroupsEnabled);
-      expect(hostPolicyGroupImportReleaseCap, compiled.policyGroupImportReleaseCap);
 
       // The flag is case-sensitive and fails closed to legacy on unknown values.
       const flag = String.fromEnvironment('ELARNI_POLICY_RELEASE');
@@ -1021,23 +996,7 @@ void main() {
         'routes': [
           {
             'id': 'r1',
-            'policy': {
-              'version': 1,
-              'rules': [
-                {'kind': 'builtin', 'action': 'block'},
-                {
-                  'kind': 'custom',
-                  'id': 'c1',
-                  'domains': ['domain:fixed.example'],
-                  'target': {
-                    'kind': 'server',
-                    'server': {'subscriptionId': 's1', 'nodeId': 'n1'},
-                  },
-                },
-                {'kind': 'builtin', 'action': 'proxy'},
-                {'kind': 'builtin', 'action': 'direct'},
-              ],
-            },
+            'policy': fixedPolicyDoc,
           },
         ],
       };

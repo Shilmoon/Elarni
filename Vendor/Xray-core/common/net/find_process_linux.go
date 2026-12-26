@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -149,14 +148,12 @@ func formatLittleEndianString(addr net.IP, port Port, mapped bool) (string, erro
 	}
 
 	// procfs prints each native-endian uint32 separately, including IPv6.
-	// Copy first: net.IP.To4/To16 may alias the caller's address.
-	ipBytes = append([]byte(nil), ipBytes...)
+	var b strings.Builder
 	for i := 0; i < len(ipBytes); i += 4 {
-		binary.NativeEndian.PutUint32(ipBytes[i:i+4], binary.BigEndian.Uint32(ipBytes[i:i+4]))
+		fmt.Fprintf(&b, "%08X", binary.NativeEndian.Uint32(ipBytes[i:i+4]))
 	}
-	portHex := fmt.Sprintf("%04X", uint16(port))
-	ipHex := strings.ToUpper(hex.EncodeToString(ipBytes))
-	return fmt.Sprintf("%s:%s", ipHex, portHex), nil
+	fmt.Fprintf(&b, ":%04X", uint16(port))
+	return b.String(), nil
 }
 
 // socketQuery is one lookup's socket. Its batch fills in inode and pid, then closes done.

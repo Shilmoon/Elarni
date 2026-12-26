@@ -106,40 +106,6 @@
         "expectedManagedError": "The download failed. Check this device’s network, then retry.",
         "expectedManagedStatus": [{"id": "broken-list", "error": "refresh"}, {"id": "gated-list", "error": "authorization"}]
       }
-    ],
-    "legacyInputs": [
-      {
-        "name": "macos_managedStatus_only_authorization",
-        "profile": {"id": "r1", "name": "R1", "source": "subscription", "providerSubscriptionId": "sub-1", "edited": false, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedStatus": [{"id": "ok", "lastSuccessfulFetch": 1700000100.0, "error": null}, {"id": "gated", "lastSuccessfulFetch": null, "error": "authorization"}]},
-        "expectedSource": "subscription",
-        "expectedManagedErrorCode": "approval_required",
-        "expectedManagedError": "This source needs approval before it can be contacted.",
-        "expectedManagedStatusCount": 2
-      },
-      {
-        "name": "macos_managedStatus_only_refresh",
-        "profile": {"id": "r2", "name": "R2", "source": "manual", "providerSubscriptionId": null, "edited": false, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedStatus": [{"id": "broken", "lastSuccessfulFetch": null, "error": "refresh"}]},
-        "expectedSource": "manual",
-        "expectedManagedErrorCode": "fetch_failed",
-        "expectedManagedError": "The download failed. Check this device’s network, then retry.",
-        "expectedManagedStatusCount": 1
-      },
-      {
-        "name": "windows_managedError_without_managedStatus",
-        "profile": {"id": "r3", "name": "R3", "source": "provider", "providerSubscriptionId": "sub-1", "edited": false, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedError": "This source needs approval before it can be contacted.", "managedErrorCode": "approval_required"},
-        "expectedSource": "subscription",
-        "expectedManagedErrorCode": "approval_required",
-        "expectedManagedError": "This source needs approval before it can be contacted.",
-        "expectedManagedStatusCount": 0
-      },
-      {
-        "name": "custom_managed_error_code_preserved",
-        "profile": {"id": "r4", "name": "R4", "source": "local", "providerSubscriptionId": null, "edited": true, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedError": "native list text", "managedErrorCode": "route_model_too_large"},
-        "expectedSource": "manual",
-        "expectedManagedErrorCode": "route_model_too_large",
-        "expectedManagedError": "native list text",
-        "expectedManagedStatusCount": 0
-      }
     ]
   },
   "cliProfilesProjection": {

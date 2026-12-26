@@ -48,13 +48,6 @@ func xdnsStream(stream *conf.StreamConfig) bool {
 	return false
 }
 
-// xdnsLiteralJSON decodes strict JSON with its number literals kept.
-func xdnsLiteralJSON(raw []byte) (any, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	return decodeStrictJSONFrom(decoder)
-}
-
 // xdnsLinkNumber is a decimal integer with no sign and no leading zero.
 var xdnsLinkNumber = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
 
@@ -96,7 +89,7 @@ func xdnsLinkProfile(u *url.URL) (raw []byte, name string, err error) {
 	if _, err := strictFinalMask(text); err != nil {
 		return nil, "", err
 	}
-	mask, err := xdnsLiteralJSON([]byte(text))
+	mask, err := DecodeStrictJSONNumbers([]byte(text))
 	if err != nil || !xdnsLinkFinalMask(mask) {
 		return refuse("the FinalMask is not an XDNS mask")
 	}
@@ -138,7 +131,7 @@ func xdnsLinkProfile(u *url.URL) (raw []byte, name string, err error) {
 // the link says all of the profile: converting it gives the same profile back, the outbound's
 // tag aside. The mask is written as the profile writes it, key order included.
 func xdnsShareLink(raw []byte) (string, bool) {
-	value, err := xdnsLiteralJSON(raw)
+	value, err := DecodeStrictJSONNumbers(raw)
 	root, _ := value.(map[string]any)
 	outbound, one := xdnsOne(root["outbounds"])
 	var written struct {
@@ -186,7 +179,7 @@ func xdnsShareLink(raw []byte) (string, bool) {
 	if err != nil || convertedName != name {
 		return "", false
 	}
-	again, err := xdnsLiteralJSON(converted)
+	again, err := DecodeStrictJSONNumbers(converted)
 	delete(root, "remarks")
 	outbound["tag"] = "proxy"
 	if err != nil || !reflect.DeepEqual(again, any(root)) {

@@ -460,17 +460,10 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
               Size(_menuWidth, _maxMenuHeight),
             ),
             padding: const WidgetStatePropertyAll(EdgeInsets.all(_menuPadding)),
-            backgroundColor: WidgetStatePropertyAll(scheme.surface),
-            surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-            elevation: const WidgetStatePropertyAll(2),
             shadowColor: WidgetStatePropertyAll(
               ElarniPalette.shadow
                   .of(Theme.of(context).brightness)
                   .withValues(alpha: .3),
-            ),
-            side: WidgetStatePropertyAll(BorderSide(color: scheme.outline)),
-            shape: WidgetStatePropertyAll(
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
           ),
           menuChildren: [
@@ -561,12 +554,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                   ),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   textStyle: textStyle,
-                  foregroundColor: scheme.onSurface,
-                  backgroundColor: scheme.surfaceContainerLow,
                   side: BorderSide(color: widget.borderColor ?? scheme.outline),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
                 ),
                 child: Row(
                   children: [
@@ -1783,6 +1771,16 @@ class ElarniShell extends StatelessWidget {
                 ],
               ),
             );
+            final destinations = [
+              (DesktopPage.home, CupertinoIcons.house, l10n.home),
+              (
+                DesktopPage.subscriptions,
+                CupertinoIcons.rectangle_stack,
+                l10n.subscriptions,
+              ),
+              (DesktopPage.routing, CupertinoIcons.arrow_branch, l10n.routing),
+              (DesktopPage.settings, CupertinoIcons.gear_alt, l10n.settings),
+            ];
             // As on the phone apps, a narrow window keeps its pages in reach
             // of the bottom edge.
             final bottomBar = Container(
@@ -1792,24 +1790,7 @@ class ElarniShell extends StatelessWidget {
               ),
               child: Row(
                 children: [
-                  for (final (target, icon, label) in [
-                    (DesktopPage.home, CupertinoIcons.house, l10n.home),
-                    (
-                      DesktopPage.subscriptions,
-                      CupertinoIcons.rectangle_stack,
-                      l10n.subscriptions,
-                    ),
-                    (
-                      DesktopPage.routing,
-                      CupertinoIcons.arrow_branch,
-                      l10n.routing,
-                    ),
-                    (
-                      DesktopPage.settings,
-                      CupertinoIcons.gear_alt,
-                      l10n.settings,
-                    ),
-                  ])
+                  for (final (target, icon, label) in destinations)
                     Expanded(
                       child: Center(child: destination(target, icon, label)),
                     ),
@@ -1837,27 +1818,12 @@ class ElarniShell extends StatelessWidget {
                               child: Column(
                                 children: [
                                   const SizedBox(height: 12),
-                                  destination(
-                                    DesktopPage.home,
-                                    CupertinoIcons.house,
-                                    l10n.home,
-                                  ),
-                                  destination(
-                                    DesktopPage.subscriptions,
-                                    CupertinoIcons.rectangle_stack,
-                                    l10n.subscriptions,
-                                  ),
-                                  destination(
-                                    DesktopPage.routing,
-                                    CupertinoIcons.arrow_branch,
-                                    l10n.routing,
-                                  ),
-                                  const Spacer(),
-                                  destination(
-                                    DesktopPage.settings,
-                                    CupertinoIcons.gear_alt,
-                                    l10n.settings,
-                                  ),
+                                  for (final (target, icon, label)
+                                      in destinations) ...[
+                                    if (target == DesktopPage.settings)
+                                      const Spacer(),
+                                    destination(target, icon, label),
+                                  ],
                                   const SizedBox(height: 18),
                                 ],
                               ),
@@ -1949,6 +1915,18 @@ class SubscriptionUsage {
     return l10n.bytesCount(count.toStringAsFixed(0));
   }
 }
+
+/// What a subscription says while its figures are old, and whether that is a
+/// warning.
+(String, bool) staleFiguresNotice(
+  String status, {
+  required bool refreshFailed,
+}) => switch (refreshFailed ? 'refresh_failed' : status) {
+  'refresh_failed' => (l10n.refreshFailedLastReported, true),
+  'refreshing' => (l10n.refreshingLastReported, false),
+  'pending' => (l10n.notDownloadedYet, false),
+  _ => (l10n.providerAttentionLastReported, true),
+};
 
 class ProtocolTag extends StatelessWidget {
   const ProtocolTag(this.protocol, {super.key});
@@ -2164,14 +2142,12 @@ class ProviderNotice extends StatefulWidget {
   const ProviderNotice({
     required this.group,
     required this.onOpenLink,
-    this.initiallyExpanded = false,
     this.compact = false,
     super.key,
   });
 
   final SubscriptionGroup group;
   final VoidCallback? onOpenLink;
-  final bool initiallyExpanded;
   final bool compact;
 
   static List<String> messages(SubscriptionGroup group) => {
@@ -2185,7 +2161,7 @@ class ProviderNotice extends StatefulWidget {
 }
 
 class _ProviderNoticeState extends State<ProviderNotice> {
-  late bool _expanded = widget.initiallyExpanded;
+  bool _expanded = false;
 
   @override
   void didChangeDependencies() {
@@ -2193,7 +2169,7 @@ class _ProviderNoticeState extends State<ProviderNotice> {
     // ExpansionTile restores this same value while building. Mirror it before
     // its callback so restoring an open notice does not rebuild its ancestor.
     final stored = PageStorage.maybeOf(context)?.readState(context);
-    _expanded = stored is bool ? stored : widget.initiallyExpanded;
+    _expanded = stored is bool ? stored : false;
   }
 
   @override
@@ -2205,11 +2181,7 @@ class _ProviderNoticeState extends State<ProviderNotice> {
       constraints: BoxConstraints(
         maxWidth: widget.compact ? double.infinity : 440,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Material(
+      child: Material(
             // Over the server table it is a card like the table, its edges on
             // the table's edges.
             color: widget.compact
@@ -2223,12 +2195,9 @@ class _ProviderNoticeState extends State<ProviderNotice> {
             clipBehavior: Clip.antiAlias,
             child: ExpansionTile(
               key: ValueKey('provider-notice:${widget.group.id}'),
-              initiallyExpanded: widget.initiallyExpanded,
               onExpansionChanged: (value) {
                 if (value != _expanded) setState(() => _expanded = value);
               },
-              shape: const Border(),
-              collapsedShape: const Border(),
               // In compact, the icon and the text stand where the table's
               // flags and names start.
               tilePadding: EdgeInsets.symmetric(
@@ -2311,13 +2280,10 @@ class _ProviderNoticeState extends State<ProviderNotice> {
                       ),
                     ),
                   ),
+                if (widget.group.actions.contains('banner'))
                 Align(
                   alignment: AlignmentDirectional.centerStart,
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    children: [
-                      if (widget.group.actions.contains('banner'))
+                      child:
                         TextButton.icon(
                           onPressed: widget.onOpenLink,
                           icon: const Icon(
@@ -2330,14 +2296,10 @@ class _ProviderNoticeState extends State<ProviderNotice> {
                                 l10n.openProviderPage,
                           ),
                         ),
-                    ],
-                  ),
                 ),
               ],
             ),
           ),
-        ],
-      ),
     );
   }
 }
@@ -2410,6 +2372,10 @@ class SubscriptionUsageIndicators extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final usage = SubscriptionUsage(group.metadata, DateTime.now());
+    final (staleTitle, staleWarning) = staleFiguresNotice(
+      group.status,
+      refreshFailed: refreshFailed,
+    );
     Widget metric(
       String id,
       String label,
@@ -2486,20 +2452,11 @@ class SubscriptionUsageIndicators extends StatelessWidget {
           if (refreshFailed || group.status != 'ready') ...[
             const SizedBox(height: 14),
             Text(
-              refreshFailed || group.status == 'refresh_failed'
-                  ? l10n.refreshFailedLastReported
-                  : group.status == 'refreshing'
-                  ? l10n.refreshingLastReported
-                  : group.status == 'pending'
-                  ? l10n.notDownloadedYet
-                  : l10n.providerAttentionLastReported,
+              staleTitle,
               style: TextStyle(
-                color:
-                    !refreshFailed &&
-                        (group.status == 'refreshing' ||
-                            group.status == 'pending')
-                    ? scheme.onSurfaceVariant
-                    : statusToneColors(context, StatusTone.bad).$1,
+                color: staleWarning
+                    ? statusToneColors(context, StatusTone.bad).$1
+                    : scheme.onSurfaceVariant,
                 fontSize: 13,
               ),
             ),

@@ -332,7 +332,7 @@ func callerImpersonator(caller uint32) (func(func() error) error, func(), error)
 // anything: source files are always opened under the verified caller's token, and only
 // the release key's signature on the copies made here lets the MSI run.
 func installStagedUpdate(directory string, caller uint32) error {
-	if !updateArgument(directory) || caller == 0 {
+	if !update.ValidLocalDirectory(directory) || caller == 0 {
 		return errors.New("update_invalid")
 	}
 	asCaller, cleanup, err := callerImpersonator(caller)

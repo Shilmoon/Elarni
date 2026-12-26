@@ -480,10 +480,7 @@ func TestReserveKeepsAHealthyReserveForARestoredServerThatFails(t *testing.T) {
 	if err := c.restore("a"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for c.a.accepted.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitCondition(t, 5*time.Second, "the restored server's check", func() bool { return c.a.accepted.Load() != 0 })
 	time.Sleep(300 * time.Millisecond)
 	if status, _ := ReadFailover(); status.Active != "r" || status.Exhausted || memberStates(status)["a"] == "missing" {
 		t.Fatalf("after the restored server failed: %+v", status)

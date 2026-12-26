@@ -17,9 +17,8 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
-from release_support import prepare_output, require_files, write_manifest
+from release_support import ROOT, prepare_output, require_files, root_owned, write_manifest
 
-ROOT=Path(__file__).resolve().parent.parent
 # appimagetool and the type 2 runtime it embeds, pinned to published releases and their GitHub digests.
 APPIMAGE_TOOLS={
     'appimagetool':('https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage',
@@ -44,13 +43,6 @@ BUNDLED_SOURCES_CACHE=Path('/usr/src/elarni-bundled-sources')
 # The THIRD_PARTY_NOTICES section that names each carried library's package and source package versions.
 NOTICES_SECTION='## Linux AppImage only: tray libraries'
 
-def root_owned(info):
-    # Root may extract the portable archive; keep neither the builder's ids nor group/other write.
-    info.uid=info.gid=0
-    info.uname=info.gname='root'
-    info.mode&=~0o022
-    return info
-
 def appimage_tool(name):
     """A pinned AppImage tool, downloaded once into .build/appimage-tools and checked on every use."""
     url,expected=APPIMAGE_TOOLS[name]
@@ -58,17 +50,9 @@ def appimage_tool(name):
     if not path.is_file():
         path.parent.mkdir(parents=True,exist_ok=True)
         with urllib.request.urlopen(url,timeout=300) as response: data=response.read()
-        actual=hashlib.sha256(data).hexdigest()
-        if actual!=expected:
-            raise SystemExit(f'{url}: SHA-256 {actual} is not the pinned {expected}')
         partial=path.with_suffix('.partial')
-        try:
-            partial.write_bytes(data)
-            partial.chmod(0o755)
-            partial.replace(path)
-        except Exception:
-            partial.unlink(missing_ok=True)
-            raise
+        partial.write_bytes(data)
+        partial.replace(path)
     actual=hashlib.sha256(path.read_bytes()).hexdigest()
     if actual!=expected:
         path.unlink(missing_ok=True)

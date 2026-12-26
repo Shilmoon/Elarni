@@ -344,10 +344,7 @@ func fakeLegs(page, feed map[string]any) (func(SubscriptionFetchRequest) (any, e
 		if len(requests) == 1 {
 			reply = page
 		}
-		copied := map[string]any{}
-		for key, value := range reply {
-			copied[key] = value
-		}
+		copied := maps.Clone(reply)
 		if headers, ok := reply["headers"].(map[string]string); ok {
 			copied["headers"] = maps.Clone(headers)
 		}
@@ -356,15 +353,9 @@ func fakeLegs(page, feed map[string]any) (func(SubscriptionFetchRequest) (any, e
 }
 
 func pageReply(final string, links map[string]any, headers map[string]string) map[string]any {
-	body, _ := json.Marshal(maps.Collect(func(yield func(string, any) bool) {
-		yield("sId", "abc")
-		yield("enabled", true)
-		for key, value := range links {
-			if !yield(key, value) {
-				return
-			}
-		}
-	}))
+	fields := map[string]any{"sId": "abc", "enabled": true}
+	maps.Copy(fields, links)
+	body, _ := json.Marshal(fields)
 	return map[string]any{"body": string(body), "url": final, "headers": headers, "approvedChain": []string{strings.Repeat("a", 64)}, "destinations": []string{"http://page.example"}}
 }
 
