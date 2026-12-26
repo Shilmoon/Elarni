@@ -16,6 +16,7 @@ tcp4 192.0.2.10:50000<->198.51.100.1:443,Established,so,
 tcp4 192.0.2.10:50001<->198.51.100.1:443,SynSent,so,
 udp4 *:50002<->*:*,so,
 udp6 *.50003<->*.*,so,
+udp6 *.50022<->*.*,so,
 tcp6 2001:db8::10.50004<->2001:db8::1.443,Established,so,
 tcp6 fe80::10%en0.50005<->fe80::1%en0.8080,Established,so,
 v2.0, beta.502,,
@@ -61,6 +62,10 @@ udp4 *:50021<->*:*,so,
 python3.12.503,,
 udp4 *:8<->*:*,
 .513,,
+python3.12.503,,
+unreadable.514,
+udp4 *:50023<->*:*,so,
+tcp4 192.0.2.10:50024<->198.51.100.1:443,Established,so,
 `
 
 func TestNettopOwner(t *testing.T) {
@@ -78,7 +83,8 @@ func TestNettopOwner(t *testing.T) {
 		{"still connecting", "tcp", "192.0.2.10", 50001, v4, 443, 501, false},
 		{"another destination port", "tcp", "192.0.2.10", 50001, v4, 80, 0, false},
 		{"unconnected UDP", "udp", "192.0.2.10", 50002, v4, 443, 501, false},
-		{"IPv4 of a dual-stack socket gives way to an IPv4 socket", "udp", "192.0.2.10", 50003, v4, 443, 502, false},
+		{"IPv4 of a dual-stack socket or of another program's IPv4 socket", "udp", "192.0.2.10", 50003, v4, 443, 0, true},
+		{"IPv4 of a dual-stack socket", "udp", "192.0.2.10", 50022, v4, 443, 501, false},
 		{"IPv6 of the dual-stack socket", "udp", "2001:db8::10", 50003, v6, 443, 501, false},
 		{"IPv6 is not an IPv4 socket's", "udp", "2001:db8::10", 50002, v6, 443, 0, false},
 		{"IPv6", "tcp", "2001:db8::10", 50004, v6, 443, 501, false},
@@ -103,6 +109,7 @@ func TestNettopOwner(t *testing.T) {
 		{"a name with a line like a socket", "udp", "192.0.2.10", 50021, v4, 443, 512, false},
 		{"the socket in that name", "udp", "192.0.2.10", 9, v4, 443, 0, false},
 		{"a socket without its last column", "udp", "192.0.2.10", 8, v4, 443, 0, false},
+		{"a program's row that cannot be read", "udp", "192.0.2.10", 50023, v4, 443, 0, false},
 		{"unknown port", "tcp", "192.0.2.10", 1, v4, 443, 0, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

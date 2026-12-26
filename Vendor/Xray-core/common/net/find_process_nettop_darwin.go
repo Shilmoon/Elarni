@@ -117,6 +117,7 @@ func darwinNettopSockets(output string) iter.Seq[darwinNettopSocket] {
 			columns := strings.Split(row, ",") // the addresses, the state for TCP, arch
 			kind, addresses, _ := strings.Cut(columns[0], " ")
 			if len(columns) < 2 || !slices.Contains(darwinNettopKinds, kind) {
+				owner = 0
 				continue
 			}
 			local, remote, _ := strings.Cut(addresses, "<->")
@@ -132,27 +133,18 @@ func darwinNettopSockets(output string) iter.Seq[darwinNettopSocket] {
 	}
 }
 
-// darwinNettopOwner finds the process of a socket in nettop's output. The socket whose addresses are the closest
-// match counts: an IPv6 socket bound to no address may carry IPv4 as well, but a socket
-// of the connection's own family or address goes first.
+// darwinNettopOwner finds the process of a socket in nettop's output. As in darwinSocketPID, two processes whose
+// sockets may both have sent the packet are an error.
 func darwinNettopOwner(output, network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) (int32, error) {
 	var found int32
-	best, ambiguous := 0, false
 	for socket := range darwinNettopSockets(output) {
-		if !darwinNettopCarries(socket.kind, network) {
+		if !darwinNettopCarries(socket.kind, network) || !darwinNettopMatches(socket, network, src, srcPort, dst, dstPort) {
 			continue
 		}
-		score := darwinNettopScore(socket, network, src, srcPort, dst, dstPort)
-		switch {
-		case score == 0 || score < best:
-		case score > best:
-			best, found, ambiguous = score, socket.pid, false
-		case socket.pid != found:
-			ambiguous = true
+		if found != 0 && found != socket.pid {
+			return 0, errors.New("ambiguous process match")
 		}
-	}
-	if ambiguous {
-		return 0, errors.New("ambiguous process match")
+		found = socket.pid
 	}
 	return found, nil
 }
@@ -173,33 +165,15 @@ func darwinNettopPID(row string) int32 {
 	return int32(pid)
 }
 
-// darwinNettopScore tells how well a socket fits a connection, 0 for not at all.
-func darwinNettopScore(socket darwinNettopSocket, network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) int {
-	if socket.localPort != srcPort {
-		return 0
-	}
+// darwinNettopMatches reports whether a connection may be the socket's. An IPv6 socket bound to no address may carry
+// IPv4 as well: nettop does not tell.
+func darwinNettopMatches(socket darwinNettopSocket, network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) bool {
 	local, remote := socket.local.WithZone(""), socket.remote.WithZone("")
-	six := strings.HasSuffix(socket.kind, "6")
-	score := 1
-	switch {
-	case local == src:
-		score += 4
-	case local.IsValid():
-		return 0
-	case six == src.Is6():
-		score += 2
-	case !six: // an IPv4 socket carries no IPv6
-		return 0
+	if socket.localPort != srcPort || local.IsValid() && local != src || src.Is6() && !strings.HasSuffix(socket.kind, "6") {
+		return false
 	}
-	if dst.IsValid() {
-		switch {
-		case remote == dst && socket.remotePort == dstPort:
-			score += 8
-		case network != "udp" || remote.IsValid() || socket.remotePort != 0:
-			return 0
-		}
-	}
-	return score
+	return !dst.IsValid() || remote == dst && socket.remotePort == dstPort ||
+		network == "udp" && !remote.IsValid() && socket.remotePort == 0
 }
 
 // darwinNettopEndpoint reads "192.0.2.1:443", "2001:db8::1.443" or "fe80::1%en0.443"; "*" stands for any address,
