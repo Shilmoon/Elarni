@@ -86,6 +86,10 @@ and a path that ends with `/` for the whole folder.
   before the core starts, serves geofiles by name from memory for the Windows embedded runtime.
   `AssetVersion` names the content an asset has now, for the caches of parsed geodata, because the
   apps replace reduced geofiles under the same names.
+- `common/errors/multi_error.go`: `errors.Is` and `errors.As` see the errors that `Combine` joined. A
+  core that does not start joins the cause with the errors of its closing, and Elarni reads the
+  Windows error and the failed TUN adapter from it. Test:
+  `Vendor/libXray/cmd/elarni-core/vpn_windows_test.go`.
 - `common/log/log.go`: a log tap for an embedder that keeps its own filtered copy of the log
   whatever handler the configuration registers. The tap names the level it keeps, so messages
   neither it nor the handler wants are not built.
@@ -1349,6 +1353,9 @@ and a path that ends with `/` for the whole folder.
   `concurrency` of 0 is 8 and a negative one means no TCP in it, an `xudpConcurrency` of 0 shares
   the carriers of TCP and a negative one means no UDP. Other protocols have no multiplexing, and
   their `mux` only logs a warning. Test: `infra/conf/legacy_outbound_test.go`.
+- `infra/conf/blackhole.go`: no warning that the `blackhole` outbound is deprecated. The apps write
+  it into every configuration, so the line would be in the log of each connection. Test:
+  `Vendor/libXray/xray/logs_test.go`.
 - `infra/conf/transport_internet.go`, `infra/conf/transport_method.go`: the XDRIVE transport is not
   copied, and a configuration that names it is refused. The proxy of MASQUE is not copied either, so
   `infra/conf/xray.go` refuses its transport. Test: `infra/conf/r2_config_security_test.go`.

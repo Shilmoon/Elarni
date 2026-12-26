@@ -20,7 +20,7 @@ type BlackholeConfig struct {
 }
 
 func (v *BlackholeConfig) Build() (proto.Message, error) {
-	errors.PrintDeprecatedFeatureWarning(`"blackhole" outbound`, `"freedom" outbound with a blocking "firewall" rule`)
+	// Elarni: upstream warns here that this outbound is deprecated. The apps write it, not the user.
 	rule := &freedom.FirewallConfig{
 		Action:   freedom.RuleAction_Block,
 		Delay:    &freedom.Range{},

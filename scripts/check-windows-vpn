@@ -480,6 +480,12 @@ try:
             # As the app sends it: only such a session reports a lost tunnel and takes the next connect.
             options['reuseSession'] = True
         current = json.loads(json.dumps(config))
+        if mode == 'graceful':
+            # The core warns of this protocol while it builds the configuration, before the log settings count. With User
+            # Account Control off the helper has the standard handles of the core that started it, so the line must not
+            # reach stdout, where the app reads its answers.
+            current['outbounds'].append({'tag': 'warned', 'protocol': 'shadowsocks', 'settings': {'servers': [
+                {'address': physical_address, 'port': upstream_port, 'method': 'aes-256-gcm', 'password': 'synthetic-only'}]}})
         if mode == 'switch':
             options['reuseSession'] = True
         if mode == 'per-app-reload':
