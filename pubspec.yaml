@@ -7,7 +7,7 @@ environment:
   sdk: '>=3.12.2 <3.13.0'
 
 dependencies:
-  country_flags: 4.1.2
+  country_flags: 4.2.0
   crypto: 3.0.8
   cupertino_icons: ^2.0.0
   ffi: 2.2.0
