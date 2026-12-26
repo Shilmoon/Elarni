@@ -970,6 +970,7 @@
   "providerLinkNotOpened": "The provider link could not be opened.",
   "continueAction": "Continue",
   "approveUnsafeSubscription": "Approve unsafe subscription?",
+  "reviewDownloadDestination": "Review download destination",
   "contactProvider": "Contact provider",
   "vpnSetupNotRepaired": "VPN setup could not be repaired.",
   "vpnSetupReset": "VPN setup reset. Connect to try again.",
@@ -1713,9 +1714,9 @@
   "statusRefreshing": "Refreshing",
   "refreshFailed": "Refresh failed",
   "statusApprovalRequired": "Approval required",
-  "riskPrivateTarget": "This subscription connects to a private or link-local network.",
-  "riskLoopbackTarget": "This subscription connects to this computer.",
-  "riskCleartextHttp": "This subscription uses an unencrypted HTTP connection.",
+  "riskPrivateTarget": "This download connects to a private or link-local network.",
+  "riskLoopbackTarget": "This download connects to this computer.",
+  "riskCleartextHttp": "This download uses an unencrypted HTTP connection.",
   "subscriptionDestinations": "Destinations: {destinations}.",
   "@subscriptionDestinations": {
     "placeholders": {

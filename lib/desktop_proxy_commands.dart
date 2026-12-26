@@ -972,6 +972,20 @@ extension _ProxyCommands on DesktopProxy {
         }
       }
 
+      // The address the user approved after the last refresh asked, which
+      // stays approved when this one fails.
+      void approveResource() {
+        if (args['approved'] case {
+          'url': final String url,
+          'chain': final List chain,
+        })
+          candidate.approveResource(
+            args['id']! as String,
+            url,
+            List<String>.from(chain),
+          );
+      }
+
       String? duplicatedId, createdId;
       CatalogMap? policyMutationResult;
       final policyResolution = args['policyResolution'] is Map
@@ -1306,6 +1320,7 @@ extension _ProxyCommands on DesktopProxy {
           }
           candidate.assignRouting(sourceId, routeId);
         case 'refreshRoutingGeofiles':
+          approveResource();
           try {
             await _refreshGeofiles(
               candidate,
@@ -1320,12 +1335,12 @@ extension _ProxyCommands on DesktopProxy {
         // Like a geofile refresh, a failed download is recorded on the
         // profile, which keeps the list's last good copy, and reported.
         case 'refreshManagedLists':
-          final failure = await candidate.refreshManaged(
+          approveResource();
+          refreshError = await candidate.refreshManaged(
             args['id']! as String,
             sourceId: args['sourceId'] as String?,
             proxy: _tunnelFetchProxy(),
           );
-          if (failure != null) refreshError = desktopError(failure);
         case 'createPolicyGroup':
           if (!_releaseCheckpoint.policyGroupsEnabled) {
             throw desktopError('policy_runtime_unsupported');

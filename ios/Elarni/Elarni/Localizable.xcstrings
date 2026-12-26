@@ -1377,6 +1377,16 @@
         }
       }
     },
+    "A routing data download needs your approval. Refresh routing data on the Routing page." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка данных маршрутизации требует вашего подтверждения. Обновите данные маршрутизации на странице «Маршрутизация»."
+          }
+        }
+      }
+    },
     "A server changed its identity. Review and confirm the change in Repair." : {
       "localizations" : {
         "ru" : {
@@ -8968,6 +8978,16 @@
         }
       }
     },
+    "Review download destination" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверьте адрес загрузки"
+          }
+        }
+      }
+    },
     "Route table" : {
       "localizations" : {
         "ru" : {
@@ -10481,6 +10501,16 @@
         }
       }
     },
+    "This download uses an unencrypted HTTP connection." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта загрузка использует незашифрованное HTTP-подключение."
+          }
+        }
+      }
+    },
     "This profile uses a newer DNS lookups format that this version of Elarni cannot edit." : {
       "localizations" : {
         "ru" : {
@@ -11107,16 +11137,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Не удалось загрузить подписку. Проверьте адрес провайдера и повторите."
-          }
-        }
-      }
-    },
-    "The subscription uses unencrypted HTTP." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Подписка использует незашифрованный HTTP."
           }
         }
       }

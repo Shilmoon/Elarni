@@ -59,6 +59,7 @@ class _UxTestControl extends FakeTunnelControl {
   Future<RoutingSnapshot> refreshRoutingGeofiles(
     String id, {
     String? file,
+    ResourceApproval? approved,
   }) async {
     routingActions.add('refresh:$id:${file ?? 'all'}');
     if (failGeofileRefresh) throw PlatformException(code: 'fetch_failed');
@@ -135,6 +136,31 @@ Map<String, dynamic> _managedProfileJson() => {
     },
   ],
 };
+
+/// A geofile on this computer: it downloads only with the user's approval.
+final class _LocalGeofile extends FakeTunnelControl {
+  final approvals = <Map<String, Object?>?>[];
+
+  @override
+  Future<RoutingSnapshot> refreshRoutingGeofiles(
+    String id, {
+    String? file,
+    ResourceApproval? approved,
+  }) async {
+    approvals.add(approved?.toMap());
+    if (approved == null)
+      throw PlatformException(
+        code: 'approval_required',
+        details: {
+          'url': 'http://127.0.0.1:8080/geosite.dat',
+          'chain': ['fingerprint'],
+          'riskCodes': ['cleartext_http', 'loopback_target'],
+          'destinations': ['http://127.0.0.1:8080'],
+        },
+      );
+    return routingSnapshot;
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -309,6 +335,49 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+
+    testWidgets('a refresh asks to approve a geofile on a local server', (
+      tester,
+    ) async {
+      final control = _LocalGeofile()..routingSnapshot = routingFixture;
+      await mountApp(tester, control);
+      await openRoutingOverview(tester);
+      final refresh = find.byKey(const Key('routing-refresh-profile'));
+      final question = find.widgetWithText(
+        AlertDialog,
+        'Review download destination',
+      );
+
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      for (final text in [
+        'This download uses an unencrypted HTTP connection.',
+        'This download connects to this computer.',
+        'Destinations: http://127.0.0.1:8080.',
+      ])
+        expect(
+          find.descendant(of: question, matching: find.text(text)),
+          findsOneWidget,
+        );
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+      expect(control.approvals, [null]);
+
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(control.approvals, [
+        null,
+        null,
+        {
+          'url': 'http://127.0.0.1:8080/geosite.dat',
+          'chain': ['fingerprint'],
+        },
+      ]);
+      expect(question, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
 
     testWidgets(
       'RoutingEditor reorders ManagedSources, reports/undoes order change cleanly',

@@ -335,6 +335,12 @@ private struct ErrorPresentation: ViewModifier {
       }
       Button("Cancel", role: .cancel) { model.approval = nil }
     } message: { Text(approvalText(model.approval)) }
+    .alert("Review download destination", isPresented: Binding(get: { model.routingApproval != nil && model.errorPresenters.last == identity }, set: { if !$0 && model.errorPresenters.last == identity { model.routingApproval = nil } })) {
+      Button("Continue") { model.approveRoutingDownload() }
+      Button("Cancel", role: .cancel) { model.routingApproval = nil }
+    } message: {
+      if let need = model.routingApproval?.need.need { Text(downloadText(need.riskCodes, need.origins).joined(separator: " ")) }
+    }
     .onAppear { model.errorPresenters.removeAll { $0 == identity }; model.errorPresenters.append(identity) }
     .onDisappear { model.errorPresenters.removeAll { $0 == identity } }
   }
@@ -392,12 +398,15 @@ struct SelectionMark: View {
     .transaction { $0.animation = nil }
   }
 }
+/// What an approval of a download is about: its risks, and each address it goes to.
+func downloadText(_ risks: [SubscriptionRiskCode], _ destinations: [String]) -> [String] {
+  risks.map { code in
+    switch code { case .cleartextHTTP: String(localized: "This download uses an unencrypted HTTP connection."); case .loopbackTarget: String(localized: "It contacts this device."); case .privateTarget: String(localized: "It contacts a private network address.") }
+  } + (destinations.isEmpty ? [] : [String(localized: "Destinations: \(destinations.joined(separator: ", ")).")])
+}
 func approvalText(_ warning: SubscriptionSafetyWarning?) -> String {
   guard let warning else { return "" }
-  let descriptions = warning.riskCodes.map { code in
-    switch code { case .cleartextHTTP: String(localized: "The subscription uses unencrypted HTTP."); case .loopbackTarget: String(localized: "It contacts this device."); case .privateTarget: String(localized: "It contacts a private network address.") }
-  }
-  return (descriptions + (warning.destinations.isEmpty ? [] : [String(localized: "Destinations: \(warning.destinations.joined(separator: ", ")).")]) +
+  return (downloadText(warning.riskCodes, warning.destinations) +
     [String(localized: "Continue only if you trust this subscription provider. Approval applies to this destination chain.")]).joined(separator: " ")
 }
 enum SaveStatus { case saving, saved }

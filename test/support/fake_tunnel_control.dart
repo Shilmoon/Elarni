@@ -497,6 +497,7 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Future<RoutingSnapshot> refreshRoutingGeofiles(
     String id, {
     String? file,
+    ResourceApproval? approved,
   }) async {
     routingActions.add('refresh:$id:${file ?? 'all'}');
     return routingSnapshot;
@@ -507,6 +508,7 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Future<RoutingSnapshot> refreshManagedLists(
     String id, {
     String? sourceId,
+    ResourceApproval? approved,
   }) async {
     routingActions.add('lists:$id:${sourceId ?? 'all'}');
     if (managedRefreshError case final error?) throw error;

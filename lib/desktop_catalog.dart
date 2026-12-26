@@ -4328,6 +4328,44 @@ final class DesktopCatalog {
 
   static Set<String> _managedUrls(List<CatalogMap> sources) =>
       {for (final s in sources) if (s['url'] case final String u when u.isNotEmpty) u};
+
+  /// The failure of a download of [url], a routing profile's geofile or list, that
+  /// needs the user's approval: its details are what the window asks.
+  static PlatformException resourceApproval(String url, Map warning) =>
+      desktopError(
+        'approval_required',
+        details: {
+          'url': url,
+          for (final key in ['chain', 'riskCodes', 'destinations'])
+            key: warning[key] ?? <Object?>[],
+        },
+      );
+
+  /// The user approved [url], a geofile or list of the profile [id], and the
+  /// [chain] of fetches its download makes.
+  void approveResource(String id, String url, List<String> chain) {
+    final item = route(id), profile = catalogMap(item['profile']);
+    final used = {
+      profile['Geoipurl'],
+      profile['Geositeurl'],
+      ..._managedUrls(catalogList(profile['ManagedSources'])),
+    };
+    if (!used.contains(url)) throw desktopError('not_found');
+    final waiting = (managedApprovalRequired(item)..remove(url)).toList()
+      ..sort();
+    putRoute({
+      ...item,
+      'approvedResources': {
+        ...catalogMap(item['approvedResources'] ?? {})
+          ..removeWhere((key, _) => !used.contains(key)),
+        url: chain,
+      },
+      'managedApprovalRequired': waiting,
+      if (waiting.isEmpty && item['managedError'] == 'approval_required')
+        'managedError': null,
+    });
+  }
+
   static Set<String> managedApprovalRequired(CatalogMap route) =>
       {if (route['managedApprovalRequired'] case final List items) for (final item in items) if (item is String && item.isNotEmpty) item};
 
@@ -4335,9 +4373,9 @@ final class DesktopCatalog {
   // the route records the first error and retries on the shared schedule.
   // Only [sourceId], when given; its success says nothing of the other lists,
   // so it leaves the route's error and schedule as they were. Returns the
-  // error this refresh recorded. [fetch], when given, downloads instead of
+  // first download the user can approve, else the recorded error. [fetch], when given, downloads instead of
   // [native]: Connect bounds its downloads.
-  Future<String?> refreshManaged(
+  Future<PlatformException?> refreshManaged(
     String id, {
     String? sourceId,
     String? proxy,
@@ -4354,16 +4392,19 @@ final class DesktopCatalog {
           source['id']! as String: previous[source['id']],
     };
     final approvalRequired = managedApprovalRequired(item)..retainWhere(_managedUrls(sources).contains);
-    String? error;
+    final approved = catalogMap(item['approvedResources'] ?? {});
+    PlatformException? error, approvable;
     for (final source in sources) {
       if (sourceId != null && source['id'] != sourceId) continue;
       final url = source['url'] as String?;
       try {
         final feed = await (fetch ?? native)('fetchSubscription', {
           'url': source['url'],
+          if (approved[url] case final List chain) 'approvedChain': chain,
           if (proxy != null) 'proxy': proxy,
         });
-        if (feed['warning'] != null) throw desktopError('approval_required');
+        if (feed['warning'] case final Map warning)
+          throw resourceApproval(url!, warning);
         lists[source['id']! as String] = domain('parseManagedDomains', {
           'text': feed['body'],
           'matchMode': source['matchMode'],
@@ -4371,8 +4412,11 @@ final class DesktopCatalog {
         approvalRequired.remove(url);
       } on PlatformException catch (failure) {
         if (failure.code == 'cancelled') rethrow;
-        if (failure.code == 'approval_required' && url != null) approvalRequired.add(url);
-        error ??= failure.code;
+        if (failure.code == 'approval_required' && url != null) {
+          approvalRequired.add(url);
+          approvable ??= failure;
+        }
+        error ??= failure;
       }
     }
     Object? routeModel;
@@ -4384,7 +4428,7 @@ final class DesktopCatalog {
     } on PlatformException catch (failure) {
       // The merged lists are unusable, for example over the routing limits,
       // so the route keeps its previous lists.
-      error = failure.code;
+      error = failure;
     }
     final previousFailures = item['managedFailures'] as int? ?? 0;
     final previousNext = item['nextManagedRefreshAt'];
@@ -4419,13 +4463,13 @@ final class DesktopCatalog {
       },
       if (outcome != null) ...{
         'nextManagedRefreshAt': outcome['nextRefreshAt'],
-        'managedError': error,
+        'managedError': error?.code,
         'managedFailures': (outcome['failures']! as num).toInt(),
       } else if (item['managedError'] == 'approval_required' &&
           sortedApproval.isEmpty) ...{
         'managedError': null,
       },
     });
-    return error;
+    return approvable ?? error;
   }
 }

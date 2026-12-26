@@ -358,6 +358,51 @@ void main() {
     },
   );
 
+  test('a refresh says what to approve and takes the approval', () async {
+    final temporary = await Directory.systemTemp.createTemp('rv-approve-');
+    addTearDown(() => temporary.delete(recursive: true));
+    final path = '${temporary.path}/private/control';
+    const approved = {
+      'url': 'http://127.0.0.1:8080/geosite.dat',
+      'chain': ['fingerprint'],
+    };
+    const review = {
+      'riskCodes': ['loopback_target'],
+      'destinations': ['http://127.0.0.1:8080'],
+    };
+    final server = await HeadlessServer.bind(
+      path,
+      HeadlessControl(
+        (method, args) async => args['approved'] == null
+            ? throw PlatformException(
+                code: 'approval_required',
+                details: {...approved, ...review},
+              )
+            : args,
+        unattended: true,
+        desktopIntegration: false,
+      ).request,
+    );
+    addTearDown(server.close);
+    for (final method in ['refreshRoutingGeofiles', 'refreshManagedLists']) {
+      Future<CatalogMap> refresh([CatalogMap? approval]) =>
+          headlessClient(path, {
+            'command': 'call',
+            'method': method,
+            'arguments': {
+              'id': 'route',
+              if (approval != null) 'approved': approval,
+            },
+          });
+      final asked = await refresh();
+      expect(asked['error'], 'approval_required');
+      expect(asked['approval'], {...approved, ...review});
+      final done = await refresh(approved);
+      expect(done['success'], true, reason: '$done');
+      expect(catalogMap(done['data'])['approved'], approved);
+    }
+  });
+
   // A server install had no way to read the log the window shows.
   test('the log can be read over the control socket', () async {
     final temporary = await Directory.systemTemp.createTemp('rv-logs-');

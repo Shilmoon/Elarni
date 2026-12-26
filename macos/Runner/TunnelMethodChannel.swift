@@ -492,6 +492,11 @@ final class TunnelMethodChannel {
               result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
+              // What the user approved after the last refresh asked, which stays approved when this one fails.
+              if let approved = arguments["approved"] as? [String: Any], let url = approved["url"] as? String,
+                 let chain = approved["chain"] as? [String] {
+                try await self.commands.perform { try store.routing.approveResource(id: id, url: url, chain: chain) }
+              }
               if call.method == "refreshSubscription" {
                 result(self.refreshMap(try await store.refresh(id: id, challenge: arguments["challenge"] as? String,
                                                                format: arguments["format"] as? String), id: id))
@@ -503,7 +508,7 @@ final class TunnelMethodChannel {
                 for source in sources {
                   do { try await store.routing.refreshManaged(id: id, sourceID: source) }
                   catch is CancellationError { throw CancellationError() }
-                  catch { failure = failure ?? error }
+                  catch { failure = RoutingApprovalRequirement.reported(failure, error) }
                 }
                 try await self.commands.perform { await self.reclaimRoutingFiles() }
                 if let failure { throw failure }
@@ -1256,6 +1261,11 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "input_too_large", message: RoutingStore.geofileTooLargeMessage, details: nil))
         } catch RoutingStoreError.missingGeodata(let missing) {
           result(FlutterError(code: "missing_geodata", message: "Proxy rules and servers need codes the geofiles lack: \(missing.joined(separator: ", ")). Fix the profile or its geofile links.", details: nil))
+        } catch let approval as RoutingApprovalRequirement {
+          result(FlutterError(code: "approval_required", message: RoutingStore.approvalMessage, details: [
+            "url": approval.url, "chain": approval.need.candidateChain, "riskCodes": approval.need.riskCodes.map(\.rawValue),
+            "destinations": approval.need.origins,
+          ]))
         } catch RoutingStoreError.policy(let policyError) {
           result(FlutterError(code: policyError.code, message: policyError.reason ?? "Policy validation failed.", details: policyError.details))
         } catch let liveError as PolicyLiveControlError {

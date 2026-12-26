@@ -5,6 +5,7 @@ import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/platform_services.dart';
+import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/fake_core.dart';
 import 'support/live_domain.dart';
@@ -127,5 +128,54 @@ void main() {
     final ownPrep = prepared.firstWhere((req) => req['previous'] == ownRev);
     expect(ownPrep['selectors'], added['selectors']);
     expect(ownPrep['optional'], added['optional']);
+  });
+
+  test('DesktopProxy asks to approve a geofile once and then sends the approval', () async {
+    const url = 'http://127.0.0.1:8080/geosite.dat';
+    CatalogMap envelope = {'version': 1, 'committed': {...DesktopCatalog.empty(), 'profiles': [
+      {
+        'id': 'route', 'name': 'Local', 'source': 'local', 'edited': false, 'enabled': true,
+        'profile': {'Name': 'Local', 'Geositeurl': url}, 'original': {'Name': 'Local', 'Geositeurl': url},
+        'lists': <String, Object?>{}, 'routeModel': <String, Object?>{'rules': <Object?>[]},
+        'geofileStatus': 'pending', 'geofiles': <Object?>[], 'reductionStatus': 'disabled',
+      },
+    ]}};
+    CatalogMap stored() => catalogList(catalogMap(envelope['committed'])['profiles']).single;
+    var storageRev = 1;
+    final sent = <Object?>[];
+    final proxy = DesktopProxy(
+      corePath: '', domainPath: '',
+      startProcess: (_) async => FakeSessionProcess((req) {
+        if (req['method'] != 'prepareRoutingAssets') return {'success': true, 'data': <String, Object?>{}};
+        final approved = catalogMap(req['payload'])['approvedChains'];
+        sent.add(approved);
+        return {'success': true, 'data': approved == null
+            ? {'file': 'geosite', 'warning': {'riskCodes': ['loopback_target'], 'chain': ['fingerprint'], 'destinations': ['http://127.0.0.1:8080']}}
+            : {'assetRevision': 'a' * 64, 'geofileStatus': 'ready', 'reductionStatus': 'disabled', 'geofiles': <Object?>[], 'skippedGeodata': <Object?>[]}};
+      }),
+      catalogIO: (op, payload) async => switch (op) {
+        'loadCatalog' => {'revision': 'r$storageRev', 'catalog': copyCatalog(envelope)},
+        'saveCatalog' => () { storageRev++; envelope = copyCatalog(catalogMap(payload['catalog'])); return <String, Object?>{'revision': 'r$storageRev'}; }(),
+        _ => <String, Object?>{},
+      },
+      platformIO: (_, _) async => {}, domainSync: liveDomain, domainIO: (op, p) async => liveDomain(op, p),
+    );
+    addTearDown(proxy.dispose);
+
+    ResourceApproval? asked;
+    try {
+      await proxy.control.refreshRoutingGeofiles('route');
+    } on PlatformException catch (error) {
+      asked = ResourceApproval.of(error);
+    }
+    expect(asked?.url, url);
+    expect(asked?.destinations, ['http://127.0.0.1:8080']);
+    expect(stored()['geofileErrorCode'], 'approval_required');
+
+    await proxy.control.refreshRoutingGeofiles('route', approved: asked);
+    expect(stored()['geofileStatus'], 'ready');
+    expect(stored()['geofileErrorCode'], isNull);
+    await proxy.control.refreshRoutingGeofiles('route');
+    expect(sent, [null, for (var i = 0; i < 2; i++) {'geosite': ['fingerprint']}]);
   });
 }

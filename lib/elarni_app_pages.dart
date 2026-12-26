@@ -1259,24 +1259,7 @@ extension _HomePages on _ElarniHomeState {
           {'ManagedSources': final List sources} => sources.isNotEmpty,
           _ => false,
         };
-        await _runRouting(() async {
-          Object? failure;
-          RoutingSnapshot? latest;
-          try {
-            latest = await control.refreshRoutingGeofiles(profile.id);
-          } on Object catch (error) {
-            failure = error;
-          }
-          if (managed) {
-            try {
-              latest = await control.refreshManagedLists(profile.id);
-            } on Object catch (error) {
-              failure ??= error;
-            }
-          }
-          if (failure != null) throw failure;
-          return latest!;
-        }, clearExplain: true);
+        await _refreshRoutingData(profile.id, lists: managed);
       case ProfileAction.share:
         _shareRouting(profile);
       case ProfileAction.export:

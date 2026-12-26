@@ -673,6 +673,11 @@ extension _ProxyCatalog on DesktopProxy {
         ? changedFiles.single
         : '';
     final proxy = _tunnelFetchProxy();
+    final approved = catalogMap(route['approvedResources'] ?? {});
+    final approvedChains = {
+      for (final MapEntry(:key, :value) in files.entries)
+        if (approved[value] case final List chain) key: chain,
+    };
     final assets = await _native('prepareRoutingAssets', {
       'files': files,
       'previous': route['assetRevision'] ?? '',
@@ -680,8 +685,14 @@ extension _ProxyCatalog on DesktopProxy {
       'reduce': profile['UseChunkFiles'] == 'true',
       'refresh': refresh || changedFiles.isNotEmpty,
       'file': requestFile,
+      if (approvedChains.isNotEmpty) 'approvedChains': approvedChains,
       if (proxy != null) 'proxy': proxy,
     });
+    if (assets['warning'] case final Map warning)
+      throw DesktopCatalog.resourceApproval(
+        files[assets['file']]! as String,
+        warning,
+      );
     candidate.putRoute({
       ...route,
       ...assets,
