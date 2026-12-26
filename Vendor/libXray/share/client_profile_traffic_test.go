@@ -16,7 +16,6 @@ import (
 	realityserver "github.com/xtls/reality"
 	"github.com/xtls/xray-core/app/router"
 	routingsession "github.com/xtls/xray-core/app/router/session"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -369,7 +368,7 @@ rules:
 // local/provider group name collision + disabled-capability rejection for imported automatic groups.
 func TestCompiledProviderImportedGroupsTrafficParityRefreshAndIsolation(t *testing.T) {
 	type object = map[string]any
-	startSocksExit := func(tag string) (int, *stats.Manager, func()) {
+	startSocksExit := func(tag string) (int, *stats.Instance, func()) {
 		port := trafficPort(t)
 		srv, stop := startTrafficCore(t, object{
 			"log":       object{"loglevel": "none"},
@@ -379,8 +378,7 @@ func TestCompiledProviderImportedGroupsTrafficParityRefreshAndIsolation(t *testi
 			"inbounds":  []any{object{"tag": tag, "listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": object{"auth": "noauth", "udp": true}}},
 			"outbounds": []any{object{"protocol": "freedom", "settings": object{"targetStrategy": "UseIP", "finalRules": []any{object{"action": "allow", "ip": []string{"127.0.0.1/32", "::1/128"}}}}}},
 		})
-		mgr := srv.Stats
-		return port, &mgr, stop
+		return port, srv.Stats, stop
 	}
 
 	portOne, mgrOne, stopOne := startSocksExit("one")
@@ -526,27 +524,27 @@ rules:
 	if got := pickCompiledRoute(t, r, "elarni-provider", net.TCPDestination(net.DomainAddress("anywhere.test"), 443)); got != blockTag {
 		t.Fatalf("unselected AUTO on elarni-provider routed to %q, want fail-closed %q", got, blockTag)
 	}
-	beforeLocal := (*mgrLocal).GetCounter("inbound>>>local>>>traffic>>>uplink").Value()
+	beforeLocal := mgrLocal.GetCounter("inbound>>>local>>>traffic>>>uplink").Value()
 	trafficRoundTripFromInbound(t, client, "tcp", "127.0.0.1", "elarni-socks", "local-auto.test")
-	if (*mgrLocal).GetCounter("inbound>>>local>>>traffic>>>uplink").Value() <= beforeLocal {
+	if mgrLocal.GetCounter("inbound>>>local>>>traffic>>>uplink").Value() <= beforeLocal {
 		t.Fatal("local-auto.test traffic did not traverse isolated local policy group")
 	}
 	// Select member 0 (one) -> real loopback traffic flows through exit "one"!
 	if _, err := r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: gProv["balancer"].(string), Member: provMem0, ExpectedGeneration: 1}}); err != nil {
 		t.Fatalf("UpdatePolicySelections(0) failed: %v", err)
 	}
-	beforeOne := (*mgrOne).GetCounter("inbound>>>one>>>traffic>>>uplink").Value()
+	beforeOne := mgrOne.GetCounter("inbound>>>one>>>traffic>>>uplink").Value()
 	trafficRoundTripFromInbound(t, client, "tcp", "127.0.0.1", "elarni-socks")
-	if (*mgrOne).GetCounter("inbound>>>one>>>traffic>>>uplink").Value() <= beforeOne {
+	if mgrOne.GetCounter("inbound>>>one>>>traffic>>>uplink").Value() <= beforeOne {
 		t.Fatal("MATCH,AUTO traffic did not traverse selected member 0 (one)")
 	}
 	// Switch to member 1 (two) -> real loopback traffic flows through exit "two"!
 	if _, err := r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: gProv["balancer"].(string), Member: provMem1, ExpectedGeneration: 2}}); err != nil {
 		t.Fatalf("UpdatePolicySelections(1) failed: %v", err)
 	}
-	beforeTwo := (*mgrTwo).GetCounter("inbound>>>two>>>traffic>>>uplink").Value()
+	beforeTwo := mgrTwo.GetCounter("inbound>>>two>>>traffic>>>uplink").Value()
 	trafficRoundTripFromInbound(t, client, "tcp", "127.0.0.1", "elarni-socks")
-	if (*mgrTwo).GetCounter("inbound>>>two>>>traffic>>>uplink").Value() <= beforeTwo {
+	if mgrTwo.GetCounter("inbound>>>two>>>traffic>>>uplink").Value() <= beforeTwo {
 		t.Fatal("MATCH,AUTO traffic did not traverse switched member 1 (two)")
 	}
 
