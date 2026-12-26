@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -404,6 +405,11 @@ func TestReloadRoutingAndStartCoreSerializeWithAssetScope(t *testing.T) {
 	for err := range errCh {
 		t.Fatal(err)
 	}
+}
+
+// withEmptyRequiredRuleSets returns manifest with the empty list it leaves out.
+func withEmptyRequiredRuleSets(manifest []byte) []byte {
+	return bytes.Replace(manifest, []byte("{"), []byte(`{"requiredRuleSets":[],`), 1)
 }
 
 func makePolicyReloadFixture(socksPort, portA, portB int, freedomAddr string, rev uint64, extraOutbounds []any, extraRules []any) (string, []byte) {
@@ -914,7 +920,8 @@ func TestReloadRoutingWithPolicyRevisionMonotonicityAndIdempotentRetry(t *testin
 
 	// 3. Exact retry of identical installed config+manifest at revision 42 returns current live
 	// snapshot idempotently without republishing or bumping counters.
-	retried, err := ReloadRoutingWithPolicy(cfg42, manifest42, initial.Session, 42)
+	// The manifest names its lists this time: an empty list is no list.
+	retried, err := ReloadRoutingWithPolicy(cfg42, withEmptyRequiredRuleSets(manifest42), initial.Session, 42)
 	if err != nil {
 		t.Fatalf("exact idempotent reload retry failed: %v", err)
 	}
@@ -1447,7 +1454,7 @@ func TestReloadRoutingWithPolicyRestoringEqualAndNewerRevision(t *testing.T) {
 	}
 
 	// 4. Pure reopen of backup1-fo at equal revision with valid restoreToken succeeds in place.
-	snap42, err := ReloadRoutingWithPolicyRestoring(cfg42Reopen, manifest42Reopen, initial.Session, 42, status.RestoreToken)
+	snap42, err := ReloadRoutingWithPolicyRestoring(cfg42Reopen, withEmptyRequiredRuleSets(manifest42Reopen), initial.Session, 42, status.RestoreToken)
 	if err != nil {
 		t.Fatalf("equal-revision pure reopen failed: %v", err)
 	}

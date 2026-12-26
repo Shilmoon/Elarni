@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -613,6 +614,43 @@ func TestPrepareSyncFailureOnCountJSONRemovesStage(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(root); len(entries) != 0 {
 		t.Fatalf("sync failure left stage behind: %d entries", len(entries))
+	}
+}
+
+// The index repeats a category's code for each of its attributes. The first file, of under 1 MB, asks for an
+// index of 1.8 GB and must be refused before it takes that memory; the second repeats one attribute.
+func TestPrepareBoundsTheCountJSON(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code string
+		key  func(int) string
+		want error
+	}{
+		"distinct attributes": {strings.Repeat("A", 60000), func(i int) string { return fmt.Sprintf("k%d", i) }, errInvalid},
+		"repeated attribute":  {strings.Repeat("A", 60000), func(int) string { return "k" }, nil},
+		"escaped code":        {strings.Repeat("\x01", MaxFileBytes/6), func(int) string { return "k" }, errInvalid},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			site := testSiteEntry(tc.code, "example.com")
+			for i := range 30000 {
+				site.Domain[0].Attribute = append(site.Domain[0].Attribute, &geodata.Domain_Attribute{Key: tc.key(i)})
+			}
+			original := testSite(site)
+			req := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := Prepare(context.Background(), root, req, bodies(func(string) ([]byte, error) { return original, nil }))
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if took := (after.TotalAlloc - before.TotalAlloc) >> 20; took > 256 {
+				t.Fatalf("the index took %d MB", took)
+			}
+			if entries, _ := os.ReadDir(root); err != nil && len(entries) != 0 {
+				t.Fatalf("a refused index left its stage behind: %d entries", len(entries))
+			}
+		})
 	}
 }
 

@@ -212,6 +212,16 @@ func TestR2ImportClientProfilesCapsRecordsInLoop(t *testing.T) {
 		t.Fatal("expected > 1024 profiles to fail")
 	}
 
+	// The limit is what the feed is refused for, whatever follows the last profile it allows.
+	for name, feed := range map[string]string{
+		"array": "[" + strings.Repeat(`{"protocol":"socks","settings":{"address":"127.0.0.1","port":1080}},`, 1025) + `{"policyManifest":{}}]`,
+		"links": valid.String() + strings.Repeat("not-a-valid-link\n", 4100),
+	} {
+		if _, err := ImportClientProfiles(feed); err == nil || !strings.Contains(err.Error(), "1 to 1024 client profiles") {
+			t.Fatalf("%s: expected the profile limit, got %v", name, err)
+		}
+	}
+
 	var invalid strings.Builder
 	for i := 0; i < 4100; i++ {
 		invalid.WriteString("not-a-valid-link\n")

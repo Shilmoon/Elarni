@@ -590,6 +590,9 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			profiles = []json.RawMessage{json.RawMessage(text)}
 		}
 		for index, raw := range profiles {
+			if len(result.Profiles) > maxImportedProfiles {
+				break
+			}
 			var root map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &root); err != nil || root == nil {
 				err := fmt.Errorf("profile %d is not an object", index+1)
@@ -633,6 +636,9 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 	} else {
 		processed, amneziaBudget := 0, maxAmneziaKeys
 		for index, line := range strings.Split(text, "\n") {
+			if len(result.Profiles) > maxImportedProfiles {
+				break
+			}
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
@@ -708,7 +714,7 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 	if len(result.Profiles) == 0 && skipped.first != nil {
 		return nil, skipped.failure()
 	}
-	if len(result.Profiles) == 0 || len(result.Profiles) > 1024 {
+	if len(result.Profiles) == 0 || len(result.Profiles) > maxImportedProfiles {
 		return nil, fmt.Errorf("expected 1 to 1024 client profiles")
 	}
 	skipped.report(result)
