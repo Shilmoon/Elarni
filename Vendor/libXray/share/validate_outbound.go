@@ -102,8 +102,8 @@ func hasNullEntry(outbound *conf.OutboundDetourConfig) bool {
 		return false
 	}
 	var settings struct {
-		Address                                   any
-		Vnext, Servers, Rules, Noises, FinalRules []*struct{}
+		Address                                             any
+		Vnext, Servers, Rules, Noises, Firewall, FinalRules []*struct{}
 	}
 	// A field of another type leaves an error, which is the builder's to report, and the other fields.
 	_ = json.Unmarshal(*outbound.Settings, &settings)
@@ -115,7 +115,7 @@ func hasNullEntry(outbound *conf.OutboundDetourConfig) bool {
 	case "dns":
 		return slices.Contains(settings.Rules, nil)
 	case "freedom", "direct":
-		return slices.Contains(settings.Noises, nil) || slices.Contains(settings.FinalRules, nil)
+		return slices.Contains(settings.Noises, nil) || slices.Contains(settings.Firewall, nil) || slices.Contains(settings.FinalRules, nil)
 	}
 	return false
 }

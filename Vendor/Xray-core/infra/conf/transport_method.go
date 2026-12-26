@@ -346,12 +346,6 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 		return nil, errors.New("xPaddingBytes cannot be disabled")
 	}
 
-	// Elarni: the upload of packet-up splits into posts of this size; a size of 0 or less stopped the
-	// process at its first dial. 0 alone is unset and takes the default.
-	if r := c.ScMaxEachPostBytes; r != (Int32Range{}) && (r.From <= 0 || r.To < r.From) {
-		return nil, errors.New(`"scMaxEachPostBytes" must be a positive size or range of sizes, not `, r.From, "-", r.To)
-	}
-
 	if c.XPaddingKey == "" {
 		c.XPaddingKey = "x_padding"
 	}
@@ -461,6 +455,10 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 
 	if c.ServerMaxHeaderBytes < 0 {
 		return nil, errors.New("invalid negative value of maxHeaderBytes")
+	}
+	// Elarni: also refuses a range that ends before it starts. 0 alone is unset and takes the default.
+	if r := c.ScMaxEachPostBytes; r != (Int32Range{}) && (r.From <= 0 || r.To < r.From) {
+		return nil, errors.New(`"scMaxEachPostBytes" must be a positive size or range of sizes, not `, r.From, "-", r.To)
 	}
 
 	if c.Xmux.MaxConnections.To > 0 && c.Xmux.MaxConcurrency.To > 0 {

@@ -73,9 +73,7 @@ func (e *Exchange) Run(ctx context.Context, reply buf.Writer, upload, download f
 	return err
 }
 
-// waits reports whether an upload that ended with err leaves a reply to wait for. A connection that carries the
-// flows of many apps (Mux) does not wait: they would be stuck on it while one of them still gets its reply.
+// waits reports whether an upload that ended with err leaves a reply to wait for.
 func (e *Exchange) waits(err error) bool {
-	carrier := e.target.Address.Family().IsDomain() && e.target.Address.Domain() == "v1.mux.cool"
-	return buf.IsWriteError(err) && e.target.Network == net.Network_TCP && !carrier
+	return buf.IsWriteError(err) && e.target.Network == net.Network_TCP
 }

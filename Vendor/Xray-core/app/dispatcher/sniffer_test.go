@@ -129,8 +129,8 @@ func TestClientHelloInSeveralSegmentsIsSniffed(t *testing.T) {
 		t.Fatalf("a %d-byte ClientHello in four segments sniffed as %v, %v", len(hello), result, err)
 	}
 
-	// A record that is not a ClientHello does not hold a connection for the whole window.
-	if _, err := (&Sniffer{sniffer: contentSniffers()}).Sniff(context.Background(), []byte("\x16\x03\x03\x40\x00\x02"), net.Network_TCP); err != common.ErrNoClue {
-		t.Errorf("a partial ServerHello: %v, want %v", err, common.ErrNoClue)
+	// A record that is not a ClientHello does not hold a connection: its first byte tells.
+	if _, err := (&Sniffer{sniffer: contentSniffers()}).Sniff(context.Background(), []byte("\x16\x03\x03\x40\x00\x02"), net.Network_TCP); err != errUnknownContent {
+		t.Errorf("a partial ServerHello: %v, want %v", err, errUnknownContent)
 	}
 }

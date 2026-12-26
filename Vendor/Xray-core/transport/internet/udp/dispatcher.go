@@ -351,7 +351,9 @@ func handleInput(ctx context.Context, v *Dispatcher, conn *connEntry, dest net.D
 
 		mb, err := input.ReadMultiBuffer()
 		if err != nil {
-			if !goerrors.Is(err, io.EOF) {
+			if conn.closed.Load() {
+				errors.LogDebugInner(ctx, err, "UDP input closed locally")
+			} else if !goerrors.Is(err, io.EOF) {
 				errors.LogInfoInner(ctx, err, "failed to handle UDP input")
 			}
 			return

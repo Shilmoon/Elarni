@@ -52,7 +52,7 @@ func (proxy xrayShareLink) tuicOutbound() (*conf.OutboundDetourConfig, error) {
 		}
 	}
 	// Panels write the names in any case; the core reads them in lower case.
-	settings := &conf.TUICClientConfig{Address: parseAddress(u.Hostname()), Port: port, UUID: uuid, Password: &password,
+	settings := &conf.TUICClientConfig{Address: new(parseAddress(u.Hostname())), Port: port, UUID: uuid, Password: &password,
 		CongestionControl: strings.ToLower(query.Get("congestion_control")), UDPRelayMode: strings.ToLower(query.Get("udp_relay_mode"))}
 	// sing-box and Clash name the 0-RTT handshake reduce_rtt.
 	if reduce, ok := query["reduce_rtt"]; ok {
@@ -127,7 +127,7 @@ func tuicOutbound(settings *conf.TUICClientConfig, tls *conf.TLSConfig, name str
 
 func (proxy ClashProxy) tuicOutbound() (*conf.OutboundDetourConfig, error) {
 	password := proxy.Password
-	settings := &conf.TUICClientConfig{Address: parseAddress(proxy.Server), Port: proxy.Port, UUID: proxy.Uuid, Password: &password,
+	settings := &conf.TUICClientConfig{Address: new(parseAddress(proxy.Server)), Port: proxy.Port, UUID: proxy.Uuid, Password: &password,
 		CongestionControl: proxy.CongestionController, UDPRelayMode: proxy.UDPRelayMode, ZeroRTTHandshake: proxy.ReduceRTT}
 	if proxy.HeartbeatInterval != nil {
 		ms := *proxy.HeartbeatInterval

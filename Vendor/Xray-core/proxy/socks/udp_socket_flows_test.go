@@ -29,7 +29,6 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/internal/coretest"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/transport/internet"
@@ -115,7 +114,7 @@ func direct(tag string, strategy internet.DomainStrategy) *core.OutboundHandlerC
 }
 
 func block(tag string) *core.OutboundHandlerConfig {
-	return &core.OutboundHandlerConfig{Tag: tag, ProxySettings: serial.ToTypedMessage(&blackhole.Config{})}
+	return &core.OutboundHandlerConfig{Tag: tag, ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})}
 }
 
 // remoteProxy is an outbound through the SOCKS server on this port of loopback.
@@ -1054,7 +1053,7 @@ func socksDomainBalancerRule(t *testing.T, domain, balancer string) *router.Rout
 }
 
 // PR 16 acceptance for both Apple SOCKS bridge (UdpSocketFlows: true -> proxy/tun/socket_flows.go)
-// and standard SOCKS5 UDP (UdpSocketFlows: false -> common/mux/server.go + transport/internet/udp):
+// and standard SOCKS5 UDP (UdpSocketFlows: false -> proxy/socks/server.go + transport/internet/udp):
 //   - Three peers on one association (A -> exit-a, B -> exit-b, C -> block) for literal IP and FakeDNS.
 //   - Exact reverse source addresses, responder counts, zero C reply, zero default leak.
 //   - Compatible peers share one full-cone outbound port.

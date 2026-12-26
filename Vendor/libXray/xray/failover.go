@@ -32,7 +32,6 @@ import (
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -713,7 +712,7 @@ func leaveReserve(routes *router.Router, manager outbound.Manager, spec Failover
 		if slices.Contains(spec.Reserve, tag) || closed[tag] || !held {
 			continue
 		}
-		if _, blackholed := handler.GetOutbound().(*blackhole.Handler); blackholed {
+		if blocksAll(handler) {
 			continue
 		}
 		if set, held := coreRuleSets.setOf(tag); held {
@@ -1999,7 +1998,7 @@ func stageRestore(all []restoring) (*restoreSwap, error) {
 		swap.staged = append(swap.staged, handler)
 		swap.done = append(swap.done, failoverRestored{tag: item.tag, health: handler.Health()})
 		// A blackhole by any of its names takes no connection: nothing is restored to one.
-		if _, closed := handler.GetOutbound().(*blackhole.Handler); closed {
+		if blocksAll(handler) {
 			swap.discard()
 			return nil, errors.New("failover_invalid")
 		}

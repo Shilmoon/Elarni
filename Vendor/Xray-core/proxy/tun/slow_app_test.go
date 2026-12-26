@@ -22,7 +22,6 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -271,7 +270,7 @@ func newSlowCore(t *testing.T, rules ...*router.RoutingRule) *slowCore {
 			serial.ToTypedMessage(&router.Config{Rule: rules}),
 		},
 		Outbound: []*core.OutboundHandlerConfig{{Tag: "direct", ProxySettings: direct}, {Tag: "other", ProxySettings: direct},
-			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})}},
+			{Tag: "block", ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})}},
 	})
 	if err != nil {
 		t.Fatal(err)

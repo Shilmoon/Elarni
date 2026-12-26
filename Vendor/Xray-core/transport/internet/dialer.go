@@ -451,10 +451,11 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	if sockopt.DomainStrategy.HasStrategy() && dest.Address.Family().IsDomain() {
 		ips, err := LookupForIPContext(ctx, dest.Address.Domain(), finalStrategy, src)
 		if err != nil {
-			errors.LogErrorInner(ctx, err, "failed to resolve ip")
 			if sockopt.DomainStrategy.ForceIP() || dns.IsTerminalContextError(err) {
+				errors.LogErrorInner(ctx, err, "failed to resolve ip for: ", dest.Address.Domain())
 				return nil, err
 			}
+			errors.LogInfoInner(ctx, err, "failed to resolve ip for: ", dest.Address.Domain(), ", but continue due to USEIP* strategy")
 		} else if isScheduledProbe(ctx) {
 			chosen := ips[dice.Roll(len(ips))]
 			if sockopt.HappyEyeballs != nil {

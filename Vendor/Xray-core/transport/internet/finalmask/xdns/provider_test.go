@@ -14,7 +14,7 @@ import (
 // Leave both questions unanswered until both sockets have one. A sequential
 // fallback or a duplicate of the first fragment on both sockets would fail.
 func TestTwoResolversCarryDistinctQuestionsAndLargeReplies(t *testing.T) {
-	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 16384)
+	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 16384, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,11 +177,11 @@ func TestProviderRateAcrossClientsAndResolvers(t *testing.T) {
 // A full segment must fit even when domain selection picks the smaller
 // capacity. Simulate all its departures without sleeping through the rate.
 func TestProviderSegmentFitsTheDataWindow(t *testing.T) {
-	small, err := NewDomain("longer.t.example.com", 180, 63, []uint16{TypeTXT}, 1232)
+	small, err := NewDomain("longer.t.example.com", 180, 63, []uint16{TypeTXT}, 1232, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	large, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 1232)
+	large, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 1232, "")
 	if err != nil {
 		t.Fatal(err)
 	}

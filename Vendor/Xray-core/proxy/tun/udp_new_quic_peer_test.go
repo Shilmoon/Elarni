@@ -12,7 +12,6 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	quic_proto "github.com/xtls/xray-core/common/protocol/quic"
@@ -80,7 +79,7 @@ type twoWays struct {
 }
 
 // socketPaths are the ways an app's socket reaches the core: the TUN, the Apple packet bridge, and the
-// association of a SOCKS inbound, which is handed the dispatcher in a mux server.
+// association of a SOCKS inbound.
 var socketPaths = []string{"TUN", "Apple packet bridge", "SOCKS association"}
 
 // openSocket opens an app's socket on f by path, whose inbound sniffs as sniff says, and returns its context and
@@ -102,7 +101,7 @@ func openSocket(t *testing.T, f *fakeNameCore, path string, sniff []string) (ctx
 		t.Cleanup(socket.Close)
 		send = func(dst net.Destination, data []byte) { socket.Send(dst, buf.FromBytes(bytes.Clone(data))) }
 	case "SOCKS association":
-		association := udp.NewDispatcher(mux.NewServer(ctx), func(_ context.Context, packet *udp_proto.Packet) { packet.Payload.Release() })
+		association := udp.NewDispatcher(f.dispatcher, func(_ context.Context, packet *udp_proto.Packet) { packet.Payload.Release() })
 		t.Cleanup(association.RemoveRay)
 		var first net.Destination
 		send = func(dst net.Destination, data []byte) {

@@ -13,20 +13,6 @@ import (
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
-// BenchmarkUDPNewSession measures what one new UDP flow costs the
-// inbound while it stays open: QUIC and DNS open many short flows, and each
-// one lives until the connection idle timeout.
-func BenchmarkUDPNewSession(b *testing.B) {
-	u := newUdpConnectionHandler(func(conn net.Conn, dest net.Destination) {}, nil)
-	dst := net.UDPDestination(net.ParseAddress("1.1.1.1"), 443)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		src := net.UDPDestination(net.IPAddress([]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), net.Port(1024+i%60000))
-		u.HandlePacket(src, dst, &buf.Buffer{})
-	}
-}
-
 func TestPacketQueueOrderAndClose(t *testing.T) {
 	q := newPacketQueue(udpQueueLimit)
 	for i := 0; i < 3; i++ {
@@ -738,5 +724,41 @@ func TestUDPPeerRoutingConcurrentCrossPortTranslationsIsolated(t *testing.T) {
 	}
 	if got := flow.appPeer(net.UDPDestination(net.ParseAddress(ip8443), 8443)); got != dom8443 {
 		t.Fatalf("appPeer(%s:8443) = %v, want %v", ip8443, got, dom8443)
+	}
+}
+
+// A closing stack must end its UDP flows: the dispatch reading a flow gets EOF and returns, instead of
+// waiting on the queue forever and keeping its outbound alive past the instance; a packet that arrives
+// afterwards opens no flow.
+func TestUDPHandlerCloseEndsFlows(t *testing.T) {
+	done := make(chan struct{}, 2)
+	handler := newUdpConnectionHandler(func(conn net.Conn, dest net.Destination) {
+		b := make([]byte, 2048)
+		for {
+			if _, err := conn.Read(b); err != nil {
+				done <- struct{}{}
+				return
+			}
+		}
+	}, func(data []byte, src net.Destination, dst net.Destination) error { return nil })
+	dst := net.UDPDestination(net.IPAddress([]byte{10, 6, 0, 2}), 53)
+	for _, port := range []net.Port{40000, 40001} {
+		src := net.UDPDestination(net.IPAddress([]byte{10, 255, 0, 2}), port)
+		handler.HandlePacket(src, dst, buf.FromBytes([]byte("query")))
+	}
+	handler.Close()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("flow %d still running after Close", i)
+		}
+	}
+	handler.HandlePacket(net.UDPDestination(net.IPAddress([]byte{10, 255, 0, 2}), 40002), dst, buf.FromBytes([]byte("late")))
+	handler.RLock()
+	n := len(handler.udpConns)
+	handler.RUnlock()
+	if n != 0 {
+		t.Fatalf("%d flows in the table after Close", n)
 	}
 }

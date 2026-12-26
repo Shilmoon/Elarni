@@ -31,6 +31,11 @@ func (h recentHandler) Dispatch(context.Context, *transport.Link) {}
 func (h recentHandler) SenderSettings() *serial.TypedMessage      { return nil }
 func (h recentHandler) ProxySettings() *serial.TypedMessage       { return h.config }
 
+// blockingHandler has the firewall of a blackhole outbound (app/proxyman/outbound).
+type blockingHandler struct{ recentHandler }
+
+func (blockingHandler) Blocks() bool { return true }
+
 func appContext(port net.Port, find func() (int, string, string, error)) *routing_session.Context {
 	link := &routing_session.Context{
 		Inbound:  &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)},
@@ -51,7 +56,7 @@ func TestRecentConnectionsJoinARoutedAgainConnection(t *testing.T) {
 	recent.reset()
 	reentry := recentHandler{"elarni-apps-0", &serial.TypedMessage{Type: "xray.proxy.loopback.Config"}}
 	direct := recentHandler{"elarni-direct", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}
-	block := recentHandler{"elarni-block", &serial.TypedMessage{Type: "xray.proxy.blackhole.Config"}}
+	block := blockingHandler{recentHandler{"elarni-block", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}}
 	proxy := recentHandler{"elarni-proxy", nil}
 	destination := net.TCPDestination(net.ParseAddress("192.0.2.1"), 443)
 
@@ -154,7 +159,7 @@ func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
 	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
 	f.handlers.handlers["elarni-policy-client-a"] = recentHandler{"elarni-policy-client-a", nil}
 	f.handlers.handlers["elarni-policy-client-b"] = recentHandler{"elarni-policy-client-b", nil}
-	f.handlers.handlers["elarni-policy-block"] = recentHandler{"elarni-policy-block", &serial.TypedMessage{Type: "xray.proxy.blackhole.Config"}}
+	f.handlers.handlers["elarni-policy-block"] = blockingHandler{recentHandler{"elarni-policy-block", &serial.TypedMessage{Type: "xray.proxy.freedom.Config"}}}
 	cfg := &router.Config{
 		BalancingRule: []*router.BalancingRule{
 			{Tag: "elarni-policy-g1-secret", OutboundSelector: []string{"none"}},

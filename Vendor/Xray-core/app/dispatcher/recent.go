@@ -105,8 +105,9 @@ func (r *recentConnections) kind(handler outbound.Handler) string {
 		switch settings.Type {
 		case "xray.proxy.freedom.Config":
 			kind = "direct"
-		case "xray.proxy.blackhole.Config":
-			kind = "block"
+			if blocks(handler) {
+				kind = "block"
+			}
 		case "xray.proxy.loopback.Config":
 			kind = "routing"
 		case "xray.proxy.dns.Config":

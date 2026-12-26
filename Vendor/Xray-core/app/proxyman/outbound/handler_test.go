@@ -17,7 +17,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -28,10 +27,13 @@ import (
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/socks"
+	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
@@ -101,6 +103,40 @@ func TestHandlerAnswersItsProxysLoopbackServer(t *testing.T) {
 	}
 	if server, ok := answer("direct"); ok {
 		t.Errorf("freedom: LoopbackServer() = %v, true; want false", server)
+	}
+}
+
+// The dispatcher asks the handler, not its settings, whether an outbound blocks: a blackhole outbound is a freedom
+// one with a firewall, and must not count as a direct one.
+func TestHandlerTellsThatItsProxyBlocks(t *testing.T) {
+	block := func(rule *freedom.FirewallConfig) *freedom.Config {
+		rule.Action = freedom.RuleAction_Block
+		return &freedom.Config{Firewall: []*freedom.FirewallConfig{rule}}
+	}
+	chained := serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{SocketSettings: &internet.SocketConfig{DialerProxy: "other"}}})
+	for _, tc := range []struct {
+		name   string
+		config *freedom.Config
+		sender *serial.TypedMessage
+		want   bool
+	}{
+		{"a direct outbound", &freedom.Config{}, nil, false},
+		{"a blackhole outbound", block(&freedom.FirewallConfig{Delay: &freedom.Range{}}), nil, true},
+		{"a rule for TCP alone", block(&freedom.FirewallConfig{Networks: []net.Network{net.Network_TCP}}), nil, false},
+		{"rules that another outbound's dial skips", block(&freedom.FirewallConfig{}), chained, false},
+	} {
+		instance, err := core.New(&core.Config{
+			App:      []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{})},
+			Outbound: []*core.OutboundHandlerConfig{{Tag: "out", SenderSettings: tc.sender, ProxySettings: serial.ToTypedMessage(tc.config)}},
+		})
+		if err != nil {
+			t.Fatalf("%s: core.New: %v", tc.name, err)
+		}
+		t.Cleanup(func() { _ = instance.Close() })
+		handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out")
+		if got := handler.(interface{ Blocks() bool }).Blocks(); got != tc.want {
+			t.Errorf("%s: Blocks() = %v; want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -225,12 +261,11 @@ func TestAnEndedOutboundEndsAUDPFlowWithAReplacedTarget(t *testing.T) {
 	}
 }
 
-// firstFrame is the server's side of a Mux connection: it hands over the first bytes that come.
-type firstFrame chan buf.MultiBuffer
+// muxProxy carries its flows in Mux connections, as the VLESS and VMess outbounds do.
+type muxProxy struct{ *multiplex.Client }
 
-func (f firstFrame) Process(_ context.Context, link *transport.Link, _ internet.Dialer) error {
-	mb, err := link.Reader.ReadMultiBuffer()
-	f <- mb
+func (m muxProxy) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+	_, err := m.Dispatch(ctx, link)
 	return err
 }
 
@@ -241,7 +276,8 @@ func TestTheFirstMuxFrameOfAUDPFlowWithAReplacedTargetHasItsDataAndID(t *testing
 	for what, original := range map[string]net.Address{"kept": net.DomainAddress("video.test"), "replaced": net.ParseAddress("198.18.0.1")} {
 		t.Run(what, func(t *testing.T) {
 			target := net.UDPDestination(net.DomainAddress("video.test"), 443)
-			ctx := session.ContextWithOutbounds(context.WithValue(context.Background(), "cone", true), []*session.Outbound{{
+			flow, end := context.WithCancel(t.Context())
+			ctx := session.ContextWithOutbounds(flow, []*session.Outbound{{
 				OriginalTarget: net.UDPDestination(original, 443), Target: target,
 			}})
 			ctx = session.ContextWithInbound(ctx, &session.Inbound{Name: "tun", Source: net.UDPDestination(net.LocalHostIP, 1234)})
@@ -253,17 +289,29 @@ func TestTheFirstMuxFrameOfAUDPFlowWithAReplacedTargetHasItsDataAndID(t *testing
 			if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{datagram}); err != nil {
 				t.Fatal(err)
 			}
-			frame := make(firstFrame, 1)
-			(&Handler{mux: &mux.ClientManager{}, xudp: &mux.ClientManager{Enabled: true, Picker: &mux.IncrementalWorkerPicker{
-				Factory: &mux.DialingWorkerFactory{Proxy: frame, Strategy: mux.ClientStrategy{MaxConcurrency: 8}},
-			}}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
-			reader := &buf.BufferedReader{Buffer: <-frame}
-			var meta mux.FrameMetadata
+			carrierReader, carrierWriter := pipe.New() // the server's side of the Mux connection
+			client := multiplex.NewClient(t.Context(), &vless.Multiplex{XudpConcurrency: 8, XudpProxyUDP443: "allow"},
+				func(ctx context.Context) (context.Context, *transport.Link, error) {
+					fromServer, _ := pipe.New()
+					return ctx, &transport.Link{Reader: fromServer, Writer: carrierWriter}, nil
+				})
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				(&Handler{proxy: muxProxy{client}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+			}()
+			defer func() { end(); <-ended }() // what it logs at its end is not for the next test
+			frame, err := carrierReader.ReadMultiBufferTimeout(5 * time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := &buf.BufferedReader{Buffer: frame}
+			var meta multiplex.FrameMetadata
 			if err := meta.Unmarshal(reader, false); err != nil {
 				t.Fatal(err)
 			}
-			if id := xudp.GetGlobalID(ctx); meta.Target != target || !meta.Option.Has(mux.OptionData) || meta.GlobalID != id {
-				t.Errorf("the first frame is for %v with data %t and the id %x; want %v, data and %x", meta.Target, meta.Option.Has(mux.OptionData), meta.GlobalID, target, id)
+			if id := xudp.GetGlobalID(ctx); meta.Target != target || !meta.Option.Has(multiplex.OptionData) || meta.GlobalID != id {
+				t.Errorf("the first frame is for %v with data %t and the id %x; want %v, data and %x", meta.Target, meta.Option.Has(multiplex.OptionData), meta.GlobalID, target, id)
 			}
 		})
 	}
@@ -362,5 +410,56 @@ func TestAFailedOutboundLeavesItsReplyToBeRead(t *testing.T) {
 				t.Errorf("%s, through %s: the reply ended with %v; want %v", tc.name, through, err, io.ErrClosedPipe)
 			}
 		}
+	}
+}
+
+// deferredEnd is what a Mux client returns while a reply write is still under way.
+type deferredEnd struct{ failed bool }
+
+func (deferredEnd) Error() string          { return "defer link writer close" }
+func (deferredEnd) DeferWriterClose() bool { return true }
+func (e deferredEnd) Failed() bool         { return e.failed }
+
+// endedWriter tells how it was ended; ending it blocks until that is read, as a write under way can block it.
+type endedWriter chan string
+
+func (endedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error { buf.ReleaseMulti(mb); return nil }
+func (w endedWriter) Close() error                            { w <- "closed"; return nil }
+func (w endedWriter) Fail()                                   { w <- "failed" }
+func (w endedWriter) Interrupt()                              { w <- "interrupted" }
+
+// A reply that is still being written when its outbound returns ends as the outbound says, whole or cut, and
+// Dispatch does not wait for that write.
+func TestAReplyStillBeingWrittenEndsAsItsOutboundSays(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		failed     bool
+		cut        bool
+	}{
+		{name: "whole", want: "closed"},
+		{name: "the carrier failed", failed: true, want: "failed"},
+		{name: "the connection was cut", failed: true, cut: true, want: "interrupted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}}))
+			if tc.cut {
+				cancel()
+			}
+			uplinkReader, uplinkWriter := pipe.New()
+			writer := make(endedWriter)
+			(&Handler{proxy: fixedErrProxy{errors.New("ended").Base(deferredEnd{tc.failed})}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: writer})
+			cancel()
+			select {
+			case got := <-writer:
+				if got != tc.want {
+					t.Errorf("the reply was %s; want %s", got, tc.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("the reply was not ended")
+			}
+			if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("more"))}); err == nil {
+				t.Error("the upload is still open")
+			}
+		})
 	}
 }

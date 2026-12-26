@@ -82,3 +82,37 @@ func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) 
 		}
 	}
 }
+
+// Elarni: a DNS of a rule's own server makes its own servers from the address in the configuration.
+// Upstream parses that address once, and a DoH server writes "https" over the scheme it was given:
+// made from the parsed one, the second server of an "https+local" address asked through the
+// tunnel, and that of an "h2c" one spoke TLS.
+func TestAClonedClientReachesItsServerTheSameWay(t *testing.T) {
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	common.Must(instance.AddFeature(newF5TestDispatcher(nil)))
+	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+	for _, address := range []string{
+		"https://192.0.2.12/dns-query",
+		"https+local://192.0.2.12/dns-query",
+		"h2c+local://192.0.2.12/dns-query",
+		"tcp://192.0.2.12",
+		"tcp+local://192.0.2.12",
+		"udp://192.0.2.12",
+		"udp+local://192.0.2.12",
+		"192.0.2.12",
+	} {
+		d, err := New(ctx, &Config{NameServer: []*NameServer{nameServer(address, 0)}})
+		common.Must(err)
+		defer d.Close()
+		client := d.clients[0]
+		cloned, err := client.cloneForContext(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", address, err)
+		}
+		defer common.Close(cloned.server)
+		if cloned.server == client.server || cloned.Name() != client.Name() {
+			t.Errorf("%s: the clone's server is %s, want another %s", address, cloned.Name(), client.Name())
+		}
+	}
+}

@@ -32,6 +32,7 @@ type worker interface {
 	Close() error
 	Port() net.Port
 	Proxy() proxy.Inbound
+	setDispatcher(routing.Dispatcher)
 }
 
 // Listeners do not own connections already accepted by their workers. Keep
@@ -94,6 +95,7 @@ type tcpWorker struct {
 	hub internet.Listener
 
 	ctx         context.Context
+	cancel      context.CancelFunc
 	connections workerConnections
 }
 
@@ -182,8 +184,17 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 	return w.proxy
 }
 
+func (w *tcpWorker) setDispatcher(d routing.Dispatcher) {
+	w.dispatcher = d
+}
+
 func (w *tcpWorker) Start() error {
 	w.connections.start()
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	ctx := context.Background()
 
 	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
@@ -201,6 +212,9 @@ func (w *tcpWorker) Start() error {
 }
 
 func (w *tcpWorker) Close() error {
+	if w.cancel != nil {
+		w.cancel()
+	}
 	w.connections.close()
 	var errs []interface{}
 	if w.hub != nil {
@@ -326,8 +340,8 @@ type udpWorker struct {
 	checker    *task.Periodic
 	activeConn map[connID]*udpConn
 
-	ctx  context.Context
-	cone bool
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
@@ -369,9 +383,6 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 		src: source,
 	}
 	if originalDest.IsValid() {
-		if !w.cone {
-			id.dest = originalDest
-		}
 		b.UDP = &originalDest
 	}
 	conn, existing := w.getConnection(id)
@@ -464,14 +475,17 @@ func (w *udpWorker) clean() error {
 }
 
 func (w *udpWorker) Start() error {
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	w.activeConn = make(map[connID]*udpConn, 16)
 	ctx := context.Background()
 	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
 	if err != nil {
 		return err
 	}
-
-	w.cone = w.ctx.Value("cone").(bool)
 
 	w.checker = &task.Periodic{
 		Interval: time.Minute,
@@ -486,6 +500,10 @@ func (w *udpWorker) Start() error {
 func (w *udpWorker) Close() error {
 	w.Lock()
 	defer w.Unlock()
+
+	if w.cancel != nil {
+		w.cancel()
+	}
 
 	var errs []interface{}
 
@@ -519,6 +537,10 @@ func (w *udpWorker) Proxy() proxy.Inbound {
 	return w.proxy
 }
 
+func (w *udpWorker) setDispatcher(d routing.Dispatcher) {
+	w.dispatcher = d
+}
+
 type dsWorker struct {
 	address         net.Address
 	proxy           proxy.Inbound
@@ -532,6 +554,7 @@ type dsWorker struct {
 	hub internet.Listener
 
 	ctx         context.Context
+	cancel      context.CancelFunc
 	connections workerConnections
 }
 
@@ -577,12 +600,21 @@ func (w *dsWorker) Proxy() proxy.Inbound {
 	return w.proxy
 }
 
+func (w *dsWorker) setDispatcher(d routing.Dispatcher) {
+	w.dispatcher = d
+}
+
 func (w *dsWorker) Port() net.Port {
 	return net.Port(0)
 }
 
 func (w *dsWorker) Start() error {
 	w.connections.start()
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	ctx := context.Background()
 	hub, err := internet.ListenUnix(ctx, w.address, w.stream, func(conn stat.Connection) {
 		go w.callback(conn)
@@ -595,6 +627,9 @@ func (w *dsWorker) Start() error {
 }
 
 func (w *dsWorker) Close() error {
+	if w.cancel != nil {
+		w.cancel()
+	}
 	w.connections.close()
 	var errs []interface{}
 	if w.hub != nil {

@@ -345,9 +345,15 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
 	if !c.serveStale || c.serveExpiredTTL != 0 {
-		// Cleanup.Start returns a benign "nothing to do. stopping..." error if Close()
-		// concurrently closed/emptied the controller before the task ran; never panic.
 		_ = c.cacheCleanup.Start()
+		// Start only sets the timer: one set behind a concurrent Close would hold the controller
+		// until it fires.
+		c.RLock()
+		closed := c.closed
+		c.RUnlock()
+		if closed {
+			_ = c.cacheCleanup.Close()
+		}
 	}
 }
 

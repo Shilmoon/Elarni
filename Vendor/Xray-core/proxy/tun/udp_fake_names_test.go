@@ -24,7 +24,6 @@ import (
 	featuredns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/loopback"
 	"github.com/xtls/xray-core/transport/internet"
@@ -132,7 +131,7 @@ func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map
 			serial.ToTypedMessage(rules),
 		}, apps...),
 		Outbound: []*core.OutboundHandlerConfig{directOutbound("direct", strategy), directOutbound("other", strategy),
-			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+			{Tag: "block", ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})},
 			{Tag: "again", ProxySettings: serial.ToTypedMessage(&loopback.Config{InboundTag: "again"})}},
 	}
 	if fakeDNS {
@@ -526,7 +525,7 @@ func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
 			}),
 		},
 		Outbound: []*core.OutboundHandlerConfig{
-			{Tag: blockTag, ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+			{Tag: blockTag, ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})},
 			{Tag: memberA, ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
 			{Tag: memberB, ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
 		},

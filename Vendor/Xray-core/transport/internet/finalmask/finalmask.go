@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 )
 
 // ErrBackpressure is what a mask returns from a write it refuses because it has no credit to send it now:
@@ -18,6 +19,7 @@ import (
 var ErrBackpressure = goerrors.New("finalmask: no send credit")
 
 type Dialer struct {
+	Source  net.Addr
 	DialTCP func(net.Destination) (net.Conn, error)
 	DialUDP func(net.Destination) (net.Conn, error)
 }
@@ -116,6 +118,9 @@ func (fm *FinalMask) DialTCP(ctx context.Context, dest net.Destination) (net.Con
 			}
 			return &net.PacketConnWrapper{PacketConn: conn, Dest: addr}, err
 		},
+	}
+	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Source.IsValid() {
+		dialer.Source = inbound.Source.RawNetAddr()
 	}
 	for i := range fm.tcpMasks {
 		var newConn net.Conn

@@ -338,13 +338,15 @@ func TestRetiredF5DNSContextIsNotHeldByStoppedTimer(t *testing.T) {
 }
 
 // Regression for Round 1 Finding #1: Close() racing with periodic cleanup Start() in
-// CacheController.updateRecord and ClassicNameServer.addPendingRequest must never panic.
+// CacheController.updateRecord and ClassicNameServer.addPendingRequest must never panic. Start only sets
+// the timer of the first run, so a short interval brings that run on, and Close comes in the middle of it.
 func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 	t.Run("cache_controller_synchronized_close", func(t *testing.T) {
 		cc := NewCacheController("test-cc", false, false, 0)
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var once sync.Once
+		cc.cacheCleanup.Interval = time.Millisecond
 		origExec := cc.cacheCleanup.Execute
 		cc.cacheCleanup.Execute = func() error {
 			once.Do(func() {
@@ -389,6 +391,7 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var once sync.Once
+		udpNS.requestsCleanup.Interval = time.Millisecond
 		origExec := udpNS.requestsCleanup.Execute
 		udpNS.requestsCleanup.Execute = func() error {
 			once.Do(func() {
@@ -399,8 +402,8 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 		}
 
 		panicCh := make(chan any, 1)
-		resCh := make(chan bool, 1)
-		go func() {
+		resCh := make(chan bool, 2)
+		add := func() {
 			defer func() {
 				if r := recover(); r != nil {
 					panicCh <- r
@@ -411,10 +414,14 @@ func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
 				ctx:        context.Background(),
 			})
 			resCh <- ok
-		}()
-
+		}
+		add()
 		receive(t, entered, "run of requestsCleanup.Execute")
+		if !receive(t, resCh, "end of addPendingRequest") {
+			t.Fatal("addPendingRequest refused a request before Close()")
+		}
 		common.Must(udpNS.Close())
+		go add()
 		close(release)
 
 		select {

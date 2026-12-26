@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	gonet "net"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -54,7 +53,7 @@ func (s *stubHostsDNS) LookupHosts(domain string) []net.IP {
 
 func TestFreedomBlackholeCancelsOnContextDone(t *testing.T) {
 	h := &Handler{config: &Config{}}
-	rule := &FinalRule{
+	rule := &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		delay:    &Range{Min: 5, Max: 5},
@@ -97,7 +96,7 @@ func TestFreedomBlocksHostsResolvedPrivateIPBeforeDial(t *testing.T) {
 		},
 	}
 
-	blockPrivate := &FinalRule{
+	blockPrivate := &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		ip:       geodata.GetPrivateIPMatcher(),
@@ -105,8 +104,8 @@ func TestFreedomBlocksHostsResolvedPrivateIPBeforeDial(t *testing.T) {
 		logLevel: log.Severity_Debug.Enum(),
 	}
 	h := &Handler{
-		config:     &Config{},
-		finalRules: []*FinalRule{blockPrivate},
+		config:   &Config{},
+		firewall: []*Firewall{blockPrivate},
 	}
 
 	ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
@@ -126,28 +125,6 @@ func TestFreedomBlocksHostsResolvedPrivateIPBeforeDial(t *testing.T) {
 	}
 	if dialer.dialed.Load() != 0 {
 		t.Fatalf("hosts-resolved blocked IP was dialed %d times, want 0", dialer.dialed.Load())
-	}
-}
-
-func TestFreedomProxyProtocolRejectsNilInboundWithoutPanic(t *testing.T) {
-	h := &Handler{
-		config: &Config{ProxyProtocol: 1},
-	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
-		{Target: net.TCPDestination(net.ParseAddress("192.0.2.1"), 80)},
-	})
-	inR, inW := pipe.New()
-	_ = inW.Close()
-	outR, outW := pipe.New()
-	defer outR.Interrupt()
-
-	dialer := &stubDialer{}
-	err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer)
-	if err == nil {
-		t.Fatal("expected ProxyProtocol with nil inbound to return error")
-	}
-	if !strings.Contains(err.Error(), "PROXY protocol") {
-		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -233,7 +210,7 @@ func (s *terminalOnceDNS) LookupIP(domain string, option dns.IPOption) ([]net.IP
 }
 
 func TestFreedomDoesNotRetryTerminalDNSContextErrors(t *testing.T) {
-	blockPrivate := &FinalRule{
+	blockPrivate := &Firewall{
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		ip:       geodata.GetPrivateIPMatcher(),
@@ -255,7 +232,7 @@ func TestFreedomDoesNotRetryTerminalDNSContextErrors(t *testing.T) {
 			h := &Handler{
 				config:          &Config{},
 				resolveStrategy: tc.strategy,
-				finalRules:      []*FinalRule{blockPrivate},
+				firewall:        []*Firewall{blockPrivate},
 			}
 			ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
 				return stubDNS, nil

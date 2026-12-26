@@ -17,7 +17,6 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -322,7 +321,7 @@ func TestReserveRestoreIsAllOrNothing(t *testing.T) {
 		}
 		// While the second one is being built, the first one routes nothing.
 		handler, _ := manager.GetHandler("a").(*proxyman.Handler)
-		if _, closed := handler.GetOutbound().(*blackhole.Handler); !closed {
+		if !blocksAll(handler) {
 			t.Error("the first restored outbound is in use before the restore is")
 		}
 		dialThrough(server, "a")
@@ -448,7 +447,7 @@ func (c *reserveCore) checkStillMissing(tags ...string) {
 	coreServerMu.Unlock()
 	for _, tag := range tags {
 		handler, _ := manager.GetHandler(tag).(*proxyman.Handler)
-		_, blackholed := handler.GetOutbound().(*blackhole.Handler)
+		blackholed := blocksAll(handler)
 		if memberStates(status)[tag] != "missing" || !closed[tag] || !blackholed {
 			c.t.Fatalf("server [%s] after a restore that failed: %+v, closed %v, outbound closed %v", tag, status, closed[tag], blackholed)
 		}
@@ -682,7 +681,7 @@ func TestReserveRestorePublishesItsOutboundsInOneStep(t *testing.T) {
 		check = func() {
 			for _, tag := range []string{"a", "b"} {
 				handler, _ := manager.GetHandler(tag).(*proxyman.Handler)
-				if _, closed := handler.GetOutbound().(*blackhole.Handler); !closed {
+				if !blocksAll(handler) {
 					t.Errorf("server [%s] was restored before the step", tag)
 				}
 			}

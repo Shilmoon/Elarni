@@ -93,6 +93,11 @@ func SkipFirstPayloadWait(ctx context.Context, dest net.Destination) bool {
 	return content != nil && content.ClientSilent
 }
 
+func SkipDNSResolveFromContext(ctx context.Context) bool {
+	content := ContentFromContext(ctx)
+	return content != nil && content.SkipDNSResolve
+}
+
 func ContextWithIsReverseMux(ctx context.Context, isReverseMux bool) context.Context {
 	return context.WithValue(ctx, isReverseMuxKey, isReverseMux)
 }

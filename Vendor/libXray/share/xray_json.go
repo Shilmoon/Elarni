@@ -67,13 +67,33 @@ func bindAddress(text string) bool {
 	return err == nil
 }
 
-func parseAddress(addr string) *conf.Address {
-	address := &conf.Address{}
-	address.Address = net.ParseAddress(addr)
-	return address
+func parseAddress(addr string) conf.Address {
+	return conf.Address{Address: net.ParseAddress(addr)}
 }
 
+// convertJsonToRawMessage writes settings, given by pointer: conf.Address writes itself as text only
+// through one.
 func convertJsonToRawMessage(v any) (json.RawMessage, error) {
+	// The app recognizes a server after a refresh, and in a routing policy, by all of its JSON
+	// (elarni-domain, catalog.rs). So an imported server keeps the keys it always had, whatever fields
+	// Xray adds or drops. No link or Clash file sets one of these.
+	switch settings := v.(type) {
+	case *conf.VLessOutboundConfig:
+		v = &struct {
+			*conf.VLessOutboundConfig
+			Multiplex *struct{} `json:"multiplex,omitempty"`
+		}{VLessOutboundConfig: settings}
+	case *conf.VMessOutboundConfig:
+		v = &struct {
+			*conf.VMessOutboundConfig
+			Multiplex *struct{} `json:"multiplex,omitempty"`
+		}{VMessOutboundConfig: settings}
+	case *conf.TrojanClientConfig:
+		v = &struct {
+			*conf.TrojanClientConfig
+			Flow string `json:"flow"`
+		}{TrojanClientConfig: settings}
+	}
 	vBytes, err := json.Marshal(v)
 	if err != nil {
 		return nil, err

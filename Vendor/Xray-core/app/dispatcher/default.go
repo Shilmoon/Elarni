@@ -31,12 +31,19 @@ const maxSniffCacheBytes = 64 * 1024
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
+// Native readers own attempted-input accounting, timeout and interruption.
+type nativeReader interface {
+	buf.TimeoutReader
+	common.Interruptible
+	SetUplinkCounter(stats.Counter)
+}
+
 type cachedReader struct {
 	sync.Mutex
-	reader     buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
-	cache      buf.MultiBuffer   // sniffed prefix, strictly bounded by maxSniffCacheBytes
-	overflow   buf.MultiBuffer   // excess bytes preserved in exact FIFO order for dispatch
-	pendingErr error             // error returned alongside non-empty data, surfaced after buffered bytes
+	reader     buf.TimeoutReader
+	cache      buf.MultiBuffer // sniffed prefix, strictly bounded by maxSniffCacheBytes
+	overflow   buf.MultiBuffer // excess bytes preserved in exact FIFO order for dispatch
+	pendingErr error           // error returned alongside non-empty data, surfaced after buffered bytes
 	capped     bool
 }
 
@@ -178,9 +185,7 @@ func (r *cachedReader) Interrupt() {
 		r.overflow = buf.ReleaseMulti(r.overflow)
 	}
 	r.Unlock()
-	if reader, ok := r.reader.(common.Interruptible); ok { // Elarni: a wrapped pipe too (WrapLink)
-		reader.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
@@ -307,15 +312,13 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		user = sessionInbound.User
 	}
 
-	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+	var uplinkCounter stats.Counter
 
 	if user != nil && len(user.Email) > 0 {
 		p := policyManager.ForLevel(user.Level)
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				link.Reader.(*buf.TimeoutWrapperReader).Counter = c
-			}
+			uplinkCounter, _ = statsManager.GetOrRegisterCounter(name)
 		}
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
@@ -331,6 +334,11 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		}
 	}
 
+	if reader, ok := link.Reader.(nativeReader); ok {
+		reader.SetUplinkCounter(uplinkCounter)
+	} else {
+		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
+	}
 	return link
 }
 
@@ -737,9 +745,15 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 
 func isDirectHandler(handler outbound.Handler) bool {
 	if settings := handler.ProxySettings(); settings != nil {
-		return settings.Type == "xray.proxy.freedom.Config"
+		return settings.Type == "xray.proxy.freedom.Config" && !blocks(handler)
 	}
 	return strings.EqualFold(handler.Tag(), "direct") || strings.EqualFold(handler.Tag(), "elarni-direct")
+}
+
+// blocks reports whether handler sends nothing on (app/proxyman/outbound): a blocking outbound is a freedom one too.
+func blocks(handler outbound.Handler) bool {
+	blocking, ok := handler.(interface{ Blocks() bool })
+	return ok && blocking.Blocks()
 }
 
 // buildFlowOwnership captures the immutable pinned logical owner of a single routing hop from

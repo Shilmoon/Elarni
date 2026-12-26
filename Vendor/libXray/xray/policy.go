@@ -31,7 +31,6 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/loopback"
@@ -1281,11 +1280,14 @@ func installPolicyManifest(server *core.Instance, sets *ruleSets, graph *compile
 
 func isBlackholeHandler(h outbound.Handler) bool {
 	pm, ok := h.(*proxyman.Handler)
-	if !ok || pm == nil {
-		return false
-	}
-	_, isBH := pm.GetOutbound().(*blackhole.Handler)
-	return isBH
+	return ok && pm != nil && blocksAll(pm)
+}
+
+// blocksAll reports a closed outbound: a blackhole, by any of its names, which Xray builds as a freedom
+// outbound whose firewall blocks everything. One that sends anything out is open.
+func blocksAll(handler *proxyman.Handler) bool {
+	out, ok := handler.GetOutbound().(*freedom.Handler)
+	return ok && out.Blocks()
 }
 
 func isForbiddenPolicyMemberHandler(h outbound.Handler) bool {
@@ -1294,7 +1296,7 @@ func isForbiddenPolicyMemberHandler(h outbound.Handler) bool {
 		return true
 	}
 	switch pm.GetOutbound().(type) {
-	case *blackhole.Handler, *freedom.Handler, *proxydns.Handler, *loopback.Loopback:
+	case *freedom.Handler, *proxydns.Handler, *loopback.Loopback:
 		return true
 	default:
 		return false

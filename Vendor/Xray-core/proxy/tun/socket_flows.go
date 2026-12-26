@@ -26,8 +26,7 @@ type SocketFlows struct {
 	// ctx carries the instance for FakeDNS lookups
 	ctx     context.Context
 	fakeDNS atomic.Pointer[dns.FakeDNSEngineRev0]
-	// the core's own dispatcher, which tells which names go the way of a socket's flow. The dispatcher an
-	// inbound is handed cannot: app/proxyman/inbound gives its workers a mux.Server that wraps it.
+	// the core's own dispatcher, which tells which names go the way of a socket's flow
 	dispatcher atomic.Pointer[routing.Dispatcher]
 }
 

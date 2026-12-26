@@ -71,7 +71,7 @@ func TestAUDPFlowKeepsItsPortWhenItsMuxConnectionIsLost(t *testing.T) {
 		// ends the flow's connection and waits for the flow to end.
 		sees := func() string {
 			t.Helper()
-			ctx := session.ContextWithOutbounds(context.WithValue(context.Background(), "cone", true), []*session.Outbound{{
+			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 				OriginalTarget: net.UDPDestination(original, at.Port), Target: at,
 			}})
 			ctx = session.ContextWithInbound(ctx, &session.Inbound{Name: "tun", Source: net.UDPDestination(net.LocalHostIP, net.Port(1000+i))})
@@ -130,7 +130,7 @@ func TestADatagramThatOpensAFlowReachesItsOwnPort(t *testing.T) {
 				datagrams = append(datagrams, datagram)
 			}
 			first := net.DestinationFromAddr(peers[0].LocalAddr())
-			ctx := session.ContextWithOutbounds(context.WithValue(context.Background(), "cone", true), []*session.Outbound{{
+			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 				OriginalTarget: net.UDPDestination(original, first.Port), Target: first,
 			}})
 			uplink, upload := pipe.New(pipe.WithoutSizeLimit())

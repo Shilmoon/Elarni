@@ -12,7 +12,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
@@ -20,12 +19,9 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/internal/coretest"
 	_ "github.com/xtls/xray-core/main/distro/all"
-	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/internal/refusaltest"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -241,34 +237,6 @@ func TestAServerThatEndsTheHandshakeGivesNoEmptyReply(t *testing.T) {
 			go handler.Dispatch(ctx, &transport.Link{Reader: uplink, Writer: output})
 			if got, err := reply.ReadMultiBufferTimeout(20 * time.Second); err != io.ErrClosedPipe {
 				t.Errorf("the app read %q, %v; want %v", got, err, io.ErrClosedPipe)
-			}
-		})
-	}
-}
-
-// A connection that carries the flows of many apps ends with its upload, whatever still comes back on it: they
-// would be stuck on it.
-func TestOnlyTheConnectionOfOneAppWaitsForTheReply(t *testing.T) {
-	for _, test := range []struct {
-		target net.Destination
-		stays  time.Duration
-	}{
-		{net.TCPDestination(net.DomainAddress("example.com"), 80), proxy.RefusedUploadReplyIdle},
-		{net.TCPDestination(net.DomainAddress("v1.mux.cool"), 9527), 0},
-	} {
-		synctest.Test(t, func(t *testing.T) {
-			timeouts := policy.SessionDefault().Timeouts
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			timer := signal.CancelAfterInactivity(ctx, cancel, timeouts.ConnectionIdle)
-			refused := errors.New("refused")
-			_, reply := pipe.New()
-			began := time.Now()
-			err := proxy.NewExchange(ctx, timer, timeouts, test.target).Run(ctx, reply,
-				func() error { return buf.WriteError(refused) },
-				func() error { <-ctx.Done(); return ctx.Err() })
-			if took := time.Since(began); took != test.stays || !errors.Is(err, refused) {
-				t.Errorf("%v ended after %v with %v; want %v with %v", test.target, took, err, test.stays, refused)
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/app/proxyman"
@@ -15,11 +16,11 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/proxy/vless/reverse"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -76,6 +77,13 @@ func (d *spyPreDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 var _ internet.Dialer = (*spyPreDialer)(nil)
 
+// preConnHandler is a handler that makes connections in advance, as New builds it.
+func preConnHandler(ctx context.Context, testpre uint32) *Handler {
+	h := &Handler{testpre: testpre}
+	h.ctx, h.stop = context.WithCancel(ctx)
+	return h
+}
+
 func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 	origMin, origMax, origWait := preConnRetryMin, preConnRetryMax, preConnSuccessWait
 	preConnRetryMin = 20 * time.Millisecond
@@ -90,9 +98,9 @@ func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 	// 1. Failing dialer: worker count capped at maxVLESSPreConns (even with testpre=1000),
 	// backs off instead of tight-looping, and stops cleanly on Close().
 	failDialer := &spyPreDialer{fail: true}
-	hFail := &Handler{baseCtx: context.Background(), testpre: 1000}
+	hFail := preConnHandler(context.Background(), 1000)
 	dest := net.TCPDestination(net.LocalHostIP, 443)
-	if _, _, ok := hFail.ensurePreConns(context.Background(), failDialer, dest); !ok {
+	if _, ok := hFail.ensurePreConns(failDialer, dest); !ok {
 		t.Fatal("ensurePreConns returned false")
 	}
 	time.Sleep(60 * time.Millisecond)
@@ -110,8 +118,8 @@ func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 
 	// 2. Succeeding dialer: unconsumed pre-connected sockets are closed when Handler.Close() runs.
 	okDialer := &spyPreDialer{fail: false}
-	hOk := &Handler{baseCtx: context.Background(), testpre: 4}
-	if _, _, ok := hOk.ensurePreConns(context.Background(), okDialer, dest); !ok {
+	hOk := preConnHandler(context.Background(), 4)
+	if _, ok := hOk.ensurePreConns(okDialer, dest); !ok {
 		t.Fatal("ensurePreConns returned false")
 	}
 	// Wait briefly for workers to open conns and block trying to send on unbuffered preConns.
@@ -128,30 +136,25 @@ func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 }
 
 func TestVLESSReverseCloseCancelsDelayedStart(t *testing.T) {
-	origDelay := reverseStartDelay
-	reverseStartDelay = 50 * time.Millisecond
-	t.Cleanup(func() { reverseStartDelay = origDelay })
-
-	var started atomic.Bool
-	h := &Handler{
-		reverse: &Reverse{
-			monitorTask: &task.Periodic{
-				Execute: func() error {
-					started.Store(true)
-					return nil
-				},
-				Interval: time.Hour,
-			},
-		},
-	}
-	h.startReverseLater()
-
-	if err := h.Close(); err != nil {
-		t.Fatalf("Close error: %v", err)
-	}
-	time.Sleep(80 * time.Millisecond)
-	if started.Load() {
-		t.Fatal("reverse monitor started after Handler.Close")
+	for _, closed := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			var started atomic.Bool
+			h := preConnHandler(context.Background(), 0)
+			h.closeReverse = reverse.StartIntranet(context.Background(), nil, func(context.Context) (context.Context, *transport.Link, error) {
+				started.Store(true)
+				return nil, nil, goerrors.New("no server")
+			})
+			if closed {
+				if err := h.Close(); err != nil {
+					t.Fatalf("Close error: %v", err)
+				}
+			}
+			time.Sleep(5 * time.Second)
+			if started.Load() == closed {
+				t.Errorf("closed %v: the reverse started: %v", closed, started.Load())
+			}
+			_ = h.Close()
+		})
 	}
 }
 
@@ -243,11 +246,8 @@ func TestVLESSPreConnWithRealProxymanSendThroughAndDialerProxyShutdown(t *testin
 
 	// Static sendThrough dialer works with preConnWorker without panicking.
 	stHandler := ohm.GetHandler("vless-sendthrough").(*proxymanoutbound.Handler)
-	vlessST := &Handler{
-		baseCtx: context.WithValue(context.Background(), core.XrayKey(1), instance),
-		testpre: 2,
-	}
-	if _, _, ok := vlessST.ensurePreConns(context.Background(), stHandler, dest); !ok {
+	vlessST := preConnHandler(context.WithValue(context.Background(), core.XrayKey(1), instance), 2)
+	if _, ok := vlessST.ensurePreConns(stHandler, dest); !ok {
 		t.Fatal("ensurePreConns failed for static sendThrough")
 	}
 	select {

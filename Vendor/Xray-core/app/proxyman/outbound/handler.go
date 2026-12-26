@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/flightrecorder"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/retry"
@@ -79,9 +78,6 @@ type Handler struct {
 	streamSettings  *internet.MemoryStreamConfig
 	proxyConfig     proto.Message
 	proxy           proxy.Outbound
-	mux             *mux.ClientManager
-	xudp            *mux.ClientManager
-	udp443          string
 	remote          bool
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
@@ -101,7 +97,6 @@ func (h *Handler) Health() *Health {
 // Outbounds that connect or answer on this device rather than hand the target to a server.
 var localProxies = map[string]bool{
 	"xray.proxy.freedom.Config":         true,
-	"xray.proxy.blackhole.Config":       true,
 	"xray.proxy.dns.Config":             true,
 	"xray.proxy.loopback.Config":        true,
 	"xray.proxy.wireguard.DeviceConfig": true,
@@ -163,57 +158,6 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 		return nil, errors.New("not an outbound handler")
 	}
 
-	if h.senderSettings != nil && h.senderSettings.MultiplexSettings != nil {
-		if config := h.senderSettings.MultiplexSettings; config.Enabled {
-			if config.Concurrency < 0 {
-				h.mux = &mux.ClientManager{Enabled: false}
-			}
-			if config.Concurrency == 0 {
-				config.Concurrency = 8 // same as before
-			}
-			if config.Concurrency > 0 && config.Concurrency < 128 && h.streamSettings != nil && h.streamSettings.ProtocolName == "xdrive" {
-				config.Concurrency = 128
-			}
-			if config.Concurrency > 0 {
-				h.mux = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.Concurrency),
-								MaxConnection:  1024,
-							},
-						},
-					},
-				}
-			}
-			if config.XudpConcurrency < 0 {
-				h.xudp = &mux.ClientManager{Enabled: false}
-			}
-			if config.XudpConcurrency == 0 {
-				h.xudp = nil // same as before
-			}
-			if config.XudpConcurrency > 0 {
-				h.xudp = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.XudpConcurrency),
-								MaxConnection:  1024,
-							},
-						},
-					},
-				}
-			}
-			h.udp443 = config.XudpProxyUDP443
-		}
-	}
-
 	h.proxy = proxyHandler
 	return h, nil
 }
@@ -260,7 +204,6 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
-	content := session.ContentFromContext(ctx)
 	// Elarni: a server routes by name, and its own path may not reach the address the app picked
 	// (YouTube over IPv6 behind an IPv4-only exit), so it gets the sniffed name, when that is a
 	// name of the address: the profile's DNS gave the app that address for it. A name the app
@@ -276,31 +219,36 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 		!internet.HostsRecordContext(ctx, ob.RouteTarget.Address.Domain()) {
 		ob.Target.Address = ob.RouteTarget.Address
 	}
-	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() && (content == nil || !content.SkipDNSResolve) {
-		strategy := h.senderSettings.TargetStrategy
-		if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
-			strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
-		}
-		// The context carries this core's DNS; the process-wide one belongs to the last core started.
-		ips, err := internet.LookupForIPContext(ctx, ob.Target.Address.Domain(), strategy, nil)
-		if err != nil {
-			if flightrecorder.Enabled() {
-				probe.Emit(ctx, "outbound_dns", err, 0)
-			}
-			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
-			if h.senderSettings.TargetStrategy.ForceIP() || dns.IsTerminalContextError(err) {
-				err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				common.Interrupt(link.Writer)
-				common.Interrupt(link.Reader)
-				return
-			}
+	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() {
+		if session.SkipDNSResolveFromContext(ctx) {
+			errors.LogInfo(ctx, "bypassing targetStrategy ", h.senderSettings.TargetStrategy, " for ", ob.Target, "; preserving target domain")
 		} else {
-			unchangedDomain := ob.Target.Address.Domain()
-			ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
-			errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
+			strategy := h.senderSettings.TargetStrategy
+			if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
+				strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
+			}
+			// The context carries this core's DNS; the process-wide one belongs to the last core started.
+			ips, err := internet.LookupForIPContext(ctx, ob.Target.Address.Domain(), strategy, nil)
+			if err != nil {
+				if flightrecorder.Enabled() {
+					probe.Emit(ctx, "outbound_dns", err, 0)
+				}
+				errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
+				if h.senderSettings.TargetStrategy.ForceIP() || dns.IsTerminalContextError(err) {
+					err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
+					session.SubmitOutboundErrorToOriginator(ctx, err)
+					common.Interrupt(link.Writer)
+					common.Interrupt(link.Reader)
+					return
+				}
+			} else {
+				unchangedDomain := ob.Target.Address.Domain()
+				ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
+				errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
+			}
 		}
 	}
+	reader, writer := link.Reader, link.Writer
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
 		link.Reader = buf.NewEndpointOverrideReader(link.Reader, ob.Target.Address, ob.OriginalTarget.Address)
 		// Elarni: an inbound that notes its flow's route also maps replies back itself. Replies keep
@@ -310,52 +258,35 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 			link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 		}
 	}
-	if _, large := h.proxy.(proxy.LargePacketCarrier); ob.Target.Network == net.Network_UDP && (!large || h.mux != nil) {
+	if _, large := h.proxy.(proxy.LargePacketCarrier); ob.Target.Network == net.Network_UDP && !large {
 		// Standard peers accept datagrams up to buf.Size; larger ones would be
 		// truncated, split, end the whole mux connection or crash an encoder.
 		link.Reader = buf.NewPacketSizeLimitReader(link.Reader, buf.Size)
 	}
-	if h.mux != nil {
-		test := func(err error) {
-			if flightrecorder.Enabled() {
-				probe.Emit(ctx, "outbound_mux_done", err, 0)
-			}
-			if err != nil {
-				var outErr error = errors.New("failed to process mux outbound traffic").Base(err)
-				if finalmask.LogicalDestination(h.UDPMasks()) {
-					outErr = logicalError{msg: "failed to process mux outbound traffic", err: err}
-				}
-				session.SubmitOutboundErrorToOriginator(ctx, outErr)
-				errors.LogInfo(ctx, outErr.Error())
-				common.Interrupt(link.Writer)
-				common.Interrupt(link.Reader)
-			}
-		}
-		if ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
-			switch h.udp443 {
-			case "reject":
-				test(errors.New("XUDP rejected UDP/443 traffic"))
-				return
-			case "skip":
-				goto out
-			}
-		}
-		if h.xudp != nil && ob.Target.Network == net.Network_UDP {
-			if !h.xudp.Enabled {
-				goto out
-			}
-			test(h.xudp.Dispatch(ctx, link))
-			return
-		}
-		if h.mux.Enabled {
-			test(h.mux.Dispatch(ctx, link))
-			return
-		}
-	}
-out:
 	err := h.proxy.Process(ctx, link, h)
+	var completion interface{ DeferWriterClose() bool }
+	deferred := goerrors.As(err, &completion) && completion.DeferWriterClose()
+	// Elarni: the proxy tells whether the reply that is still being written came whole or was cut.
+	failure, ok := completion.(interface{ Failed() bool })
+	cut := ok && failure.Failed()
 	if flightrecorder.Enabled() {
-		probe.Emit(ctx, "outbound_done", err, 0)
+		outcome := err
+		if deferred && !cut {
+			outcome = nil
+		}
+		probe.Emit(ctx, "outbound_done", outcome, 0)
+	}
+	if deferred {
+		switch {
+		case !cut:
+			go common.Close(writer)
+		case ctx.Err() != nil: // as pipe.FailReply, asked now: ctx may end with this call
+			go common.Interrupt(writer)
+		default:
+			go pipe.Fail(writer)
+		}
+		common.Interrupt(reader)
+		return
 	}
 	var errC error
 	if err != nil {
@@ -372,21 +303,21 @@ out:
 		}
 		session.SubmitOutboundErrorToOriginator(ctx, outErr)
 		errors.LogInfo(ctx, outErr.Error())
-		pipe.FailReply(ctx, link.Writer) // Elarni: what came before the failure is still read
+		pipe.FailReply(ctx, writer) // Elarni: what came before the failure is still read
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
-			pipe.FailReply(ctx, link.Writer) // Elarni: what came before the failure is still read
+			pipe.FailReply(ctx, writer) // Elarni: what came before the failure is still read
 		} else if errC != nil && goerrors.Is(errC, context.Canceled) {
-			if c, ok := link.Writer.(interface{ Cancel() }); ok {
+			if c, ok := writer.(interface{ Cancel() }); ok {
 				c.Cancel()
 			} else {
-				common.Close(link.Writer)
+				common.Close(writer)
 			}
 		} else {
-			common.Close(link.Writer)
+			common.Close(writer)
 		}
 	}
-	common.Interrupt(link.Reader)
+	common.Interrupt(reader)
 }
 
 func (h *Handler) DestIpAddress() net.IP {
@@ -524,6 +455,13 @@ func (h *Handler) GetOutbound() proxy.Outbound {
 	return h.proxy
 }
 
+// Blocks reports whether the proxy sends nothing on (Elarni: a freedom outbound whose firewall blocks everything
+// is what a blackhole outbound was, and the dispatcher does not take it for a direct one).
+func (h *Handler) Blocks() bool {
+	blocking, ok := h.proxy.(interface{ Blocks() bool })
+	return ok && blocking.Blocks()
+}
+
 // NextInbound is the inbound whose routing takes this outbound's traffic next, when its proxy is
 // a loopback (Elarni: the dispatcher follows a route through it to the outbound it ends at).
 func (h *Handler) NextInbound() (string, bool) {
@@ -552,7 +490,6 @@ func (h *Handler) Start() error {
 
 // Close implements common.Closable.
 func (h *Handler) Close() error {
-	common.Close(h.mux)
 	common.Close(h.proxy)
 	internet.ReleaseTransport(h.streamSettings)
 	return nil

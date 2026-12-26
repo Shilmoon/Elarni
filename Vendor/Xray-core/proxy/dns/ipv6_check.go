@@ -255,8 +255,8 @@ func directOutbound(handler outbound.Handler) bool {
 	if !ok {
 		return false
 	}
-	_, direct := holder.GetOutbound().(*freedom.Handler)
-	return direct
+	out, direct := holder.GetOutbound().(*freedom.Handler)
+	return direct && !out.Blocks() // a blackhole is a freedom outbound too
 }
 
 // ownRouteThrough asks router for the route of an asker's own traffic as the dispatcher routes

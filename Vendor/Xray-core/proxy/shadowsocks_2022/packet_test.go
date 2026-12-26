@@ -25,7 +25,7 @@ func TestClientUDPSessionSpoofedPacketsDoNotEvictOrTouchServerSession(t *testing
 		t.Fatal(err)
 	}
 
-	serverCodec, err := NewUDPServerCodec(method, psk, time.Minute)
+	serverCodec, err := NewUDPServerCodec(method, psk, nil, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,11 +109,11 @@ func TestClientUDPSessionExpiredOldUnchangedBeforeAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	serverCodec1, err := NewUDPServerCodec(method, psk, time.Minute)
+	serverCodec1, err := NewUDPServerCodec(method, psk, nil, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverCodec2, err := NewUDPServerCodec(method, psk, time.Minute)
+	serverCodec2, err := NewUDPServerCodec(method, psk, nil, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

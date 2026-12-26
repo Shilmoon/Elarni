@@ -55,7 +55,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 
 		auth := r.Header.Get(RequestHeaderAuth)
-		remoteRx, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
+		remote_rx, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
 		tx := h.quicParams.BrutalUp
 
 		var user *protocol.MemoryUser
@@ -77,14 +77,13 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 			case "bbr":
 				congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 			case "", "brutal":
-				// as official Hysteria: the client's rx turns Brutal on, the server's up rate only caps it
-				if remoteRx == 0 {
+				if remote_rx == 0 {
 					congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 				} else {
 					if tx > 0 {
-						remoteRx = min(remoteRx, tx)
+						remote_rx = min(remote_rx, tx)
 					}
-					congestion.UseBrutal(conn, remoteRx, quicParams.BrutalDisableLossCompensation)
+					congestion.UseBrutal(conn, remote_rx, quicParams.BrutalDisableLossCompensation)
 				}
 			case "force-brutal":
 				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)

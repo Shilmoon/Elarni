@@ -14,9 +14,8 @@ import (
 // The first flow of a source has the id that servers know the source by; the source's other flows have ids of
 // their own, which stay the same for as long as the flow's number does.
 func TestTheFlowsOfASourceHaveTheirOwnIDs(t *testing.T) {
-	ctx := context.WithValue(context.Background(), "cone", true)
 	source := net.UDPDestination(net.LocalHostIP, 40000)
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{Name: "socks", Source: source})
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Name: "socks", Source: source})
 
 	var ofSource [8]byte
 	h := blake3.New(8, ensureBaseKey())

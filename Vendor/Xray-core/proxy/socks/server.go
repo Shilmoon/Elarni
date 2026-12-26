@@ -31,7 +31,6 @@ import (
 type Server struct {
 	config        *ServerConfig
 	policyManager policy.Manager
-	cone          bool
 	httpServer    *http.Server
 	// Elarni: with udpSocketFlows, each UDP association is one app socket, served as the TUN serves one
 	socketFlows *tun.SocketFlows
@@ -43,7 +42,6 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	s := &Server{
 		config:        config,
 		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
-		cone:          ctx.Value("cone").(bool),
 	}
 	if config.UdpSocketFlows {
 		s.socketFlows = tun.NewSocketFlows(ctx)
@@ -156,6 +154,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 				To:     dest,
 				Status: log.AccessAccepted,
 				Reason: "",
+				Email:  inbound.User.Email,
 			})
 		}
 		if inbound.CanSpliceCopy == 2 {
@@ -290,12 +289,13 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 					To:     destination,
 					Status: log.AccessAccepted,
 					Reason: "",
+					Email:  inbound.User.Email,
 				})
 			}
 
 			payload.UDP = &destination
 
-			if !s.cone || dest == nil {
+			if dest == nil {
 				dest = &destination
 			}
 

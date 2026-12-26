@@ -275,7 +275,7 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	}
 
 	// udp, _ := strconv.ParseBool(resp.Header.Get(ResponseHeaderUDPEnabled))
-	remoteRx, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
+	remote_rx, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
 	tx := quicParams.BrutalUp
 	errors.LogDebug(context.Background(), "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)
 
@@ -284,12 +284,11 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	case "bbr":
 		congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 	case "", "brutal":
-		// as official Hysteria: the client's up rate turns Brutal on, the server's rx only caps it
 		if tx == 0 {
 			congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 		} else {
-			if remoteRx > 0 {
-				tx = min(tx, remoteRx)
+			if remote_rx > 0 {
+				tx = min(tx, remote_rx)
 			}
 			congestion.UseBrutal(conn, tx, quicParams.BrutalDisableLossCompensation)
 		}

@@ -21,8 +21,8 @@ import (
 // and to the people in the call. Those peers' datagrams went to the first one.
 
 // OnePeerRequest reports whether a UDP request to target is a plain one, which CarryPeers has to run.
-func OnePeerRequest(target net.Destination, cone bool) bool {
-	return target.Network == net.Network_UDP && (!cone || target.Port == 53 || target.Port == 443)
+func OnePeerRequest(target net.Destination) bool {
+	return target.Network == net.Network_UDP && (target.Port == 53 || target.Port == 443)
 }
 
 // othersLimit bounds what waits for the connection of the other peers, in bytes. More is dropped.
