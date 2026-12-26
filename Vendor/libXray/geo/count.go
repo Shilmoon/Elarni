@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 )
 
@@ -69,6 +71,13 @@ func countGeoFile(datDir, name, kind string) error {
 	var list geoList
 	codes := []*geoCountryCode{}
 	attributes := map[string]*geoCountryCode{}
+	// The index repeats a category's code for each of its attributes, so a small file could ask for a
+	// huge one. Each entry is charged its longest JSON form, six bytes for a byte, before it is built.
+	left := MaxFileBytes
+	fits := func(nameBytes int) bool {
+		left -= 6*nameBytes + len(`{"code":"","ruleCount":2147483647},`)
+		return left >= 0
+	}
 	for {
 		err := records.next()
 		if err == io.EOF {
@@ -82,16 +91,21 @@ func countGeoFile(datDir, name, kind string) error {
 			return err
 		}
 		code, _ := recordCode(record)
-		rules, ok := validRecord(kind, record, false, func(key string) {
-			attr := fmt.Sprintf("%s@%s", code, key)
+		keys := map[string]int{}
+		rules, ok := validRecord(kind, record, false, func(key string) { keys[key]++ })
+		if !ok || !fits(len(code)) {
+			return errInvalid
+		}
+		for _, key := range slices.Sorted(maps.Keys(keys)) {
+			if !fits(len(code) + len("@") + len(key)) {
+				return errInvalid
+			}
+			attr := code + "@" + key
 			if attributes[attr] == nil {
 				attributes[attr] = &geoCountryCode{Code: attr}
 				codes = append(codes, attributes[attr])
 			}
-			attributes[attr].RuleCount++
-		})
-		if !ok {
-			return errInvalid
+			attributes[attr].RuleCount += keys[key]
 		}
 		codes = append(codes, &geoCountryCode{Code: code, RuleCount: rules})
 		list.CategoryCount++

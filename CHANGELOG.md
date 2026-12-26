@@ -134,6 +134,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the current one runs.
 - For contributors: a development build that was killed no longer blocks the next one, `scripts/check-mac` cannot start two runs at
   once, and source packages contain `design/`.
+- All platforms: a specially made geofile of under 1 MB can no longer make Elarni use gigabytes of memory while it lists the
+  file's categories; the file is refused.
 
 ## 0.8.0 - 2026-12-24
 
