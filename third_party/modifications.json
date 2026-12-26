@@ -154,6 +154,8 @@
         "Vendor/Xray-core/common/net/find_process_darwin_test.go",
         "Vendor/Xray-core/common/net/find_process_linux.go",
         "Vendor/Xray-core/common/net/find_process_linux_test.go",
+        "Vendor/Xray-core/common/net/find_process_nettop_darwin.go",
+        "Vendor/Xray-core/common/net/find_process_nettop_darwin_test.go",
         "Vendor/Xray-core/common/net/find_process_sandbox_darwin_test.go",
         "Vendor/Xray-core/common/net/find_process_test.go",
         "Vendor/Xray-core/common/net/find_process_windows.go",

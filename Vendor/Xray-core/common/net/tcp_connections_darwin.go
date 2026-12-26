@@ -15,7 +15,7 @@ import (
 )
 
 // EstablishedTCPConnections lists every program's established TCP connections from the socket
-// table, which the App Sandbox lets the app and its extension read.
+// table, which the App Sandbox lets the app and its extension read, or from nettop.
 func EstablishedTCPConnections() ([]TCPConnection, error) {
 	table, err := unix.SysctlRaw("net.inet.tcp.pcblist_n")
 	if err != nil {
@@ -25,7 +25,12 @@ func EstablishedTCPConnections() ([]TCPConnection, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !darwinIsSandboxed() && !darwinHasForeignPID(connections, os.Getpid()) {
+	// macOS 27 hides the other programs' sockets: see FindProcess.
+	if darwinIsSandboxed() {
+		if darwinTableHidesOthers(table) {
+			return darwinNettopEstablishedTCP()
+		}
+	} else if !darwinHasForeignPID(connections, os.Getpid()) {
 		if extra := darwinLibprocEstablishedTCP(); len(extra) > 0 {
 			connections = darwinMergeTCPConnections(connections, extra)
 		}

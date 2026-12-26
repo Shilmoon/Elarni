@@ -50,6 +50,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Mac: per-app routing works on macOS 27 again. macOS now hides other apps' connections from Elarni, so no listed app was recognized:
+  each went where the apps that are not listed go. **Recent connections** again names the app, and lists the connections it opened
+  before Elarni connected.
 - Windows, Linux, Mac, iPhone: a routing profile's geofile or list on a local server, or on a plain HTTP address, can be downloaded. The
   refresh asks to approve its address, as on Android, and remembers the answer. It used to fail every time. `elarni-cli` answers with what
   to approve, and takes the approval with the next refresh.

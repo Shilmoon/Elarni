@@ -257,6 +257,10 @@ and a path that ends with `/` for the whole folder.
   socket table, which the App Sandbox allows, with libproc as the second way. Scoped IPv6 addresses
   of the table (link-local, interface- and link-local multicast) match without their embedded
   interface index, on any interface. Test: `common/net/find_process{,_sandbox}_darwin_test.go`.
+- `common/net/find_process_nettop_darwin.go`: macOS 27 shows a signed program only its own sockets in
+  that table, and the App Sandbox denies libproc's way. There the owner of a socket, and the
+  connections opened before the tunnel (`tcp_connections_darwin.go`), come from Apple's `nettop`.
+  Test: `common/net/find_process_nettop_darwin_test.go`, and the sandbox test on macOS 27.
 - `common/net/find_process_windows.go`: TCP lookups match the full pair of addresses, so two
   programs on one local port are told apart, and one keyed question to the kernel (NSI) replaces a
   read of the whole table where Windows takes it. Windows reports a program under the path that
