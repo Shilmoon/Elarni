@@ -513,7 +513,7 @@ struct RoutingView: View {
       Text(problem).font(.subheadline.weight(.semibold))
       HStack(spacing: 16) {
         if profile.geofileError != nil || profile.managedError != nil {
-          Button("Refresh routing data") { model.launch { try await model.refreshRoutingData(profile) } }.disabled(model.busy)
+          Button("Refresh routing data") { model.launchRoutingRefresh { try await model.refreshRoutingData(profile) } }.disabled(model.busy)
         }
         Button("Profile details") { details = profile.id }
       }
@@ -895,7 +895,7 @@ struct RoutingView: View {
   @ToolbarContentBuilder private var toolbar: some ToolbarContent {
     ToolbarItem(placement: .topBarTrailing) {
       Button("Refresh routing data", systemImage: "arrow.clockwise") {
-        if let shown { model.launch { try await model.refreshRoutingData(shown) } }
+        if let shown { model.launchRoutingRefresh { try await model.refreshRoutingData(shown) } }
       }
       .appToolbarIcon().disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
     }

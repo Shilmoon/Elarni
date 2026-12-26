@@ -2,6 +2,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/tunnel_channel.dart';
 
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
@@ -149,7 +150,7 @@ void main() {
 
       reachable = false;
       expect(
-        await catalog.refreshManaged('route', sourceId: 'first'),
+        (await catalog.refreshManaged('route', sourceId: 'first'))?.code,
         'fetch_failed',
       );
       expect(fetched, ['second.example', 'first.example']);
@@ -327,12 +328,20 @@ void main() {
         {'id': 'm1', 'url': url, 'destination': 'proxy', 'matchMode': 'exact'},
       ],
     };
+    final sent = <Object?>[];
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
-      (_, _) async => {
-        'warning': {
-          'riskCodes': ['privateTarget'],
-        },
+      (_, payload) async {
+        sent.add(payload['approvedChain']);
+        return payload['approvedChain'] == null
+            ? {
+                'warning': {
+                  'riskCodes': ['private_target'],
+                  'chain': ['fingerprint'],
+                  'destinations': ['https://a.example'],
+                },
+              }
+            : {'body': 'listed.example'};
       },
       (operation, payload) => switch (operation) {
         'decodeRouting' => {
@@ -346,17 +355,81 @@ void main() {
       clock: () => now,
     );
     final id = catalog.importRouting('https://a.example/list')!;
-    expect(await catalog.refreshManaged(id), 'approval_required');
+    final refused = await catalog.refreshManaged(id);
+    expect(refused?.code, 'approval_required');
+    final asked = ResourceApproval.of(refused!)!;
+    expect(asked.risks, [SubscriptionRisk.privateTarget]);
+    expect(asked.destinations, ['https://a.example']);
     expect(catalog.route(id)['managedError'], 'approval_required');
     expect(catalog.route(id)['managedApprovalRequired'], ['https://a.example/list']);
     expect(catalog.route(id)['nextManagedRefreshAt'], catalog.now + 60);
     catalog.importRouting('https://a.example/list', update: id);
     expect(catalog.route(id)['managedError'], 'approval_required');
     expect(catalog.route(id)['managedApprovalRequired'], ['https://a.example/list']);
+    final kept = catalog.copy();
     catalog.importRouting('https://b.example/list', update: id);
     expect(catalog.route(id)['managedError'], isNull);
     expect(catalog.route(id)['managedFailures'], 0);
     expect(catalog.route(id)['managedApprovalRequired'], isEmpty);
+    expect(
+      () => catalog.approveResource(id, asked.url, asked.chain),
+      throwsA(
+        isA<PlatformException>().having((e) => e.code, 'code', 'not_found'),
+      ),
+    );
+
+    // The user approves the address: this refresh and every later one sends it.
+    kept.approveResource(id, asked.url, asked.chain);
+    expect(kept.route(id)['managedError'], isNull);
+    expect(kept.route(id)['managedApprovalRequired'], isEmpty);
+    sent.clear();
+    expect(await kept.refreshManaged(id), isNull);
+    expect(await kept.refreshManaged(id), isNull);
+    expect(sent, [
+      ['fingerprint'],
+      ['fingerprint'],
+    ]);
+    // An approval of an address the profile no longer names goes with the next.
+    kept.importRouting('https://b.example/list', update: id);
+    kept.approveResource(id, 'https://b.example/list', ['other']);
+    expect(kept.route(id)['approvedResources'], {
+      'https://b.example/list': ['other'],
+    });
+  });
+
+  test('a list that fails does not hide that another needs approval', () async {
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (_, payload) async {
+        if (Uri.parse(payload['url']! as String).host == 'first.example')
+          throw PlatformException(code: 'fetch_failed');
+        return payload['approvedChain'] == null
+            ? {
+                'warning': {
+                  'riskCodes': ['private_target'],
+                  'chain': ['fingerprint'],
+                  'destinations': ['https://second.example'],
+                },
+              }
+            : {'body': 'listed.example'};
+      },
+      _managedDomain,
+    );
+    catalog.putRoute({
+      'id': 'route',
+      'profile': {
+        'ManagedSources': [_source('first'), _source('second')],
+      },
+    });
+    final asked = ResourceApproval.of((await catalog.refreshManaged('route'))!)!;
+    expect(asked.destinations, ['https://second.example']);
+    expect(catalog.route('route')['managedError'], 'fetch_failed');
+
+    catalog.approveResource('route', asked.url, asked.chain);
+    expect((await catalog.refreshManaged('route'))?.code, 'fetch_failed');
+    expect(catalog.route('route')['lists'], {
+      'second': ['full:listed.example'],
+    });
   });
 
   test('managedRefreshSchedule golden fixture replays through DesktopCatalog', () async {

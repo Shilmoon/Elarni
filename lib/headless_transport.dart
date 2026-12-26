@@ -441,6 +441,12 @@ final class HeadlessServer {
                   if (diagnostics.containsKey(key)) key: diagnostics[key],
               },
             if (impact.isNotEmpty) 'impact': impact,
+            // The caller repeats the refresh with this as its `approved`.
+            if (details['chain'] is List)
+              'approval': {
+                for (final key in ['url', 'chain', 'riskCodes', 'destinations'])
+                  key: details[key],
+              },
           }),
         );
         await socket.flush();

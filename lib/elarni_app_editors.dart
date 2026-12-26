@@ -3592,13 +3592,9 @@ extension _HomeEditors on _ElarniHomeState {
                           onPressed: _busy
                               ? null
                               : () async {
-                                  final result = _runRouting(
-                                    () => widget.tunnelControl
-                                        .refreshRoutingGeofiles(
-                                          id,
-                                          file: file['name'] as String,
-                                        ),
-                                    clearExplain: true,
+                                  final result = _refreshRoutingData(
+                                    id,
+                                    file: file['name'] as String,
                                   );
                                   update(() {});
                                   await result;
@@ -3629,8 +3625,10 @@ extension _HomeEditors on _ElarniHomeState {
                   onPressed: _busy
                       ? null
                       : () async {
-                          final result = _runRouting(
-                            () => widget.tunnelControl.refreshManagedLists(id),
+                          final result = _refreshRoutingData(
+                            id,
+                            geofiles: false,
+                            lists: true,
                           );
                           update(() {});
                           await result;

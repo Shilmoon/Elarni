@@ -117,6 +117,7 @@ struct SubscriptionChecks {
     passed += try await backupRulesChecks(directory: directory.appendingPathComponent("routing-backup-rules"))
     passed += try await routingAssetChecks(directory: directory.appendingPathComponent("routing-assets"))
     passed += try await missingGeodataChecks(directory: directory.appendingPathComponent("routing-missing-geodata"))
+    passed += try await routingApprovalChecks(directory: directory.appendingPathComponent("routing-approval"))
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
     passed += try await largeGeofileChecks(directory: directory.appendingPathComponent("routing-large-geodata"))
     passed += try await routingMigrationChecks(directory: directory.appendingPathComponent("routing-migration"))
@@ -1011,30 +1012,41 @@ struct SubscriptionChecks {
       try expect(routes.missingManagedSources(subscriptionID: "managed").isEmpty, "a profile that is off has missing lists")
     }
     try await checkAsync("a refresh of a list runs after another list of the profile, once, unless a Stop came meanwhile") {
+      let list = AssetFixtureServer.Reply.ok(Data("example.org\n".utf8))
       for stops in [false, true] {
+        let server = try AssetFixtureServer { _, _ in list }
+        defer { server.stop() }
         let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-together-\(stops)"))
-        try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
+        routes.publishManaged = { try routes.publish($0) }
+        let sources = ["a", "b"].map { #"{"id":"\#($0)","url":"http://127.0.0.1:\#(server.port)/\#($0)","destination":"direct","matchMode":"exact"}"# }
+        try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ManagedSources":[\#(sources.joined(separator: ","))]}"#,
           subscriptionID: "managed")
-        var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
-        var profiles = checkpoint["profiles"] as! [[String: Any]]
-        let profileID = profiles[0]["id"] as! String
-        // An address on this computer needs the user's approval, so each download ends without a request.
-        profiles[0]["managedSources"] = try ["a", "b"].map { id -> [String: Any] in
-          ["source": ["id": id, "url": "https://127.0.0.1:1/\(id).txt", "destination": "direct", "matchMode": "exact"],
-           "domains": [String](), "schedule": try persisted(clockNow) { _ in }]
+        let profileID = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
+        for id in ["a", "b"] {
+          do { try await routes.refreshManaged(id: profileID, sourceID: id) }
+          catch let asked as RoutingApprovalRequirement {
+            try routes.approveResource(id: profileID, url: asked.url, chain: asked.need.candidateChain)
+          }
         }
-        checkpoint["profiles"] = profiles
-        try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+        let lock = NSLock(), answer = DispatchSemaphore(value: 0)
+        var requests: [String] = []
+        server.setHandler { path, _ in
+          lock.withLock { requests.append(path) }
+          return path == "/a" ? .gate(onRequest: {}, wait: answer, reply: list) : list
+        }
         let refreshes = ["a", "a", "b", "b"].map { id in
           Task { @MainActor in try await routes.refreshManaged(id: profileID, sourceID: id) }
         }
-        // Lets each refresh start: the first downloads, the others wait for it.
-        for _ in refreshes { await Task.yield() }
+        // The first download gets no answer until the others had the time to start their own.
+        for _ in 0..<200 where lock.withLock({ requests.isEmpty }) { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let first = lock.withLock { requests }
         if stops { routes.cancelManagedRefreshes() }
+        for _ in refreshes { answer.signal() }
         for refresh in refreshes { _ = await refresh.result }
-        let tried = ((routes.snapshot()["profiles"] as! [[String: Any]])[0]["managedStatus"] as! [[String: Any]])
-          .filter { $0["error"] is String }.compactMap { $0["id"] as? String }
-        try expect(tried == (stops ? [] : ["a", "b"]), "\(stops ? "after a Stop" : "together") these lists were tried: \(tried)")
+        let all = lock.withLock { requests }
+        try expect(first == ["/a"], "beside the first list these were downloaded: \(first)")
+        try expect(all == (stops ? ["/a"] : ["/a", "/b"]), "\(stops ? "after a Stop" : "together") these lists were downloaded: \(all)")
       }
     }
     // The core reads the headers (provider_reply_cases.json "userinfo, all four counters (D-9a)", "userinfo: signs, a
@@ -1673,6 +1685,51 @@ struct SubscriptionChecks {
       store.backups(for: nodes[1], among: nodes).first?.ipPreference == "ipv4", "the backups of a server: \(backups)")
     print("PASS a server under another IP preference is a backup with its own")
     return 2
+  }
+
+  /// A geofile and a list on a local server download once the user approved each, and later without asking.
+  static func routingApprovalChecks(directory: URL) async throws -> Int {
+    let geosite = field(1, field(1, Data("TEST".utf8)) + field(2, Data([8, 3]) + field(2, Data("example.com".utf8))))
+    let server = try AssetFixtureServer { path, _ in .ok(path == "/list.txt" ? Data("example.org\n".utf8) : geosite) }
+    defer { server.stop() }
+    let origin = "http://127.0.0.1:\(server.port)"
+    var routes = try RoutingStore(directory: directory)
+    routes.publishManaged = { try routes.publish($0) }
+    try routes.importProviderOn(#"{"Name":"Local","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:test"],"Geositeurl":"\#(origin)/geosite.dat","ManagedSources":[{"id":"list","url":"\#(origin)/list.txt","destination":"direct","matchMode":"exact"}]}"#,
+      subscriptionID: "source")
+    func record() -> [String: Any] { (routes.snapshot()["profiles"] as! [[String: Any]])[0] }
+    let id = record()["id"] as! String
+    func asks(_ refresh: () async throws -> Void) async throws -> RoutingApprovalRequirement? {
+      do { try await refresh(); return nil } catch let asked as RoutingApprovalRequirement { return asked }
+    }
+    let geofiles = { _ = try await routes.refreshGeofiles(id: id, force: true) }
+    let list = { try await routes.refreshManaged(id: id, sourceID: "list") }
+    for (url, refresh, status, error) in [("\(origin)/geosite.dat", geofiles, "geofileStatus", "geofileError"),
+                                          ("\(origin)/list.txt", list, "managedErrorCode", "managedError")] {
+      guard let asked = try await asks(refresh) else { throw Failure(message: "\(url) downloaded without approval") }
+      try expect(asked.profileID == id && asked.url == url && asked.need.origins == [origin] &&
+        Set(asked.need.riskCodes) == [.cleartextHTTP, .loopbackTarget], "the approval named \(asked)")
+      try expect(record()[status] as? String == (status == "geofileStatus" ? "failed" : "approval_required") &&
+        record()[error] as? String == RoutingStore.approvalMessage, "the profile does not say what waits for approval")
+      try rejects { try routes.approveResource(id: id, url: "\(origin)/other", chain: asked.need.candidateChain) }
+      try routes.approveResource(id: id, url: url, chain: asked.need.candidateChain)
+      let again = try await asks(refresh)
+      try expect(again == nil && record()[error] is NSNull, "\(url) asked again after its approval")
+    }
+    routes = try RoutingStore(directory: directory)
+    routes.publishManaged = { try routes.publish($0) }
+    for refresh in [geofiles, list] {
+      let again = try await asks(refresh)
+      try expect(again == nil, "an approval was not saved")
+    }
+    // Of several failed downloads the one the user can approve is reported, else the first.
+    let need = RoutingApprovalRequirement(profileID: id, url: "", need: .init(riskCodes: [], candidateChain: []))
+    try expect(RoutingApprovalRequirement.reported(SubscriptionError.invalidFeed, need) is RoutingApprovalRequirement &&
+      RoutingApprovalRequirement.reported(need, SubscriptionError.invalidFeed) is RoutingApprovalRequirement &&
+      RoutingApprovalRequirement.reported(RoutingStoreError.notFound, SubscriptionError.invalidFeed) is RoutingStoreError,
+      "an earlier failure hid an approval")
+    print("PASS a routing profile's geofile and list on a local server download once approved")
+    return 1
   }
 
   static func missingGeodataChecks(directory: URL) async throws -> Int {

@@ -49,6 +49,8 @@ final class IOSAppModel {
   var notice: String?
   var approval: SubscriptionSafetyWarning?
   @ObservationIgnored private var approvalFormats: [String: String] = [:]
+  /// A download of routing data that waits for the user's approval, and the refresh that asked.
+  var routingApproval: (need: RoutingApprovalRequirement, refresh: @MainActor () async throws -> Void)?
   /// A link or a file that waits for the answer to its question.
   var incoming: (text: String, question: ImportQuestion)?
   var linkConnectRequested = false
@@ -778,6 +780,24 @@ final class IOSAppModel {
 
   func launch(_ action: @escaping @MainActor () async throws -> Void) {
     Task { await perform(action) }
+  }
+
+  /// Refreshes routing data. A download that needs the user's approval asks, and Continue refreshes again.
+  func launchRoutingRefresh(approved: RoutingApprovalRequirement? = nil, _ refresh: @escaping @MainActor () async throws -> Void) {
+    launch {
+      do {
+        if let approved {
+          try self.catalog().routing.approveResource(id: approved.profileID, url: approved.url, chain: approved.need.candidateChain)
+        }
+        try await refresh()
+      } catch let need as RoutingApprovalRequirement { self.routingApproval = (need, refresh) }
+    }
+  }
+
+  func approveRoutingDownload() {
+    guard let (need, refresh) = routingApproval else { return }
+    routingApproval = nil
+    launchRoutingRefresh(approved: need, refresh)
   }
 
   /// A save the page title reports: "Saving…", then "Saved" for a moment. `failed` runs when the save is refused.
@@ -1730,14 +1750,14 @@ final class IOSAppModel {
     let routing = try catalog().routing
     let sourceIDs = try routing.managedSourceIDs(profileID: profile.id)
     var refreshedAny = false
-    var firstError: Error?
+    var failure: Error?
     do {
       _ = try await routing.refreshGeofiles(id: profile.id, force: true)
       refreshedAny = true
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      firstError = error
+      failure = error
     }
     for sourceID in sourceIDs {
       try Task.checkCancellation()
@@ -1747,13 +1767,13 @@ final class IOSAppModel {
       } catch is CancellationError {
         throw CancellationError()
       } catch {
-        firstError = firstError ?? error
+        failure = RoutingApprovalRequirement.reported(failure, error)
       }
     }
     if refreshedAny {
       try await changingTunnel { [self] in try await synchronize() }
     }
-    if let firstError { throw firstError }
+    if let failure { throw failure }
   }
 
   /// The servers the extension's core moves to by itself when `nodeID`'s fails, without the restart a change of
@@ -4409,6 +4429,9 @@ final class IOSAppModel {
     case .refreshRequired?: return String(localized: "Refresh the subscription once before viewing this server’s configuration.")
     case .unsupportedProfile?: return String(localized: "The configuration must be one Xray server.")
     case nil: break
+    }
+    if error is RoutingApprovalRequirement {
+      return String(localized: "A routing data download needs your approval. Refresh routing data on the Routing page.")
     }
     switch error as? RoutingStoreError {
     case .noSelectedSubscription?:
