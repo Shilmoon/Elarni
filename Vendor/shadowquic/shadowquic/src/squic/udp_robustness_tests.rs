@@ -360,6 +360,40 @@ async fn framed_udp_packet_read_times_out_on_stalled_large_header() {
     assert_eq!(budget.available_permits(), 64 * 1024);
 }
 
+/// Offers one byte and then stalls, noting the largest buffer it was asked to fill.
+struct StallsAfterOneByte(Arc<std::sync::atomic::AtomicUsize>, bool);
+
+impl tokio::io::AsyncRead for StallsAfterOneByte {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.0
+            .fetch_max(buf.remaining(), std::sync::atomic::Ordering::SeqCst);
+        if std::mem::replace(&mut self.1, true) {
+            return std::task::Poll::Pending;
+        }
+        buf.put_slice(&[1]);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn framed_udp_packet_is_not_allocated_before_its_bytes_arrive() {
+    let largest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reader = StallsAfterOneByte(largest.clone(), false);
+    let budget = Arc::new(Semaphore::new(64 * 1024));
+    read_framed_udp_packet(&mut reader, 65_535, &budget, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    let largest = largest.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        largest <= UNI_FRAME_CHUNK_SIZE,
+        "a buffer of {largest} bytes for one byte"
+    );
+}
+
 #[tokio::test]
 async fn framed_udp_packet_read_enforces_aggregate_inflight_budget() {
     let (mut writer, mut reader) = tokio::io::duplex(4096);

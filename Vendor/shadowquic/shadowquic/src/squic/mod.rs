@@ -1021,9 +1021,13 @@ async fn read_framed_udp_packet<R: tokio::io::AsyncRead + Unpin>(
             .await
             .map_err(|_| SError::UDPSessionClosed("udp frame budget closed".into()))?;
 
-        let mut out = BytesMut::zeroed(len);
-        out[..first_n].copy_from_slice(&scratch[..first_n]);
-        stream.read_exact(&mut out[first_n..]).await?;
+        // Grows as the bytes arrive: the length is only the peer's word.
+        let mut out = BytesMut::from(&scratch[..first_n]);
+        while out.len() < len {
+            let to_read = (len - out.len()).min(scratch.len());
+            stream.read_exact(&mut scratch[..to_read]).await?;
+            out.extend_from_slice(&scratch[..to_read]);
+        }
         Ok((out.freeze(), Some(permit)))
     };
     tokio::time::timeout(deadline, read_all)
