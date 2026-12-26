@@ -254,10 +254,17 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*clie
 				if tlsConfig != nil {
 					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
-						return tls.UClient(c, config, fingerprint), nil
-					} else { // Fallback to normal gRPC TLS
-						return tls.Client(c, config), nil
+						// Elarni: gRPC gives a dial up to 23 s after repeated failures, more than the other transports.
+						handshakeCtx, cancel := context.WithTimeout(gctx, tls.HandshakeTimeout)
+						defer cancel()
+						conn := tls.UClient(c, config, fingerprint).(*tls.UConn)
+						if err := conn.HandshakeContext(handshakeCtx); err != nil {
+							c.Close()
+							return nil, err
+						}
+						return conn, nil
 					}
+					return tls.Client(c, config), nil
 				}
 				if realityConfig != nil {
 					return reality.UClient(c, realityConfig, gctx, dest)

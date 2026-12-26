@@ -3,7 +3,7 @@ package dns
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
+	gotls "crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,12 +12,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
 	dns_feature "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
@@ -25,7 +25,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport/internet"
-	"golang.org/x/net/http2"
+	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // dohSetupTimeout bounds setting up a DoH connection, as the system dialer bounds a TCP dial.
@@ -124,12 +124,13 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 		hcCtx, hcCancel := context.WithCancel(context.Background())
 		hc := &dohClient{ctx: hcCtx, cancel: hcCancel}
 		hc.client = &http.Client{Transport: &http2.Transport{
+			Browser:         http2.Chromium,
 			IdleConnTimeout: net.ConnIdleTimeout,
 			ReadIdleTimeout: net.ChromeH2KeepAlivePeriod,
-			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-				// Elarni: net/http dials apart from the query that asked, without any deadline, and later queries
-				// wait for that dial, so a setup stalled on a dead path held every query until the link died.
-				ctx, cancel := context.WithTimeout(ctx, dohSetupTimeout)
+			DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
+				// Elarni: later queries wait for this dial, so it outlives the query that asked for it, but not
+				// dohSetupTimeout: a setup stalled on a dead path would hold every query until the link died.
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dohSetupTimeout)
 				defer cancel()
 				stopCancel := context.AfterFunc(hc.ctx, cancel)
 				defer stopCancel()
@@ -197,11 +198,7 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 					return nil, err
 				}
 				if !h2c {
-					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
-					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
-						conn.Close()
-						return nil, err
-					}
+					return tls.ChromeClient(ctx, conn, &gotls.Config{ServerName: url.Hostname()})
 				}
 				return conn, nil
 			},

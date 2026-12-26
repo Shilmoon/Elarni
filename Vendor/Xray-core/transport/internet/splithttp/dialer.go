@@ -24,6 +24,7 @@ import (
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/flightrecorder"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/probe"
@@ -36,7 +37,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
-	"golang.org/x/net/http2"
 )
 
 type dialerConf struct {
@@ -128,11 +128,22 @@ func (d *dialer) getHTTPClient(ctx context.Context, dest net.Destination, stream
 			xmuxConfig = &XmuxConfig{}
 		}
 
+		var h2Config *http.HTTP2Config
+		version := decideHTTPVersion(tls.ConfigFromStreamSettings(streamSettings), realityConfig)
+		if version == "2" || version == "auto" {
+			var err error
+			h2Config, err = transportConfig.parseH2Params()
+			if err != nil {
+				d.mu.Unlock()
+				return nil, nil, err
+			}
+		}
+
 		xmuxManager = NewXmuxManager(xmuxConfig, func() XmuxConn {
-			return createHTTPClient(d.ctx, dest, streamSettings)
+			return createHTTPClient(d.ctx, dest, streamSettings, h2Config)
 		})
 		xmuxManager.preDial = preDial
-		if decideHTTPVersion(tls.ConfigFromStreamSettings(streamSettings), realityConfig) == "3" {
+		if version == "3" {
 			xmuxManager.sessionLimit = h3SessionLimit
 		}
 		d.xmux[key] = xmuxManager
@@ -294,19 +305,21 @@ func decideHTTPVersion(tlsConfig *tls.Config, realityConfig *reality.Config) str
 	if tlsConfig == nil {
 		return "1.1"
 	}
-	if len(tlsConfig.NextProtocol) != 1 {
-		return "2"
+	if len(tlsConfig.NextProtocol) == 1 {
+		switch tlsConfig.NextProtocol[0] {
+		case "h3":
+			return "3"
+		case "http/1.1":
+			if tls.GetFingerprint(tlsConfig.Fingerprint) == nil { // uTLS may offer h2 even when only HTTP/1.1 is configured.
+				return "1.1"
+			}
+		}
 	}
-	if tlsConfig.NextProtocol[0] == "http/1.1" {
-		return "1.1"
-	}
-	if tlsConfig.NextProtocol[0] == "h3" {
-		return "3"
-	}
-	return "2"
+
+	return "auto"
 }
 
-func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) DialerClient {
+func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, h2Config *http.HTTP2Config) DialerClient {
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
 
@@ -331,7 +344,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		if realityConfig != nil {
 			security = 2
 		}
-		version := map[string]int64{"1.1": 1, "2": 2, "3": 3}[httpVersion]
+		version := map[string]int64{"1.1": 1, "2": 2, "3": 3, "auto": 4}[httpVersion]
 		values := map[string]int64{"http_version": version, "security": security, "setup_timeout_ms": setupTimeout.Milliseconds()}
 		if x := transportConfig.Xmux; x != nil {
 			values["h_keepalive_seconds"] = int64(x.HKeepAlivePeriod)
@@ -347,16 +360,18 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		flightrecorder.Record(flightrecorder.Event{Name: "xhttp_client_created", Connection: diagnosticID, Values: values})
 	}
 
+	dialCtx, endDials := context.WithCancel(releaseCtx) // Close ends the dials, not the connections
+
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
 		// Elarni: pooled XHTTP sockets outlive the session that opened them; do not pin that
 		// session's path-loss callback (and its conn) to the shared socket for the pool's life.
 		ctxInner = internet.ContextWithPathLoss(ctxInner, nil)
 		ctxInner, cancel := context.WithTimeout(ctxInner, setupTimeout)
 		defer cancel()
-		// net/http detaches connection dials from the request's cancellation. A dial for
-		// a released dialer or an ended probe must still end, or the probe's cleanup
-		// waited for it until the setup timeout.
-		defer context.AfterFunc(releaseCtx, cancel)()
+		// The transports detach connection dials from the request's cancellation. A dial for
+		// a closed client, a released dialer or an ended probe must still end, or the probe's
+		// cleanup waited for it until the setup timeout.
+		defer context.AfterFunc(dialCtx, cancel)()
 		defer probe.AfterEnd(ctxInner, cancel)()
 		finished, admitted := probe.Begin(ctxInner)
 		if !admitted {
@@ -400,16 +415,12 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			probe.Emit(ctxInner, "tls_start", nil, 0)
 			if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
 				conn = tls.UClient(conn, gotlsConfig, fingerprint)
-				if err := conn.(*tls.UConn).HandshakeContext(ctxInner); err != nil {
-					probe.Emit(ctxInner, "tls_done", err, 0)
-					return nil, err
-				}
 			} else {
 				conn = tls.Client(conn, gotlsConfig)
-				if err := conn.(*tls.Conn).HandshakeContext(ctxInner); err != nil {
-					probe.Emit(ctxInner, "tls_done", err, 0)
-					return nil, err
-				}
+			}
+			if err := conn.(tls.Interface).HandshakeContext(ctxInner); err != nil {
+				probe.Emit(ctxInner, "tls_done", err, 0)
+				return nil, err
 			}
 			probe.Emit(ctxInner, "tls_done", nil, 0)
 		}
@@ -425,11 +436,32 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		keepAlivePeriod = time.Duration(streamSettings.ProtocolSettings.(*Config).Xmux.HKeepAlivePeriod) * time.Second
 	}
 
-	var transport http.RoundTripper
-	var pre *preconnect
 	open := new(atomic.Int32) // connections up
+	client := &DefaultDialerClient{
+		diagnosticID:    diagnosticID,
+		transportConfig: transportConfig,
+		open:            open,
+		endDials:        endDials,
+	}
 
-	if httpVersion == "3" {
+	httpConfig := http2.ClientConfig{
+		Dial:            dialContext,
+		HTTP2:           h2Limits(runtime.GOOS, h2Config),
+		IdleConnTimeout: net.ConnIdleTimeout,
+		ReadIdleTimeout: max(keepAlivePeriod, 0),
+		// Keep-alives break chunked downloads with our custom dialer.
+		DisableHTTP1KeepAlives: true,
+		Browser:                http2.Chromium, // Until there is a Firefox one, whatever the fingerprint of TLS
+	}
+
+	if keepAlivePeriod == 0 {
+		httpConfig.ReadIdleTimeout = net.ChromeH2KeepAlivePeriod
+	}
+
+	var transport http.RoundTripper
+
+	switch httpVersion {
+	case "3":
 		quicParams := streamSettings.QuicParams
 		if quicParams == nil {
 			quicParams = &internet.QuicParams{
@@ -555,46 +587,29 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				})
 			},
 		}
-	} else if httpVersion == "2" {
-		if keepAlivePeriod == 0 {
-			keepAlivePeriod = net.ChromeH2KeepAlivePeriod
-		}
-		if keepAlivePeriod < 0 {
-			keepAlivePeriod = 0
-		}
-		pre = &preconnect{dial: func(ctxInner context.Context) (net.Conn, error) {
+	case "2", "auto":
+		client.preconnect = &preconnect{dial: func(ctxInner context.Context) (net.Conn, error) {
 			return hedgedDial(ctxInner, dialContext)
 		}}
-		transport = h2Transport(pre.transportDial, keepAlivePeriod, open)
-	} else {
-		httpDialContext := func(ctxInner context.Context, network string, addr string) (net.Conn, error) {
-			return dialContext(ctxInner)
+		httpConfig.Dial = h2Dial(client.preconnect.transportDial, open, httpVersion == "auto")
+		if httpVersion == "2" {
+			transport = httpConfig.NewHTTP2Transport()
+			break
 		}
-
-		transport = &http.Transport{
-			DialTLSContext:  httpDialContext,
-			DialContext:     httpDialContext,
-			IdleConnTimeout: net.ConnIdleTimeout,
-			// chunked transfer download with KeepAlives is buggy with
-			// http.Client and our custom dial context.
-			DisableKeepAlives: true,
+		transport = &http2.ALPNTransport{
+			ClientConfig:     httpConfig,
+			OnProtocolChange: func() { client.closed.Store(true) },
 		}
+	default:
+		transport = httpConfig.NewHTTP1Transport()
+		client.dialUploadConn = dialContext
 	}
 
-	client := &DefaultDialerClient{
-		diagnosticID:    diagnosticID,
-		transportConfig: transportConfig,
-		client: &http.Client{
-			Transport: transport,
-			// A redirect leads away from the XHTTP server; its status fails the request.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		httpVersion:    httpVersion,
-		dialUploadConn: dialContext,
-		preconnect:     pre,
-		open:           open,
+	client.client = &http.Client{
+		Transport: transport,
+		// A redirect leads away from the XHTTP server; its status fails the request.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-
 	return client
 }
 
@@ -618,15 +633,10 @@ const xmuxOvershoot = 64
 // (ReadHeaderTimeout), so an early connection nobody takes is closed before that.
 const preconnectTTL = 2 * time.Second
 
-// preconnect dials an HTTP/2 client's first connection ahead of its first
-// request, so a session can move its uploads to the client once the handshake
-// is done. The transport's first dial takes that connection over.
-// h2Transport is XHTTP's HTTP/2 client over dial's (already secured) connections, which
-// it counts in open when that is set.
-func h2Transport(dial func(context.Context) (net.Conn, error), keepAlivePeriod time.Duration, open *atomic.Int32) *http2.Transport {
-	transport, err := http2.ConfigureTransports(&http.Transport{HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: h2StreamWindow(runtime.GOOS)}})
-	common.Must(err)
-	transport.DialTLSContext = func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
+// h2Dial makes dial's (already secured) connections HTTP/2 ones, counted in open when that is set.
+// With alpn, one whose ALPN is anything else stays as it is: no PING may go into an HTTP/1.1 stream.
+func h2Dial(dial http2.DialFunc, open *atomic.Int32, alpn bool) http2.DialFunc {
+	return func(ctxInner context.Context) (net.Conn, error) {
 		generation := internet.PathGeneration()
 		conn, err := dial(ctxInner)
 		if err != nil {
@@ -635,19 +645,22 @@ func h2Transport(dial func(context.Context) (net.Conn, error), keepAlivePeriod t
 		if early, ok := conn.(*earlyConn); ok {
 			conn, generation = early.Conn, early.generation
 		}
-		clamped := &maxFrameClamp{Conn: conn, open: open, gone: make(chan struct{}), route: internet.StreamRouteState(conn)}
+		if alpn {
+			if secured, ok := conn.(tls.Interface); !ok || secured.NegotiatedProtocol() != http2.NextProtoTLS {
+				return conn, nil
+			}
+		}
+		h2 := &h2Conn{Conn: conn, open: open, gone: make(chan struct{}), route: internet.StreamRouteState(conn)}
 		if open != nil {
 			open.Add(1)
 		}
-		livePaths.register(clamped, clamped.carrier(), generation)
-		return clamped, nil
+		livePaths.register(h2, h2.carrier(), generation)
+		return h2, nil
 	}
-	transport.IdleConnTimeout = net.ConnIdleTimeout
-	transport.ReadIdleTimeout = keepAlivePeriod
-	return transport
 }
 
-// A download that the app stopped reading keeps its stream's window full, so phones get less than Go's 4 MiB default.
+// h2StreamWindow is the largest stream window of a platform's HTTP/2 downloads, 0 for the library's default. A download
+// that the app stopped reading keeps its stream's window full, so phones get less than Chromium's 6 MiB.
 // 2 MiB still carries 130 Mbit/s per stream at 120 ms, like the WireGuard tunnel's cap; iOS kills the packet tunnel
 // above about 50 MB, so there it is 1 MiB, as in the tunnel. A computer has the memory: at 100 ms one stream reached
 // 184 Mbit/s with 4 MiB against 138 with 2, and no more with 8.
@@ -658,25 +671,33 @@ func h2StreamWindow(goos string) int {
 	case "android":
 		return 2 << 20
 	}
-	return 4 << 20
+	return 0
 }
 
-// maxFrameClamp shows the HTTP/2 client every SETTINGS_MAX_FRAME_SIZE as the spec minimum,
-// 16 KiB. Go sizes each upload stream's buffer by it, up to 512 KiB, and Go servers advertise
-// 1 MB, so iOS extensions crossed their 50 MB limit (Xray-core #6663). The minimum is always
-// valid and frames only get smaller; nothing else in the server's stream changes.
-// It also sends the PING that checks the connection after a network change.
-type maxFrameClamp struct {
+// h2Limits is the profile's h2Params, nil if it has none, within the platform's stream window: a profile
+// may lower that but not raise it.
+func h2Limits(goos string, profile *http.HTTP2Config) *http.HTTP2Config {
+	window := h2StreamWindow(goos)
+	if window == 0 {
+		return profile
+	}
+	limited := new(http.HTTP2Config)
+	if profile != nil {
+		*limited = *profile // the clients of an outbound share it
+	}
+	if limited.MaxReceiveBufferPerStream <= 0 || limited.MaxReceiveBufferPerStream > window {
+		limited.MaxReceiveBufferPerStream = window
+	}
+	return limited
+}
+
+// h2Conn is a connection that carries HTTP/2. It follows the client's frames, so that it can send
+// the PING that checks the connection after a network change, and counts what arrives for that check.
+type h2Conn struct {
 	net.Conn
 	open     *atomic.Int32
 	closed   atomic.Bool
 	received atomic.Int64
-	header   [9]byte
-	seen     int    // header bytes read so far
-	left     int    // payload bytes left in the current frame
-	settings bool   // the current frame is a SETTINGS frame (not an ack)
-	offset   int    // position in the current 6-byte setting
-	id       uint16 // the current setting's identifier
 
 	// The client's frame boundaries, where a PING may go.
 	wmu     sync.Mutex
@@ -694,14 +715,16 @@ type maxFrameClamp struct {
 	route func() internet.RouteState
 }
 
-func (c *maxFrameClamp) routeState() internet.RouteState {
+const h2FrameHeader = 9 // bytes: length, type, flags and stream
+
+func (c *h2Conn) routeState() internet.RouteState {
 	if c.route == nil {
 		return internet.RouteUnknown
 	}
 	return c.route()
 }
 
-func (c *maxFrameClamp) Close() error {
+func (c *h2Conn) Close() error {
 	if !c.closed.Swap(true) {
 		livePaths.remove(c)
 		if c.open != nil {
@@ -718,7 +741,7 @@ func (c *maxFrameClamp) Close() error {
 // from an idle connection; on a slow busy link the answer queues behind data, which arriving shows
 // the path works as well. The window starts once the PING is written; a write that stays blocked
 // for the whole window (the socket's buffer full on a dead path) fails the check.
-func (c *maxFrameClamp) carrier() internet.CarrierProbe {
+func (c *h2Conn) carrier() internet.CarrierProbe {
 	return internet.CarrierProbe{
 		Probe:      c.ping,
 		Received:   func() uint64 { return uint64(c.received.Load()) },
@@ -731,7 +754,7 @@ func (c *maxFrameClamp) carrier() internet.CarrierProbe {
 
 // requestPing writes the PING now if the client is between frames, or else marks it due after
 // its frame and returns a channel closed once it is written.
-func (c *maxFrameClamp) requestPing() (written <-chan struct{}, err error) {
+func (c *h2Conn) requestPing() (written <-chan struct{}, err error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if c.betweenFrames() {
@@ -746,7 +769,7 @@ func (c *maxFrameClamp) requestPing() (written <-chan struct{}, err error) {
 
 // ping writes a PING and reports whether it went out; a PING due after a frame is waited for,
 // until the connection closes.
-func (c *maxFrameClamp) ping() bool {
+func (c *h2Conn) ping() bool {
 	written, err := c.requestPing()
 	if written == nil {
 		return err == nil
@@ -759,12 +782,12 @@ func (c *maxFrameClamp) ping() bool {
 	}
 }
 
-func (c *maxFrameClamp) betweenFrames() bool {
+func (c *h2Conn) betweenFrames() bool {
 	return c.wframes && !c.wblock && c.wseen == 0
 }
 
 // sendPing needs wmu.
-func (c *maxFrameClamp) sendPing() error {
+func (c *h2Conn) sendPing() error {
 	c.pingDue = false
 	if c.pinged != nil {
 		defer func() { close(c.pinged); c.pinged = nil }()
@@ -776,7 +799,7 @@ func (c *maxFrameClamp) sendPing() error {
 	return err
 }
 
-func (c *maxFrameClamp) Write(p []byte) (int, error) {
+func (c *h2Conn) Write(p []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	n, err := c.Conn.Write(p)
@@ -787,13 +810,13 @@ func (c *maxFrameClamp) Write(p []byte) (int, error) {
 			i += step
 			continue
 		}
-		if c.wseen < len(c.header) {
+		if c.wseen < h2FrameHeader {
 			if c.wseen < len(c.wheader) {
 				c.wheader[c.wseen] = p[i]
 			}
 			c.wseen++
 			i++
-			if c.wseen == len(c.header) {
+			if c.wseen == h2FrameHeader {
 				c.wleft = int(c.wheader[0])<<16 | int(c.wheader[1])<<8 | int(c.wheader[2])
 				if t := c.wheader[3]; t == 0x1 || t == 0x9 { // HEADERS, CONTINUATION
 					c.wblock = c.wheader[4]&0x4 == 0 // until END_HEADERS
@@ -805,7 +828,7 @@ func (c *maxFrameClamp) Write(p []byte) (int, error) {
 			i += step
 			c.wleft -= step
 		}
-		if c.wseen == len(c.header) && c.wleft == 0 {
+		if c.wseen == h2FrameHeader && c.wleft == 0 {
 			c.wseen = 0
 		}
 	}
@@ -815,45 +838,21 @@ func (c *maxFrameClamp) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *maxFrameClamp) Read(p []byte) (int, error) {
+func (c *h2Conn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.received.Add(int64(n))
 	}
-	for i := 0; i < n; {
-		if c.seen < len(c.header) {
-			c.header[c.seen] = p[i]
-			c.seen++
-			i++
-			if c.seen == len(c.header) {
-				c.left = int(c.header[0])<<16 | int(c.header[1])<<8 | int(c.header[2])
-				c.settings = c.header[3] == 0x4 && c.header[4]&0x1 == 0
-				c.offset = 0
-			}
-		} else if !c.settings {
-			step := min(c.left, n-i)
-			i += step
-			c.left -= step
-		} else {
-			switch c.offset {
-			case 0:
-				c.id = uint16(p[i]) << 8
-			case 1:
-				c.id |= uint16(p[i])
-			default:
-				if c.id == 0x5 { // SETTINGS_MAX_FRAME_SIZE
-					p[i] = byte(uint32(16384) >> (8 * (5 - c.offset)))
-				}
-			}
-			c.offset = (c.offset + 1) % 6
-			i++
-			c.left--
-		}
-		if c.seen == len(c.header) && c.left == 0 {
-			c.seen = 0
-		}
-	}
 	return n, err
+}
+
+// ConnectionState is that of the TLS connection below, from which the transport reads the protocol
+// ALPN chose; the zero value without one (REALITY).
+func (c *h2Conn) ConnectionState() gotls.ConnectionState {
+	if secured, ok := c.Conn.(interface{ ConnectionState() gotls.ConnectionState }); ok {
+		return secured.ConnectionState()
+	}
+	return gotls.ConnectionState{}
 }
 
 // earlyConn is a connection preconnect dialed ahead, with the path generation from before its dial.
@@ -862,6 +861,9 @@ type earlyConn struct {
 	generation uint64
 }
 
+// preconnect dials an HTTP/2 client's first connection ahead of its first
+// request, so a session can move its uploads to the client once the handshake
+// is done. The transport's first dial takes that connection over.
 type preconnect struct {
 	dial func(context.Context) (net.Conn, error)
 	mu   sync.Mutex
@@ -945,8 +947,8 @@ func connectAhead(ctx context.Context, client DialerClient) *done.Instance {
 	return ready
 }
 
-// preDial starts an HTTP/2 client's first handshake without a request; other
-// transports cannot, and get nil.
+// preDial starts the first handshake of a client that may use HTTP/2 without a
+// request; other transports cannot, and get nil.
 func preDial(ctx context.Context, conn XmuxConn) *done.Instance {
 	if c, ok := conn.(*DefaultDialerClient); ok && c.preconnect != nil {
 		return c.preconnect.start(probe.RequestContext(ctx))

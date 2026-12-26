@@ -73,6 +73,8 @@ type xdnsClient struct {
 	// counts are those of the owner of the client (Elarni)
 	counts *counts
 
+	deadline readDeadline
+
 	readCh  chan packet
 	poolCh  chan struct{}
 	closeCh chan struct{}
@@ -656,11 +658,13 @@ func (c *xdnsClient) poll() {
 }
 
 func (c *xdnsClient) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	packet, ok := <-c.readCh
-	if ok {
-		return copy(p, packet.p), packet.addr, nil
+	// Elarni: without closeCh. readCh closes once every credit is back, so a reader that Close ended knows
+	// that the place of the client is free
+	pkt, err := c.deadline.read(c.readCh, nil)
+	if err != nil {
+		return 0, nil, err
 	}
-	return 0, nil, io.ErrClosedPipe
+	return copy(p, pkt.p), pkt.addr, nil
 }
 
 // WriteTo queues the questions of a packet for the pacer and returns: it waits neither for credit nor for a
@@ -702,6 +706,7 @@ func (c *xdnsClient) Close() error {
 		}
 	})
 	<-c.done
+	c.deadline.stop()
 	return nil
 }
 
@@ -709,7 +714,9 @@ func (c *xdnsClient) LocalAddr() net.Addr { return &net.UDPAddr{IP: []byte{0, 0,
 
 func (c *xdnsClient) SetDeadline(t time.Time) error { return errors.New("not support") }
 
-func (c *xdnsClient) SetReadDeadline(t time.Time) error { return errors.New("not support") }
+func (c *xdnsClient) SetReadDeadline(t time.Time) error {
+	return c.deadline.set(t)
+}
 
 func (c *xdnsClient) SetWriteDeadline(t time.Time) error { return errors.New("not support") }
 

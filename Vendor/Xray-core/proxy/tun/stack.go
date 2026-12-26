@@ -346,7 +346,7 @@ func (s *stack) input(b []byte, rest int) {
 	if !ok || p.src.Is4In6() || p.dst.Is4In6() || p.src.IsLoopback() || p.dst.IsLoopback() ||
 		p.src.IsUnspecified() || p.dst.IsUnspecified() || p.src.IsMulticast() || p.dst.IsMulticast() ||
 		p.src == limitedBroadcast || p.dst == limitedBroadcast {
-		// nothing comes from many at once, and an address that stands for this machine itself is not one
+		// nothing comes from or goes to many at once, and an address that stands for this machine itself is not one
 		// that the other side of a tun can ask for. Nor is an IPv6 address that stands for an IPv4 one, which
 		// would be dialed as that: ::ffff:0.0.0.0 is this machine as well. Elarni: nor is a packet to many at
 		// once, which no proxy carries; the system already sends its LAN discovery on the LAN itself

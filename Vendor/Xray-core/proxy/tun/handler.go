@@ -29,6 +29,10 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
+// FlowAdmission decides whether an incoming TUN flow may be dispatched.
+// Returning false closes the connection before routing.
+type FlowAdmission func(source, destination net.Destination) bool
+
 // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
 type Handler struct {
 	// Each TUN dispatch inherits the handler lifetime under the instance root.
@@ -58,6 +62,18 @@ type Handler struct {
 	held *Hold
 	// Elarni: Start bound the outbounds to an interface; such a device is not held (hold.go)
 	boundOutbounds bool
+
+	flowAdmission atomic.Pointer[FlowAdmission]
+}
+
+// SetFlowAdmission sets the admission callback for incoming flows on this TUN handler.
+// Pass nil to clear it.
+func (t *Handler) SetFlowAdmission(f FlowAdmission) {
+	if f == nil {
+		t.flowAdmission.Store(nil)
+		return
+	}
+	t.flowAdmission.Store(&f)
 }
 
 // fakeDNSAddress reports an address FakeDNS gave out for a name; engine is the instance's FakeDNS pool, nil
@@ -793,6 +809,12 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		return
 	}
 	defer admitted.release()
+
+	source := net.DestinationFromAddr(conn.RemoteAddr())
+	if admit := t.flowAdmission.Load(); admit != nil && !(*admit)(source, destination) {
+		return
+	}
+
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
 	if flow != nil {
@@ -842,8 +864,6 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		defer sessionCounter.Add(-1)
 	}
 	ctx = c.ContextWithID(ctx, session.NewID())
-
-	source := net.DestinationFromAddr(conn.RemoteAddr())
 
 	// Elarni: Android names a socket's owner only while it exists; routing asks after sniffing.
 	var owner *net.SocketOwner

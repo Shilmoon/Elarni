@@ -39,7 +39,7 @@ func SetBeforePathRegister(hook func()) (restore func()) {
 func DialQUIC(ctx context.Context, dest net.Destination, settings *internet.MemoryStreamConfig) error {
 	releaseCtx, release := context.WithCancel(context.Background())
 	defer release()
-	transport := createHTTPClient(releaseCtx, dest, settings).(*DefaultDialerClient).client.Transport.(*http3.Transport)
+	transport := createHTTPClient(releaseCtx, dest, settings, nil).(*DefaultDialerClient).client.Transport.(*http3.Transport)
 	conn, err := transport.Dial(ctx, dest.NetAddr(), transport.TLSClientConfig.Clone(), transport.QUICConfig)
 	if conn != nil {
 		conn.CloseWithError(0, "")

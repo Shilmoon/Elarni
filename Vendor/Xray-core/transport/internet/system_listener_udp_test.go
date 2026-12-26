@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/common/buf"
 )
 
 // Darwin's default send buffer rejects datagrams over 9216 bytes.
@@ -41,5 +43,28 @@ func TestListenPacketOnAnyPortHasItsOwn(t *testing.T) {
 	}
 	if len(seen) != sockets {
 		t.Errorf("%d open sockets have %d addresses", sockets, len(seen))
+	}
+}
+
+// The type that a listener's socket has on Windows hid it from the pooled reads, so each SOCKS UDP association held
+// 64 KiB again.
+func TestWindowsListenerKeepsPooledReads(t *testing.T) {
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	_ = socket.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := socket.WriteTo([]byte("query"), socket.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	var scratch []byte
+	b, _, err := buf.ReadPacketFrom(&windowsUDPConn{socket}, &scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Release()
+	if string(b.Bytes()) != "query" || len(scratch) >= buf.UDPSize {
+		t.Fatalf("read %q with a buffer of %d bytes kept", b.Bytes(), len(scratch))
 	}
 }

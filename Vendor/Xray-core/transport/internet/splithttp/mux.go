@@ -262,7 +262,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 
 	// UDP flows (calls, games, DNS) get connections of their own, one of
 	// maxConnections when it is set, because a download sharing their connection
-	// keeps up to its 4 MB HTTP/2 window queued at the server in front of them.
+	// keeps up to its HTTP/2 window, megabytes, queued at the server in front of them.
 	realtime := realtimeStream(ctx)
 	pool, connections := m.xmuxClients, m.connections
 	if connections != 1 {

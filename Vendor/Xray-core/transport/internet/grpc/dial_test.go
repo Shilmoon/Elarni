@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	goerrors "errors"
+	"io"
 	gonet "net"
 	"runtime"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/tls"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 )
@@ -144,5 +146,48 @@ func TestDialgRPCPropagatesProbeDialObserverAndIsProbe(t *testing.T) {
 
 	if pooled(d) {
 		t.Fatal("probe gRPC client must not be pooled")
+	}
+}
+
+// A server that never answers the ClientHello must lose the connection after the handshake budget of the
+// other transports, not when gRPC's own dial deadline (5 s and more) has passed.
+func TestStalledTLSHandshakeEndsWithinItsBudget(t *testing.T) {
+	previous := tls.HandshakeTimeout
+	tls.HandshakeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { tls.HandshakeTimeout = previous })
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan int64, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		n, _ := io.Copy(io.Discard, conn)
+		closed <- n
+	}()
+
+	d, _ := NewDialer(context.Background(), &internet.MemoryStreamConfig{
+		ProtocolName:     "grpc",
+		ProtocolSettings: &Config{ServiceName: "svc"},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{ServerName: "example.com", Fingerprint: "chrome"},
+	})
+	// Closed only after the dial ended: closing the dialer would end the handshake as well.
+	t.Cleanup(func() { d.(*dialer).Close() })
+	if _, err := d.(*dialer).getGrpcClient(context.Background(), net.DestinationFromAddr(ln.Addr())); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case n := <-closed:
+		if n == 0 {
+			t.Fatal("the connection closed before a ClientHello")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a stalled handshake kept its connection past the budget")
 	}
 }

@@ -182,7 +182,8 @@ func TestRetiredClientStaysUsableForTheSessionThatGotIt(t *testing.T) {
 	_, removed := m.holdXmuxClient(context.Background())
 	closeUnused(removed) // as getHTTPClient does
 	a.AddRunning()
-	if _, err := a.XmuxConn.(*DefaultDialerClient).uploadConn(context.Background()); err != nil {
+	client := a.XmuxConn.(*DefaultDialerClient)
+	if _, err := client.uploadConn(context.Background(), client.dialUploadConn); err != nil {
 		t.Fatalf("the client was closed under its session: %v", err)
 	}
 }

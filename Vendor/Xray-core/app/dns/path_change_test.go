@@ -358,8 +358,52 @@ func TestDoHQueryTimeoutLeavesTheConnectionBeingSetUp(t *testing.T) {
 	}
 }
 
-// Elarni: net/http sets a DoH connection up without any deadline, and later queries wait for that
-// setup, so a TLS handshake stalled on a dead path held every query until the proxy link died.
+// slowDoHLinks is dohLinks behind an outbound that takes until ready to dial.
+type slowDoHLinks struct {
+	*dohLinks
+	dialing chan struct{}
+	ready   chan struct{}
+}
+
+func (d *slowDoHLinks) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
+	d.dialing <- struct{}{}
+	<-d.ready
+	return d.dohLinks.Dispatch(ctx, dest)
+}
+
+// Elarni: the HTTP/2 client dials with the context of the query that came first. When that query ends,
+// the dial must go on for those that wait for it, instead of starting over.
+func TestDoHDialOutlivesTheQueryThatAskedForIt(t *testing.T) {
+	links := &slowDoHLinks{
+		dohLinks: &dohLinks{serve: func(_ int, conn gonet.Conn) { serveDoH(conn) }},
+		dialing:  make(chan struct{}, 4), ready: make(chan struct{}),
+	}
+	u, _ := url.Parse("https://dns.test/dns-query")
+	s := NewDoHNameServer(u, links, true, true, false, 0, nil)
+	defer s.Close()
+	ctx := udpTestContext(t)
+	firstCtx, cancel := context.WithCancel(ctx)
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.dohHTTPSContext(firstCtx, nil)
+		first <- err
+	}()
+	receive(t, links.dialing, "dial of the first query")
+	cancel()
+	if err := receive(t, first, "end of the first query"); err == nil {
+		t.Fatal("the first query answered before its connection was dialed")
+	}
+	close(links.ready)
+	if err := queryAWith(ctx, s, "later.test", 5*time.Second); err != nil {
+		t.Fatalf("query on the connection that the first one asked for: %v", err)
+	}
+	if links.dials.Load() != 1 {
+		t.Fatalf("%d dials, want the first query's to go on", links.dials.Load())
+	}
+}
+
+// Elarni: a DoH connection's setup outlives the query that asked for it, and later queries wait for that
+// setup, so without a deadline a TLS handshake stalled on a dead path held every query until the proxy link died.
 func TestDoHAbandonsAStalledConnectionSetup(t *testing.T) {
 	previous := dohSetupTimeout
 	dohSetupTimeout = 500 * time.Millisecond
