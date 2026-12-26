@@ -385,41 +385,6 @@ class CatalogTest {
         assertEquals("sharing_disabled", disabledErr?.code)
     }
 
-    @Test fun onlyTheMuxOfATrojanServerIsTurnedOff() {
-        fun server(protocol: String = "trojan", mux: String = """{"enabled":true,"concurrency":8,"xudpConcurrency":16}""") = JSONObject(
-            """{"outbounds":[{"tag":"proxy","protocol":"$protocol","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},
-            "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"mux":$mux}]}""")
-        fun catalog(config: JSONObject, hideURL: Boolean = false) = backupCatalog("one", listOf(backupSource("source", "Provider",
-            listOf(backupNode("one", "fixture.example").put("config", config)), "https://fixture.example/sub", hideURL)))
-        val read = { text: String, _: String?, _: JSONObject? -> obj("profiles" to JSONArray(listOf(obj("format" to "xrayProfile", "config" to JSONObject(text))))) }
-        val trojan = catalog(server())
-        val revision = trojan.node("one").string("configurationRevision")
-        assertEquals(0, trojan.trojanMux("one"))
-        trojan.turnTrojanMuxOff("one") { trojan.replaceNodeConfig("one", it, importProfiles = read) }
-        assertEquals(Catalog.canonical(server(mux = """{"enabled":false,"concurrency":8,"xudpConcurrency":16}""")), Catalog.canonical(trojan.node("one").getJSONObject("config")))
-        assertNotEquals(revision, trojan.node("one").string("configurationRevision"))
-        assertNull(trojan.trojanMux("one"))
-        for (other in listOf(server("vless"), server(mux = """{"enabled":false}"""))) assertNull(catalog(other).trojanMux("one"))
-        assertNull("no such server", trojan.trojanMux("gone"))
-        val hidden = catalog(server(), hideURL = true)
-        assertEquals(0, hidden.trojanMux("one")); assertEquals("sharing_disabled", hidden.configRefusal("one"))
-        val refused = runCatching { hidden.turnTrojanMuxOff("one") { hidden.replaceNodeConfig("one", it, importProfiles = read) } }.exceptionOrNull() as? AppFailure
-        assertEquals("sharing_disabled", refused?.code)
-        assertEquals(Catalog.canonical(server()), Catalog.canonical(hidden.node("one").getJSONObject("config")))
-    }
-
-    @Test fun muxIsBlamedOnlyForTheConfigurationThatTheConnectionRuns() {
-        fun node(id: String, mux: Boolean) = backupNode(id, "fixture.example").put("config", JSONObject(
-            """{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"mux":{"enabled":$mux}}]}"""))
-        val catalog = backupCatalog("off", listOf(backupSource("source", "Provider", listOf(node("off", mux = false), node("on", mux = true)))))
-        val state = AppState(catalog.data, connection = "connected", liveness = "noTraffic", activeNode = "on")
-        assertEquals("on", state.trojanMux(catalog))
-        assertNull("the selected entry has Mux off", state.copy(activeNode = null).trojanMux(catalog))
-        assertNull("a refresh kept the tunnel on its older configuration", state.copy(usingPreviousConfig = true).trojanMux(catalog))
-        assertNull("a member that is no saved server", state.copy(activeNode = "gone").trojanMux(catalog))
-        for (other in listOf(state.copy(liveness = "ok"), state.copy(liveness = null), state.copy(connection = "failed"))) assertNull(other.trojanMux(catalog))
-    }
-
     @Test fun hidingTheResetNoticeChangesNothingElse() {
         // Neither of these passes the checks of a configuration change, which would turn recovery off or refuse to save.
         val catalog = backupCatalog("one", listOf(backupSource("source", "Provider", listOf(backupNode("one", "fixture.example"),

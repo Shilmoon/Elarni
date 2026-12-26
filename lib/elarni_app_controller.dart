@@ -2454,21 +2454,18 @@ extension _HomeController on _ElarniHomeState {
       final serverUse = state == TunnelState.connected
           ? widget.tunnelControl.serverUse
           : null;
-      final trojanMux = widget.tunnelControl.trojanMux;
       final available = supportStates.contains(value) && value != 'unavailable';
       // The poll runs every second; an unchanged unavailable state must not repaint.
       if (_state != state ||
           _stateAvailable != available ||
           _liveness != liveness ||
-          _serverUse != serverUse ||
-          _trojanMux != trojanMux) {
+          _serverUse != serverUse) {
         final previousState = _state;
         _set(() {
           if (liveness == 'noTraffic' && _liveness != 'noTraffic')
             _noTrafficAt = DateTime.now();
           _liveness = liveness;
           _serverUse = serverUse;
-          _trojanMux = trojanMux;
           if (state == TunnelState.connected) _connectFailed = false;
           if (const {
                 TunnelState.connecting,

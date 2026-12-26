@@ -34,8 +34,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   at the bottom of the screen after a second. Before, the tap seemed to have done nothing until that work ended.
 - iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set
   it again or hide the notice.
-- When a Trojan server with Mux on passes no traffic, Home says that Mux may be the cause and offers to turn it off: Xray
-  servers from 26.12.22 refuse such connections.
+- Mux is no longer used with Trojan, Shadowsocks, SOCKS and HTTP servers, whatever their settings say: Xray servers from 26.12.22
+  refuse such connections. VLESS and VMess keep it.
 - A server imported as a complete Xray configuration connects without its `api`, `metrics`, `version` and `geodata` sections: the core no
   longer contains these parts.
 - For contributors: the repository is about 100,000 lines smaller. Upstream code that Elarni never runs (among it the XDRIVE transport) is
