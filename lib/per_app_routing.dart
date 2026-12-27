@@ -853,9 +853,11 @@ final class _HostIconState extends State<_HostIcon> {
 const unknownOwnerRule = '-1';
 
 /// The name of a macOS bundle's [rule] ("/Applications/Firefox.app/") as names
-/// compare, "firefox"; null for another rule, "children:" of a bundle too.
+/// compare, "firefox", also behind "exact:"; null for another rule, "children:"
+/// of a bundle too.
 String? _bundleName(String rule) =>
-    rule.startsWith('/') && rule.endsWith('.app/')
+    (rule.startsWith('/') || rule.startsWith('exact:/')) &&
+        rule.endsWith('.app/')
     ? rule
           .substring(
             rule.lastIndexOf('/', rule.length - 2) + 1,
@@ -908,8 +910,11 @@ TunnelSettings withOfferedBundles(
   }
   for (final (shown, rule) in apps) {
     if (_bundleName(rule) case final name?) {
-      add(name, rule);
-      add(shown.toLowerCase(), rule);
+      // The saved "exact:" rule of a bundle is that app's rule already.
+      final exact = 'exact:$rule';
+      final own = saved.perAppProcesses.contains(exact) ? exact : rule;
+      add(name, own);
+      add(shown.toLowerCase(), own);
     }
   }
   final names = offer.processes.toSet();

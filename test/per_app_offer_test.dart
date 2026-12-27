@@ -206,6 +206,17 @@ void main() {
       expect(rules, [bundle, 'Slack']);
       expect(targets, {bundle: 'block'});
     }
+    // So does the rule of its exact place, and no second rule joins it.
+    const exact = 'exact:$bundle';
+    for (final replace in [true, false]) {
+      final (rules, targets) = after(
+        blocked(exact),
+        offer('bypass', ['firefox', 'shown name'], replace: replace),
+        const [('Shown Name', bundle)],
+      );
+      expect(rules, [exact]);
+      expect(targets, {exact: 'block'});
+    }
     // An app that moved since: the rule of its old place is not enough.
     const left = '/Users/a/Downloads/Firefox.app/';
     final (rules, _) = after(blocked(left), offer('proxyOnly', ['firefox']));
