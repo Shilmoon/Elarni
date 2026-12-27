@@ -853,10 +853,14 @@ final class _HostIconState extends State<_HostIcon> {
 const unknownOwnerRule = '-1';
 
 /// The name of a macOS bundle's [rule] ("/Applications/Firefox.app/") as names
-/// compare, "firefox"; null for another rule.
-String? _bundleName(String rule) => rule.endsWith('.app/')
+/// compare, "firefox"; null for another rule, "children:" of a bundle too.
+String? _bundleName(String rule) =>
+    rule.startsWith('/') && rule.endsWith('.app/')
     ? rule
-          .substring(rule.lastIndexOf('/', rule.length - 2) + 1, rule.length - 5)
+          .substring(
+            rule.lastIndexOf('/', rule.length - 2) + 1,
+            rule.length - 5,
+          )
           .toLowerCase()
     : null;
 
@@ -873,12 +877,9 @@ TunnelSettings withPerAppOffer(
   final keep = !offer.replace && settings.perAppMode == offer.mode;
   // The user's spelling of an app stays, and its target with it.
   final spelled = {for (final rule in before) same(rule): rule};
-  final bundles = {for (final rule in before) ?_bundleName(rule): rule};
-  String rule(String name) =>
-      spelled[same(name)] ?? bundles[name.toLowerCase()] ?? name;
   final processes = {
     if (keep) ...before,
-    for (final name in offer.processes) rule(name),
+    for (final name in offer.processes) spelled[same(name)] ?? name,
   }.toList();
   return settings.copyWith(
     perAppMode: offer.mode,
@@ -890,13 +891,58 @@ TunnelSettings withPerAppOffer(
   );
 }
 
+/// [draft] with the names of a provider's [offer] as macOS bundles' own rules.
+/// A name takes every bundle that has it, among [saved] and the [apps] (their
+/// shown names and rules): a saved path can be one the app has left. Each
+/// keeps its saved target. A name of no bundle stays as written.
+TunnelSettings withOfferedBundles(
+  TunnelSettings draft,
+  TunnelSettings saved,
+  PerAppOffer offer, {
+  Iterable<(String, String)> apps = const [],
+}) {
+  final bundles = <String, Set<String>>{};
+  void add(String name, String rule) => (bundles[name] ??= {}).add(rule);
+  for (final rule in saved.perAppProcesses) {
+    if (_bundleName(rule) case final name?) add(name, rule);
+  }
+  for (final (shown, rule) in apps) {
+    if (_bundleName(rule) case final name?) {
+      add(name, rule);
+      add(shown.toLowerCase(), rule);
+    }
+  }
+  final names = offer.processes.toSet();
+  final targets = Map.of(draft.perAppTargets);
+  final processes = <String>{};
+  for (final rule in draft.perAppProcesses) {
+    final own = names.contains(rule) ? bundles[rule.toLowerCase()] : null;
+    processes.addAll(own ?? {rule});
+    if (own == null) continue;
+    final chosen = targets.remove(rule);
+    for (final bundle in own) {
+      if (chosen ?? saved.perAppTargets[bundle] case final target?) {
+        targets.putIfAbsent(bundle, () => target);
+      }
+    }
+  }
+  return draft.copyWith(
+    perAppProcesses: processes.toList(),
+    perAppTargets: targets,
+  );
+}
+
 /// Whether [offer] would change [settings].
 bool perAppOfferChanges(
   TunnelSettings settings,
   PerAppOffer offer, {
   required bool windows,
 }) {
-  final next = withPerAppOffer(settings, offer, windows: windows);
+  final next = withOfferedBundles(
+    withPerAppOffer(settings, offer, windows: windows),
+    settings,
+    offer,
+  );
   return next.perAppMode != settings.perAppMode ||
       !setEquals(
         next.perAppProcesses.toSet(),
@@ -1496,28 +1542,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   /// nothing; the bundle's rule also takes its helpers. A name of no app here
   /// stays as written. Call within setState, once [apps] are read.
   void _spellOffered() {
-    final names = draft.offered?.$2.processes.toSet();
-    if (platform != 'macos' || names == null) return;
-    final bundles = <String, String>{};
-    for (final app in apps) {
-      if (_bundleName(app.process) case final name?) {
-        bundles
-          ..putIfAbsent(name, () => app.process)
-          ..putIfAbsent(app.name.toLowerCase(), () => app.process);
-      }
+    if (draft.offered case (_, final offer)? when platform == 'macos') {
+      draft.settings = withOfferedBundles(
+        draft.settings,
+        draft._saved,
+        offer,
+        apps: [for (final app in apps) (app.name, app.process)],
+      );
     }
-    final next = Map.of(targets);
-    final spelled = <String>{};
-    for (final rule in selections) {
-      final bundle = names.contains(rule) ? bundles[rule.toLowerCase()] : null;
-      spelled.add(bundle ?? rule);
-      if (bundle == null) continue;
-      // The app keeps the target the user saved for it.
-      final target = next.remove(rule) ?? draft._saved.perAppTargets[bundle];
-      if (target != null) next.putIfAbsent(bundle, () => target);
-    }
-    targets = next;
-    selections = spelled.toList();
   }
 
   /// Checks the list again at once, also one whose check failed. Call within

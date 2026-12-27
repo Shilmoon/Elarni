@@ -177,28 +177,67 @@ void main() {
     expect(await hidden(offer('bypass', ['b.exe'])), true);
   });
 
-  test('a macOS name is the saved bundle, with its target', () {
-    const saved = TunnelSettings(
-      perAppMode: 'bypass',
-      perAppProcesses: ['/Applications/Firefox.app/'],
-      perAppTargets: {'/Applications/Firefox.app/': 'block'},
-    );
-    final replaced = offer('bypass', ['firefox', 'Slack'], replace: true);
-    final next = withPerAppOffer(saved, replaced, windows: false);
-    expect(next.perAppProcesses, ['/Applications/Firefox.app/', 'Slack']);
-    expect(next.perAppTargets, saved.perAppTargets);
-    expect(
-      perAppOfferChanges(saved, offer('bypass', ['firefox']), windows: false),
-      false,
-    );
-    expect(
-      withPerAppOffer(
+  test('a macOS name is every bundle of that name, each with its target', () {
+    const bundle = '/Applications/Firefox.app/';
+    (List<String>, Map<String, String>) after(
+      TunnelSettings saved,
+      PerAppOffer offer, [
+      List<(String, String)> apps = const [('Firefox', bundle)],
+    ]) {
+      final next = withOfferedBundles(
+        withPerAppOffer(saved, offer, windows: false),
         saved,
-        offer('proxyOnly', ['firefox']),
-        windows: false,
-      ).perAppTargets,
-      saved.perAppTargets,
+        offer,
+        apps: apps,
+      );
+      return (next.perAppProcesses, next.perAppTargets);
+    }
+
+    TunnelSettings blocked(String rule) => TunnelSettings(
+      perAppMode: 'bypass',
+      perAppProcesses: [rule],
+      perAppTargets: {rule: 'block'},
     );
+    for (final mode in ['bypass', 'proxyOnly']) {
+      final (rules, targets) = after(
+        blocked(bundle),
+        offer(mode, ['firefox', 'Slack'], replace: true),
+      );
+      expect(rules, [bundle, 'Slack']);
+      expect(targets, {bundle: 'block'});
+    }
+    // An app that moved since: the rule of its old place is not enough.
+    const left = '/Users/a/Downloads/Firefox.app/';
+    final (rules, _) = after(blocked(left), offer('proxyOnly', ['firefox']));
+    expect(rules, containsAll([left, bundle]));
+    // The rule of an app's children is not the app's own, in either order.
+    const children = 'children:$bundle';
+    for (final saved in [
+      [bundle, children],
+      [children, bundle],
+    ]) {
+      final (rules, targets) = after(
+        TunnelSettings(
+          perAppMode: 'bypass',
+          perAppProcesses: saved,
+          perAppTargets: const {bundle: 'block', children: 'direct'},
+        ),
+        offer('bypass', ['firefox'], replace: true),
+      );
+      expect(rules, [bundle]);
+      expect(targets, {bundle: 'block'});
+    }
+    // Home does not offer what is in effect.
+    for (final (mode, changes) in [('bypass', false), ('proxyOnly', true)]) {
+      expect(
+        perAppOfferChanges(
+          blocked(bundle),
+          offer(mode, ['firefox']),
+          windows: false,
+        ),
+        changes,
+      );
+    }
   });
 
   SubscriptionSnapshot snapshot(PerAppOffer? perApp) => SubscriptionSnapshot(
