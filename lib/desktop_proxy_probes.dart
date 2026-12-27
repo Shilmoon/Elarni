@@ -646,7 +646,7 @@ extension _ProxyProbes on DesktopProxy {
     final node = catalog.node(id);
     if (catalog.roleFree(node)) return true;
     if (catalog.resolverRoles(node)) return false;
-    final compiled = await _compile(catalog, node);
+    final compiled = await _compile(catalog.only(id, const {}), node);
     try {
       final reply = await _domainOffCall('profileEndpoints', {
         'config': jsonDecode(compiled),
@@ -674,7 +674,9 @@ extension _ProxyProbes on DesktopProxy {
   // What a direct probe dials: the server's first physical endpoint, and the
   // profile's own address for its host. Both follow from the compiled config,
   // which the configuration revision stands for, so a probe compiles the
-  // server once, not on each run.
+  // server once, not on each run. The compile gets that server and what it
+  // depends on: the whole catalog, sent for each server of a large one, took
+  // most of a test of all.
   Future<({CatalogMap endpoint, Future<Map?> mapping})> _probeTarget(
     DesktopCatalog catalog,
     String id, {
@@ -682,6 +684,11 @@ extension _ProxyProbes on DesktopProxy {
   }) {
     final node = catalog.node(id);
     final revision = node['configurationRevision'] ?? id;
+    // Servers that left the catalog leave their entries behind.
+    if (_probeTargets.length > catalog.serverCount) {
+      final shown = catalog.serverIds;
+      _probeTargets.removeWhere((id, _) => !shown.contains(id));
+    }
     final known = _probeTargets[id];
     if (known != null && known.revision == revision) return known.target;
     void forget(Object _) {
@@ -689,15 +696,21 @@ extension _ProxyProbes on DesktopProxy {
     }
 
     final target = () async {
-      final compiled = await _compileTunnel(catalog, node);
-      final config = compiled.raw;
-      final reply = await _domainOffCall('profileEndpoints', {
-        if (compiled.policyManifest != null) ...{
-          'configUtf8': config,
-          'policyManifest': compiled.policyManifest,
-        } else
-          'config': jsonDecode(config),
-      });
+      final server = catalog.only(id, const {});
+      final CatalogMap reply;
+      if (_domainIO case final io?) {
+        final compiled = await _compileTunnel(server, node);
+        reply = await io(
+          'profileEndpoints',
+          DesktopProxy._endpointsOf(compiled.raw, compiled.policyManifest),
+        );
+      } else {
+        reply = await DesktopProxy._compiledEndpointsOff(
+          domainPath,
+          server.compileSource,
+          id,
+        );
+      }
       final endpoint = _ProxyCatalog._physicalEndpoints(reply).firstOrNull;
       if (endpoint == null ||
           endpoint['host'] is! String ||
@@ -707,7 +720,7 @@ extension _ProxyProbes on DesktopProxy {
         reply,
         endpoint['dnsSection'],
         [endpoint],
-        assets: DesktopProxy._runtimeAssets(catalog, nodeId: id),
+        assets: DesktopProxy._runtimeAssets(server, nodeId: id),
         manualProbe: manualProbe,
       ).then((mappings) => mappings[endpoint['host']] as Map?);
       // Whoever awaits it gets the failure; the next probe tries again.
@@ -715,8 +728,6 @@ extension _ProxyProbes on DesktopProxy {
       return (endpoint: endpoint, mapping: mapping);
     }();
     target.then((_) {}, onError: forget);
-    // Servers that were deleted since leave their entries behind.
-    if (_probeTargets.length >= 2048) _probeTargets.clear();
     _probeTargets[id] = (revision: revision, target: target);
     return target;
   }

@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Changed
+
+- Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
+  copy of all the others.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed

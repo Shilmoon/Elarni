@@ -258,127 +258,119 @@ final class DesktopCatalog {
   /// What a compile of one server reads: that server alone in its
   /// subscription, the routing profile assigned to it, and this catalog's
   /// other values with [overrides] in their place. When
-  /// [includePolicyDependencies] is true (default), minimal cross-source
-  /// visible nodes and reachable policy groups referenced by the assigned
-  /// enabled policy are retained so compilation succeeds without deep copying
-  /// unrelated nodes; when false (standalone probe cores), policy state is
+  /// [includePolicyDependencies] is true (default), the shown servers that
+  /// apps are sent through, and those and the groups the assigned enabled
+  /// policy names, are kept too, so the server compiles to what it would from
+  /// the whole catalog; when false (standalone probe cores), policy state is
   /// stripped so the probed server compiles cleanly without policy markers.
   DesktopCatalog only(
     String nodeId,
     CatalogMap overrides, {
     bool includePolicyDependencies = true,
   }) {
-    final allSources = data['subscriptions'] as List? ?? const [];
-    final allProfiles = data['profiles'] as List? ?? const [];
-    for (final Map source in allSources) {
-      for (final Map node in source['nodes'] as List? ?? const []) {
-        if (node['id'] != nodeId) continue;
-        final sourceId = source['id'];
-        final routeId = (data['assignments'] as Map?)?[sourceId];
-        Map? matchedProfile;
-        for (final Map profile in allProfiles) {
-          if (profile['id'] == routeId) {
-            matchedProfile = profile;
-            break;
-          }
-        }
-        if (!includePolicyDependencies) {
-          final strippedProfile = matchedProfile == null
-              ? null
-              : matchedProfile['policy'] is Map
-              ? (catalogMap(matchedProfile)..remove('policy'))
-              : matchedProfile;
-          final sliced = <String, Object?>{
-            ...data,
-            'version': catalogVersionV1,
-            'subscriptions': [
-              {
-                ...catalogMap(source),
-                'nodes': [node],
-                'hiddenNodes': const <Object?>[],
-              },
-            ],
-            'profiles': [if (strippedProfile != null) strippedProfile],
-            ...overrides,
-          };
-          sliced.remove('policyGroups');
-          sliced.remove('policyBindings');
-          return _with(sliced);
-        }
-        final keptSubscriptions = <CatalogMap>[];
-        final keptGroupIds = <String>{};
-        final neededNodesBySource = <Object?, Set<Object?>>{
-          sourceId: {nodeId},
-        };
-        if (matchedProfile != null &&
-            matchedProfile['enabled'] == true &&
-            matchedProfile['policy'] is Map) {
-          final rawPolicy = matchedProfile['policy'] as Map;
-          final allGroups = data['policyGroups'] as List? ?? const [];
-          final groupById = <String, Map>{
-            for (final g in allGroups)
-              if (g is Map && g['id'] is String) g['id']! as String: g,
-          };
-          void keepServerRef(Object? ref) {
-            if (ref is Map &&
-                ref['subscriptionId'] != null &&
-                ref['nodeId'] != null) {
-              (neededNodesBySource[ref['subscriptionId']] ??= <Object?>{}).add(
-                ref['nodeId'],
-              );
-            }
-          }
+    final found = _find(nodeId);
+    if (found == null) throw desktopError('invalid_profile');
+    final (source, node) = found;
+    final routeId = (data['assignments'] as Map?)?[source['id']];
+    Map? matchedProfile;
+    for (final Map profile in data['profiles'] as List? ?? const []) {
+      if (profile['id'] == routeId) {
+        matchedProfile = profile;
+        break;
+      }
+    }
+    if (!includePolicyDependencies) {
+      final strippedProfile = matchedProfile == null
+          ? null
+          : matchedProfile['policy'] is Map
+          ? (catalogMap(matchedProfile)..remove('policy'))
+          : matchedProfile;
+      final sliced = <String, Object?>{
+        ...data,
+        'version': catalogVersionV1,
+        'subscriptions': [
+          {
+            ...catalogMap(source),
+            'nodes': [node],
+            'hiddenNodes': const <Object?>[],
+          },
+        ],
+        'profiles': [if (strippedProfile != null) strippedProfile],
+        ...overrides,
+      };
+      sliced.remove('policyGroups');
+      sliced.remove('policyBindings');
+      return _with(sliced);
+    }
+    final keptGroupIds = <String>{};
+    final needed = {nodeId};
+    // The servers apps are sent through, which the compile puts in too.
+    final settings = overrides['settings'] ?? data['settings'];
+    if (settings is Map && settings['perAppMode'] != 'off') {
+      for (final target
+          in (settings['perAppTargets'] as Map? ?? const {}).values) {
+        if (target is String && target.startsWith('node:'))
+          needed.add(target.substring(5));
+      }
+    }
+    if (matchedProfile != null &&
+        matchedProfile['enabled'] == true &&
+        matchedProfile['policy'] is Map) {
+      final rawPolicy = matchedProfile['policy'] as Map;
+      final allGroups = data['policyGroups'] as List? ?? const [];
+      final groupById = <String, Map>{
+        for (final g in allGroups)
+          if (g is Map && g['id'] is String) g['id']! as String: g,
+      };
+      void keepServerRef(Object? ref) {
+        if (ref is Map && ref['nodeId'] is String)
+          needed.add(ref['nodeId']! as String);
+      }
 
-          for (final rule in rawPolicy['rules'] as List? ?? const []) {
-            if (rule is! Map || rule['target'] is! Map) continue;
-            final target = rule['target'] as Map;
-            if (target['kind'] == 'server') {
-              keepServerRef(target['server']);
-            } else if (target['kind'] == 'group' &&
-                target['groupId'] is String) {
-              final gid = target['groupId']! as String;
-              if (keptGroupIds.add(gid)) {
-                final group = groupById[gid];
-                if (group != null) {
-                  for (final member in group['members'] as List? ?? const []) {
-                    if (member is Map) keepServerRef(member['server']);
-                  }
-                }
+      for (final rule in rawPolicy['rules'] as List? ?? const []) {
+        if (rule is! Map || rule['target'] is! Map) continue;
+        final target = rule['target'] as Map;
+        if (target['kind'] == 'server') {
+          keepServerRef(target['server']);
+        } else if (target['kind'] == 'group' && target['groupId'] is String) {
+          final gid = target['groupId']! as String;
+          if (keptGroupIds.add(gid)) {
+            final group = groupById[gid];
+            if (group != null) {
+              for (final member in group['members'] as List? ?? const []) {
+                if (member is Map) keepServerRef(member['server']);
               }
             }
           }
         }
-        for (final Map candidateSource in allSources) {
-          final sid = candidateSource['id'];
-          final needed = neededNodesBySource[sid];
-          if (needed == null) continue;
-          final keptNodes = <Object?>[
-            for (final Map item in candidateSource['nodes'] as List? ?? const [])
-              if (needed.contains(item['id'])) item,
-          ];
-          if (keptNodes.isEmpty) continue;
-          keptSubscriptions.add({
-            ...catalogMap(candidateSource),
-            'nodes': keptNodes,
-            'hiddenNodes': const <Object?>[],
-          });
-        }
-        final keptGroups = keptGroupIds.isEmpty
-            ? null
-            : [
-                for (final g in data['policyGroups'] as List? ?? const [])
-                  if (g is Map && keptGroupIds.contains(g['id'])) g,
-              ];
-        return _with({
-          ...data,
-          'subscriptions': keptSubscriptions,
-          'profiles': [if (matchedProfile != null) matchedProfile],
-          if (keptGroups != null) 'policyGroups': keptGroups,
-          ...overrides,
-        });
       }
     }
-    throw desktopError('invalid_profile');
+    final kept = Map<Map, List<Map>>.identity();
+    for (final id in needed) {
+      if (_find(id) case (final source, final node)?)
+        (kept[source] ??= []).add(node);
+    }
+    final keptGroups = keptGroupIds.isEmpty
+        ? null
+        : [
+            for (final g in data['policyGroups'] as List? ?? const [])
+              if (g is Map && keptGroupIds.contains(g['id'])) g,
+          ];
+    return _with({
+      ...data,
+      'subscriptions': [
+        for (final Map source in data['subscriptions'] as List? ?? const [])
+          if (kept[source] case final nodes?)
+            {
+              ...catalogMap(source),
+              'nodes': nodes,
+              'hiddenNodes': const <Object?>[],
+            },
+      ],
+      'profiles': [if (matchedProfile != null) matchedProfile],
+      if (keptGroups != null) 'policyGroups': keptGroups,
+      ...overrides,
+    });
   }
 
   static CatalogMap sharingSourceSummary(CatalogMap source) {
@@ -1574,14 +1566,49 @@ final class DesktopCatalog {
     throw desktopError('invalid_routing');
   }
 
-  CatalogMap node(String id) {
-    for (final Map source in data['subscriptions'] as List? ?? const []) {
-      for (final Map node in source['nodes'] as List? ?? const []) {
-        if (node['id'] == id) return catalogMap(node);
-      }
+  CatalogMap node(String id) => switch (_find(id)) {
+    (_, final node) => catalogMap(node),
+    null => throw desktopError('invalid_profile'),
+  };
+
+  // The places of the shown servers in [data]: the subscription's, then the
+  // server's in it. A test of every server looks each one up several times.
+  final _places = <String, (int, int)>{};
+
+  // A shown server and its subscription, neither copied. Edits move servers,
+  // so a place counts only while it holds its server.
+  (Map source, Map node)? _find(String id) {
+    final sources = data['subscriptions'] as List? ?? const [];
+    (Map, Map)? held() {
+      final place = _places[id];
+      if (place == null || place.$1 >= sources.length) return null;
+      final source = sources[place.$1] as Map;
+      final nodes = source['nodes'] as List? ?? const [];
+      if (place.$2 >= nodes.length) return null;
+      final node = nodes[place.$2] as Map;
+      return node['id'] == id ? (source, node) : null;
     }
-    throw desktopError('invalid_profile');
+
+    if (held() case final found?) return found;
+    _places.clear();
+    for (final (i, source) in sources.indexed) {
+      for (final (j, node) in ((source as Map)['nodes'] as List? ?? const []).indexed)
+        _places.putIfAbsent((node as Map)['id'] as String, () => (i, j));
+    }
+    return held();
   }
+
+  /// How many servers are shown.
+  int get serverCount => [
+    for (final Map source in data['subscriptions'] as List? ?? const [])
+      (source['nodes'] as List? ?? const []).length,
+  ].fold(0, (sum, count) => sum + count);
+
+  /// The ids of the shown servers.
+  Set<Object?> get serverIds => {
+    for (final Map source in data['subscriptions'] as List? ?? const [])
+      for (final Map node in source['nodes'] as List? ?? const []) node['id'],
+  };
 
   void putSource(CatalogMap value) {
     final items = sources;

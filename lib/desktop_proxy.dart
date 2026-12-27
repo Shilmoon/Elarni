@@ -1161,6 +1161,31 @@ final class DesktopProxy {
     }),
   );
 
+  // What profileEndpoints says of the config [nodeId] compiles to. One worker
+  // does both: a config can hold a route of megabytes, which nobody else reads.
+  static Future<CatalogMap> _compiledEndpointsOff(
+    String path,
+    CompileSource source,
+    String nodeId,
+  ) => Isolate.run(
+    () => _withDomain(path, (request) {
+      final catalog = _workerCatalog(source, request);
+      final compiled = _compileWith(request, catalog, catalog.node(nodeId));
+      return request(
+        'profileEndpoints',
+        _endpointsOf(
+          compiled['configUtf8']! as String,
+          compiled['policyManifest'],
+        ),
+      );
+    }),
+  );
+
+  static CatalogMap _endpointsOf(String config, Object? policyManifest) =>
+      policyManifest is Map
+      ? {'configUtf8': config, 'policyManifest': policyManifest}
+      : {'config': jsonDecode(config)};
+
   static DesktopCatalog _workerCatalog(
     CompileSource source,
     DomainRequest request,
