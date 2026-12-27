@@ -31,7 +31,7 @@ JSON request and answers with JSON. The operations are listed in `reply` in
 
 | Area | Operations |
 | --- | --- |
-| Server profile to Xray config | `compileProfile`, `compileOutbound`, `prepareConfig` |
+| Server profile to Xray config | `compileProfile`, `compileDigests`, `compileOutbound`, `prepareConfig` |
 | Routing | `decodeRouting`, `routingDraft`, `routingOverview`, `routePlan`, `geodataRequirements` |
 | Per-app rules | `perAppRouting`, `perAppTargetEligibility` |
 | DNS | `customDns`, `dnsDraft`, `dnsCompose` |

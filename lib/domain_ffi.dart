@@ -97,18 +97,7 @@ final class ElarniDomainFfi {
                     ),
                   )
                   as Map<String, Object?>;
-        if (status != 0) {
-          final message =
-              response['error']?.toString() ?? 'Native request failed.';
-          if (status == ELARNI_STATUS_PER_APP_TARGET_CHAINED) {
-            throw PerAppTargetChained(message);
-          }
-          throw ElarniDomainFailure(
-            status,
-            message,
-            code: response['code'] as String?,
-          );
-        }
+        if (status != 0) throw failure(status, response);
         return response;
       } finally {
         if (outputPointer.ref.data != nullptr) {
@@ -116,6 +105,18 @@ final class ElarniDomainFfi {
         }
       }
     });
+  }
+
+  /// What a request that failed with [status] and [response] throws.
+  static FormatException failure(int status, Map<String, Object?> response) {
+    final message = response['error']?.toString() ?? 'Native request failed.';
+    return status == ELARNI_STATUS_PER_APP_TARGET_CHAINED
+        ? PerAppTargetChained(message)
+        : ElarniDomainFailure(
+            status,
+            message,
+            code: response['code'] as String?,
+          );
   }
 
   void dispose() {
