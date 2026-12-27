@@ -225,6 +225,9 @@ class Handler(BaseHTTPRequestHandler):
             origin = f"http://127.0.0.1:{self.server.server_port}"
             if version == "fallback":
                 self.send_header("Fallback-Url", origin + "/backup?fallback=token")
+            if version in ("per_app", "per_app_other"):
+                self.send_header("Per-App-Proxy-Mode-Macos", "bypass")
+                self.send_header("Per-App-Proxy-List-Macos-Add", "finder,firefox" if version == "per_app" else "firefox")
             if version == "migration":
                 self.send_header("New-Url", origin + "/feed?migrated=token")
             if version in ("moved_localhost", "moved_127.0.0.1"):

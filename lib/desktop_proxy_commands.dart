@@ -729,6 +729,7 @@ extension _ProxyCommands on DesktopProxy {
       'updateNodeConfig',
       'renameSubscription',
       'hideSubscriptionMove',
+      'hideSubscriptionPerApp',
       'resetSubscriptionDeviceID',
       'updateSubscriptionFetchOptions',
       'deleteSubscription',
@@ -1196,6 +1197,13 @@ extension _ProxyCommands on DesktopProxy {
               ...source,
               'moved': {...moved, 'hidden': true},
             });
+        case 'hideSubscriptionPerApp':
+          final source = candidate.source(args['id']! as String);
+          if (source['perApp'] case final Map offer)
+            candidate.putSource({
+              ...source,
+              'perApp': {...offer, 'hidden': true},
+            });
         case 'renameSubscription':
           final source = candidate.source(args['id']! as String);
           final text = (args['name'] as String?)?.trim();
@@ -1455,6 +1463,7 @@ extension _ProxyCommands on DesktopProxy {
         'selectNode' => {'subscriptions': candidate.snapshot()},
         'renameSubscription' ||
         'hideSubscriptionMove' ||
+        'hideSubscriptionPerApp' ||
         'resetSubscriptionDeviceID' ||
         'setNodeFavorite' ||
         'renameNode' ||

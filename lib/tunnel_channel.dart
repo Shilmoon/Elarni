@@ -133,6 +133,10 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// ([SubscriptionGroup.moved]); its details keep the record.
   Future<SubscriptionSnapshot> hideSubscriptionMove(String id);
 
+  /// Hides Home's notice of the app routing that subscription [id]'s provider
+  /// suggests ([SubscriptionGroup.perApp]) until it suggests another.
+  Future<SubscriptionSnapshot> hideSubscriptionPerApp(String id);
+
   /// The X-HWID this subscription's provider gets.
   Future<String> subscriptionDeviceID(String id);
 
@@ -561,6 +565,12 @@ final class NativeTunnelControl
   Future<SubscriptionSnapshot> hideSubscriptionMove(String id) async =>
       SubscriptionSnapshot.fromMap(
         await _mapResult('hideSubscriptionMove', {'id': id}),
+      );
+
+  @override
+  Future<SubscriptionSnapshot> hideSubscriptionPerApp(String id) async =>
+      SubscriptionSnapshot.fromMap(
+        await _mapResult('hideSubscriptionPerApp', {'id': id}),
       );
 
   @override
@@ -3132,6 +3142,16 @@ String canonicalDesktopSubscriptionStatus(
   (final canonical, _) => canonical,
 };
 
+/// The per-app routing a provider suggests for this platform: `bypass` or
+/// `proxyOnly`, its apps, whether they replace the user's list, and whether
+/// the user hid Home's notice of it.
+typedef PerAppOffer = ({
+  String mode,
+  List<String> processes,
+  bool replace,
+  bool hidden,
+});
+
 final class SubscriptionGroup {
   static bool validFallbackHost(String host) {
     final bracketed = host.startsWith('[') && host.endsWith(']');
@@ -3168,6 +3188,7 @@ final class SubscriptionGroup {
     this.hiddenNodes = const [],
     this.notices = const <String>[],
     this.moved,
+    this.perApp,
   });
 
   factory SubscriptionGroup.fromMap(Map<String, Object?> value) {
@@ -3210,6 +3231,21 @@ final class SubscriptionGroup {
           (from: from, to: to, at: at.toDouble(), hidden: hidden),
         _ => null,
       },
+      perApp: switch (value['perApp']) {
+        {
+          'mode': final String mode,
+          'processes': final List processes,
+          'replace': final bool replace,
+          'hidden': final bool hidden,
+        } =>
+          (
+            mode: mode,
+            processes: List<String>.from(processes),
+            replace: replace,
+            hidden: hidden,
+          ),
+        _ => null,
+      },
       nodes: nodes
           .map(
             (item) => SubscriptionNode.fromMap(
@@ -3244,6 +3280,10 @@ final class SubscriptionGroup {
   /// which to which, when (Unix seconds), and whether the user hid Home's
   /// notice of it.
   final ({String from, String to, double at, bool hidden})? moved;
+
+  /// The per-app routing the provider suggests; it applies only once the user
+  /// saves it in the per-app editor.
+  final PerAppOffer? perApp;
 }
 
 /// Parsed provider location metadata produced by `elarni-domain`'s `serverLocation`.

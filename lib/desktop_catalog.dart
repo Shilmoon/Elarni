@@ -1692,6 +1692,7 @@ final class DesktopCatalog {
             ],
             'notices': source['notices'] ?? const <Object?>[],
             'moved': ?source['moved'],
+            'perApp': ?source['perApp'],
             'nodes': [
               for (final node in catalogList(source['nodes']))
                 {
@@ -3788,10 +3789,11 @@ final class DesktopCatalog {
     putSource({
       // Each refresh replaces the messages; a feed without any leaves none.
       for (final MapEntry(:key, :value) in current.entries)
-        if (key != 'notices' && key != 'reserve') key: value,
+        if (!const {'notices', 'reserve', 'perApp'}.contains(key)) key: value,
       if (notices.isNotEmpty) 'notices': notices,
       // The provider's reserve policy, by server; each refresh replaces it.
       'reserve': ?merged.reserve,
+      'perApp': ?_perAppOffer(provider['perApp'], current['perApp']),
       if (migratedURL != null) ...{
         'url': migratedURL,
         'shareLink': migratedURL,
@@ -3849,6 +3851,22 @@ final class DesktopCatalog {
     if (reply['moved'] case final Map moved)
       return {...catalogMap(moved), 'at': now, 'hidden': false};
     return null;
+  }
+
+  /// The app routing a refresh suggests, hidden while it stays the one the
+  /// user already hid or saved.
+  CatalogMap? _perAppOffer(Object? offered, Object? before) {
+    if (offered is! Map) return null;
+    CatalogMap offer(Map from, {required bool hidden}) => {
+      for (final key in ['mode', 'processes', 'replace']) key: from[key],
+      'hidden': hidden,
+    };
+    final known =
+        before is Map &&
+        before['hidden'] == true &&
+        jsonEncode(offer(before, hidden: true)) ==
+            jsonEncode(offer(offered, hidden: true));
+    return offer(offered, hidden: known);
   }
 
   static const _directiveNotice = 'Unsupported provider directives';

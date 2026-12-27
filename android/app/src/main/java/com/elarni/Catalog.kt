@@ -539,6 +539,8 @@ class Catalog(
     private fun feedURL(source: JSONObject, format: String) = if (format == "source") source.getString("url") else source.mapObject("links").getString(format)
     /** Hides Home's notice of the provider's last move of [id]. */
     fun hideMove(id: String) { source(id).optJSONObject("moved")?.put("hidden", true) }
+    /** Hides Home's notice of the app routing [id]'s provider suggests, until it suggests another. */
+    fun hidePerApp(id: String) { sources.firstOrNull { it.string("id") == id }?.optJSONObject("perApp")?.put("hidden", true) }
     /** The X-HWID the next refresh of this subscription sends, named by the same Go code. */
     fun deviceID(id: String): String {
         val source = source(id)
@@ -664,6 +666,10 @@ class Catalog(
         }
         // The provider's reserve policy, by server; each refresh replaces it.
         if (merged.reserve == null) source.remove("reserve") else source.put("reserve", merged.reserve)
+        // So does the app routing it suggests; one the user hid or saved stays hidden while it is the same.
+        val offer = PerAppOffer.of(provider.optJSONObject("perApp"))
+        val known = PerAppOffer.of(source.optJSONObject("perApp"))
+        if (offer == null) source.remove("perApp") else source.put("perApp", offer.copy(hidden = known == offer.copy(hidden = true)).json())
         // The shared rule picks the server that follows a removed selection (D-5), the first one of an import (D-6), or the
         // provider's new automatic entry for its last one.
         if (merged.action != "keep") data.put("selectedNodeId", merged.selected ?: JSONObject.NULL)

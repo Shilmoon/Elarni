@@ -55,6 +55,8 @@ type ClientImport struct {
 	Notices []string `json:"notices,omitempty"`
 	// Provider is what the provider said beside its servers, when the caller passed the feed's headers (Elarni).
 	Provider *ProviderReply `json:"provider,omitempty"`
+	// perApp holds the body's "#per-app-proxy-…" parameters by name (provider_per_app.go).
+	perApp map[string]string
 }
 
 // SkippedProfile names a feed member that was not imported: its display name when it has a safe one,
@@ -386,6 +388,12 @@ func ImportClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 				if found && (strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, " ")) {
 					result.Migration[name] = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
 				}
+			}
+			if key, value, ok := perAppBodyParameter(strings.TrimSpace(line)); ok {
+				if result.perApp == nil {
+					result.perApp = map[string]string{}
+				}
+				result.perApp[key] = value
 			}
 			key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 			if ok && strings.EqualFold(key, "#hide-url") {

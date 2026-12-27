@@ -12,6 +12,38 @@ apply and `happ://` or `incy://` links are ignored, so one response can carry
 routing for Happ and for Elarni side by side. Some panels, such as 3x-ui, send
 their Happ routing to every client.
 
+## Per-app routing
+
+Elarni reads Happ's per-app parameters, as response headers or as `#name: value`
+lines in a link-list body (a header wins over a line of the same name):
+
+| Platform | Mode | Adds apps | Replaces the list | Every app except |
+|---|---|---|---|---|
+| Android | `per-app-proxy-mode` | `per-app-proxy-list` | `per-app-proxy-list-set` | `per-app-proxy-list-invert` |
+| Windows | `per-app-proxy-mode-windows` | `per-app-proxy-list-windows-add` | `per-app-proxy-list-windows-set` | |
+| macOS | `per-app-proxy-mode-macos` | `per-app-proxy-list-macos-add` | `per-app-proxy-list-macos-set` | |
+| Linux | `per-app-proxy-mode-linux` | `per-app-proxy-list-linux-add` | `per-app-proxy-list-linux-set` | |
+
+```
+per-app-proxy-mode: bypass
+per-app-proxy-list: com.example.bank,com.example.shop
+```
+
+- `on` sends only the listed apps through the VPN, `bypass` every other app. With
+  `off`, without a mode or without a list Elarni offers nothing, and it never turns
+  the user's per-app routing off.
+- Lists are comma-separated, up to 256 apps: package names on Android, program
+  names such as `discord.exe` or `firefox` on desktops. Paths and Elarni's own rule
+  syntax are left out. On macOS a name is matched to an installed app's bundle,
+  whatever its letter case.
+- **The list is a suggestion.** Home names it, and the user reviews it in the per-app
+  editor and saves it, or hides it. A refresh with the same list does not ask again;
+  another list does. A list the provider withdraws leaves saved rules as they are.
+- Added apps join the user's list only when it has the same mode; otherwise the
+  suggested list takes its place in the editor, so an app listed to use the VPN never
+  turns into one that bypasses it.
+- iPhone and iPad have no per-app routing and ignore these parameters.
+
 ## DNS tunnel profiles (XDNS): pending
 
 **Pending until activation.** Elarni refuses every XDNS profile on all five

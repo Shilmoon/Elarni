@@ -103,6 +103,30 @@ internal object ResetSettings {
 }
 
 /**
+ * The per-app routing a provider suggests for Android, as the core read it (libXray's provider_per_app.go): [mode] `bypass` or
+ * `proxyOnly`, its [packages], whether they [replace] the user's list, and whether the user hid or saved it. It applies only
+ * once the user saves it in the per-app editor.
+ */
+data class PerAppOffer(val mode: String, val packages: List<String>, val replace: Boolean, val hidden: Boolean = false) {
+    fun json() = obj("mode" to mode, "processes" to JSONArray(packages), "replace" to replace, "hidden" to hidden)
+    /** The user's [listed] apps with this offer's. They stay only under the mode they were listed for: an app listed to use
+     *  the VPN must not turn into one that bypasses it. Elarni itself, [self], cannot be listed. */
+    fun packages(savedMode: String, listed: List<String>, self: String): List<String> =
+        ((if (!replace && savedMode == mode) listed else emptyList()) + packages.filter { it != self }).distinct()
+    /** Whether the offer would change the saved [settings]; one of Elarni alone offers nothing. */
+    fun changes(settings: JSONObject, self: String): Boolean {
+        val listed = settings.strings("perAppProcesses")
+        val next = packages(settings.string("perAppMode"), listed, self)
+        return next.isNotEmpty() && (settings.string("perAppMode") != mode || next.toSet() != listed.toSet())
+    }
+    companion object {
+        fun of(value: JSONObject?): PerAppOffer? = value?.let {
+            PerAppOffer(it.string("mode"), it.strings("processes"), it.optBoolean("replace"), it.optBoolean("hidden"))
+        }?.takeIf { it.mode in listOf("bypass", "proxyOnly") && it.packages.isNotEmpty() }
+    }
+}
+
+/**
  * The per-app settings' rules: the package list, the apps' targets and what saving refuses. [Settings.normalize] and the
  * per-app editor's "Use package list" and "Load into draft" share the package names and the limit, so the editor never
  * takes a list that saving would refuse for them. Elarni itself is where they differ: [refusal], which saving, an import

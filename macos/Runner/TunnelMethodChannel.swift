@@ -197,7 +197,7 @@ final class TunnelMethodChannel {
     "importClientProfiles", "addSubscription", "refreshSubscription",
     "selectNode", "selectProfileGroup", "setNodeIPPreference", "updateNodeConfig",
     "setNodeFavorite", "renameNode", "deleteNode", "deleteNodes", "showNode",
-    "renameSubscription", "deleteSubscription", "resetSubscriptionDeviceID", "updateSubscriptionFetchOptions", "hideSubscriptionMove",
+    "renameSubscription", "deleteSubscription", "resetSubscriptionDeviceID", "updateSubscriptionFetchOptions", "hideSubscriptionMove", "hideSubscriptionPerApp",
     "updateTunnelSettings", "hideResetSettings", "updateInboundCredentials", "configureAutomation", "setLaunchAtLogin",
     "importRouting", "createRoutingProfile", "updateRoutingProfile", "duplicateRoutingProfile", "deleteRoutingProfile",
     "resetRoutingProfile", "setRoutingProfileEnabled", "assignRoutingProfile", "updateRoutingPolicy", "confirmRoutingTarget",
@@ -965,6 +965,9 @@ final class TunnelMethodChannel {
             case "hideSubscriptionMove":
               guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
               result(try self.subscriptionStore().hideMove(id: id))
+            case "hideSubscriptionPerApp":
+              guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
+              result(try self.subscriptionStore().hidePerApp(id: id))
             case "openProviderLink":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String, let action = arguments["action"] as? String else { throw SubscriptionError.notFound }

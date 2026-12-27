@@ -570,7 +570,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun PerAppEditor(saved: JSONObject, servers: List<PerAppList.TargetServer>, busy: Boolean, activity: MainActivity,
-    sheetRequest: String = "", clearSheetRequest: () -> Unit = {}, done: () -> Unit) {
+    sheetRequest: String = "", clearSheetRequest: () -> Unit = {}, offeredBy: String = "", offer: PerAppOffer? = null, done: () -> Unit) {
     var mode by rememberSaveable { mutableStateOf(saved.string("perAppMode")) }
     // Every way into the draft keeps each package once: a repeated one gave two rows one key, which crashes the list.
     var packages by rememberSaveable { mutableStateOf(saved.strings("perAppProcesses").distinct()) }
@@ -629,6 +629,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     // A move away from such a draft (Back, a tab, the top bar's back) asks whether to turn System VPN on and save, or to
     // discard the draft: a move that did nothing kept the user in the editor whose line sent them to Settings.
     var leaving by rememberSaveable { mutableStateOf<String?>(null) }
+    // The draft holds a provider's suggestion, also after a refresh withdraws it from the catalog.
+    val fromOffer = rememberSaveable { offer != null }
     // A removed app takes its target with it.
     fun save(move: String? = null, turnOnVpn: Boolean = false) {
         if (needsVpn && !turnOnVpn) {
@@ -637,12 +639,20 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             return
         }
         activity.saveReviewed("settings", obj("settings" to obj("perAppMode" to mode, "perAppProcesses" to JSONArray(packages),
-            "perAppTargets" to JSONObject(targets.filterKeys { it in packages })).apply { if (turnOnVpn) put("xrayTunEnabled", true) }), move)
+            "perAppTargets" to JSONObject(targets.filterKeys { it in packages })).apply { if (turnOnVpn) put("xrayTunEnabled", true) },
+            "perAppOffer" to if (fromOffer) offeredBy else ""), move)
     }
     fun edits() = listOf(mode, packages, targets.filterKeys { it in packages }.toSortedMap()).toString()
     val opened = rememberSaveable { edits() }
+    // A provider's suggestion fills the draft once; saving it is the user's to do.
+    var offered by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (offer != null && !offered) { packages = offer.packages(mode, packages, activity.packageName); mode = offer.mode }
+        offered = true
+    }
     val dirty = edits() != opened
-    SaveOnLeave(activity, dirty) { move -> save(move) }
+    // Leaving saves the user's own edits; a provider's list only its Save does, so leaving asks to discard it.
+    if (fromOffer) DiscardGuard(activity, dirty, tr(R.string.per_app_routing)) else SaveOnLeave(activity, dirty) { move -> save(move) }
     // The vendor's permission to read the installed apps, denied: the list holds few apps, often only the system's own.
     var appsHidden by remember { mutableStateOf(false) }
     var reads by remember { mutableIntStateOf(0) }

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
@@ -36,6 +37,8 @@ type ProviderReply struct {
 	Notices []string `json:"notices"`
 	// Reserve is the provider's reserve policy resolved against the feed's servers (provider_reserve.go).
 	Reserve *ProviderReserve `json:"reserve,omitempty"`
+	// PerApp is the per-app routing the provider suggests for this platform (provider_per_app.go).
+	PerApp *ProviderPerApp `json:"perApp,omitempty"`
 }
 
 // ProviderUsage is the Subscription-Userinfo header: bytes, and expire in Unix seconds.
@@ -84,6 +87,7 @@ func ReadProviderReply(headers map[string]string, imported *ClientImport) *Provi
 	}
 	reply.HideURL = reply.HideURL || imported.HideURL
 	reply.Reserve = resolveReserve(headers["elarni-reserve"], imported.Profiles)
+	reply.PerApp = readPerApp(headers, imported.perApp, runtime.GOOS)
 	routing := []string{}
 	if headers["routing"] != "" {
 		routing = append(routing, headers["routing"])

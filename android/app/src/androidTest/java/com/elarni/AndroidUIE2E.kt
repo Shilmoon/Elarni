@@ -1900,6 +1900,39 @@ class AndroidUIE2E {
             ui.waitUntil(5000) { runCatching { ui.onNode(hasScrollToIndexAction()).performScrollToNode(tile) }.isSuccess }
         }
     }
+    // A provider's app list fills the editor; leaving it saves nothing, unlike the user's own edits, and only Save applies it.
+    @Test fun aProvidersAppListAppliesOnlyWhenSaved() {
+        HTTPFixture().use { feed ->
+            call("settings", obj("settings" to obj("xrayTunEnabled" to true, "perAppMode" to "off", "perAppProcesses" to JSONArray(), "perAppTargets" to JSONObject())))
+            feed.body = "socks://127.0.0.1:18100#Provider%20server"
+            val offering = mapOf("profile-title" to "Northwind", "per-app-proxy-mode" to "bypass", "per-app-proxy-list" to "com.example.bank,com.example.shop")
+            feed.headers = offering
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            ui.onNode(hasText("Home") and hasClickAction()).performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Northwind: Bypass · 2 apps").fetchSemanticsNodes().isNotEmpty() }
+            capture("per-app-offer")
+            click("Review")
+            ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 2").fetchSemanticsNodes().isNotEmpty() }
+            capture("per-app-offer-review")
+            // The provider withdraws the list while the editor holds it: leaving still must not save it.
+            val source = snapshot().sources.single { it.string("name") == "Northwind" }.string("id")
+            feed.headers = mapOf("profile-title" to "Northwind")
+            call("refresh", obj("id" to source))
+            ui.waitForIdle()
+            ui.runOnUiThread { ui.activity.onBackPressedDispatcher.onBackPressed() }
+            click("Discard")
+            feed.headers = offering
+            call("refresh", obj("id" to source))
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Northwind: Bypass · 2 apps").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("Leaving applied the provider's list", "off", snapshot().settings.string("perAppMode"))
+            click("Review")
+            ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 2").fetchSemanticsNodes().isNotEmpty() }
+            click("Save")
+            ui.waitUntil(5000) { snapshot().settings.string("perAppMode") == "bypass" }
+            assertEquals(listOf("com.example.bank", "com.example.shop"), snapshot().settings.strings("perAppProcesses"))
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Northwind: Bypass · 2 apps").fetchSemanticsNodes().isEmpty() }
+        }
+    }
     @Test fun refreshOverrideFieldAndTheIntervalThatApplies() {
         HTTPFixture().use { feed ->
             feed.body = "socks://127.0.0.1:18100#Provider%20server"
