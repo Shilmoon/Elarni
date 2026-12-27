@@ -19,7 +19,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
-  other, 0.5 s apart, although they share no address and no name.
+  other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
 
 ## 0.8.1 - 2026-12-26
 

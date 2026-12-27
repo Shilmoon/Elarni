@@ -955,6 +955,68 @@ void main() {
       );
     }
 
+    for (final connected in [true, false]) {
+      testWidgets(
+        'Test all runs as many tests as the core starts ${connected ? 'while connected' : 'without a connection'} on ${platform.name}',
+        (tester) async {
+          // The running core of Windows and Linux starts 8 tests at a time. A
+          // working server behind them would run out the app's 7 s bound.
+          final wanted = connected && platform == TargetPlatform.windows ? 8 : 12;
+          desktopPreferences(tester, jsonEncode({'pingProtocol': 'tcp'}));
+          final pending = <int, Completer<PingResult>>{};
+          final control = FakeTunnelControl()
+            ..phase = connected ? 'connected' : 'disconnected'
+            ..settings = const TunnelSettings(xrayTunEnabled: false)
+            ..snapshot = SubscriptionSnapshot(
+              subscriptions: [
+                SubscriptionGroup(
+                  id: 'group',
+                  name: 'Fixture',
+                  status: 'ready',
+                  nodes: [
+                    for (var i = 0; i < 12; i++)
+                      SubscriptionNode(
+                        id: '$i',
+                        name: 'Node $i',
+                        protocol: 'VLESS',
+                        transport: 'tcp',
+                        security: 'reality',
+                        selected: false,
+                        probeKeys: {'192.0.2.$i'},
+                        probeAddressKeys: {'192.0.2.$i'},
+                      ),
+                  ],
+                ),
+              ],
+            )
+            ..onPing = (id) =>
+                (pending[int.parse(id)] = Completer<PingResult>()).future;
+          await tester.binding.setSurfaceSize(const Size(1200, 3000));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await tester.pumpWidget(
+            ElarniApp(
+              tunnelControl: control,
+              windows: platform == TargetPlatform.windows,
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+          expect(pending, hasLength(wanted));
+          pending[0]!.complete(passed('0', 10));
+          await tester.pump(const Duration(milliseconds: 20));
+          expect(pending, hasLength(wanted == 8 ? 9 : 12));
+          for (var i = 0; i < 12; i++) {
+            final test = pending[i];
+            if (test != null && !test.isCompleted) test.complete(passed('$i', 10));
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+          expect(pending, hasLength(12));
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump(const Duration(seconds: 1));
+        },
+        variant: TargetPlatformVariant.only(platform),
+      );
+    }
+
     // The app starts testing with its default type, Direct TCP, before the
     // desktop preferences name the stored one.
     for (final between in [true, false]) {

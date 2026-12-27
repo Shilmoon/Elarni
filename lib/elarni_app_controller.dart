@@ -1059,11 +1059,10 @@ extension _HomeController on _ElarniHomeState {
 
     _probeHoldWaiters.add(wakeWorkers);
     try {
-      // While the Linux VPN runs, its root probe service starts 8 probe cores at
-      // a time; probes queued behind them would run out their 7 s bound.
+      // While connected, the core of Windows and Linux lets 8 tests run at a
+      // time; tests queued behind them would run out their 7 s bound.
       final width =
-          widget.linux &&
-              _settings.xrayTunEnabled &&
+          (widget.windows || widget.linux) &&
               !{TunnelState.disconnected, TunnelState.prepared}.contains(_state)
           ? 8
           : 32;
