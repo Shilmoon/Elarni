@@ -1302,6 +1302,8 @@ extension _ProxyRuntime on DesktopProxy {
   // The helper takes one that differs from the running one only in routing
   // rules and the outbounds they name; it refuses any other and changes
   // nothing, and the caller restarts the tunnel as for any other change.
+  // Outside a policy session it is not offered a server the user or a refresh
+  // changed, nor other backups: those would only be prepared twice.
   Future<bool> _reloadTunnel(
     DesktopCatalog before,
     DesktopCatalog candidate,
@@ -1329,9 +1331,9 @@ extension _ProxyRuntime on DesktopProxy {
       if (launch != _vpnSession ||
           _vpnReplyOwed ||
           !before.settings.xrayTunEnabled ||
-          // Legacy reload handles per-app routing edits only.
-          jsonEncode(_runtimeSettings(candidate.settings)) ==
-              jsonEncode(_runtimeSettings(before.settings)))
+          jsonEncode(before.node(before.selected!)['config']) !=
+              jsonEncode(candidate.node(candidate.selected!)['config']) ||
+          await _coreInputsChanged(before, candidate))
         return false;
     } else if (candidate.settings.xrayTunEnabled && launch != _vpnSession) {
       return false;

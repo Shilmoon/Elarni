@@ -1085,8 +1085,9 @@ extension _ProxyCatalog on DesktopProxy {
           }
         }
       }
-      // A change of routing rules alone, as per-app routing makes, goes to the
-      // running tunnel, which keeps its connections; a restart cuts them all.
+      // A change of routing rules alone goes to the running tunnel, whose core
+      // ends the connections it moves and keeps the others; a restart cuts
+      // them all.
       if (restart &&
           !forceRestart &&
           !coreLeft &&
