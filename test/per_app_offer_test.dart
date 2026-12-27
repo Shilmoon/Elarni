@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_integration.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/per_app_routing.dart';
@@ -11,6 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'desktop_catalog_test.dart' show feedCatalog;
 import 'support/fake_tunnel_control.dart';
+import 'support/live_domain.dart';
 
 /// The app routing a provider suggests (Happ's per-app-proxy parameters): an
 /// offer until the user saves it in the per-app editor.
@@ -124,6 +127,80 @@ void main() {
     );
   });
 
+  test('an answer hides only the offer it was given to', () async {
+    var committed = {
+      ...DesktopCatalog.empty(),
+      'subscriptions': [
+        {
+          'id': 's1',
+          'name': 'Provider',
+          'url': 'https://feed.example/sub',
+          'status': 'ready',
+          'format': 'source',
+          'nodes': <Object?>[],
+          'perApp': {
+            'mode': 'bypass',
+            'processes': ['b.exe'],
+            'replace': false,
+            'hidden': false,
+          },
+        },
+      ],
+    };
+    var revision = 1;
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      catalogIO: (method, payload) async {
+        if (method == 'saveCatalog') {
+          committed = catalogMap(catalogMap(payload['catalog'])['committed']);
+          return {'revision': '${++revision}'};
+        }
+        return {
+          'revision': '$revision',
+          'catalog': {'version': 1, 'committed': committed},
+        };
+      },
+      platformIO: (_, _) async => {},
+      domainSync: liveDomain,
+      domainIO: (_, _) async => {},
+    );
+    addTearDown(proxy.dispose);
+    Future<bool> hidden(PerAppOffer answered) async =>
+        (await proxy.control.hideSubscriptionPerApp(
+          's1',
+          answered,
+        )).subscriptions.single.perApp!.hidden;
+    // A refresh replaced the reviewed offer before it was saved.
+    expect(await hidden(offer('bypass', ['a.exe'])), false);
+    expect(await hidden(offer('bypass', ['b.exe'], replace: true)), false);
+    expect(await hidden(offer('bypass', ['b.exe'])), true);
+  });
+
+  test('a macOS name is the saved bundle, with its target', () {
+    const saved = TunnelSettings(
+      perAppMode: 'bypass',
+      perAppProcesses: ['/Applications/Firefox.app/'],
+      perAppTargets: {'/Applications/Firefox.app/': 'block'},
+    );
+    final replaced = offer('bypass', ['firefox', 'Slack'], replace: true);
+    final next = withPerAppOffer(saved, replaced, windows: false);
+    expect(next.perAppProcesses, ['/Applications/Firefox.app/', 'Slack']);
+    expect(next.perAppTargets, saved.perAppTargets);
+    expect(
+      perAppOfferChanges(saved, offer('bypass', ['firefox']), windows: false),
+      false,
+    );
+    expect(
+      withPerAppOffer(
+        saved,
+        offer('proxyOnly', ['firefox']),
+        windows: false,
+      ).perAppTargets,
+      saved.perAppTargets,
+    );
+  });
+
   SubscriptionSnapshot snapshot(PerAppOffer? perApp) => SubscriptionSnapshot(
     selectedNodeId: 'a',
     subscriptions: [
@@ -154,6 +231,7 @@ void main() {
     bool windows = true,
     List<Object?> apps = const [],
     Future<void> Function()? appsReady,
+    TunnelSettings settings = const TunnelSettings(xrayTunEnabled: true),
   }) async {
     tester.view.physicalSize = const Size(1100, 1200);
     tester.view.devicePixelRatio = 1;
@@ -176,12 +254,13 @@ void main() {
     final saved = <TunnelSettings>[], hid = <String>[];
     final control = FakeTunnelControl()
       ..snapshot = snapshot(offered)
-      ..settings = const TunnelSettings(xrayTunEnabled: true)
+      ..settings = settings
       ..onUpdate = (value) async {
         saved.add(value);
         return value;
       }
-      ..onHidePerApp = (id) {
+      ..onHidePerApp = (id, answered) {
+        expect(answered, offered);
         hid.add(id);
         return snapshot((
           mode: offered.mode,
@@ -323,6 +402,50 @@ void main() {
     await tester.pumpAndSettle();
     expect(saved.single.perAppProcesses, ['/Applications/Firefox.app/']);
     expect(hid, ['acme']);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('on macOS an old text edit cannot bring a bare name back', (
+    tester,
+  ) async {
+    // The bundle's file and shown names differ, so only the app list ties
+    // the offered name to the app blocked in the saved settings.
+    final ready = Completer<void>();
+    final (_, saved, _) = await open(
+      tester,
+      offer('proxyOnly', ['shown name'], replace: true),
+      windows: false,
+      apps: [
+        {'name': 'Shown Name', 'process': '/Applications/File.app/'},
+      ],
+      appsReady: () => ready.future,
+      settings: const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['/Applications/File.app/'],
+        perAppTargets: {'/Applications/File.app/': 'block'},
+      ),
+    );
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    await tap(find.text('Review'));
+    await tap(find.text('Add apps').first);
+    await tap(find.text('Profile & executable tools'));
+    await tap(find.text('Edit executable rules'));
+    ready.complete();
+    await tester.pumpAndSettle();
+    await tap(find.text('Update draft'));
+    await tap(find.byKey(const Key('per-app-save')));
+    await tester.pumpAndSettle();
+    expect(saved.single.perAppMode, 'proxyOnly');
+    expect(saved.single.perAppProcesses, ['/Applications/File.app/']);
+    expect(saved.single.perAppTargets, {'/Applications/File.app/': 'block'});
     await tester.pumpWidget(const SizedBox());
   });
 }

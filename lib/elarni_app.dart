@@ -1066,10 +1066,12 @@ class _ElarniHomeState extends State<ElarniHome> {
             )) {
           throw StateError('The per-app mode was not remembered');
         }
-        final offeredBy = _perAppDraft!.offeredBy;
+        final offered = _perAppDraft!.offered;
         if (mounted) setState(() => _perAppDraft!.reset(_perAppSettings));
         // Saved, with or without changes: the provider's suggestion is answered.
-        if (offeredBy != null) await _hidePerAppOffer(offeredBy);
+        if (offered case (final subscription, final offer)?) {
+          await _hidePerAppOffer(subscription, offer);
+        }
       },
       onShowNetworkRoutes: () => unawaited(_openRoutingTab(2)),
       onSubView: (open) {

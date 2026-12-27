@@ -135,7 +135,10 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// Hides Home's notice of the app routing that subscription [id]'s provider
   /// suggests ([SubscriptionGroup.perApp]) until it suggests another.
-  Future<SubscriptionSnapshot> hideSubscriptionPerApp(String id);
+  Future<SubscriptionSnapshot> hideSubscriptionPerApp(
+    String id,
+    PerAppOffer offer,
+  );
 
   /// The X-HWID this subscription's provider gets.
   Future<String> subscriptionDeviceID(String id);
@@ -568,10 +571,17 @@ final class NativeTunnelControl
       );
 
   @override
-  Future<SubscriptionSnapshot> hideSubscriptionPerApp(String id) async =>
-      SubscriptionSnapshot.fromMap(
-        await _mapResult('hideSubscriptionPerApp', {'id': id}),
-      );
+  Future<SubscriptionSnapshot> hideSubscriptionPerApp(
+    String id,
+    PerAppOffer offer,
+  ) async => SubscriptionSnapshot.fromMap(
+    await _mapResult('hideSubscriptionPerApp', {
+      'id': id,
+      'mode': offer.mode,
+      'processes': offer.processes,
+      'replace': offer.replace,
+    }),
+  );
 
   @override
   Future<SubscriptionSnapshot> deleteNode(String nodeId) async =>

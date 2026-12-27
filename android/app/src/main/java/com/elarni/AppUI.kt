@@ -873,7 +873,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         perAppOffers(catalog, catalog.settings, activity.packageName).forEach { (source, offer) ->
             HomeNotice(tr(R.string.per_app_offer_title), "${source.string("name")}: ${perAppOfferText(offer)}",
                 tr(R.string.per_app_offer_review) to { navigate("perApp", source.string("id")) },
-                tr(R.string.hide_2) to { activity.run("hideSubscriptionPerApp", obj("id" to source.string("id"))) })
+                tr(R.string.hide_2) to { activity.run("hideSubscriptionPerApp", obj("id" to source.string("id"), "offer" to offer.json())) })
         }
         var loginNoticeHidden by remember { mutableStateOf(prefs.getBoolean("loginWarningDismissed", false)) }
         // With System VPN on, the proxy always needs a login; only local proxy mode can be open.

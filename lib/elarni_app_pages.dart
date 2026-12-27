@@ -1540,7 +1540,7 @@ extension _HomePages on _ElarniHomeState {
               child: Text(l10n.perAppOfferReview),
             ),
             TextButton(
-              onPressed: () => unawaited(_hidePerAppOffer(group.id)),
+              onPressed: () => unawaited(_hidePerAppOffer(group.id, offer)),
               child: Text(l10n.hide),
             ),
           ],

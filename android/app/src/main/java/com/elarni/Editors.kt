@@ -629,8 +629,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     // A move away from such a draft (Back, a tab, the top bar's back) asks whether to turn System VPN on and save, or to
     // discard the draft: a move that did nothing kept the user in the editor whose line sent them to Settings.
     var leaving by rememberSaveable { mutableStateOf<String?>(null) }
-    // The draft holds a provider's suggestion, also after a refresh withdraws it from the catalog.
-    val fromOffer = rememberSaveable { offer != null }
+    // The provider's suggestion this draft was filled with, also after a refresh withdraws or changes it in the catalog.
+    val reviewed = rememberSaveable { offer?.json()?.toString().orEmpty() }
     // A removed app takes its target with it.
     fun save(move: String? = null, turnOnVpn: Boolean = false) {
         if (needsVpn && !turnOnVpn) {
@@ -640,7 +640,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
         }
         activity.saveReviewed("settings", obj("settings" to obj("perAppMode" to mode, "perAppProcesses" to JSONArray(packages),
             "perAppTargets" to JSONObject(targets.filterKeys { it in packages })).apply { if (turnOnVpn) put("xrayTunEnabled", true) },
-            "perAppOffer" to if (fromOffer) offeredBy else ""), move)
+            "perAppOffer" to if (reviewed.isEmpty()) JSONObject.NULL else obj("id" to offeredBy, "offer" to JSONObject(reviewed))), move)
     }
     fun edits() = listOf(mode, packages, targets.filterKeys { it in packages }.toSortedMap()).toString()
     val opened = rememberSaveable { edits() }
@@ -652,7 +652,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
     val dirty = edits() != opened
     // Leaving saves the user's own edits; a provider's list only its Save does, so leaving asks to discard it.
-    if (fromOffer) DiscardGuard(activity, dirty, tr(R.string.per_app_routing)) else SaveOnLeave(activity, dirty) { move -> save(move) }
+    if (reviewed.isNotEmpty()) DiscardGuard(activity, dirty, tr(R.string.per_app_routing)) else SaveOnLeave(activity, dirty) { move -> save(move) }
     // The vendor's permission to read the installed apps, denied: the list holds few apps, often only the system's own.
     var appsHidden by remember { mutableStateOf(false) }
     var reads by remember { mutableIntStateOf(0) }

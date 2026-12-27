@@ -1927,10 +1927,17 @@ class AndroidUIE2E {
             assertEquals("Leaving applied the provider's list", "off", snapshot().settings.string("perAppMode"))
             click("Review")
             ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 2").fetchSemanticsNodes().isNotEmpty() }
+            // Another list arrives while this one is reviewed: saving this one leaves the other on Home.
+            feed.headers = offering + ("per-app-proxy-list" to "com.example.bank,com.example.shop,com.example.news")
+            call("refresh", obj("id" to source))
+            ui.waitForIdle()
             click("Save")
             ui.waitUntil(5000) { snapshot().settings.string("perAppMode") == "bypass" }
             assertEquals(listOf("com.example.bank", "com.example.shop"), snapshot().settings.strings("perAppProcesses"))
-            ui.waitUntil(5000) { ui.onAllNodesWithText("Northwind: Bypass · 2 apps").fetchSemanticsNodes().isEmpty() }
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Northwind: Bypass · 3 apps").fetchSemanticsNodes().isNotEmpty() }
+            click("Hide")
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Northwind: Bypass · 3 apps").fetchSemanticsNodes().isEmpty() }
+            assertTrue(snapshot().source(source).getJSONObject("perApp").getBoolean("hidden"))
         }
     }
     @Test fun refreshOverrideFieldAndTheIntervalThatApplies() {

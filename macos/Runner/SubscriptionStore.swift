@@ -1401,9 +1401,11 @@ final class SubscriptionStore {
     return snapshot()
   }
 
-  /// Hides Home's notice of the app routing the provider suggests; the record stays.
-  func hidePerApp(id: String) throws -> [String: Any] {
+  /// Hides Home's notice of the app routing the provider suggests; the record stays. [offer] is the one the user answered:
+  /// one a refresh brought since stays on Home.
+  func hidePerApp(id: String, offer: [String: Any]) throws -> [String: Any] {
     guard let index = catalog.subscriptions.firstIndex(where: { $0.id == id }) else { throw SubscriptionError.notFound }
+    guard let shown = catalog.subscriptions[index].perApp, !shown.hidden, shown == ProviderPerApp(offer) else { return snapshot() }
     let previous = catalog
     catalog.subscriptions[index].perApp?.hidden = true
     do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }

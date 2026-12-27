@@ -69,9 +69,12 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   SubscriptionSnapshot Function(String id)? onHideMove;
 
   @override
-  Future<SubscriptionSnapshot> hideSubscriptionPerApp(String id) async =>
-      snapshot = onHidePerApp!(id);
-  SubscriptionSnapshot Function(String id)? onHidePerApp;
+  Future<SubscriptionSnapshot> hideSubscriptionPerApp(
+    String id,
+    PerAppOffer offer,
+  ) async =>
+      snapshot = onHidePerApp!(id, offer);
+  SubscriptionSnapshot Function(String id, PerAppOffer offer)? onHidePerApp;
 
   @override
   Future<SubscriptionSnapshot> showNode(String nodeId) async {

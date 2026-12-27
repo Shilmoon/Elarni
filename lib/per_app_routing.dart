@@ -852,6 +852,14 @@ final class _HostIconState extends State<_HostIcon> {
 /// machines and containers, and connections that closed before routing.
 const unknownOwnerRule = '-1';
 
+/// The name of a macOS bundle's [rule] ("/Applications/Firefox.app/") as names
+/// compare, "firefox"; null for another rule.
+String? _bundleName(String rule) => rule.endsWith('.app/')
+    ? rule
+          .substring(rule.lastIndexOf('/', rule.length - 2) + 1, rule.length - 5)
+          .toLowerCase()
+    : null;
+
 /// [settings] with a provider's [offer]. The user's list stays beside it only
 /// under the mode it was made for: an app listed to use the VPN must not turn
 /// into one that bypasses it.
@@ -865,9 +873,12 @@ TunnelSettings withPerAppOffer(
   final keep = !offer.replace && settings.perAppMode == offer.mode;
   // The user's spelling of an app stays, and its target with it.
   final spelled = {for (final rule in before) same(rule): rule};
+  final bundles = {for (final rule in before) ?_bundleName(rule): rule};
+  String rule(String name) =>
+      spelled[same(name)] ?? bundles[name.toLowerCase()] ?? name;
   final processes = {
     if (keep) ...before,
-    for (final name in offer.processes) spelled[same(name)] ?? name,
+    for (final name in offer.processes) rule(name),
   }.toList();
   return settings.copyWith(
     perAppMode: offer.mode,
@@ -953,8 +964,7 @@ class PerAppRoutingDraft {
     _noteTargets(_saved, saved);
     _saved = saved;
     _replaced.clear();
-    offeredBy = null;
-    _offeredNames = const {};
+    offered = null;
     settings = saved.copyWith(
       perAppProcesses: List.of(saved.perAppProcesses),
       perAppTargets: Map.of(saved.perAppTargets),
@@ -964,20 +974,16 @@ class PerAppRoutingDraft {
   /// Drops the edits: the form shows the saved settings again.
   void discard() => reset(_saved);
 
-  /// The subscription whose suggested app routing the form was filled with,
+  /// The subscription and its suggested app routing the form was filled with,
   /// until the edits are saved or dropped.
-  String? offeredBy;
-
-  // Names a provider wrote, until the app list spells them as its apps' rules.
-  Set<String> _offeredNames = const {};
+  (String, PerAppOffer)? offered;
 
   /// Fills the form with what the provider of [subscription] suggests; Save
   /// applies it as it does the user's own edits.
   void offer(String subscription, PerAppOffer offer, {required bool windows}) {
     discard();
     settings = withPerAppOffer(settings, offer, windows: windows);
-    offeredBy = subscription;
-    _offeredNames = offer.processes.toSet();
+    offered = (subscription, offer);
   }
 
   void rebase(TunnelSettings saved) {
@@ -1454,7 +1460,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             ...values,
             ..._added.where((app) => !hosted.contains(identity(app.process))),
           ]..sort(_byName);
-          _spellOffered(values);
+          _spellOffered();
           _checkAgain(); // the core is asked about these apps
         });
       }
@@ -1488,28 +1494,30 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   /// Gives the apps a provider named the app list's own rules on macOS, where
   /// a program's name is compared by letter case and "firefox" would match
   /// nothing; the bundle's rule also takes its helpers. A name of no app here
-  /// stays as written. Call within setState.
-  void _spellOffered(List<_RoutingApp> values) {
-    final names = draft._offeredNames;
-    if (platform != 'macos' || names.isEmpty) return;
+  /// stays as written. Call within setState, once [apps] are read.
+  void _spellOffered() {
+    final names = draft.offered?.$2.processes.toSet();
+    if (platform != 'macos' || names == null) return;
     final bundles = <String, String>{};
-    for (final app in values) {
-      if (!app.process.endsWith('.app/')) continue;
-      final path = app.process.substring(0, app.process.length - 5);
-      bundles
-        ..putIfAbsent(
-          path.substring(path.lastIndexOf('/') + 1).toLowerCase(),
-          () => app.process,
-        )
-        ..putIfAbsent(app.name.toLowerCase(), () => app.process);
+    for (final app in apps) {
+      if (_bundleName(app.process) case final name?) {
+        bundles
+          ..putIfAbsent(name, () => app.process)
+          ..putIfAbsent(app.name.toLowerCase(), () => app.process);
+      }
     }
-    String spelled(String rule) =>
-        names.contains(rule) ? bundles[rule.toLowerCase()] ?? rule : rule;
-    targets = {
-      for (final MapEntry(:key, :value) in targets.entries) spelled(key): value,
-    };
-    selections = selections.map(spelled).toSet().toList();
-    draft._offeredNames = const {};
+    final next = Map.of(targets);
+    final spelled = <String>{};
+    for (final rule in selections) {
+      final bundle = names.contains(rule) ? bundles[rule.toLowerCase()] : null;
+      spelled.add(bundle ?? rule);
+      if (bundle == null) continue;
+      // The app keeps the target the user saved for it.
+      final target = next.remove(rule) ?? draft._saved.perAppTargets[bundle];
+      if (target != null) next.putIfAbsent(bundle, () => target);
+    }
+    targets = next;
+    selections = spelled.toList();
   }
 
   /// Checks the list again at once, also one whose check failed. Call within
@@ -2594,9 +2602,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final saving = draft.saving = _operation(() async {
       // Saved before the app list spells them, a provider's names could match
       // nothing, and apps meant for the VPN would go around it.
-      if (platform == 'macos' && draft._offeredNames.isNotEmpty) {
-        if (!loading) unawaited(_loadApps());
-        throw FormatException(l10n.loadingApps);
+      if (platform == 'macos' && draft.offered != null) {
+        if (loading || appListFailed) {
+          if (!loading) unawaited(_loadApps());
+          throw FormatException(l10n.loadingApps);
+        }
+        // Edited as text, the rules can hold a provider's name again.
+        setState(_spellOffered);
       }
       final error = profile.validationErrorFor(
         draft.settings,

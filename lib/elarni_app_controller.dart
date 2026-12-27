@@ -1809,10 +1809,11 @@ extension _HomeController on _ElarniHomeState {
     );
   }
 
-  Future<void> _hidePerAppOffer(String subscription) async {
+  Future<void> _hidePerAppOffer(String subscription, PerAppOffer offer) async {
     try {
       final snapshot = await widget.tunnelControl.hideSubscriptionPerApp(
         subscription,
+        offer,
       );
       if (mounted) _set(() => _applySnapshot(snapshot));
     } on Object catch (error) {

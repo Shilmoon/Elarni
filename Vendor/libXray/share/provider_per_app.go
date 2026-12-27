@@ -61,7 +61,8 @@ func perAppBodyParameter(line string) (key, value string, ok bool) {
 	return key, strings.TrimSpace(value), ok && strings.HasPrefix(line, "#") && strings.HasPrefix(key, perAppPrefix)
 }
 
-// readPerApp reads the parameters of goos; a header wins over the body's parameter of that name.
+// readPerApp reads the parameters of goos; a header, even an empty one, wins over the body's parameter
+// of that name.
 // Nil without a mode that routes by app or without an app that can be listed.
 func readPerApp(headers, body map[string]string, goos string) *ProviderPerApp {
 	keys := perAppKeysFor(goos)
@@ -69,7 +70,7 @@ func readPerApp(headers, body map[string]string, goos string) *ProviderPerApp {
 		return nil
 	}
 	read := func(key string) string {
-		if value := headers[key]; value != "" {
+		if value, sent := headers[key]; sent {
 			return value
 		}
 		return body[key]
@@ -112,9 +113,11 @@ func perAppNames(text, goos string) (names []string) {
 	}
 	for _, name := range strings.Split(text, ",") {
 		name = strings.TrimSpace(name)
-		if name == "" || name == "-1" || len(name) > maxPerAppRuleBytes || strings.ContainsAny(name, `/\:"`) ||
+		// The router reads "-1.exe" as "-1", the connections of no known program.
+		if name == "" || strings.TrimSuffix(strings.ToLower(name), ".exe") == "-1" || len(name) > maxPerAppRuleBytes || strings.ContainsAny(name, `/\:"`) ||
 			cleanDisplayText(name) != name || strings.ContainsFunc(name, unicode.IsControl) ||
-			goos == "android" && !androidPackage.MatchString(name) {
+			goos == "android" && !androidPackage.MatchString(name) ||
+			goos == "linux" && strings.HasSuffix(name, ".app") { // a macOS bundle, which the apps refuse there
 			continue
 		}
 		names = append(names, name)

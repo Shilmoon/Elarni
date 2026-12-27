@@ -1199,7 +1199,12 @@ extension _ProxyCommands on DesktopProxy {
             });
         case 'hideSubscriptionPerApp':
           final source = candidate.source(args['id']! as String);
-          if (source['perApp'] case final Map offer)
+          // The offer the user answered: one a refresh brought since stays.
+          String content(Map from) => jsonEncode([
+            for (final key in const ['mode', 'processes', 'replace']) from[key],
+          ]);
+          if (source['perApp'] case final Map offer
+              when content(offer) == content(args))
             candidate.putSource({
               ...source,
               'perApp': {...offer, 'hidden': true},

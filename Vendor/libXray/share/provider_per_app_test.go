@@ -36,11 +36,15 @@ func TestProviderPerApp(t *testing.T) {
 		"body":                  {"android", nil, values{"per-app-proxy-mode": "on", "per-app-proxy-list": "com.a.one"}, offer("proxyOnly", false, "com.a.one")},
 		"a header beats the body": {"android", values{"per-app-proxy-mode": "bypass"},
 			values{"per-app-proxy-mode": "on", "per-app-proxy-list": "com.a.one"}, offer("bypass", false, "com.a.one")},
-		"no package":      {"android", values{"per-app-proxy-mode": "on", "per-app-proxy-list": "chrome,com.a.one,-1"}, nil, offer("proxyOnly", false, "com.a.one")},
-		"windows":         {"windows", values{"per-app-proxy-mode-windows": "bypass", "per-app-proxy-list-windows-add": "explorer.exe,discord.exe"}, nil, offer("bypass", false, "explorer.exe", "discord.exe")},
-		"macos":           {"darwin", values{"per-app-proxy-mode-macos": "on", "per-app-proxy-list-macos-set": "Google Chrome,finder"}, nil, offer("proxyOnly", true, "Google Chrome", "finder")},
-		"linux":           {"linux", values{"per-app-proxy-mode-linux": "on", "per-app-proxy-list-linux-add": "firefox"}, nil, offer("proxyOnly", false, "firefox")},
-		"names, no rules": {"linux", values{"per-app-proxy-mode-linux": "on", "per-app-proxy-list-linux-add": "-1,self/,/usr/bin/x,children:sh,a\u202eb,exact:x,curl"}, nil, offer("proxyOnly", false, "curl")},
+		"an empty header beats the body": {"android", values{"per-app-proxy-mode": ""},
+			values{"per-app-proxy-mode": "on", "per-app-proxy-list": "com.a.one"}, nil},
+		"unknown owner's aliases": {"windows", values{"per-app-proxy-mode-windows": "bypass", "per-app-proxy-list-windows-add": "-1.exe,-1.EXE,a.exe"}, nil, offer("bypass", false, "a.exe")},
+		"a macOS bundle on Linux": {"linux", values{"per-app-proxy-mode-linux": "bypass", "per-app-proxy-list-linux-add": "Example.app,-1.exe,curl"}, nil, offer("bypass", false, "curl")},
+		"no package":              {"android", values{"per-app-proxy-mode": "on", "per-app-proxy-list": "chrome,com.a.one,-1"}, nil, offer("proxyOnly", false, "com.a.one")},
+		"windows":                 {"windows", values{"per-app-proxy-mode-windows": "bypass", "per-app-proxy-list-windows-add": "explorer.exe,discord.exe"}, nil, offer("bypass", false, "explorer.exe", "discord.exe")},
+		"macos":                   {"darwin", values{"per-app-proxy-mode-macos": "on", "per-app-proxy-list-macos-set": "Google Chrome,finder"}, nil, offer("proxyOnly", true, "Google Chrome", "finder")},
+		"linux":                   {"linux", values{"per-app-proxy-mode-linux": "on", "per-app-proxy-list-linux-add": "firefox"}, nil, offer("proxyOnly", false, "firefox")},
+		"names, no rules":         {"linux", values{"per-app-proxy-mode-linux": "on", "per-app-proxy-list-linux-add": "-1,self/,/usr/bin/x,children:sh,a\u202eb,exact:x,curl"}, nil, offer("proxyOnly", false, "curl")},
 		"another desktop's": {"linux", values{"per-app-proxy-mode-windows": "on", "per-app-proxy-list-windows-add": "a.exe",
 			"per-app-proxy-mode": "on", "per-app-proxy-list": "com.a.one"}, nil, nil},
 		"off":           {"android", values{"per-app-proxy-mode": "off", "per-app-proxy-list": "com.a.one"}, nil, nil},
@@ -82,7 +86,27 @@ func TestProviderPerAppReachesTheReply(t *testing.T) {
 	if got := ReadProviderReply(fetched, nil).PerApp; !reflect.DeepEqual(got, want) {
 		t.Errorf("headers: want %+v, got %+v", want, got)
 	}
-	imported, err := ImportFeedProfiles("#"+strings.ToUpper(keys.mode)+": on\r\n#"+keys.add+": com.a.one\n"+providerFixtureLink, "https://provider.example/sub")
+	// A header too long to keep still keeps the body's list out.
+	long := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(keys.mode, "on")
+		w.Header().Set(keys.add, strings.Repeat("com.example.long,", 1024))
+		_, _ = w.Write([]byte(providerFixtureLink))
+	}))
+	defer long.Close()
+	target = long.URL + "/sub"
+	value, err = fetchFeedUsing(SubscriptionFetchRequest{URL: target, ApprovedChain: loopbackApprovals(target)}, net.DefaultResolver.LookupNetIP, func() *http.Transport { return &http.Transport{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooLong := value.(map[string]any)["headers"].(map[string]string)
+	imported, err := ImportFeedProfiles("#"+keys.add+": com.a.one\n"+providerFixtureLink, "https://provider.example/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadProviderReply(tooLong, imported).PerApp; got != nil {
+		t.Errorf("a header too long gave way to the body: %+v", got)
+	}
+	imported, err = ImportFeedProfiles("#"+strings.ToUpper(keys.mode)+": on\r\n#"+keys.add+": com.a.one\n"+providerFixtureLink, "https://provider.example/sub")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -966,8 +966,9 @@ final class TunnelMethodChannel {
               guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
               result(try self.subscriptionStore().hideMove(id: id))
             case "hideSubscriptionPerApp":
-              guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
-              result(try self.subscriptionStore().hidePerApp(id: id))
+              let arguments = try Self.arguments(call)
+              guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
+              result(try self.subscriptionStore().hidePerApp(id: id, offer: arguments))
             case "openProviderLink":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String, let action = arguments["action"] as? String else { throw SubscriptionError.notFound }

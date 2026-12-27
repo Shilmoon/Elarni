@@ -539,8 +539,12 @@ class Catalog(
     private fun feedURL(source: JSONObject, format: String) = if (format == "source") source.getString("url") else source.mapObject("links").getString(format)
     /** Hides Home's notice of the provider's last move of [id]. */
     fun hideMove(id: String) { source(id).optJSONObject("moved")?.put("hidden", true) }
-    /** Hides Home's notice of the app routing [id]'s provider suggests, until it suggests another. */
-    fun hidePerApp(id: String) { sources.firstOrNull { it.string("id") == id }?.optJSONObject("perApp")?.put("hidden", true) }
+    /** Hides Home's notice of the app routing [id]'s provider suggests, until it suggests another. [answered] is the offer the
+     *  user saw: one a refresh brought since stays on Home. */
+    fun hidePerApp(id: String, answered: PerAppOffer?) {
+        val offer = sources.firstOrNull { it.string("id") == id }?.optJSONObject("perApp") ?: return
+        if (PerAppOffer.of(offer)?.copy(hidden = false) == answered?.copy(hidden = false)) offer.put("hidden", true)
+    }
     /** The X-HWID the next refresh of this subscription sends, named by the same Go code. */
     fun deviceID(id: String): String {
         val source = source(id)
