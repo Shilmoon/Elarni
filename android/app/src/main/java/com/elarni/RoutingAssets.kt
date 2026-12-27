@@ -35,23 +35,29 @@ class RoutingAssets(context: Context) {
         if (!file.isDirectory) throw AppFailure("assets_unavailable")
         return file.absolutePath
     }
-    fun prepare(catalog: Catalog, id: String, refresh: Boolean = false, only: String = "") {
-        val route = catalog.route(id)
-        val profile = route.getJSONObject("profile")
-        val sources = mapOf("geoip" to profile.string("Geoipurl"), "geosite" to profile.string("Geositeurl")).filterValues { it.isNotEmpty() }
-        if (sources.isEmpty()) { route.remove("assetRevision"); route.put("geofileStatus", "ready").put("skippedGeodata", JSONArray()); return }
+    private fun sources(route: JSONObject) = route.getJSONObject("profile").let { profile ->
+        mapOf("geoip" to profile.string("Geoipurl"), "geosite" to profile.string("Geositeurl")).filterValues { it.isNotEmpty() } }
+    /** What [prepare] asks the core for. */
+    fun request(catalog: Catalog, id: String, refresh: Boolean = false, only: String = "", requirements: GeodataRequirements = catalog.assetSelectors(id)): JSONObject {
+        val route = catalog.route(id); val sources = sources(route)
         // After a rule edit the route keeps only the earlier download, to reduce again.
         val previous = route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf { runCatching { directory(it) }.isSuccess }.orEmpty()
+        val approved = route.mapObject("approvedResources")
+        val approvedChains = JSONObject().apply { sources.forEach { (name, url) -> approved.optJSONArray(url)?.let { put(name, it) } } }
+        return obj(
+            "root" to root.absolutePath, "resourceKind" to "routingAssets", "previous" to previous,
+            "files" to JSONObject(sources), "selectors" to JSONArray(requirements.selectors), "optional" to JSONArray(requirements.optional),
+            "reduce" to (route.getJSONObject("profile").string("UseChunkFiles") == "true"), "refresh" to refresh, "file" to only,
+            "proxy" to (Engine.fetchProxy ?: JSONObject.NULL), "approvedChains" to approvedChains)
+    }
+    fun prepare(catalog: Catalog, id: String, refresh: Boolean = false, only: String = "",
+        ask: (String, JSONObject) -> JSONObject = { method, request -> Native.cancellable(method, request) }) {
+        val route = catalog.route(id); val sources = sources(route)
+        if (sources.isEmpty()) { route.remove("assetRevision"); route.put("geofileStatus", "ready").put("skippedGeodata", JSONArray()); return }
         // Direct and Block rules and domestic DNS domains may name codes the geofiles lack, which the core then skips; Proxy
         // rules and servers need their codes. The lists of the other profiles over the same links stay in the files too.
         val requirements = catalog.assetSelectors(id)
-        val approved = route.mapObject("approvedResources")
-        val approvedChains = JSONObject().apply { sources.forEach { (name, url) -> approved.optJSONArray(url)?.let { put(name, it) } } }
-        val reply = Native.cancellable("prepareRoutingAssets", obj(
-            "root" to root.absolutePath, "resourceKind" to "routingAssets", "previous" to previous,
-            "files" to JSONObject(sources), "selectors" to JSONArray(requirements.selectors), "optional" to JSONArray(requirements.optional),
-            "reduce" to (profile.string("UseChunkFiles") == "true"), "refresh" to refresh, "file" to only,
-            "proxy" to (Engine.fetchProxy ?: JSONObject.NULL), "approvedChains" to approvedChains))
+        val reply = ask("prepareRoutingAssets", request(catalog, id, refresh, only, requirements))
         Native.resourceReview(reply, catalog, id, sources)?.let { throw it }
         val revision = reply.string("assetRevision").takeIf(revisionPattern::matches) ?: throw AppFailure("assets_unavailable")
         route.put("assetRevision", revision)

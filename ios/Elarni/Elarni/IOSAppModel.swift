@@ -11,6 +11,11 @@ enum AutomaticPublication {
   @TaskLocal static var active = false
 }
 
+/// Set in a refresh the app began itself, whose download holds no command back (`refreshScheduled`).
+enum ScheduledRefresh {
+  @TaskLocal static var active = false
+}
+
 @MainActor @Observable
 final class IOSAppModel {
   /// The app's model; Shortcuts and Control Center reach it too. Unit tests swap in their own.
@@ -512,11 +517,11 @@ final class IOSAppModel {
       }
       catalog.publishRefresh = { [weak self] candidate in
         guard let self else { throw IOSAppError.busy }
-        try await self.publish(candidate)
+        try await self.publishing { try await self.publish(candidate) }
       }
       routing.publishManaged = { [weak self] candidate in
         guard let self else { throw IOSAppError.busy }
-        try await self.commitRouting { routing in try routing.publish(candidate) }
+        try await self.publishing { try await self.commitRouting { routing in try routing.publish(candidate) } }
       }
       try await vpn.load()
       if catalog.runtimeReconciliationRequired {
@@ -686,22 +691,22 @@ final class IOSAppModel {
     await applyRecoveryPlan()
     await followCore()
     for id in store.dueSubscriptions() {
-      guard foreground, !Task.isCancelled else { return }
-      _ = await perform(automatic: true, reportError: false) {
+      guard foreground, !busy, !Task.isCancelled else { return }
+      await refreshScheduled {
         _ = try await store.refresh(id: id, interactive: false)
       }
     }
     for item in store.routing.dueManagedSources() {
-      guard foreground, !Task.isCancelled else { return }
-      _ = await perform(automatic: true, reportError: false) {
+      guard foreground, !busy, !Task.isCancelled else { return }
+      await refreshScheduled {
         try await AutomaticPublication.$active.withValue(true) {
           try await store.routing.refreshManaged(id: item.profileID, sourceID: item.sourceID)
         }
       }
     }
     for id in store.routing.dueGeofiles() {
-      guard foreground, !Task.isCancelled else { return }
-      _ = await perform(automatic: true, reportError: false) {
+      guard foreground, !busy, !Task.isCancelled else { return }
+      await refreshScheduled {
         _ = try await AutomaticPublication.$active.withValue(true) {
           try await store.routing.refreshGeofiles(id: id)
         }
@@ -715,6 +720,53 @@ final class IOSAppModel {
       }
     }
     await recoverIfNeeded()
+  }
+
+  @ObservationIgnored private var scheduledRefresh: Task<Void, Never>?
+
+  /// Runs a refresh the app began itself beside the commands, so none of the user waits for its download; only its
+  /// publication takes a turn (`publishing`).
+  func refreshScheduled(_ refresh: @escaping @MainActor () async throws -> Void) async {
+    let change = recoveryPlanChange
+    let work = Task { @MainActor in
+      _ = try? await ScheduledRefresh.$active.withValue(true) { try await refresh() }
+    }
+    scheduledRefresh = work
+    await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    scheduledRefresh = nil
+    reload(); reconcileRecovery()
+    if recoveryPlanChange != change, !applyingRecoveryPlan, !Task.isCancelled { await applyRecoveryPlan(automatic: true) }
+  }
+
+  /// Runs `publication`, for a scheduled refresh as a command of its own. Cancelled before its turn, that ends at once: the
+  /// command it waits for may wait for its end (`endScheduledRefresh`).
+  private func publishing(_ publication: @escaping @MainActor () async throws -> Void) async throws {
+    guard ScheduledRefresh.active else { return try await publication() }
+    let (ended, end) = AsyncStream<Void>.makeStream()
+    var began = false
+    let turn = Task { @MainActor in
+      defer { end.finish() }
+      try await self.commands.perform(automatic: true) {
+        began = true
+        self.busyCount += 1; defer { self.busyCount -= 1 }
+        try await publication()
+        self.reclaimRoutingFiles()
+      }
+    }
+    // Ends with the command, or with this task's cancellation.
+    for await _ in ended {}
+    if Task.isCancelled {
+      turn.cancel()
+      if !began { throw CancellationError() }
+    }
+    try await turn.value
+  }
+
+  /// Ends a scheduled refresh for the user's own, which would download the same or wait for it. It counts as no failure.
+  private func endScheduledRefresh() async {
+    guard !ScheduledRefresh.active, let running = scheduledRefresh else { return }
+    running.cancel()
+    await running.value
   }
 
   @discardableResult
@@ -807,6 +859,8 @@ final class IOSAppModel {
   /// disconnect and reconnect would leave the VPN off. Only an explicit Stop cancels it.
   private func changingTunnel(_ change: @escaping @MainActor () async throws -> Void) async throws {
     try Task.checkCancellation()
+    // The change would break its download, which is no failure of the provider.
+    if !ScheduledRefresh.active { scheduledRefresh?.cancel() }
     let id = UUID()
     let task = Task { @MainActor in try await change() }
     tunnelChanges[id] = task
@@ -1219,6 +1273,7 @@ final class IOSAppModel {
         }
         // The plan holds no rules of a routing list that was never downloaded. The store bounds this download,
         // whose failure fails no connection; Stop cancels it.
+        await endScheduledRefresh()
         await store.routing.downloadMissingManaged(subscriptionID: try? store.subscriptionID(nodeID: id))
         try Task.checkCancellation()
         try requireProtectionAllows(nodeID: id, store: store)
@@ -1723,16 +1778,19 @@ final class IOSAppModel {
   }
 
   func refreshAssets(_ profile: RoutingProfile, file: String? = nil) async throws {
+    await endScheduledRefresh()
     _ = try await catalog().routing.refreshGeofiles(id: profile.id, force: true, file: file)
     try await changingTunnel { [self] in try await synchronize() }
   }
 
   func refreshManaged(profileID: String, sourceID: String) async throws {
+    await endScheduledRefresh()
     try await catalog().routing.refreshManaged(id: profileID, sourceID: sourceID)
   }
 
   /// Refreshes a profile's geofiles and all of its downloaded domain lists.
   func refreshRoutingData(_ profile: RoutingProfile) async throws {
+    await endScheduledRefresh()
     let routing = try catalog().routing
     let sourceIDs = try routing.managedSourceIDs(profileID: profile.id)
     var refreshedAny = false

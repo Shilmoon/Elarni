@@ -8473,6 +8473,63 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(SubscriptionStore.hostDeviceClass, "ios")
   }
 
+  /// The app's own refresh holds no command back while it downloads, and gives way to the user's.
+  @MainActor
+  func testScheduledRefreshHoldsNoCommand() async throws {
+    let lock = NSLock()
+    nonisolated(unsafe) var held = false, asked = 0
+    let server = try IOSAssetFixtureServer { _ in
+      lock.withLock { asked += 1 }
+      if lock.withLock({ held }) { return .hang(onStarted: {}) }
+      return .data(Data("socks://127.0.0.1:1080#Beside%20One\nsocks://127.0.0.1:1081#Beside%20Two\n".utf8))
+    }
+    defer { server.stop() }
+    func requests() -> Int { lock.withLock { asked } }
+    func hold(_ on: Bool) { lock.withLock { held = on } }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let source = try await importFeed(model, port: server.port, path: "/beside")
+    addTeardownBlock { @MainActor in try? await model.delete(source) }
+    let store = try XCTUnwrap(model.store)
+    try await model.select(try XCTUnwrap(source.nodes.first))
+
+    func scheduled() async throws -> Task<Void, Never> {
+      let before = requests()
+      let pass = Task { @MainActor in await model.refreshScheduled { _ = try await store.refresh(id: source.id, interactive: false) } }
+      for _ in 0..<500 where requests() == before { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertGreaterThan(requests(), before, "the scheduled refresh asked nothing")
+      return pass
+    }
+    func stored() -> ServerSubscription? { model.subscriptions.first { $0.id == source.id } }
+    hold(true)
+    let pass = try await scheduled()
+    XCTAssertFalse(model.busy, "a scheduled download shows as a command")
+    var took = await ContinuousClock().measure { await command(model) { try await model.select(try XCTUnwrap(source.nodes.last)) } }
+    XCTAssertLessThan(took, .seconds(3), "a selection waited \(took) for the app’s own download")
+    // The user's refresh asks once and ends the app's, which records no failure.
+    hold(false)
+    let before = requests()
+    took = await ContinuousClock().measure { await command(model) { try await model.refresh(source.id) } }
+    XCTAssertLessThan(took, .seconds(5), "the user’s refresh waited \(took) for the app’s own download")
+    await pass.value
+    XCTAssertEqual(requests(), before + 1)
+    XCTAssertEqual(model.selectedID, source.nodes.last?.id)
+    XCTAssertEqual(store.dueSubscriptions(), [])
+
+    // One that waits for its turn to publish ends for a command that holds the turn and wants its own refresh.
+    var second: Task<Void, Never>?
+    await command(model) {
+      let asked = requests()
+      second = Task { @MainActor in await model.refreshScheduled { _ = try await store.refresh(id: source.id, interactive: false) } }
+      for _ in 0..<500 where requests() == asked { try await Task.sleep(for: .milliseconds(10)) }
+      try await Task.sleep(for: .milliseconds(300))
+      try await model.refresh(source.id)
+    }
+    await second?.value
+    XCTAssertEqual(stored()?.nodes.count, 2)
+  }
+
   @MainActor
   func testPR29Verify2F7ClashAndRevisionFixes() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }

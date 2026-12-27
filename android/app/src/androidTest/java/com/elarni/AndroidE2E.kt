@@ -1944,6 +1944,55 @@ class AndroidE2E {
             call("reject")
         } } }
     }
+    @Test fun e_scheduledDownloadsHoldNoChangeBack() {
+        HTTPFixture().use { feed -> HTTPFixture().use { lists -> HTTPFixture().use { geo ->
+            feed.body = link("Provider one", 18081) + "\n" + link("Provider two", 18082)
+            lists.body = "slow.test\n"; geo.binary = site("TEST", "example.test")
+            val id = subscribe(feed)
+            call("saveRouting", obj("text" to storedProfile("Name" to "Scheduled", "Geositeurl" to geo.url, "BlockSites" to JSONArray(listOf("geosite:test")),
+                "ManagedSources" to JSONArray(listOf(obj("id" to "slow-domains", "url" to lists.url, "destination" to "block", "matchMode" to "exact")))).toString()))
+            val routeId = snapshot().routes.single().getString("id")
+            approvingAll(call("refreshManaged", obj("id" to routeId)), "approveResource")
+            refreshGeofiles(routeId)
+            val nodes = snapshot().nodes.map { it.getString("id") }
+            val waits = mutableListOf<String>()
+            /** Runs [change] while the scheduled download of [slow] is held, and gives how long it took. */
+            fun during(what: String, slow: HTTPFixture, time: Double, change: () -> Unit) {
+                slow.stall = 5000
+                val requests = slow.requests.get()
+                val pass = Executors.newSingleThreadExecutor().submit { runBlocking { repo.maintenance(time, wait = true) } }
+                ui.waitUntil(10_000) { slow.requests.get() > requests }
+                slow.stall = 0
+                val from = android.os.SystemClock.elapsedRealtime()
+                change()
+                waits += "$what ${android.os.SystemClock.elapsedRealtime() - from} ms"
+                pass.get(30, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            fun source() = snapshot().source(id)
+            fun sourceDue() = source().getDouble("nextRefreshAt") + 1
+            during("select", feed, sourceDue()) { call("select", obj("id" to nodes[1])) }
+            assertEquals("the refresh applies beside the change", nodes[1], snapshot().selected)
+            assertEquals("ready", source().string("status", "ready"))
+            during("setting", feed, sourceDue()) { call("settings", obj("settings" to obj("expiryReminders" to false))) }
+            // The user's own refresh takes the place of the app's, which then applies and records nothing.
+            feed.body = link("Provider one", 18081)
+            val asked = feed.requests.get()
+            during("refresh", feed, sourceDue()) { call("refresh", obj("id" to id)) }
+            assertEquals(asked + 2, feed.requests.get())
+            assertEquals(1, snapshot().nodes.size)
+            during("setting beside a list", lists, snapshot().route(routeId).getDouble("nextManagedRefreshAt") + 1) { call("settings", obj("settings" to obj("expiryReminders" to true))) }
+            geo.binary = site("TEST", "changed.test")
+            during("setting beside a geofile", geo, snapshot().route(routeId).getDouble("nextGeoRefreshAt") + 1) { call("settings", obj("settings" to obj("expiryReminders" to false))) }
+            // The sweep the setting asked for left the arriving files alone.
+            assertTrue(File(RoutingAssets(ui.activity).directory(snapshot().route(routeId).getString("assetRevision"))).resolve("geosite.dat").isFile)
+            assertEquals(0, snapshot().route(routeId).optInt("managedFailures")); assertEquals(0, snapshot().route(routeId).optInt("geoFailures"))
+            // One deleted meanwhile stays gone.
+            during("delete", feed, sourceDue()) { call("deleteSource", obj("id" to id)) }
+            assertTrue(snapshot().sources.isEmpty())
+            android.util.Log.i("ElarniE2E", "scheduled waits: $waits")
+            assertTrue("a change waited for a scheduled download: $waits", waits.all { it.substringBeforeLast(" ms").substringAfterLast(' ').toLong() < 2500 })
+        } } }
+    }
     @Test fun e_cancelEndsTheBackgroundPass() {
         HTTPFixture().use { slow -> HTTPFixture().use { geo ->
             slow.body = "slow.test\n"; geo.binary = site("TEST", "example.test")

@@ -49,6 +49,7 @@ extension _ProxyCommands on DesktopProxy {
     String method,
     CatalogMap? arguments, {
     bool automatic = false,
+    _Download? download,
   }) async {
     if (_disposed) throw desktopError('cancelled');
     if (method == 'connect') {
@@ -56,7 +57,12 @@ extension _ProxyCommands on DesktopProxy {
       _pendingConnects++;
     }
     try {
-      return await _invokeGuarded(method, arguments, automatic: automatic);
+      return await _invokeGuarded(
+        method,
+        arguments,
+        automatic: automatic,
+        download: download,
+      );
     } finally {
       if (method == 'connect') _pendingConnects--;
     }
@@ -66,6 +72,7 @@ extension _ProxyCommands on DesktopProxy {
     String method,
     CatalogMap? arguments, {
     bool automatic = false,
+    _Download? download,
   }) async {
     if (_disposed) throw desktopError('cancelled');
     // The user's stop (the window, the tray, links, the CLI) lifts Block
@@ -839,6 +846,7 @@ extension _ProxyCommands on DesktopProxy {
           // (D-6); the warning kept which it was.
           explicit = explicit || challenge.explicitImport;
         }
+        if (!automatic) _replaceDownload('source', id);
         final beforeRefresh = copyCatalog(candidate.data);
         final startGeneration = _generation;
         selectedBeforeRefresh = candidate.selected;
@@ -847,6 +855,7 @@ extension _ProxyCommands on DesktopProxy {
             id,
             approval: approval,
             format: format,
+            fetch: download?.reply,
           );
           if (_disposed || _generation != startGeneration) {
             throw desktopError('cancelled');
@@ -1328,6 +1337,7 @@ extension _ProxyCommands on DesktopProxy {
           }
           candidate.assignRouting(sourceId, routeId);
         case 'refreshRoutingGeofiles':
+          if (!automatic) _replaceDownload('geo', args['id']! as String);
           approveResource();
           try {
             await _refreshGeofiles(
@@ -1335,14 +1345,17 @@ extension _ProxyCommands on DesktopProxy {
               args['id']! as String,
               refresh: true,
               file: args['file'] as String?,
+              fetch: download?.reply,
             );
           } on PlatformException catch (error) {
+            if (download != null && error.code == 'cancelled') rethrow;
             candidate.geofilesFailed(args['id']! as String, error);
             refreshError = error;
           }
         // Like a geofile refresh, a failed download is recorded on the
         // profile, which keeps the list's last good copy, and reported.
         case 'refreshManagedLists':
+          _replaceDownload('managed', args['id']! as String);
           approveResource();
           refreshError = await candidate.refreshManaged(
             args['id']! as String,
@@ -1494,6 +1507,7 @@ extension _ProxyCommands on DesktopProxy {
       isSubscriptionRefresh: () => refreshedSubscription,
       automatic: automatic,
       expectedRevision: expectedRevision,
+      download: download,
       journalKind: method,
       journalSubscriptionId: method == 'refreshSubscription'
           ? args['id'] as String?

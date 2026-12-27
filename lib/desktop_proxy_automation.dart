@@ -47,6 +47,7 @@ extension _ProxyAutomation on DesktopProxy {
   Future<void> _refreshDue() async {
     if (_disposed ||
         _automationBusy ||
+        _download != null ||
         _operation != null ||
         _catalog == null ||
         _storageLost)
@@ -79,47 +80,50 @@ extension _ProxyAutomation on DesktopProxy {
                     ready('geo:${route['id']}'),
               )
               .firstOrNull;
-    final key = due != null
-        ? 'source:${due['id']}'
+    final kind = due != null
+        ? 'source'
         : route != null
-        ? 'managed:${route['id']}'
-        : geo != null
-        ? 'geo:${geo['id']}'
-        : null;
-    if (key == null) return;
-    // The user never started this refresh, so their edits wait for it
-    // instead of failing busy, as they do behind automation.
-    _automationBusy = true;
+        ? 'managed'
+        : 'geo';
+    final id = (due ?? route ?? geo)?['id'] as String?;
+    if (id == null) return;
+    final download = _download = _Download(
+      kind,
+      id,
+      _refreshMark(catalog, kind, id),
+      _generation,
+      _tunnelChanges,
+    );
+    final key = download.key;
     try {
-      if (due != null) {
-        final id = due['id']! as String;
-        final result = await _invoke('refreshSubscription', {
-          'id': id,
-        }, automatic: true);
-        // A network that answered unexpectedly (a captive portal, a redirect)
-        // leaves the subscription as it was until a retry in two hours.
-        if (result['warning'] != null && _reviewNoticed.add(id))
-          _listener?.call('scheduled_refresh_needs_review');
-      } else if (route != null) {
-        await _mutate((candidate) async {
-          await candidate.refreshManaged(
-            route['id']! as String,
-            proxy: _tunnelFetchProxy(),
-          );
-          return candidate.routingSnapshot();
-        }, automatic: true);
-      } else {
-        await _invoke('refreshRoutingGeofiles', {
-          'id': geo!['id'],
-        }, automatic: true);
+      // The user never started this refresh, so nothing of theirs waits for
+      // its download, only while its result is applied.
+      try {
+        await _downloadDue(download, catalog);
+      } on PlatformException catch (error) {
+        // A user action ended it; the next tick decides again. Any other
+        // failure is met again, and recorded, where the result is applied.
+        if (error.code == 'cancelled') return;
       }
-      _refreshBackoff.remove(key);
+      if (download.failed && download.tunnel != _tunnelChanges) return;
+      while (await _turnToApply(download)) {
+        // The user's edits wait for this instead of failing busy, as they do
+        // behind automation.
+        _automationBusy = true;
+        try {
+          await _applyDue(download);
+          break;
+        } on PlatformException catch (error) {
+          // Another operation started first.
+          if (error.code != 'busy') rethrow;
+        } finally {
+          _automationBusy = false;
+        }
+      }
     } on Object catch (error) {
-      // Another operation started first or a user action cancelled this one;
-      // neither is a refresh failure, and the next tick retries.
-      if (error is PlatformException &&
-          {'busy', 'cancelled'}.contains(error.code))
-        return;
+      // A result that no longer fits, or that a user action cancelled, is no
+      // refresh failure, and the next tick retries.
+      if (error is PlatformException && error.code == 'cancelled') return;
       // A subscription's failure is recorded on it, also one whose
       // publication rolled back, and follows its schedule (D-9f). Only one
       // whose record could not be saved waits here, on the same retry steps;
@@ -144,9 +148,161 @@ extension _ProxyAutomation on DesktopProxy {
       );
       _listener?.call('scheduled_refresh_failed');
     } finally {
-      _automationBusy = false;
+      _download = null;
       _scheduleAutomation();
     }
+  }
+
+  // Makes every request of [download] on a copy of [catalog], which is then
+  // dropped: only the answers count.
+  Future<void> _downloadDue(_Download download, DesktopCatalog catalog) async {
+    final copy = catalog.copy(), id = download.id;
+    Future<CatalogMap> ask(String method, CatalogMap payload) =>
+        _askFor(download, method, payload);
+    switch (download.kind) {
+      case 'source':
+        final fetched = await copy.fetchFeed(id, fetch: ask);
+        if (fetched['imported'] case final Map imported)
+          copy.importFeedRouting(id, catalogMap(imported));
+      case 'managed':
+        await copy.refreshManaged(id, proxy: _tunnelFetchProxy(), fetch: ask);
+      case 'geo':
+        await _refreshGeofiles(copy, id, refresh: true, fetch: ask);
+    }
+    // New routing and changed lists bring geofiles of their own.
+    await _refreshChangedGeofiles(
+      catalog,
+      copy,
+      needed: _state == 'connected'
+          ? _ProxyRuntime._missingGeofiles(copy)
+          : null,
+      generation: download.generation,
+      fetch: ask,
+    );
+  }
+
+  Future<CatalogMap> _askFor(
+    _Download download,
+    String method,
+    CatalogMap payload,
+  ) async {
+    void check() {
+      if (_stale(download.generation) || download.replaced.isCompleted)
+        throw desktopError('cancelled');
+    }
+
+    if (method == 'prepareRoutingAssets') {
+      download.files = _sweepOwed = true;
+      await _sweeping;
+    }
+    check();
+    try {
+      final data = await _native(
+        method,
+        payload,
+        interrupt: download.replaced.future,
+      );
+      check();
+      download.keep(method, payload, data: data);
+      return data;
+    } on PlatformException catch (error) {
+      check();
+      if (error.code != 'cancelled')
+        download.keep(method, payload, error: error);
+      rethrow;
+    }
+  }
+
+  // Waits until nothing holds the controller and no change of the user waits
+  // for it, and returns whether [download] is still wanted then. A Connect
+  // has several operations, and none of them may find this one between.
+  Future<bool> _turnToApply(_Download download) async {
+    bool wanted() =>
+        !_stale(download.generation) &&
+        !download.replaced.isCompleted &&
+        !_storageLost;
+    while (wanted() &&
+        (_operation != null ||
+            _disconnecting != null ||
+            _automationBusy ||
+            _pendingConnects > 0 ||
+            _waitingChanges > 0 ||
+            {'connecting', 'disconnecting'}.contains(_state))) {
+      await _operation?.future;
+      // Whoever waited for that operation too has its turn by then.
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    return wanted();
+  }
+
+  Future<void> _applyDue(_Download download) async {
+    final id = download.id;
+    switch (download.kind) {
+      case 'source':
+        final result = await _invoke(
+          'refreshSubscription',
+          {'id': id},
+          automatic: true,
+          download: download,
+        );
+        // A network that answered unexpectedly (a captive portal, a redirect)
+        // leaves the subscription as it was until a retry in two hours.
+        if (result['warning'] != null && _reviewNoticed.add(id))
+          _listener?.call('scheduled_refresh_needs_review');
+      case 'managed':
+        await _mutate(
+          (candidate) async {
+            await candidate.refreshManaged(id, fetch: download.reply);
+            return candidate.routingSnapshot();
+          },
+          automatic: true,
+          download: download,
+        );
+      case 'geo':
+        await _invoke(
+          'refreshRoutingGeofiles',
+          {'id': id},
+          automatic: true,
+          download: download,
+        );
+    }
+    _refreshBackoff.remove(download.key);
+  }
+
+  // What a refresh writes on its item: another one since then left another
+  // mark. Null for an item that is gone.
+  static String? _refreshMark(DesktopCatalog catalog, String kind, String id) {
+    final item = (kind == 'source' ? catalog.sources : catalog.routes)
+        .where((item) => item['id'] == id)
+        .firstOrNull;
+    if (item == null) return null;
+    return jsonEncode([
+      for (final field in switch (kind) {
+        'source' => const [
+          'status',
+          'nextRefreshAt',
+          'failures',
+          'refreshError',
+          'lastSuccessfulFetch',
+        ],
+        'managed' => const [
+          'nextManagedRefreshAt',
+          'managedFailures',
+          'managedError',
+          'managedRevisions',
+        ],
+        _ => const ['nextGeoRefreshAt', 'geoFailures', 'assetRevision'],
+      })
+        item[field],
+    ]);
+  }
+
+  // The user's own refresh of the same item takes the place of the app's,
+  // whose download ends now.
+  void _replaceDownload(String kind, String id) {
+    if (_download case final download?
+        when download.key == '$kind:$id' && !download.replaced.isCompleted)
+      download.replaced.complete();
   }
 
   // Connect on untrusted Wi-Fi: joining a network that is not on the trusted

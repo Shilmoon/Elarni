@@ -10,6 +10,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Changed
+
+- Windows, Linux, Android, iPhone, iPad: Connect, choosing a server and every other change no longer wait while the app updates a
+  subscription, a routing list or geofiles by itself. With a provider that did not answer, that took up to 30 seconds. On iPhone, iPad
+  and Mac, your own refresh or edit of a subscription no longer waits for that update or fails because of it: it replaces the update.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed

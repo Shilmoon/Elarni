@@ -5547,7 +5547,7 @@ struct SubscriptionChecks {
     }
 
     blockNext = true
-    let owner = Task { try await store.refresh(id: id, interactive: false) }
+    let owner = Task { try await store.refresh(id: id) }
     _ = await enteredIterator.next()
     let cancelledWaiter = enqueue(format: "json")
     _ = await enqueuedIterator.next()
@@ -5564,15 +5564,19 @@ struct SubscriptionChecks {
     _ = await enteredIterator.next()
     let foreground = enqueue(format: "json")
     _ = await enqueuedIterator.next()
-    release!.resume()
-    let backgroundResult = try await automatic.value
+    // The user's refresh waits for neither the app's own nor its end.
     let foregroundResult = try await foreground.value
-    try expect(backgroundResult.warning == nil && foregroundResult.warning != nil,
-      "foreground format or interactive approval was replaced by the background result")
-    print("PASS queued foreground refresh retains its format and interactive approval")
+    try expect(foregroundResult.warning != nil, "a scheduled refresh replaced the user's format or approval")
+    let published = store.snapshot()["subscriptions"] as! [[String: Any]]
+    release!.resume()
+    do { _ = try await automatic.value; throw Failure(message: "a replaced scheduled refresh published") }
+    catch is CancellationError { }
+    try expect(NSArray(array: published).isEqual(to: store.snapshot()["subscriptions"] as! [[String: Any]]),
+      "a replaced scheduled refresh changed the catalog")
+    print("PASS the user's refresh replaces a scheduled one and keeps its format and approval")
 
     blockNext = true
-    let beforeApproval = Task { try await store.refresh(id: id, interactive: false) }
+    let beforeApproval = Task { try await store.refresh(id: id) }
     _ = await enteredIterator.next()
     let approved = enqueue(format: "json", challenge: foregroundResult.warning!.challenge)
     _ = await enqueuedIterator.next()
