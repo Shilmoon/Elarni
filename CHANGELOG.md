@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Changed
+
+- A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is
+  the first change after a start: Elarni compiles the shared rules once, not once for each server.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed
