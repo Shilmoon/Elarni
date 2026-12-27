@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/xtls/xray-core/app/outbound"
 	routing_session "github.com/xtls/xray-core/app/router/session"
@@ -14,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 )
@@ -25,6 +27,10 @@ import (
 // router routed, and after such a change ends those whose route it changes where a per-app rule
 // gave the old route or gives the new one; the app reconnects, and its new connection takes the
 // new rule. A connection whose route no per-app rule gives, before or after, is not touched.
+//
+// A change of the ordinary rules while connected ends every open connection whose route it changes,
+// whichever rule gives it (CloseMovedConnections): one that the user took off a route, or blocked, does
+// not go on there. A connection whose new route cannot be told is ended too.
 
 // perAppRulePrefix starts the tags of the per-app rules (PER_APP_RULE_PREFIX of the Rust compiler).
 const perAppRulePrefix = "elarni-per-app-"
@@ -37,6 +43,13 @@ type openConnection struct {
 	outbound string
 	// A per-app rule gave it that outbound.
 	perApp bool
+	// The decisions after the first one, of a connection that a loopback outbound sent back in, under
+	// the lock of openConnections.
+	again []routedAgain
+	// What else may ride it, for a UDP flow of an inbound that notes that; nil for others.
+	flow *routing.FlowRoute
+	// Closed once its outbound is done with it.
+	gone chan struct{}
 	// Immutable dispatch-time logical ownership of the first decision and, after loopback
 	// re-entry, of the terminal decision (atomic pointer so readers see one coherent struct).
 	owner            routing.FlowOwnership
@@ -46,6 +59,12 @@ type openConnection struct {
 	finishInFlight   func()
 	end              func()
 	ended            bool // under DefaultDispatcher.rerouting
+}
+
+// routedAgain is a decision after the first, by what it saw and gave.
+type routedAgain struct {
+	link     *routing_session.Context
+	outbound string
 }
 
 // ownerRevocation records one owner-scoped, tag-scoped, or shutdown reaping barrier so dispatches
@@ -106,6 +125,20 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 				return
 			}
 		}
+		d.open.Lock()
+		kept.again = append(kept.again, routedAgain{firstDecision(decision), handler.Tag()})
+		d.open.Unlock()
+		// As below: this decision is by the rules of the first one, and a change since then did not see it.
+		if d.generation.Load() != kept.pinnedGeneration && d.recheck(kept) {
+			finishInFlight()
+			if kept.finishInFlight != nil {
+				kept.finishInFlight()
+			}
+			common.Interrupt(link.Reader)
+			common.Interrupt(link.Writer)
+			errors.LogInfo(ctx, "the routing change ended a connection that the rules now route elsewhere before it opened")
+			return
+		}
 		finishInFlight()
 		if !isLoopback && kept.finishInFlight != nil {
 			kept.finishInFlight()
@@ -125,6 +158,8 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		link:             firstDecision(decision),
 		outbound:         handler.Tag(),
 		perApp:           perApp,
+		flow:             routing.FlowRouteFromContext(ctx),
+		gone:             make(chan struct{}),
 		owner:            ownership,
 		pinnedGeneration: generation,
 		pinnedReapSeq:    reapSeq,
@@ -147,6 +182,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		d.open.Lock()
 		delete(d.open.entries, open)
 		d.open.Unlock()
+		close(open.gone)
 	}
 	// An owner-scoped or shutdown reap that ran after pinning and before registration did not see
 	// this connection in d.open; check its recorded revocation barrier atomically before dialing.
@@ -165,7 +201,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		remove()
 		common.Interrupt(reader)
 		common.Interrupt(writer)
-		errors.LogInfo(ctx, "the routing change ended a connection that per-app rules now route elsewhere before it opened")
+		errors.LogInfo(ctx, "the routing change ended a connection that the rules now route elsewhere before it opened")
 		return
 	}
 	if !isLoopback {
@@ -232,6 +268,7 @@ func closed(end <-chan struct{}) bool {
 // through a move would be ended by the next per-app change, whatever it changed.
 func firstDecision(link *routing_session.Context) *routing_session.Context {
 	kept := &routing_session.Context{Pinned: link.Pinned}
+	kept.NoteResolved(link.Resolved())
 	if inbound := link.Inbound; inbound != nil {
 		kept.Inbound = &session.Inbound{Source: inbound.Source, Local: inbound.Local, Gateway: inbound.Gateway,
 			Tag: inbound.Tag, Owner: inbound.Owner, Name: inbound.Name, User: inbound.User, VlessRoute: inbound.VlessRoute}
@@ -256,22 +293,54 @@ func firstDecision(link *routing_session.Context) *routing_session.Context {
 // route is the same, and those that no per-app rule routes before or after, stay as they are.
 // Each is asked by the rules its own rule set has now, on the server it was routed to
 // (firstDecision). It returns how many it ended.
-func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
-	d.rerouting.Lock()
-	defer d.rerouting.Unlock()
-	// Before the list is read: a connection routed by the old rules and put on the list after
-	// this read sees the change and checks itself (dispatchTracked).
-	d.generation.Add(1)
-	ended := 0
-	for _, connection := range d.open.list() {
-		if d.moved(connection) {
-			ended++
+func (d *DefaultDispatcher) CloseMovedPerAppConnections() int { return len(d.closeMoved(false)) }
+
+// CloseMovedConnections ends each open connection that the router's rules now send elsewhere at any of its
+// decisions, or whose route they do not tell, whichever rule gives it (Elarni: libXray calls it after a live
+// change of the ordinary rules). Those whose route is the same stay open. It returns how many it ended, and
+// wait, which returns when their outbounds are done with them: until then one may still send what it had read
+// from the app before. Call wait without the locks that an outbound may take as it ends.
+func (d *DefaultDispatcher) CloseMovedConnections() (ended int, wait func()) {
+	moved := d.closeMoved(true)
+	return len(moved), func() {
+		// Cut on the app's side already, so an outbound that takes longer has nothing new to send.
+		timeout := time.NewTimer(movedOutboundWait)
+		defer timeout.Stop()
+		for _, connection := range moved {
+			select {
+			case <-connection.gone:
+			case <-timeout.C:
+				return
+			}
 		}
 	}
-	if ended > 0 {
-		errors.LogInfo(context.Background(), "the routing change ended ", ended, " open connections that per-app rules now route elsewhere")
+}
+
+// movedOutboundWait bounds how long a change of the rules waits for the outbounds it ended; a test shortens it.
+var movedOutboundWait = time.Second
+
+// closeMoved ends the connections that the rules in use move: all of them, or those of per-app rules.
+func (d *DefaultDispatcher) closeMoved(all bool) (moved []*openConnection) {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	if all {
+		d.rulesRouteGeneration.Store(d.RouteGeneration())
 	}
-	return ended
+	// Before the list is read: a connection routed by the old rules and put on the list after
+	// this read sees the change and checks itself (dispatchTracked).
+	generation := d.generation.Add(1)
+	if all {
+		d.rulesGeneration = generation
+	}
+	for _, connection := range d.open.list() {
+		if d.moved(connection, all) {
+			moved = append(moved, connection)
+		}
+	}
+	if len(moved) > 0 {
+		errors.LogInfo(context.Background(), "the routing change ended ", len(moved), " open connections that the rules now route elsewhere")
+	}
+	return moved
 }
 
 // CloseRecoveryConnections ends open connections owned strictly by global Recovery (never policy
@@ -500,26 +569,64 @@ func (o *openConnections) list() []*openConnection {
 	return open
 }
 
-// recheck is moved for a connection that a change may have missed, under the lock of a change,
-// and reports whether the connection is ended: the change may have seen it after all.
+// recheck is moved for a connection that a change may have missed, under the lock of a change, as
+// the changes since its first decision ask it, and reports whether the connection is ended: the change may have seen it after all.
 func (d *DefaultDispatcher) recheck(connection *openConnection) bool {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
-	return d.moved(connection) || connection.ended
+	return d.moved(connection, connection.pinnedGeneration < d.rulesGeneration) || connection.ended
 }
 
-// moved ends the connection when the current rules move it, and reports whether they did. Hold
-// d.rerouting.
-func (d *DefaultDispatcher) moved(connection *openConnection) bool {
+// moved ends the connection when the current rules move it, with all by any rule and else by a
+// per-app one, and reports whether they did. Hold d.rerouting.
+func (d *DefaultDispatcher) moved(connection *openConnection, all bool) bool {
 	if connection.ended {
 		return false
 	}
-	tag, perApp, ok := d.routeOf(connection.link)
-	if !connection.perApp && !perApp || ok && tag == connection.outbound {
-		return false
+	if all {
+		if d.keepsRoute(connection) {
+			return false
+		}
+	} else {
+		// These rules may look the name up again: the connection still goes to the address it was routed with.
+		opened := connection.link.Resolved()
+		tag, perApp, ok := d.routeOf(connection.link)
+		connection.link.NoteResolved(opened)
+		if !connection.perApp && !perApp || ok && tag == connection.outbound {
+			return false
+		}
 	}
 	connection.ended = true
 	connection.end()
+	return true
+}
+
+// keepsRoute reports whether the rules in use certainly send the connection where it goes: at its first
+// decision and at each one after a loopback outbound. Hold d.rerouting.
+func (d *DefaultDispatcher) keepsRoute(connection *openConnection) bool {
+	// An app socket's flow is routed by its first peer, and the others rode it as the rules sent them alike.
+	if connection.flow != nil && connection.flow.Shared() {
+		return false
+	}
+	d.open.Lock()
+	decisions := append([]routedAgain{{connection.link, connection.outbound}}, connection.again...)
+	d.open.Unlock()
+	for _, decision := range decisions {
+		link := decision.link
+		_, _, _, _, looked := link.LookedUpProcess()
+		link.AskAsOpened(true)
+		tag, _, ok := d.routeOf(link)
+		untold := link.Untold()
+		link.AskAsOpened(false)
+		if !looked {
+			// The rules ask for the program only now, and it cannot be found any more.
+			_, _, _, err, asked := link.LookedUpProcess()
+			untold = untold || asked && err != nil && err != net.ErrNotLocal
+		}
+		if untold || !ok || tag != decision.outbound {
+			return false
+		}
+	}
 	return true
 }
 

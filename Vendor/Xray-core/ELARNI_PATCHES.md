@@ -154,6 +154,14 @@ and a path that ends with `/` for the whole folder.
   alters a route it ends the connections where a per-app rule gave the old route or gives the new
   one, also a connection routed by the old rules that the change missed before it was listed: a rule
   generation is checked after the insert. Test: `app/dispatcher/open_connections_test.go`.
+- `app/dispatcher/{open_connections,flow_route}.go`, `app/router/dns_context.go`,
+  `app/router/session/context.go`, `app/routing/flow_route.go`: `CloseMovedConnections`, for a live
+  change of the ordinary rules, ends every open connection that the new rules send elsewhere or
+  block, whichever rule decides, and waits up to a second until their outbounds are done with them.
+  Each decision of a connection is asked again, also the one after a per-app rule's loopback, with
+  the addresses its name had when it was routed. Ended too is a connection whose new route nothing
+  tells: the rules ask for addresses that were not looked up before, or it is a UDP flow that also
+  carries other peers than the one it was routed by. Test: `app/dispatcher/rule_change_test.go`.
 - `app/dispatcher/open_connections.go`, `app/router/router.go`: that check asks the router with
   `Router.MatchRoute`, which picks the rule and the outbound as `PickRoute` does without telling the
   rule's webhook.

@@ -19,7 +19,35 @@ type Context struct {
 	Pinned any
 
 	process processLookup
+	// Elarni: the addresses the rules looked up for the target's name, and what a connection that is open
+	// is asked again with (AskAsOpened).
+	resolved []net.IP
+	asOpened bool
+	untold   bool
 }
+
+// NoteResolved keeps the addresses that the rules looked up for the target's name (Elarni).
+func (ctx *Context) NoteResolved(ips []net.IP) { ctx.resolved = ips }
+
+// Resolved returns what NoteResolved kept. Call it after routing, from the goroutine that routed.
+func (ctx *Context) Resolved() []net.IP { return ctx.resolved }
+
+// AskAsOpened makes the next decision one about a connection that is open (Elarni): its rules see the addresses
+// that its name had when it was routed, and look up no others, which the connection does not go to. Untold then
+// reports whether a rule asked for addresses that were not looked up at that time.
+func (ctx *Context) AskAsOpened(asOpened bool) { ctx.asOpened, ctx.untold = asOpened, false }
+
+// AsOpened returns the addresses for a decision that AskAsOpened announced; ok is false for any other one.
+func (ctx *Context) AsOpened() (ips []net.IP, ok bool) {
+	if !ctx.asOpened {
+		return nil, false
+	}
+	ctx.untold = ctx.untold || len(ctx.resolved) == 0
+	return ctx.resolved, true
+}
+
+// Untold: see AskAsOpened.
+func (ctx *Context) Untold() bool { return ctx.untold }
 
 // processLookup memoizes the owner of the connection's socket for one routing decision.
 type processLookup struct {
