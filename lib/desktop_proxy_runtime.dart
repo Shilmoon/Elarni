@@ -784,6 +784,7 @@ extension _ProxyRuntime on DesktopProxy {
     if (_process == null) throw desktopError('connection_failed');
     _state = 'connected';
     _tunnelChanges++;
+    _download?.tunnelUp(_listenerProxy(catalog));
     _runningSnapshotDiverged = false;
     _connectedAt = DateTime.now();
     _liveness = _livenessAt = null;

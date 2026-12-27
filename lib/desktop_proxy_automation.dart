@@ -105,6 +105,7 @@ extension _ProxyAutomation on DesktopProxy {
         // failure is met again, and recorded, where the result is applied.
         if (error.code == 'cancelled') return;
       }
+      download.routed = false;
       if (download.failed && download.tunnel != _tunnelChanges) return;
       while (await _turnToApply(download)) {
         // The user's edits wait for this instead of failing busy, as they do
@@ -191,6 +192,11 @@ extension _ProxyAutomation on DesktopProxy {
         throw desktopError('cancelled');
     }
 
+    // A subscription's own address is never asked through the tunnel's proxy.
+    if (download.kind == 'managed' || method == 'prepareRoutingAssets')
+      download
+        ..routed = true
+        ..proxy = payload['proxy'] as String?;
     if (method == 'prepareRoutingAssets') {
       download.files = _sweepOwed = true;
       await _sweeping;

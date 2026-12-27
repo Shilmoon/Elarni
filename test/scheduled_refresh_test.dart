@@ -208,7 +208,7 @@ void main() {
       'changes and a Connect do not wait for a scheduled $what download',
       () async {
         final b = await bench(sourceURL: sourceURL, catalog: catalog);
-        final fetched = await b.download(0);
+        var fetched = await b.download(0);
         Future<void> now(Future<Object?> change) =>
             change.timeout(const Duration(seconds: 2));
         await now(
@@ -224,7 +224,18 @@ void main() {
         );
         await now(b.proxy.request('connect'));
         expect(b.waits, isEmpty);
-        expect(b.downloads, hasLength(1));
+        // A list or a geofile on its way around the new tunnel ends, which is
+        // no failure, and is asked again through it.
+        final asked = what == 'subscription' ? 1 : 2;
+        if (asked == 2) {
+          expect(b.downloads.first.payload['proxy'], isNull);
+          fetched = await b.download(1);
+          expect(b.downloads.last.payload['proxy'], startsWith('socks'));
+        }
+        // Another server behind the same listener ends nothing.
+        await now(b.proxy.request('selectNode', {'id': 'node-a'}));
+        await now(b.proxy.request('selectNode', {'id': 'node-b'}));
+        expect(b.downloads, hasLength(asked));
         fetched.complete(reply);
         await waitUntil(() => applied(b));
         expect(applied(b), isTrue);
@@ -232,7 +243,7 @@ void main() {
         expect(b.stored()['selectedNodeId'], 'node-b');
         expect(b.servers, contains('New'));
         await b.looks();
-        expect(b.downloads, hasLength(1));
+        expect(b.downloads, hasLength(asked));
         expect(b.notices, isEmpty);
       },
     );

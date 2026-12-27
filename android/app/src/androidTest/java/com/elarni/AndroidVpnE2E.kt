@@ -681,6 +681,39 @@ class AndroidVpnE2E {
         }
     }
 
+    // The app is outside its own VPN, so a list asked for before the tunnel came up would go around it. The user's Connect
+    // cancels every download; always-on's start does not.
+    @Test fun aScheduledRefreshAsksNothingAroundATunnelThatCameUp() {
+        SocksFixture().use { upstream -> HTTPFixture().use { first -> HTTPFixture().use { second ->
+            useServer("socks://127.0.0.1:${upstream.port}#Lists%20fixture")
+            first.body = "one.test\n"; second.body = "two.test\n"
+            fun list(id: String, feed: HTTPFixture) = obj("id" to id, "url" to feed.url, "destination" to "block", "matchMode" to "exact")
+            call("saveRouting", obj("text" to obj("Name" to "Lists", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+                "ManagedSources" to JSONArray(listOf(list("first", first), list("second", second)))).toString()))
+            val route = snapshot().routes.single { it.string("name") == "Lists" }.getString("id")
+            try {
+                connect() // The VPN consent.
+                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+                var reply = call("refreshManaged", obj("id" to route))
+                while (reply.has("warning")) reply = call("approveResource", obj("token" to reply.getJSONObject("warning").getString("token")))
+                val due = snapshot().route(route).getDouble("nextManagedRefreshAt")
+                val asked = first.requests.get() to second.requests.get()
+                first.stall = 8_000
+                val pass = Executors.newSingleThreadExecutor().submit { runBlocking { repo.maintenance(due + 1, wait = true) } }
+                ui.waitUntil(10_000) { first.requests.get() > asked.first }
+                ui.activity.startForegroundService(android.content.Intent(ui.activity, ElarniVpnService::class.java).setAction(VpnService.SERVICE_INTERFACE))
+                ui.waitUntil(7_000) { repo.state.value.connection == "connected" }
+                pass.get(30, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals("The second list was asked for around the tunnel", asked.second, second.requests.get())
+                assertEquals("The start is no failure of the list", 0, snapshot().route(route).optInt("managedFailures"))
+                assertEquals(due, snapshot().route(route).getDouble("nextManagedRefreshAt"), 0.0)
+                first.stall = 0
+                runBlocking { repo.maintenance(due + 1, wait = true) }
+                assertEquals(asked.second + 1, second.requests.get())
+            } finally { call("deleteRouting", obj("id" to route)) }
+        } } }
+    }
+
     @Test fun vpnLifecycleRecoveryAndRapidRequests() {
         SocksFixture().use { upstream ->
             useServer("socks://127.0.0.1:${upstream.port}#Lifecycle%20fixture")

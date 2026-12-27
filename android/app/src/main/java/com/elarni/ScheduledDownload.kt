@@ -12,10 +12,11 @@ internal class ScheduledDownload(
     private val requests: List<Pair<String, JSONObject>>,
     private val ask: (String, JSONObject, String) -> JSONObject = Native::cancellable,
     private val end: (String) -> Unit = Native::cancelOperation,
+    private val proxy: () -> String? = { Engine.fetchProxy },
 ) {
     private val replies = HashMap<String, Result<JSONObject>>()
     @Volatile private var operation = ""
-    /** The user's own refresh took its place. */
+    /** The user's own refresh took its place, or it went [rerouted]. */
     @Volatile var replaced = false
         private set
     /** Something else ended it, such as a Connect, a Stop, a Cancel or a network change, which is no failure. */
@@ -28,15 +29,21 @@ internal class ScheduledDownload(
     // The way a request goes does not matter to who applies its answer.
     private fun key(method: String, request: JSONObject) = method + Catalog.canonical(request.copy().apply { remove("proxy") })
 
+    // This app is outside its own VPN: a request made before the tunnel came up goes around it.
+    private fun outdated(request: JSONObject) = (request.opt("proxy") as? String) != proxy()
+
     fun run() {
         for ((method, request) in requests) {
             if (replaced) return
+            if (outdated(request)) { ended = true; return }
             operation = UUID.randomUUID().toString()
             replies[key(method, request)] = try { Result.success(ask(method, request, operation)) }
                 catch (error: AppFailure) { if (error.code in listOf("cancelled", "fetch_cancelled")) { ended = true; return }; Result.failure(error) }
         }
     }
     fun replace() { replaced = true; end(operation) }
+    /** A tunnel came up: what would go around it ends, and is made again through it. */
+    fun rerouted() { if (requests.any { outdated(it.second) }) replace() }
     fun reply(method: String, request: JSONObject): JSONObject = (replies[key(method, request)] ?: throw AppFailure("fetch_cancelled")).getOrThrow()
 
     companion object {

@@ -1964,12 +1964,22 @@ final class _Download {
   final String? mark;
   final int generation, tunnel;
 
-  /// Completed by the user's own refresh, which replaces this one.
+  /// Completed by what ends this one: the user's own refresh, or [tunnelUp].
   final replaced = Completer<void>();
   final _replies = <String, ({CatalogMap? data, PlatformException? error})>{};
 
   /// It puts geofiles in the folder that no profile names yet.
   bool files = false;
+
+  /// A list or a geofile is on its way, through [proxy], the running tunnel's.
+  bool routed = false;
+  String? proxy;
+
+  /// A tunnel came up with [current] for its own: what is still to come would
+  /// go around it, so this ends, and is made again through it.
+  void tunnelUp(String current) {
+    if (routed && proxy != current && !replaced.isCompleted) replaced.complete();
+  }
 
   String get key => '$kind:$id';
   bool get failed => _replies.values.any((reply) => reply.error != null);
