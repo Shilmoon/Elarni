@@ -863,6 +863,8 @@
         "Vendor/libXray/share/import_question_cases_test.go",
         "Vendor/libXray/share/link_finalmask_test.go",
         "Vendor/libXray/share/parse_share.go",
+        "Vendor/libXray/share/provider_per_app.go",
+        "Vendor/libXray/share/provider_per_app_test.go",
         "Vendor/libXray/share/provider_policy_lists.json",
         "Vendor/libXray/share/provider_reply.go",
         "Vendor/libXray/share/provider_reply_test.go",

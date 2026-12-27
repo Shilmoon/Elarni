@@ -535,6 +535,16 @@ extension _HomePages on _ElarniHomeState {
           title: l10n.subscriptionMovedTitle,
           body: '${_movedAt(moved.at)}: ${moved.from} → ${moved.to}',
         ),
+      if (group.perApp case final offer?)
+        DetailNotice(
+          icon: CupertinoIcons.macwindow,
+          title: l10n.perAppOfferTitle,
+          body: _perAppOfferText(offer),
+          action: TextButton(
+            onPressed: () => unawaited(_reviewPerAppOffer(group)),
+            child: Text(l10n.perAppOfferReview),
+          ),
+        ),
       if (skipped != null && skipped > 0)
         DetailNotice(
           icon: CupertinoIcons.nosign,
@@ -1506,6 +1516,31 @@ extension _HomePages on _ElarniHomeState {
           actions: [
             TextButton(
               onPressed: () => unawaited(_hideSubscriptionMove(group)),
+              child: Text(l10n.hide),
+            ),
+          ],
+        ),
+    for (final group in _subscriptions.subscriptions)
+      if (group.perApp case final offer?
+          when !offer.hidden &&
+              _settingsLoaded &&
+              perAppOfferChanges(
+                _perAppSettings,
+                offer,
+                windows: widget.windows,
+              ))
+        _homeNotice(
+          context,
+          key: ValueKey('subscription-per-app:${group.id}'),
+          title: l10n.perAppOfferTitle,
+          body: '${group.name}: ${_perAppOfferText(offer)}',
+          actions: [
+            TextButton(
+              onPressed: () => unawaited(_reviewPerAppOffer(group)),
+              child: Text(l10n.perAppOfferReview),
+            ),
+            TextButton(
+              onPressed: () => unawaited(_hidePerAppOffer(group.id, offer)),
               child: Text(l10n.hide),
             ),
           ],

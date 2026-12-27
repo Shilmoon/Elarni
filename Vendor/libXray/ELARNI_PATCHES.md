@@ -170,6 +170,10 @@ and a path that ends with `/` for the whole folder.
   non-canonical or oversized, or when it names a generated, duplicate, unsupported or same-endpoint
   server, or one whose endpoints cannot be read. IP addresses are compared in canonical form,
   WireGuard and AmneziaWG servers by peer endpoint. Test: `share/provider_reserve_test.go`.
+- `share/provider_per_app.go`: Happ's `per-app-proxy` parameters for the platform the core runs on, as
+  one offer (mode, names, whether they replace the user's list). Only plain names are read, never a
+  path or Elarni's rule syntax, and iOS gets none. The apps show the offer and never apply it
+  themselves. Test: `share/provider_per_app_test.go`.
 - `share/xdns_policy.go`: a closed grammar for one XDNS provider profile. Neither import nor the
   running core reaches it yet; every entry point still refuses the mask outside the bounded link
   form. elarni-domain returns the same refusal categories, pinned by a shared corpus. Test:

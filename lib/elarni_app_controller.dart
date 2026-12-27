@@ -1795,6 +1795,36 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  /// Opens the per-app editor filled with what [group]'s provider suggests;
+  /// nothing changes until the user saves it there.
+  Future<void> _reviewPerAppOffer(SubscriptionGroup group) async {
+    final offer = group.perApp;
+    if (offer == null) return;
+    await _openRoutingTab(1);
+    if (!mounted || _page != DesktopPage.routing || _routingTab != 1) return;
+    _set(
+      () => (_perAppDraft ??= PerAppRoutingDraft(
+        _perAppSettings,
+      )).offer(group.id, offer, windows: widget.windows),
+    );
+  }
+
+  Future<void> _hidePerAppOffer(String subscription, PerAppOffer offer) async {
+    try {
+      final snapshot = await widget.tunnelControl.hideSubscriptionPerApp(
+        subscription,
+        offer,
+      );
+      if (mounted) _set(() => _applySnapshot(snapshot));
+    } on Object catch (error) {
+      if (mounted) _set(() => _recordIssue(ConnectionIssue.from(error)));
+    }
+  }
+
+  /// What [offer] sets, in a line: its mode and how many apps.
+  String _perAppOfferText(PerAppOffer offer) =>
+      '${offer.mode == 'bypass' ? l10n.perAppBypassSelected : l10n.perAppOnlySelected} · ${l10n.perAppOfferApps(offer.processes.length)}';
+
   Future<void> _repairTunnel() async {
     final confirmed = await _confirm(
       l10n.repairVpnSetupQuestion,

@@ -846,6 +846,16 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				headers[strings.ToLower(key)] = value
 			}
 		}
+		// A list given in several fields is one list. One too long counts as empty, and the body does
+		// not stand in for it.
+		for _, key := range perAppHeaders() {
+			if values := response.Header.Values(key); len(values) > 0 {
+				headers[key] = strings.Join(values, ",")
+				if len(headers[key]) > 16*1024 {
+					headers[key] = ""
+				}
+			}
+		}
 		// A reserve policy given twice has no one meaning, and the body does not stand in for it.
 		// Only a feed's final HTTPS answer gives one: a cleartext hop could choose metered servers.
 		reserve := request.feed && u.Scheme == "https"

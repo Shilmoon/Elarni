@@ -695,7 +695,8 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 "routeJSON" -> RoutingJsonEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, state, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
                                 // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
-                                "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity, perAppSheet, { perAppSheet = "" }) { back() }
+                                "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity, perAppSheet, { perAppSheet = "" },
+                                    offeredBy = id, offer = catalog.sources.firstOrNull { it.string("id") == id }?.let { PerAppOffer.of(it.optJSONObject("perApp")) }) { back() }
                                 "automation" -> AutomationEditor(catalog, state.busy, activity) { back() }
                                 "trustedWiFi" -> TrustedWiFiEditor(catalog, state.busy, activity)
                                 "settingsEditor" -> SettingsEditor(catalog, id, state.busy, activity, { destination, target -> leave("open $destination $target") }, { leave("tab home") }) { back() }
@@ -868,6 +869,11 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             val moved = source.getJSONObject("moved")
             HomeNotice(tr(R.string.subscription_address_changed), "${source.string("name")}: ${moved.string("from")} → ${moved.string("to")}",
                 tr(R.string.hide_2) to { activity.run("hideSubscriptionMove", obj("id" to source.string("id"))) })
+        }
+        perAppOffers(catalog, catalog.settings, activity.packageName).forEach { (source, offer) ->
+            HomeNotice(tr(R.string.per_app_offer_title), "${source.string("name")}: ${perAppOfferText(offer)}",
+                tr(R.string.per_app_offer_review) to { navigate("perApp", source.string("id")) },
+                tr(R.string.hide_2) to { activity.run("hideSubscriptionPerApp", obj("id" to source.string("id"), "offer" to offer.json())) })
         }
         var loginNoticeHidden by remember { mutableStateOf(prefs.getBoolean("loginWarningDismissed", false)) }
         // With System VPN on, the proxy always needs a login; only local proxy mode can be open.
@@ -1554,6 +1560,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             "DNS" to notice("dnsNotice") { tr(R.string.provider_dns_notice) }, tr(R.string.message) to notice("bannerText")).mapNotNull { (title, text) -> text?.let { title to it } }
         val facts = listOf("enabled" to tr(R.string.account_enabled), "online" to tr(R.string.online)).mapNotNull { (key, title) -> (account?.opt(key) as? Boolean)?.let { title to it } }
         val links = source.mapObject("links").let { links -> listOf("support" to tr(R.string.support), "account" to tr(R.string.account), "banner" to metadata.string("bannerButtonText", tr(R.string.open_provider_page))).filter { links.string(it.first).isNotEmpty() }.map { (key, title) -> title to links.getString(key) } }
+        val offer = PerAppOffer.of(source.optJSONObject("perApp"))
         if (remote || notices.isNotEmpty() || facts.isNotEmpty()) SettingsGroup(tr(R.string.provider)) {
             if (remote) {
                 val (time, data, fraction) = quota(metadataWithAccountUsage(metadata, account))
@@ -1561,6 +1568,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 SettingsTile(tr(R.string.data), data, below = if (fraction == null) null else {{ LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).semantics { contentDescription = tr(R.string.data_remaining) }) }})
             }
             notices.forEach { (title, text) -> SettingsTile(title, text) }
+            if (offer != null) SettingsTile(tr(R.string.per_app_offer_title), perAppOfferText(offer),
+                trailing = { TextButton({ navigate("perApp", id) }, enabled = !busy) { Text(tr(R.string.per_app_offer_review)) } })
             facts.forEach { (title, value) -> SettingsTile(title, if (value) tr(R.string.yes) else tr(R.string.no)) }
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
@@ -2129,6 +2138,13 @@ internal fun exitFailureRes(exit: JSONObject) = if (pingUncheckable(exit)) R.str
 internal fun connectionUncheckable(connection: String, uncheckable: Boolean) = connection == "connected" && uncheckable
 /** The subscriptions whose provider moved them to another host, which Home says until the user hides it. */
 internal fun subscriptionMoves(catalog: Catalog) = catalog.sources.filter { it.optJSONObject("moved")?.optBoolean("hidden") == false }
+/** The subscriptions whose provider suggests app routing that Home offers: not hidden, and not what the settings hold already. */
+internal fun perAppOffers(catalog: Catalog, settings: JSONObject, self: String): List<Pair<JSONObject, PerAppOffer>> = catalog.sources.mapNotNull { source ->
+    PerAppOffer.of(source.optJSONObject("perApp"))?.takeIf { !it.hidden && it.changes(settings, self) }?.let { source to it }
+}
+/** What [offer] sets, in a line: its mode and how many apps. */
+private fun perAppOfferText(offer: PerAppOffer) =
+    "${tr(if (offer.mode == "bypass") R.string.per_app_mode_bypass else R.string.per_app_mode_only_listed)} · ${trPlural(R.plurals.per_app_offer_apps, offer.packages.size, offer.packages.size)}"
 /** What Select unreachable ticks: a current test that failed to reach the server. */
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false

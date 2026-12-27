@@ -444,6 +444,9 @@ for no other name, and connect to that provider alone.
 editor for review before Save. Profiles contain app paths (which may include your
 username) but no servers or credentials. Each platform has its own profile.
 
+A subscription's provider can suggest a list too ([PROVIDERS.md](PROVIDERS.md#per-app-routing)):
+**Review** on Home or in the subscription's details fills the editor with it, and only Save applies it.
+
 ```json
 {
   "format": "elarni-per-app",

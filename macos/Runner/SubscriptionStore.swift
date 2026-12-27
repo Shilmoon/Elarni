@@ -936,6 +936,7 @@ final class SubscriptionStore {
          ])["moved"] as? [String: String], let from = moved["from"], let to = moved["to"] {
         replacement.record.moved = SubscriptionMove(from: from, to: to, at: now())
       }
+      replacement.record.perApp = ProviderPerApp(imported.provider?["perApp"])
       replacement.record.isLocal = old.isLocal
       newRefs = replacement.newSecretRefs
       let succeededAt = now()
@@ -1177,6 +1178,11 @@ final class SubscriptionStore {
     record.manualName = oldRecord.manualName
     // The last move stays until the next one, hidden or not.
     if record.moved == nil { record.moved = oldRecord.moved }
+    // Suggested app routing the user hid or saved stays hidden until the provider suggests another.
+    if let known = oldRecord.perApp, known.hidden, var offer = record.perApp {
+      offer.hidden = true
+      if offer == known { record.perApp = offer }
+    }
     // A restriction learned while this candidate waited (an account page) stays (D-9b).
     if oldRecord.metadata?.hideURL == true {
       if record.metadata == nil { record.metadata = ProviderMetadata() }
@@ -1391,6 +1397,17 @@ final class SubscriptionStore {
     guard let index = catalog.subscriptions.firstIndex(where: { $0.id == id }) else { throw SubscriptionError.notFound }
     let previous = catalog
     catalog.subscriptions[index].moved?.hidden = true
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
+    return snapshot()
+  }
+
+  /// Hides Home's notice of the app routing the provider suggests; the record stays. [offer] is the one the user answered:
+  /// one a refresh brought since stays on Home.
+  func hidePerApp(id: String, offer: [String: Any]) throws -> [String: Any] {
+    guard let index = catalog.subscriptions.firstIndex(where: { $0.id == id }) else { throw SubscriptionError.notFound }
+    guard let shown = catalog.subscriptions[index].perApp, !shown.hidden, shown == ProviderPerApp(offer) else { return snapshot() }
+    let previous = catalog
+    catalog.subscriptions[index].perApp?.hidden = true
     do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
     return snapshot()
   }
@@ -4072,6 +4089,7 @@ final class SubscriptionStore {
       "hiddenNodes": (record.hiddenNodes ?? []).map { ["id": $0.id, "name": $0.displayName] },
       "notices": record.notices ?? [],
       "moved": record.moved?.channelMap ?? NSNull(),
+      "perApp": record.perApp?.channelMap ?? NSNull(),
       "nodes": record.nodes.map { node in
         let revision = scope.flatMap { try? nodeRevision(node, scope: $0) }
         let eligibility = lostSecrets.contains(node.outboundRef) ? "ineligible" : knownFacts(node)?.eligibility
@@ -5091,6 +5109,8 @@ private struct SubscriptionRecord: Codable {
   var reserve: ProviderReserve? = nil
   /// The last time the provider moved the subscription to another host.
   var moved: SubscriptionMove? = nil
+  /// The per-app routing the provider suggests for this Mac; each refresh replaces it.
+  var perApp: ProviderPerApp? = nil
 }
 
 /// A provider's move of a subscription's address: the two hosts alone, as the address carries the user's token.
@@ -5102,6 +5122,24 @@ private struct SubscriptionMove: Codable {
   var hidden = false
 
   var channelMap: [String: Any] { ["from": from, "to": to, "at": at.timeIntervalSince1970, "hidden": hidden] }
+}
+
+/// The per-app routing a provider suggests, as the core read it (libXray's provider_per_app.go). It applies only once the
+/// user saves it in the per-app editor; iPhone has no per-app routing and the core offers it none.
+private struct ProviderPerApp: Codable, Equatable {
+  let mode: String
+  let processes: [String]
+  let replace: Bool
+  /// Whether the user hid Home's notice of it, or saved it.
+  var hidden = false
+
+  init?(_ raw: Any?) {
+    guard let raw = raw as? [String: Any], let mode = raw["mode"] as? String, let processes = raw["processes"] as? [String],
+          let replace = raw["replace"] as? Bool else { return nil }
+    (self.mode, self.processes, self.replace) = (mode, processes, replace)
+  }
+
+  var channelMap: [String: Any] { ["mode": mode, "processes": processes, "replace": replace, "hidden": hidden] }
 }
 
 /// A provider's reserve policy: its ordinary servers, the first being its automatic entry, and its metered reserve ones.

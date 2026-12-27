@@ -2277,6 +2277,7 @@ class Repository(private val app: ElarniApplication) {
             }
             "pinSource" -> candidate.source(id).put("pinned", args.getBoolean("value"))
             "hideSubscriptionMove" -> candidate.hideMove(id)
+            "hideSubscriptionPerApp" -> candidate.hidePerApp(id, PerAppOffer.of(args.optJSONObject("offer")))
             // A new random key changes this subscription's device ID only. The next background refresh sends it at once:
             // after a device reply the provider may take it.
             "resetDeviceID" -> candidate.source(id).also { if (!it.has("url")) throw AppFailure("invalid_input") }.put("deviceSalt", newId())
@@ -2337,6 +2338,8 @@ class Repository(private val app: ElarniApplication) {
                 Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
                     .takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_chained", apps = it) }
                 ResetSettings.userSet(candidate.data, args.getJSONObject("settings").keys().asSequence().asIterable())
+                // Saved from a provider's suggestion, with or without changes: it is answered.
+                args.optJSONObject("perAppOffer")?.let { candidate.hidePerApp(it.string("id"), PerAppOffer.of(it.optJSONObject("offer"))) }
                 candidate.ensureControlKey()
             }
             // Apps that hold the old key stop working until they get this one.

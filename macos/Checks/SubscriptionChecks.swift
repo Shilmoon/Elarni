@@ -6234,6 +6234,38 @@ struct SubscriptionChecks {
       let move = try await moved(value)
       try expect(hosts(move) == [from, from.map { _ in "localhost" }], "a wrapped link moved from \(String(describing: move))")
     }
+    // The app routing a provider suggests is kept as an offer: hidden, it stays hidden until the provider suggests another.
+    var offering = try open()
+    publishing(offering)
+    let offeringID = try offering.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?offering=token")
+    func shownOffer() -> [String: Any]? {
+      (offering.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == offeringID }?["perApp"] as? [String: Any]
+    }
+    func offered(_ value: String) async throws -> NSDictionary? {
+      try await mode(value)
+      let result = try await approveRefresh(offering, id: offeringID)
+      try expect(result.warning == nil, "\(value) approvals did not converge")
+      return shownOffer().map { NSDictionary(dictionary: $0) }
+    }
+    func offer(_ processes: [String], hidden: Bool) -> NSDictionary {
+      ["mode": "bypass", "processes": processes, "replace": false, "hidden": hidden]
+    }
+    let noOffer = try await offered("baseline")
+    try expect(noOffer == nil, "a provider that suggests nothing has an offer")
+    let firstOffer = try await offered("per_app")
+    try expect(firstOffer == offer(["finder", "firefox"], hidden: false), "the offer was not read: \(String(describing: firstOffer))")
+    _ = try offering.hidePerApp(id: offeringID, offer: ["mode": "bypass", "processes": ["finder"], "replace": false])
+    try expect(shownOffer()?["hidden"] as? Bool == false, "answering an older offer hid the one that replaced it")
+    _ = try offering.hidePerApp(id: offeringID, offer: ["mode": "bypass", "processes": ["finder", "firefox"], "replace": false])
+    offering = try open()
+    publishing(offering)
+    let sameOffer = try await offered("per_app")
+    try expect(sameOffer == offer(["finder", "firefox"], hidden: true), "a hidden offer is shown again: \(String(describing: sameOffer))")
+    let otherOffer = try await offered("per_app_other")
+    try expect(otherOffer == offer(["firefox"], hidden: false), "another offer is not shown: \(String(describing: otherOffer))")
+    let withdrawn = try await offered("baseline")
+    try expect(withdrawn == nil, "a withdrawn offer stays")
+    print("PASS a provider's app routing is only an offer, and stays hidden once hidden")
     try await mode("baseline")
     print("PASS a provider's move to another host is recorded once, by its hosts, and stays hidden once hidden")
     return 19
