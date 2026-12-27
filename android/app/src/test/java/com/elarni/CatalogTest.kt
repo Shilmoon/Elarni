@@ -141,6 +141,17 @@ class CatalogTest {
         )
     }
 
+    // TSPU counts the names of handshakes. A TCP or an ICMP test sends none, so servers of one name are no reason to wait.
+    @Test fun aTestWithoutAHandshakeSharesOnlyTheAddress() {
+        val node = obj("config" to obj("outbounds" to JSONArray(listOf(obj(
+            "protocol" to "vless",
+            "settings" to obj("address" to "192.0.2.1", "port" to 443),
+            "streamSettings" to obj("security" to "tls", "tlsSettings" to obj("serverName" to "one.example")),
+        )))))
+        assertEquals(setOf("192.0.2.1", "one.example"), Catalog.probeKeys(node))
+        assertEquals(setOf("192.0.2.1"), Catalog.probeKeys(node, handshake = false))
+    }
+
     @Test fun perAppModesKeepAppsThatNeedNoTunnelOutOfIt() {
         val uids = mapOf("com.a" to 10001, "com.b" to 10002, "com.c" to 10003, "com.shared.one" to 10009, "com.shared.two" to 10009, "com.elarni" to 10000)
         fun apps(mode: String, listed: List<String>, targets: JSONObject = JSONObject()) =

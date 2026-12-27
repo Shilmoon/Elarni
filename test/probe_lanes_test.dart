@@ -11,13 +11,18 @@ void main() {
   test('the snapshot reads and caches a server\'s probeLanes from profileEndpoints', () {
     final asked = <CatalogMap>[];
     var replyLanes = <Object?>['hop.example.net', 'hop-sni.example', 'hop.example.net'];
+    var replyAddresses = <Object?>['hop.example.net', 'hop.example.net'];
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (method, payload) async => throw StateError(method),
       (operation, payload) => switch (operation) {
         'profileEndpoints' => () {
           asked.add(payload);
-          return {'endpoints': <Object?>[], 'probeLanes': replyLanes};
+          return {
+            'endpoints': <Object?>[],
+            'probeLanes': replyLanes,
+            'probeAddressLanes': replyAddresses,
+          };
         }(),
         'catalogIdentity' => {'identity': '${payload.hashCode}'},
         _ => throw StateError(operation),
@@ -64,10 +69,13 @@ void main() {
         },
       ],
     });
-    List<Object?> keys() => catalogList(
+    CatalogMap node() => catalogList(
       catalogList(catalog.snapshot()['subscriptions']).single['nodes'],
-    ).single['probeKeys']! as List<Object?>;
+    ).single;
+    List<Object?> keys() => node()['probeKeys']! as List<Object?>;
     expect(keys(), ['hop-sni.example', 'hop.example.net']);
+    // What a test without a handshake waits for: no name.
+    expect(node()['probeAddressKeys'], ['hop.example.net']);
     expect(
       catalogList(catalogMap(asked.single['config'])['outbounds']),
       hasLength(2),
@@ -78,6 +86,7 @@ void main() {
 
     // Replacing the server's config map asks profileEndpoints again.
     replyLanes = <Object?>['192.0.2.9', '', null, 42, 'cover.example'];
+    replyAddresses = <Object?>['192.0.2.9', '', null, 42];
     catalog.putSource({
       'id': 'source',
       'name': 'source',
@@ -93,6 +102,7 @@ void main() {
       ],
     });
     expect(keys(), ['192.0.2.9', 'cover.example']);
+    expect(node()['probeAddressKeys'], ['192.0.2.9']);
     expect(asked, hasLength(2));
   });
 

@@ -131,6 +131,7 @@ fn an_ordinary_endpoint_has_no_role_key() {
             r#""domainStrategy":"AsIs","endpointString":false,"host":"a.example.com","#,
             r#""outboundTag":"proxy","ownerKind":"defaultPrimary","physical":true,"port":443,"#,
             r#""streamPath":"/outbounds/0/streamSettings","supportsTcpProbe":true}],"#,
+            r#""probeAddressLanes":["a.example.com"],"#,
             r#""probeLanes":["a.example.com","peer.example.com"],"schemaVersion":1}"#
         )
     );

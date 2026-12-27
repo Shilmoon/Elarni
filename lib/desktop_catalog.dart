@@ -11,7 +11,12 @@ import 'tunnel_channel.dart';
 typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
-typedef _EndpointFacts = ({Set<String> lanes, bool? roles, bool dnsTunnel});
+typedef _EndpointFacts = ({
+  Set<String> lanes,
+  Set<String> addressLanes,
+  bool? roles,
+  bool dnsTunnel,
+});
 
 /// What the routing policy needs to know about a server: whether a rule may
 /// name it, and the digests that recognize it after a refresh.
@@ -1729,6 +1734,7 @@ final class DesktopCatalog {
         'transport': 'Telegram',
         'security': 'MTProto',
         'probeKeys': const <String>[],
+        'probeAddressKeys': const <String>[],
       };
     }
     final outbounds = catalogList(catalogMap(node['config'])['outbounds']);
@@ -1768,6 +1774,7 @@ final class DesktopCatalog {
           ? 'TLS'
           : display(stream['security']) ?? (wireguard ? 'encrypted' : 'none'),
       'probeKeys': probeLanes(node).toList()..sort(),
+      'probeAddressKeys': probeLanes(node, handshake: false).toList()..sort(),
       if (_endpointFacts(node).dnsTunnel) 'dnsTunnel': true,
     };
   }
@@ -1777,7 +1784,12 @@ final class DesktopCatalog {
   /// WireGuard peer, never an interface address) and the SNI their handshakes
   /// send. TSPU counts handshakes per SNI and per server, so tests that share
   /// a lane start at least 500 ms apart and at most two run at a time.
-  Set<String> probeLanes(CatalogMap node) => _endpointFacts(node).lanes;
+  /// Without a [handshake] ([probeSendsHandshake]) a test sends no SNI, and
+  /// its lanes are the hosts and addresses alone.
+  Set<String> probeLanes(CatalogMap node, {bool handshake = true}) {
+    final facts = _endpointFacts(node);
+    return handshake ? facts.lanes : facts.addressLanes;
+  }
 
   /// Whether profileEndpoints names an endpoint of [node] with a role: the
   /// resolvers of an XDNS server, whose own address is never dialed. A check
@@ -1816,7 +1828,12 @@ final class DesktopCatalog {
   _EndpointFacts _endpointFacts(CatalogMap node) {
     final config = node['config'];
     if (config is! Map)
-      return (lanes: const {}, roles: null, dnsTunnel: false);
+      return (
+        lanes: const {},
+        addressLanes: const {},
+        roles: null,
+        dnsTunnel: false,
+      );
     return _endpoints[config] ??= () {
       try {
         final reply = domain('profileEndpoints', {
@@ -1826,11 +1843,13 @@ final class DesktopCatalog {
           final List endpoints => endpoints.whereType<Map>(),
           _ => const <Map>[],
         };
+        Set<String> lanes(String field) => {
+          for (final lane in reply[field] as List? ?? const [])
+            if (lane is String && lane.isNotEmpty) lane,
+        };
         return (
-          lanes: {
-            for (final lane in reply['probeLanes'] as List? ?? const [])
-              if (lane is String && lane.isNotEmpty) lane,
-          },
+          lanes: lanes('probeLanes'),
+          addressLanes: lanes('probeAddressLanes'),
           roles: endpointRoles(reply),
           dnsTunnel: endpoints.any(
             (endpoint) =>
@@ -1843,7 +1862,12 @@ final class DesktopCatalog {
         );
       } on Object {
         // A profile the domain rejects is not probed either.
-        return (lanes: const <String>{}, roles: null, dnsTunnel: false);
+        return (
+          lanes: const <String>{},
+          addressLanes: const <String>{},
+          roles: null,
+          dnsTunnel: false,
+        );
       }
     }();
   }

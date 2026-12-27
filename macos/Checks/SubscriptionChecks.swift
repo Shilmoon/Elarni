@@ -361,8 +361,9 @@ struct SubscriptionChecks {
         try expect(facts.xdns == expected, "\(name) was \(expected ? "not " : "")stored as a DNS tunnel")
         // The same reply gives the probe lanes a stored server always had.
         try expect(facts.probeKeys == probeKeys(outbound: root), "\(name) changed its probe lanes")
+        try expect(facts.addressKeys.isSubset(of: facts.probeKeys), "\(name) stored an address that is no probe lane")
       }
-      try expect(storedEndpointFacts(outbound: Data("not json".utf8)) == ([], false), "unreadable bytes were a DNS tunnel")
+      try expect(storedEndpointFacts(outbound: Data("not json".utf8)) == ([], [], false), "unreadable bytes were a DNS tunnel")
     }
 
     try check("a snapshot names a stored DNS tunnel server and leaves every other server's map as it was") {
@@ -2749,6 +2750,11 @@ struct SubscriptionChecks {
     // A persisted record uses its stored lanes without recomputing from the outbound.
     try expect(store.pacingKeys(nodeID: nodeID, outbound: [:]) == snapshotKeys,
       "persisted record did not reuse its stored probeKeys")
+    // A test without a handshake waits for the address alone, from the record as well.
+    let address: Set<String> = [probeFingerprint("192.0.2.1")]
+    try expect(Set(node(store)["probeAddressKeys"] as? [String] ?? []) == address && store.persistedAddressKeys(nodeID: nodeID) == address,
+      "the stored address lanes are not the server's address")
+    try expect(secrets.reads == 1, "the stored address lanes read the Keychain")
     // A legacy record saved before `probeKeys` existed keeps zero Keychain reads during snapshots,
     // yet derives full address+SNI lanes from the already-loaded outbound without an extra read.
     let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
@@ -2756,6 +2762,18 @@ struct SubscriptionChecks {
     var legacyJSON = try JSONSerialization.jsonObject(with: originalCatalogData) as! [String: Any]
     var legacySubs = legacyJSON["subscriptions"] as! [[String: Any]]
     var legacyNodes = legacySubs[0]["nodes"] as! [[String: Any]]
+    // Saved between the two: every lane, and none of them told to be an address.
+    legacyNodes[0].removeValue(forKey: "probeAddressKeys")
+    legacySubs[0]["nodes"] = legacyNodes
+    legacyJSON["subscriptions"] = legacySubs
+    try JSONSerialization.data(withJSONObject: legacyJSON).write(to: catalogFile)
+    let olderStore = try openStore()
+    _ = node(olderStore)
+    secrets.reads = 0
+    try expect(node(olderStore)["probeAddressKeys"] == nil && olderStore.persistedAddressKeys(nodeID: nodeID) == nil,
+      "a record without address lanes named some")
+    try expect(olderStore.persistedPacingKeys(nodeID: nodeID) == snapshotKeys && secrets.reads == 0,
+      "a record without address lanes lost its lanes or read the Keychain")
     legacyNodes[0].removeValue(forKey: "probeKeys")
     legacyNodes[0]["probeKey"] = "example.com"
     legacySubs[0]["nodes"] = legacyNodes

@@ -956,10 +956,12 @@ extension _HomeController on _ElarniHomeState {
       _pingPending.addAll(nodeIds);
     });
     final settled = <String>{};
-    // Cap concurrent probes and space starts that share a name or address.
-    final queues = {
-      for (final id in nodeIds) id: _findNode(id)?.probeKeys ?? const {},
-    };
+    // Cap concurrent probes and space starts that share an address or a name
+    // their handshakes send. The stored test type can load during the batch,
+    // so a server's keys are those of the type its own test has.
+    final queues = {for (final id in nodeIds) id: _findNode(id)};
+    Set<String> keysOf(SubscriptionNode? node) =>
+        node?.keysOfProbe(_pingProtocol) ?? const {};
     final busy = <String, int>{};
     var needsDisconnect = false;
     Completer<void>? freed;
@@ -973,7 +975,7 @@ extension _HomeController on _ElarniHomeState {
       while (mounted && run == _pingRun && queues.isNotEmpty) {
         final next = queues.entries
             .where(
-              (candidate) => candidate.value.every(
+              (candidate) => keysOf(candidate.value).every(
                 (key) =>
                     (busy[key] ?? 0) < 2 && !_probeStartHolds.containsKey(key),
               ),
@@ -984,7 +986,7 @@ extension _HomeController on _ElarniHomeState {
           continue;
         }
         final nodeId = next.key;
-        final lanes = queues.remove(nodeId)!;
+        final lanes = keysOf(queues.remove(nodeId));
         for (final key in lanes) {
           busy[key] = (busy[key] ?? 0) + 1;
           _probeStartHolds[key]?.cancel();

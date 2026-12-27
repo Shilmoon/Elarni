@@ -818,18 +818,21 @@ extension TunnelMethodChannel {
   }
 
   /// Resolves hashed pacing lanes with zero extra Keychain reads for persisted profiles,
-  /// falling back to the outbound for legacy profiles saved before `probeKeys` existed.
-  func pacingKeys(for nodeID: String, outbound: [String: Any]? = nil, in store: SubscriptionStore) -> Set<String> {
+  /// falling back to the outbound for legacy profiles saved before `probeKeys` existed. A test without a `handshake`
+  /// (TCP, ICMP) sends no name, so only its hosts and addresses pace it.
+  func pacingKeys(for nodeID: String, outbound: [String: Any]? = nil, in store: SubscriptionStore,
+                  handshake: Bool = true) -> Set<String> {
+    if !handshake, let addresses = store.persistedAddressKeys(nodeID: nodeID) { return addresses }
     if let persisted = store.persistedPacingKeys(nodeID: nodeID) { return persisted }
     if let outbound { return probeKeys(outbound: outbound) }
     return (try? store.outbound(nodeID: nodeID)).map { probeKeys(outbound: $0) } ?? store.pacingKeys(nodeID: nodeID)
   }
 
   /// Spaces starts sharing any server or SNI lane by at least 500 ms across all probe paths.
-  func spaceProbe(_ nodeID: String, keys: Set<String>? = nil, outbound: [String: Any]? = nil,
+  func spaceProbe(_ nodeID: String, keys: Set<String>? = nil, outbound: [String: Any]? = nil, handshake: Bool = true,
                   context: AutomationContext? = nil, deadline: Double? = nil, budget: Double = 0) async throws {
     let store = try subscriptionStore()
-    let keys = keys ?? pacingKeys(for: nodeID, outbound: outbound, in: store)
+    let keys = keys ?? pacingKeys(for: nodeID, outbound: outbound, in: store, handshake: handshake)
     while true {
       let now = automationNow(), start = max(now, probeStarts.earliestStart(keys))
       if let deadline, start + budget > deadline { throw AutomationFailure.deadline }

@@ -3346,7 +3346,9 @@ final class IOSAppModel {
         }
         try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
           let pacingStore = try? self.catalog()
-          var lanes = ProbeLanes(eligible, starts: self.probeStarts) { self.pacingKeys(for: $0, in: pacingStore) }
+          var lanes = ProbeLanes(eligible, starts: self.probeStarts) {
+            self.pacingKeys(for: $0, in: pacingStore, handshake: !["tcp", "icmp"].contains(mode))
+          }
           var keys: [String: Set<String>] = [:]
           var running = 0
           var waiting = false
@@ -3682,7 +3684,11 @@ final class IOSAppModel {
   /// An inconclusive check leaves it: the server is as unverified as before, so a retry does not reconnect it.
   @ObservationIgnored private var healthFailureUnverified: Set<String> = []
 
-  func pacingKeys(for node: ServerNode, outbound: [String: Any]? = nil, in store: SubscriptionStore? = nil) -> Set<String> {
+  /// A test without a `handshake` (TCP, ICMP) sends no name, so only the server's hosts and addresses pace it. A record
+  /// saved before they were stored keeps every lane.
+  func pacingKeys(for node: ServerNode, outbound: [String: Any]? = nil, in store: SubscriptionStore? = nil,
+                  handshake: Bool = true) -> Set<String> {
+    if !handshake, let addresses = node.probeAddressKeys { return addresses }
     guard let store = store ?? (try? catalog()) else { return node.probeKeys }
     if let persisted = store.persistedPacingKeys(nodeID: node.id) { return node.probeKeys.isEmpty ? persisted : node.probeKeys }
     if let outbound { return store.pacingKeys(nodeID: node.id, outbound: outbound) }
