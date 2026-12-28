@@ -2120,6 +2120,28 @@ final class LivePolicyGroupsSnapshot {
         )
       : this;
 
+  /// Whether a widget shows the same for [other]: nothing shows the core's
+  /// sequence, nor the age of a latency sample, which grows with every reply.
+  bool showsSameAs(LivePolicyGroupsSnapshot other) {
+    Object? shown(Object? value) => switch (value) {
+      Map() => {
+        for (final MapEntry(:key, :value) in value.entries)
+          if (key != 'policySequence' && key != 'sampleAgeMs')
+            '$key': shown(value),
+      },
+      List() => [for (final item in value) shown(item)],
+      _ => value,
+    };
+    return snapshotState == other.snapshotState &&
+        errorCode == other.errorCode &&
+        // Without its reply, a reading is the same only as the one it was kept from.
+        (_status.isEmpty && other._status.isEmpty
+            ? groups.isEmpty && other.groups.isEmpty ||
+                  identical(groups, other.groups)
+            : canonicalJsonEncode(shown(_status)) ==
+                  canonicalJsonEncode(shown(other._status)));
+  }
+
   LivePolicyGroupStatus? groupById(String id) {
     for (final g in groups) {
       if (g.id == id) return g;

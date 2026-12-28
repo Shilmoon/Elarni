@@ -40,6 +40,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the first change after a start: Elarni compiles the shared rules once, not once for each server.
 - Windows and Linux: a change of routing rules while connected no longer rebuilds the VPN. Connections whose route stays the same go
   on, and only those that the new rules send elsewhere or block are closed. Android closes those too now.
+- Windows, macOS and Linux: Elarni stays quick with hundreds or thousands of servers. Changes no longer take longer on a long
+  Subscriptions page, a far jump in Home's long server list holds the window for much less time, and server groups that did not
+  change no longer redraw the window every five seconds.
 
 ## 0.8.1 - 2026-12-26
 

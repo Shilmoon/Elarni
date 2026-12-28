@@ -2649,22 +2649,24 @@ extension _HomeController on _ElarniHomeState {
       if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
         return;
       }
-      var accepted = false;
-      _set(() {
-        accepted = _acceptLivePolicySnapshot(
-          snap,
-          epoch: epoch,
-          requestSeq: requestSeq,
-        );
-      });
-      if (!accepted) return;
+      final shown = _livePolicyGroups;
+      if (!_acceptLivePolicySnapshot(
+        snap,
+        epoch: epoch,
+        requestSeq: requestSeq,
+      )) {
+        return;
+      }
+      // Asked every few seconds: the same answer draws nothing.
+      if (!snap.showsSameAs(shown) || _agesMoved()) _set(() {});
       if (snap.isFresh) {
         try {
           final repair = await control.policyRepairState();
           if (mounted &&
               epoch == _livePolicyEpoch &&
               _state == TunnelState.connected &&
-              requestSeq >= _livePolicyAppliedSeq) {
+              requestSeq >= _livePolicyAppliedSeq &&
+              !_sameJson(repair, _policyRepair)) {
             _set(() => _policyRepair = repair);
           }
         } on Object {
@@ -2682,13 +2684,31 @@ extension _HomeController on _ElarniHomeState {
         return;
       }
       if (requestSeq < _livePolicyAppliedSeq) return;
-      _set(() {
-        _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
-        _livePolicyGroups = _livePolicyGroups.isFresh
-            ? _livePolicyGroups.markStale()
-            : const LivePolicyGroupsSnapshot.unknown('status_unavailable');
-      });
+      final shown = _livePolicyGroups;
+      _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
+      _livePolicyGroups = shown.isFresh
+          ? shown.markStale()
+          : const LivePolicyGroupsSnapshot.unknown('status_unavailable');
+      if (!_livePolicyGroups.showsSameAs(shown) || _agesMoved()) _set(() {});
     }
+  }
+
+  /// Whether the clock alone changed what the window shows since it was drawn:
+  /// a server test or the connection check went stale, or a minute passed, in
+  /// which the other ages are told.
+  bool _agesMoved() {
+    final now = DateTime.now();
+    if (now.difference(_drawnAt).inSeconds.abs() >= 60) return true;
+    bool moved(bool Function(DateTime at) fresh) =>
+        fresh(now) != fresh(_drawnAt);
+    final checked = _healthAt;
+    return checked != null &&
+            moved((at) => at.difference(checked).inSeconds < 90) ||
+        _pingResults.values.any(
+          (result) => moved(
+            (at) => probeFresh(result, result.configurationRevision, at),
+          ),
+        );
   }
 
   Future<void> _selectPolicyMemberLive(

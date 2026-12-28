@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import 'elarni_palette.dart';
@@ -1355,71 +1356,332 @@ class ElarniPageList extends StatelessWidget {
   final Widget? bottom;
 
   @override
-  Widget build(BuildContext context) => Material(
-    color: Theme.of(context).colorScheme.surfaceContainerLow,
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: elarniPageMaxWidth),
-              child: ListView(
-                key: ValueKey(listKey),
-                controller: controller,
-                padding: EdgeInsets.all(narrowPage ? 16 : 24),
+  Widget build(BuildContext context) {
+    final items = [
+      if (title case final title?)
+        Row(
+          // The action sits by the title, not by the caption under it.
+          crossAxisAlignment: caption == null
+              ? CrossAxisAlignment.center
+              : CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (title case final title?)
-                    Row(
-                      // The action sits by the title, not by the caption under it.
-                      crossAxisAlignment: caption == null
-                          ? CrossAxisAlignment.center
-                          : CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(title, style: elarniTitleStyle(context)),
-                              if (caption case final caption?)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 2),
-                                  child: Text(
-                                    caption,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.onSurfaceVariant,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
+                  Text(title, style: elarniTitleStyle(context)),
+                  if (caption case final caption?)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        caption,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
                         ),
-                        ?action,
-                      ],
+                      ),
                     ),
-                  if (title != null)
-                    SizedBox(height: caption == null ? 20 : 16),
-                  for (final child in children)
-                    if (child is Card)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: child,
-                      )
-                    else
-                      child,
                 ],
               ),
             ),
+            ?action,
+          ],
+        ),
+      if (title != null) SizedBox(height: caption == null ? 20 : 16),
+      ...children,
+    ];
+    // A card of slivers stands between the lists of what is above and under it.
+    final slivers = <Widget>[];
+    var start = 0;
+    void list(int end) {
+      final sliver = SliverList(
+        delegate: SliverChildListDelegate([
+          for (final item in items.getRange(start, end))
+            if (item is Card)
+              Padding(padding: const EdgeInsets.only(bottom: 8), child: item)
+            else
+              item,
+        ], semanticIndexOffset: start),
+      );
+      slivers.add(start == 0 ? sliver : ElarniLateSliver(sliver: sliver));
+    }
+
+    for (final (index, item) in items.indexed) {
+      if (item is! ElarniSliverCard) continue;
+      list(index);
+      slivers.add(
+        _SliverIndex(
+          index: index,
+          sliver: SliverPadding(
+            padding: const EdgeInsets.only(bottom: 8),
+            sliver: item,
           ),
         ),
-        ?bottom,
-      ],
-    ),
+      );
+      start = index + 1;
+    }
+    list(items.length);
+    return Material(
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: elarniPageMaxWidth),
+                child: CustomScrollView(
+                  key: ValueKey(listKey),
+                  controller: controller,
+                  semanticChildCount: items.length,
+                  slivers: [
+                    SliverPadding(
+                      padding: EdgeInsets.all(narrowPage ? 16 : 24),
+                      sliver: slivers.length == 1
+                          ? slivers.single
+                          : SliverMainAxisGroup(slivers: slivers),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          ?bottom,
+        ],
+      ),
+    );
+  }
+}
+
+/// A [Card] whose content is slivers, so that a long table in it makes only
+/// the rows on screen. It looks and reads as a card that clips its content.
+class ElarniSliverCard extends StatelessWidget {
+  const ElarniSliverCard({required this.slivers, super.key});
+
+  final List<Widget> slivers;
+
+  @override
+  Widget build(BuildContext context) {
+    final card = CardTheme.of(context);
+    return SliverSemantics(
+      container: true,
+      sliver: _SliverCardPaint(
+        color: card.color!,
+        shape: card.shape!,
+        sliver: SliverMainAxisGroup(slivers: slivers),
+      ),
+    );
+  }
+}
+
+/// Leaves [sliver] out until the page is scrolled near it, as a list does with
+/// its items. A sliver under a long table is otherwise there from the start,
+/// at the edge of the page: the arrows would go to it before the next row.
+class ElarniLateSliver extends StatelessWidget {
+  const ElarniLateSliver({required this.sliver, super.key});
+
+  final Widget sliver;
+
+  @override
+  Widget build(BuildContext context) => SliverLayoutBuilder(
+    builder: (context, constraints) => constraints.remainingCacheExtent > 0
+        ? sliver
+        : const SliverToBoxAdapter(),
   );
+}
+
+/// [IndexedSemantics] for a sliver: which item of the page it is, for a screen
+/// reader. A list says it of its own items.
+class _SliverIndex extends SingleChildRenderObjectWidget {
+  const _SliverIndex({required this.index, required Widget sliver})
+    : super(child: sliver);
+
+  final int index;
+
+  @override
+  _RenderSliverIndex createRenderObject(BuildContext context) =>
+      _RenderSliverIndex(index);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderSliverIndex sliver) =>
+      sliver.index = index;
+}
+
+class _RenderSliverIndex extends RenderProxySliver {
+  _RenderSliverIndex(this._index);
+
+  int _index;
+  set index(int value) {
+    if (value == _index) return;
+    _index = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  void describeSemanticsConfiguration(SemanticsConfiguration config) {
+    super.describeSemanticsConfiguration(config);
+    config.indexInParent = _index;
+  }
+}
+
+class _SliverCardPaint extends SingleChildRenderObjectWidget {
+  const _SliverCardPaint({
+    required this.color,
+    required this.shape,
+    required Widget sliver,
+  }) : super(child: sliver);
+
+  final Color color;
+  final ShapeBorder shape;
+
+  @override
+  _RenderSliverCard createRenderObject(BuildContext context) =>
+      _RenderSliverCard(color, shape);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderSliverCard card) => card
+    ..color = color
+    ..shape = shape;
+}
+
+/// Paints what [Material] paints for a card: the fill, the content clipped to
+/// the shape, and the border over it.
+class _RenderSliverCard extends RenderProxySliver {
+  _RenderSliverCard(this._color, this._shape);
+
+  Color _color;
+  set color(Color value) {
+    if (value == _color) return;
+    _color = value;
+    markNeedsPaint();
+  }
+
+  ShapeBorder _shape;
+  set shape(ShapeBorder value) {
+    if (value == _shape) return;
+    _shape = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (!geometry!.visible) return;
+    // The whole card, though most of it is off screen. Its end is an estimate
+    // until the last row is laid out, and never above the rows that are.
+    final rect =
+        Offset.zero & Size(constraints.crossAxisExtent, geometry!.scrollExtent);
+    final origin = offset.translate(0, -constraints.scrollOffset);
+    final outline = _shape.getOuterPath(rect);
+    context.canvas.drawPath(outline.shift(origin), Paint()..color = _color);
+    layer = context.pushClipPath(
+      needsCompositing,
+      origin,
+      rect,
+      outline,
+      (context, origin) {
+        super.paint(context, offset);
+        _shape.paint(context.canvas, rect.shift(origin));
+      },
+      oldLayer: layer as ClipPathLayer?,
+    );
+  }
+}
+
+/// A row of a long table that makes only the rows on screen. It stays while
+/// the keyboard focus is in it, and Tab and the arrows go on from it after it
+/// was scrolled away.
+class ElarniTableRow extends StatefulWidget {
+  const ElarniTableRow({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  State<ElarniTableRow> createState() => _ElarniTableRowState();
+}
+
+class _ElarniTableRowState extends State<ElarniTableRow>
+    with AutomaticKeepAliveClientMixin {
+  bool _focused = false;
+  late final _moves = <Type, Action<Intent>>{
+    NextFocusIntent: _MoveFromRow(NextFocusAction(), context),
+    PreviousFocusIntent: _MoveFromRow(PreviousFocusAction(), context),
+    DirectionalFocusIntent: _MoveFromRow(DirectionalFocusAction(), context),
+  };
+
+  @override
+  bool get wantKeepAlive => _focused;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return ElarniRowTicker(
+      child: Actions(
+        actions: _moves,
+        child: Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
+          includeSemantics: false,
+          onFocusChange: (focused) {
+            _focused = focused;
+            updateKeepAlive();
+          },
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+/// Moves the focus from [row], once what has it is back on screen: the rows
+/// next to one that was scrolled away may not be built.
+class _MoveFromRow<T extends Intent> extends Action<T> {
+  _MoveFromRow(this.move, this.row);
+
+  final Action<T> move;
+  final BuildContext row;
+
+  @override
+  Object? invoke(T intent) {
+    final focused = primaryFocus!.context!;
+    final target = focused.findRenderObject()!;
+    final viewport = RenderAbstractViewport.of(target);
+    final position = Scrollable.of(row).position;
+    // How far the page is scrolled as the target enters and leaves it.
+    final enters =
+        viewport.getOffsetToReveal(target, 1).offset - target.paintBounds.height;
+    final leaves =
+        viewport.getOffsetToReveal(target, 0).offset + target.paintBounds.height;
+    if (position.pixels > enters && position.pixels < leaves)
+      return move.invoke(intent);
+    for (final edge in const [
+      ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+    ]) {
+      Scrollable.ensureVisible(focused, alignmentPolicy: edge);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (row.mounted) move.invoke(intent);
+    });
+    return true;
+  }
+
+  @override
+  KeyEventResult toKeyEventResult(T intent, Object? invokeResult) =>
+      move.toKeyEventResult(intent, invokeResult);
+}
+
+/// Gives a row of a long list its own [TickerMode], which follows the page's.
+/// Each animated widget listens to the nearest one, and leaving it searches
+/// all its listeners: with one for the page, dropping many rows at once takes
+/// quadratic time.
+class ElarniRowTicker extends StatelessWidget {
+  const ElarniRowTicker({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => TickerMode(enabled: true, child: child);
 }
 
 /// A message over the page, with a button for it when it has one.

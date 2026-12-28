@@ -951,8 +951,12 @@ class _ElarniHomeState extends State<ElarniHome> {
     }
   }
 
+  // When the window was last drawn, for the ages it shows.
+  DateTime _drawnAt = DateTime.now();
+
   @override
   Widget build(BuildContext context) {
+    _drawnAt = DateTime.now();
     _displayNodesMemo.clear();
     // The resolver skips its callback when the language returns to the system
     // one, so [appLocale] follows the Localizations scope, rebuilding with it.
