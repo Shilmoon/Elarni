@@ -637,6 +637,13 @@ struct TunnelRuntimeSettings: Codable, Sendable, Equatable {
 #endif
   }
 
+#if os(iOS)
+  /// The Go heap target of a core that runs. The target of a start keeps its short peak low. Kept after it, it made the
+  /// collector run without a pause from about 150 open connections on: 1.6 CPU cores on an iPhone 17 Pro Max instead of
+  /// 0.5 with 200 open, for 1 to 2 MB. iOS ends the extension between 250 and 275 with either.
+  static let runningMemoryLimitBytes = 40 * 1_024 * 1_024
+#endif
+
   func validate() throws {
 #if os(iOS)
     guard (perAppMode ?? "off") == "off", (perAppProcesses ?? []).isEmpty, (perAppTargets ?? [:]).isEmpty,

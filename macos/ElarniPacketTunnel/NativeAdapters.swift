@@ -1229,7 +1229,12 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
             }
           }
         }
-        return try self.invoke(method: "runXrayFromJson", payload: request)
+        let response = try self.invoke(method: "runXrayFromJson", payload: request)
+#if os(iOS)
+        // The peak of a start is over. Without this the core only collects more often.
+        _ = try? self.invoke(method: "setMemoryLimit", payload: ["bytes": TunnelRuntimeSettings.runningMemoryLimitBytes])
+#endif
+        return response
       }
     } catch {
       var (reason, path) = (ProviderBoundaryReason.none, ProviderBoundaryPath.none)
