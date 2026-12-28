@@ -9,8 +9,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
@@ -360,6 +362,69 @@ func TestXmuxReplacementsOfFrozenConnectionsPersist(t *testing.T) {
 			if len(conns) != 3 || !conns[2].persistent {
 				t.Fatalf("%d connections, want a third that persists", len(conns))
 			}
+		})
+	}
+}
+
+type noLog struct{}
+
+func (noLog) Handle(log.Message) {}
+
+// A censor that freezes one connection after another: only connections that are dialed keep a distance, not the
+// frozen ones that leave the pool.
+func TestXmuxCountsOnlyDialedReplacements(t *testing.T) {
+	log.RegisterHandler(noLog{}) // the usual one keeps a goroutine, which no bubble may
+	defer log.RegisterHandler(log.NewLogger(log.CreateStdoutLogWriter()))
+	for _, c := range []struct {
+		name        string
+		connections int32 // one of several is kept for UDP
+		before      int   // connections open when the first freezes
+	}{{"one connection allowed", 1, 1}, {"the pool is full without it", 3, 3}, {"a dial follows", 3, 2}} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var conns []*freezingConn
+				m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: c.connections, To: c.connections}}, func() XmuxConn {
+					conns = append(conns, &freezingConn{up: true})
+					return conns[len(conns)-1]
+				})
+				for len(conns) < c.before {
+					m.newXmuxClient(false)
+				}
+				conns[0].stuck = true
+				m.GetXmuxClient(context.Background())
+				if c.before == 3 { // two passing ones are all the pool may have
+					if len(conns) != 3 || len(m.xmuxClients) != 2 {
+						t.Fatalf("%d connections, %d in the pool, want 3 and 2", len(conns), len(m.xmuxClients))
+					}
+					conns[1].stuck = true
+					m.GetXmuxClient(context.Background())
+				}
+				if len(conns) != c.before+1 {
+					t.Fatalf("%d connections, want one replacement for %d", len(conns), c.before)
+				}
+				// next freezes the latest connection and returns when, from now, another one is dialed.
+				next := func() time.Duration {
+					start, had := time.Now(), len(conns)
+					conns[had-1].stuck = true
+					for m.GetXmuxClient(context.Background()); len(conns) == had && time.Since(start) < time.Minute; m.GetXmuxClient(context.Background()) {
+						time.Sleep(100 * time.Millisecond)
+					}
+					return time.Since(start)
+				}
+				for range 60 { // it works past the distance of 5 s, and what is frozen leaves the pool
+					time.Sleep(100 * time.Millisecond)
+					m.GetXmuxClient(context.Background())
+				}
+				if len(m.xmuxClients) != int(max(c.connections-1, 1)) {
+					t.Errorf("%d connections in the pool while the replacement is up", len(m.xmuxClients))
+				}
+				if after := next(); after != 0 {
+					t.Errorf("the second replacement came after %v more", after)
+				}
+				if after := next(); after < 9*time.Second || after > 11*time.Second {
+					t.Errorf("the third replacement came %v after the second, want the doubled distance", after)
+				}
+			})
 		})
 	}
 }

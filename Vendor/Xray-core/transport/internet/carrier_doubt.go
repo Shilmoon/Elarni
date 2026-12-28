@@ -51,6 +51,8 @@ type CarrierDoubt struct {
 	frozen atomic.Bool
 	ended  atomic.Bool
 
+	silent atomic.Uint64 // of a frozen carrier: what had arrived before the question it left unanswered
+
 	mu     sync.Mutex
 	timer  *time.Timer
 	asking bool          // of a frozen carrier: questions run
@@ -112,7 +114,8 @@ func (d *CarrierDoubt) due() {
 	if d.ended.Load() {
 		return
 	}
-	if d.answered() {
+	received := d.probe.Received()
+	if d.mark.Load() != received {
 		d.settle()
 		return
 	}
@@ -125,7 +128,7 @@ func (d *CarrierDoubt) due() {
 		d.mu.Unlock()
 		return
 	}
-	switch d.ask() {
+	switch d.ask(received) {
 	case doubtHeard:
 		d.settle()
 	case doubtOpen:
@@ -133,6 +136,7 @@ func (d *CarrierDoubt) due() {
 	case doubtFrozen:
 		d.mu.Lock()
 		d.heard = make(chan struct{})
+		d.silent.Store(received)
 		d.frozen.Store(true)
 		d.followLocked()
 		d.mu.Unlock()
@@ -151,9 +155,10 @@ const (
 // routed reports whether the carrier's server can be reached, as far as can be told.
 func (d *CarrierDoubt) routed() bool { return d.probe.Route == nil || d.probe.Route() != RouteMissing }
 
-// ask asks the carrier until something arrives, at most for the patience from the first question that went out.
-// Without a route, and across a network change, silence says nothing about the carrier.
-func (d *CarrierDoubt) ask() doubtVerdict {
+// ask asks the carrier until more than received has arrived, at most for the patience from the first question that
+// went out. The mark is no measure of that: a flow that goes on sending moves it past each answer. Without a route,
+// and across a network change, silence says nothing about the carrier.
+func (d *CarrierDoubt) ask(received uint64) doubtVerdict {
 	generation := PathGeneration()
 	if !d.routed() {
 		return doubtOpen
@@ -180,7 +185,7 @@ func (d *CarrierDoubt) ask() doubtVerdict {
 		switch {
 		case d.ended.Load():
 			return doubtOpen
-		case d.answered():
+		case d.probe.Received() != received:
 			return doubtHeard
 		case PathGeneration() != generation:
 			return doubtOpen
@@ -210,7 +215,7 @@ func (d *CarrierDoubt) Frozen() bool {
 	if d == nil || !d.frozen.Load() {
 		return false
 	}
-	if d.answered() {
+	if d.probe.Received() != d.silent.Load() { // not the mark: a send may have moved it just before the verdict
 		d.thaw()
 		return false
 	}
@@ -228,10 +233,11 @@ func (d *CarrierDoubt) followLocked() {
 		return
 	}
 	d.asking = true
+	received := d.silent.Load()
 	go func() {
-		verdict := d.ask()
+		verdict := d.ask(received)
 		for end := time.Now().Add(doubtFollow); verdict == doubtFrozen && time.Now().Before(end); {
-			verdict = d.ask()
+			verdict = d.ask(received)
 		}
 		if verdict == doubtHeard {
 			d.thaw()

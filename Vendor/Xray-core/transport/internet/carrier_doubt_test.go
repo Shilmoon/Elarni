@@ -73,6 +73,47 @@ func TestASlowSiteDoesNotFreezeItsCarrier(t *testing.T) {
 	})
 }
 
+// In an upload the next send follows each answer before the doubt looks: the answer counts all the same.
+func TestAnAnswerCountsAlthoughASendFollowsIt(t *testing.T) {
+	inBubble(t, false, 0, func(t *testing.T, d *doubted) {
+		d.stubCarrier.probe = func() bool {
+			d.asked.Add(1)
+			d.received.Add(1)
+			d.Sent()
+			return true
+		}
+		d.Sent()
+		for start := time.Now(); time.Since(start) < time.Minute; time.Sleep(100 * time.Millisecond) {
+			if d.isFrozen() {
+				t.Fatalf("a carrier that answered %d questions is frozen", d.asked.Load())
+			}
+		}
+		if d.asked.Load() < 5 {
+			t.Fatalf("%d questions in a minute", d.asked.Load())
+		}
+	})
+}
+
+// The same at the last moment, between the last look and the verdict.
+func TestAnAnswerAtTheVerdictCountsAlthoughASendFollowsIt(t *testing.T) {
+	inBubble(t, false, 0, func(t *testing.T, d *doubted) {
+		start, late := time.Now(), false
+		d.CarrierDoubt.probe.Route = func() RouteState { // read last before the verdict
+			if !late && time.Since(start) > testSilence+testPatience/2 {
+				late = true
+				d.received.Add(1)
+				d.Sent()
+			}
+			return RouteAvailable
+		}
+		d.Sent()
+		time.Sleep(testSilence + testPatience + time.Millisecond)
+		if !late || d.Frozen() {
+			t.Fatalf("the answer came %v, frozen %v", late, d.isFrozen())
+		}
+	})
+}
+
 func TestACarrierThatOwesNothingIsNotAsked(t *testing.T) {
 	inBubble(t, false, 0, func(t *testing.T, d *doubted) {
 		time.Sleep(time.Hour)

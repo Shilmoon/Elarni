@@ -853,9 +853,12 @@ and a path that ends with `/` for the whole folder.
   `transport/internet/splithttp/{path_change,setup_path_change,gap}_test.go`.
 - `transport/internet/splithttp/{dialer,client,mux,request_lifetime}.go`: new sessions keep off a
   connection that stops passing packets (`carrier_doubt.go`) instead of joining it until the setup
-  bound of 16 s. It leaves the pool once another one is up. Over HTTP/3 the other one dials for that
-  whole bound (`persist`), as HTTP/2 does: a handshake ends after 5 s, and its sessions ended with
-  it in an outage that the old connection outlived. Test: `transport/internet/splithttp/frozen_test.go`.
+  bound of 16 s. It leaves the pool once another one is up. Limit: a client that opened a second
+  HTTP/2 connection, past the server's stream limit, watches the latest only, and new sessions may
+  join the earlier one until the setup bound as before. Over HTTP/3 the other connection dials for
+  that whole bound (`persist`), as HTTP/2 does: a handshake ends after 5 s, and its sessions ended
+  with it in an outage that the old connection outlived. Test:
+  `transport/internet/splithttp/frozen_test.go`.
 - `transport/internet/splithttp/dialer.go`: a REALITY handshake that the cover site answered leaves
   the socket to the spider, as RAW and gRPC do, instead of closing it at once; a disconnect still
   closes it. Test: `transport/internet/splithttp/reality_spider_test.go`.
@@ -1042,8 +1045,9 @@ and a path that ends with `/` for the whole folder.
   `transport/internet/hysteria/{path,gap,unreachable_unix,unreachable_windows}_test.go`.
 - `transport/internet/hysteria/{dialer,conn}.go`: a connection that stops passing packets is replaced
   for new streams (`carrier_doubt.go`) instead of taking them until its idle timeout of 30 s. The
-  dial is one like any other, with the same spacing after failures. Test:
-  `transport/internet/hysteria/frozen_test.go`.
+  dial is one like any other, with the same spacing after failures. Limit: a stream that waits for the
+  server's stream credit has sent nothing, so it starts no question; if no other flow sends either, the
+  idle timeout decides as before. Test: `transport/internet/hysteria/frozen_test.go`.
 - `transport/internet/hysteria/dialer.go`, `proxy/tuic/client.go`: when the dial after a network
   change fails, new flows go on over the old connection only if no address of the server's name
   refused it and one was out of reach (`UDPDialFailures` in `transport/internet/udp_candidates.go`).
@@ -1097,7 +1101,8 @@ and a path that ends with `/` for the whole folder.
   `proxy/tuic/{path,gap}_test.go`.
 - `proxy/tuic/client.go`: a connection that stops passing packets is replaced for new flows
   (`transport/internet/carrier_doubt.go`) instead of taking them until its idle timeout of 30 s.
-  The new client dials before a flow uses it. Test: `proxy/tuic/frozen_test.go`.
+  The new client dials before a flow uses it. Limit: without stream credit as in
+  `transport/internet/hysteria`. Test: `proxy/tuic/frozen_test.go`.
 
 ## WireGuard and AmneziaWG
 

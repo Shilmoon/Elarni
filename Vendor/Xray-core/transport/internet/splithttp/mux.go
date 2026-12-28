@@ -298,7 +298,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 	}
 
 	// Elarni: new sessions keep off connections that stopped passing packets. Those keep their places in the pool,
-	// for they may be heard again, until another one is up and the next may be dialed.
+	// for they may be heard again, until another one is up and, if their leaving makes room for a dial, that may start.
 	add := m.newXmuxClient
 	passing := slices.DeleteFunc(slices.Clone(pool), (*XmuxClient).frozen)
 	if len(passing) < len(pool) {
@@ -310,7 +310,8 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 			return add(realtime), removed
 		}
 	} else if len(passing) < len(pool) {
-		if create && slices.ContainsFunc(passing, (*XmuxClient).warm) && m.replacement.Allow() {
+		room := len(passing) < int(connections)
+		if create && slices.ContainsFunc(passing, (*XmuxClient).warm) && (!room || m.replacement.Allow()) {
 			for _, xmuxClient := range slices.Clone(pool) { // pool may be m.xmuxClients, which remove changes
 				if !slices.Contains(passing, xmuxClient) {
 					removed = append(removed, m.remove(xmuxClient))
