@@ -2157,11 +2157,12 @@ class Repository(private val app: ElarniApplication) {
                 // The actor holds the catalog read-only until all workers join;
                 // Engine copies disposable proxy configurations. Submit one round
                 // at a time so large subscriptions cannot queue catalog copies.
-                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes: at most two probes share an SNI or a
-                // server address at a time, and starts on either are at least 500 ms apart.
+                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes: at most two probes share an SNI they send
+                // or a server address at a time, and starts on either are at least 500 ms apart.
                 val scoped = scope.associateBy { it.getString("id") }
                 val epoch = edits
-                val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it)) }.toMutableMap(), probeStarts)
+                val handshake = probing.string("protocol") !in setOf("tcp", "icmp")
+                val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it), handshake) }.toMutableMap(), probeStarts)
                 val keys = mutableMapOf<String, Set<String>>()
                 var running = 0
                 try {

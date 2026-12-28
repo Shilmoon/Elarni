@@ -1959,10 +1959,10 @@ class Catalog(
          * The lanes a probe of [node] uses: the hosts the device dials (the physical endpoints profileEndpoints names: a
          * chain's first hop, each WireGuard peer, any static dns.hosts IP, never an interface address) and the SNI each
          * endpoint's stream sends. TSPU counts handshakes per SNI and per server, so tests that share a lane start at
-         * least 500 ms apart, two at a time.
+         * least 500 ms apart, two at a time. A test without a [handshake] (TCP, ICMP) sends no SNI: only the hosts pace it.
          */
-        fun probeKeys(node: JSONObject, lanes: (JSONObject) -> List<String> = { config ->
-            Native.domain("profileEndpoints", obj("config" to config)).strings("probeLanes")
+        fun probeKeys(node: JSONObject, handshake: Boolean = true, lanes: (JSONObject) -> List<String> = { config ->
+            Native.domain("profileEndpoints", obj("config" to config)).strings(if (handshake) "probeLanes" else "probeAddressLanes")
         }): Set<String> {
             val config = node.optJSONObject("config") ?: return emptySet()
             // A profile the domain rejects is not probed either.

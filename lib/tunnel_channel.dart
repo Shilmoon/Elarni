@@ -3318,6 +3318,11 @@ final class ParsedServerLocation {
   final String? displayName;
 }
 
+/// Whether a test of type [protocol] sends a TLS or QUIC handshake, and with
+/// it the server's name. A direct TCP test only connects, and ICMP is an echo.
+bool probeSendsHandshake(String protocol) =>
+    protocol != 'tcp' && protocol != 'icmp';
+
 final class SubscriptionNode {
   const SubscriptionNode({
     required this.id,
@@ -3335,6 +3340,7 @@ final class SubscriptionNode {
     this.lastSuccessAt,
     this.lastSuccessCurrent = false,
     this.probeKeys = const {},
+    this.probeAddressKeys,
     this.location,
     this.eligibility,
     this.dnsTunnel = false,
@@ -3359,6 +3365,10 @@ final class SubscriptionNode {
       probeKeys: {
         for (final key in value['probeKeys'] as List? ?? const [])
           if (key is String) key,
+      },
+      probeAddressKeys: switch (value['probeAddressKeys']) {
+        final List keys => keys.whereType<String>().toSet(),
+        _ => null,
       },
       groups: (value['groups'] as List<Object?>? ?? const [])
           .map(
@@ -3394,6 +3404,14 @@ final class SubscriptionNode {
   // The hosts a probe dials and the SNI its handshake names: tests that
   // share one are spaced (hashed on Apple platforms).
   final Set<String> probeKeys;
+  // Those of probeKeys that are hosts and addresses. Null for a server Apple
+  // platforms saved before this existed, until its next refresh or edit.
+  final Set<String>? probeAddressKeys;
+
+  /// The keys a test of type [protocol] waits for and holds.
+  Set<String> keysOfProbe(String protocol) => probeSendsHandshake(protocol)
+      ? probeKeys
+      : probeAddressKeys ?? probeKeys;
   final ParsedServerLocation? location;
   final String? eligibility;
   // A DNS tunnel (XDNS): the domain names the resolvers of the outbound whose

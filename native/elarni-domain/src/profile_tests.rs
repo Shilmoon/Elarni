@@ -5398,6 +5398,71 @@ fn probe_lanes_follow_chains_and_freedom_helpers() {
     );
 }
 
+/// A direct TCP or ICMP test sends no handshake, so its lanes are the hosts and addresses alone.
+#[test]
+fn probe_address_lanes_leave_out_the_names_only_a_handshake_sends() {
+    let check = |config: Value, expected: &[&str]| {
+        let addresses = crate::profile::profile_address_lanes(&config).unwrap();
+        assert_eq!(addresses, expected);
+        let all = lanes(config);
+        assert!(addresses.iter().all(|lane| all.contains(lane)), "{all:?}");
+    };
+    let tls = |address: &str, name: &str| {
+        json!({"protocol": "vless", "settings": {"address": address, "port": 443},
+            "streamSettings": {"security": "tls", "tlsSettings": {"serverName": name}}})
+    };
+    check(
+        json!({"outbounds": [tls("192.0.2.1", " Shared.Example ")]}),
+        &["192.0.2.1"],
+    );
+    // The name is also the dialed host: it stays, as the host.
+    check(
+        json!({"outbounds": [tls("Edge.Example", "edge.example")]}),
+        &["edge.example"],
+    );
+    check(
+        json!({"outbounds": [{"protocol": "vmess", "settings": {"vnext": [{"address": "Host.Example", "port": 443}]},
+            "streamSettings": {"security": "tls"}}]}),
+        &["host.example"],
+    );
+    check(
+        json!({"outbounds": [{"protocol": "shadowquic",
+            "settings": {"address": "192.0.2.4", "port": 443, "serverName": "cover.example"}}]}),
+        &["192.0.2.4"],
+    );
+    // One server's name is another one's host.
+    check(
+        json!({"outbounds": [tls("192.0.2.1", "b.example"), tls("b.example", "c.example")]}),
+        &["192.0.2.1", "b.example"],
+    );
+    // Static addresses and the download host of XHTTP are dialed too.
+    check(
+        json!({
+            "dns": {"hosts": {"up.example": "192.0.2.10", "down.example": ["192.0.2.20", "2001:DB8::20"]}},
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {"address": "up.example", "port": 443},
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "reality",
+                    "realitySettings": {"serverName": "up-sni.example"},
+                    "xhttpSettings": {"extra": {"downloadSettings": {
+                        "address": "down.example", "port": 443, "security": "tls",
+                        "tlsSettings": {"serverName": "down-sni.example"}
+                    }}}
+                }
+            }]
+        }),
+        &[
+            "192.0.2.10",
+            "192.0.2.20",
+            "2001:db8::20",
+            "down.example",
+            "up.example",
+        ],
+    );
+}
+
 #[test]
 fn probe_lanes_cover_wireguard_peers_xhttp_download_and_static_addresses() {
     // WireGuard and AmneziaWG dial each peer, never the tunnel interface addresses.

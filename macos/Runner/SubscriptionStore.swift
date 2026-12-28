@@ -1560,6 +1560,14 @@ final class SubscriptionStore {
     return node.probeKeys.map(Set.init)
   }
 
+  /// The persisted lanes a test without a handshake (TCP, ICMP) uses, with no Keychain read; `nil` for records saved
+  /// before `probeAddressKeys` existed, whose tests keep every lane.
+  func persistedAddressKeys(nodeID: String) -> Set<String>? {
+    guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }) else { return nil }
+    if node.format == "telegram" { return [] }
+    return node.probeAddressKeys.map(Set.init)
+  }
+
   /// The server's persisted hashed pacing lanes, with no Keychain read; falls back to legacy `probeKey`
   /// when saved before `probeKeys`, or empty when absent or Telegram.
   func pacingKeys(nodeID: String) -> Set<String> {
@@ -2974,7 +2982,7 @@ final class SubscriptionStore {
       transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
       groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
       ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
-      manualName: provider == nil ? nil : node.name, probeKeys: facts.probeKeys.sorted(), xdns: facts.xdns ? true : nil,
+      manualName: provider == nil ? nil : node.name, probeKeys: facts.probeKeys.sorted(), probeAddressKeys: facts.addressKeys.sorted(), xdns: facts.xdns ? true : nil,
       serverRouting: node.serverRouting, policyFacts: try requestNodeFacts([(node.format, node.outbound)]).first)
   }
 
@@ -3464,6 +3472,7 @@ final class SubscriptionStore {
             lastSuccessRevision: nodePlan["lastSuccessRevision"] as? String,
             lastSuccessSession: nodePlan["lastSuccessSession"] as? String,
             probeKeys: facts.probeKeys.sorted(),
+            probeAddressKeys: facts.addressKeys.sorted(),
             xdns: facts.xdns ? true : nil,
             feedIndex: feedIndex,
             serverRouting: parsedNode.serverRouting,
@@ -3519,6 +3528,7 @@ final class SubscriptionStore {
             lastSuccessRevision: previous.lastSuccessRevision,
             lastSuccessSession: previous.lastSuccessSession,
             probeKeys: facts.probeKeys.sorted(),
+            probeAddressKeys: facts.addressKeys.sorted(),
             xdns: facts.xdns ? true : nil,
             feedIndex: position,
             serverRouting: parsedNode.serverRouting,
@@ -3951,6 +3961,7 @@ final class SubscriptionStore {
       lastSuccessRevision: old.lastSuccessRevision,
       lastSuccessSession: old.lastSuccessSession,
       probeKeys: facts.probeKeys.sorted(),
+      probeAddressKeys: facts.addressKeys.sorted(),
       xdns: facts.xdns ? true : nil,
       feedIndex: old.feedIndex,
       serverRouting: edit.serverRouting,
@@ -4122,6 +4133,7 @@ final class SubscriptionStore {
         ]
         // Only an XDNS server carries the key, so every other server's map is as before.
         if node.xdns == true { map["dnsTunnel"] = true }
+        if let keys = node.probeAddressKeys { map["probeAddressKeys"] = keys }
         return map
       },
     ]
@@ -5184,6 +5196,9 @@ private struct SubscriptionNode: Codable {
   /// Its probes' lanes (`probeKeys(outbound:)`, hashed): computed at import, refresh and edit, so a
   /// snapshot reads no Keychain item. Nil in records saved before it until their next refresh.
   var probeKeys: [String]? = nil
+  /// Those of `probeKeys` that are hosts and addresses, without the names only a handshake sends. Nil in records saved
+  /// before it until their next refresh or edit.
+  var probeAddressKeys: [String]? = nil
   /// True when its own outbound reaches it through XDNS resolvers (`storedEndpointFacts`), computed with `probeKeys`;
   /// nil otherwise, and in records saved before it.
   var xdns: Bool? = nil

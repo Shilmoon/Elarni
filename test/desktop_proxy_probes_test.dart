@@ -563,6 +563,59 @@ void main() {
     }
   });
 
+  // A provider's own outbounds come before the app's, and a freedom one with a
+  // redirect has an address, which every test reserved on it would share.
+  for (final (outbounds, neutral) in [
+    ([{'tag': 'direct', 'protocol': 'freedom'}, {'tag': 'other', 'protocol': 'freedom'}], 'direct'),
+    ([
+      {'tag': 'own', 'protocol': 'freedom', 'settings': {'redirect': '192.0.2.99:443'}},
+      {'tag': 'direct', 'protocol': 'freedom'},
+      {'tag': 'block', 'protocol': 'blackhole'},
+    ], 'block'),
+  ])
+  test('a TCP test beside the running core reserves its addresses on $neutral, a proxy test its name too', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final reserved = <Object?>[];
+    final fixture = await connectedProxy(
+      session: 'core-1',
+      livenessTargets: const [],
+      compiled: (_) => {
+        'outbounds': [
+          {'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}},
+          ...outbounds,
+        ],
+      },
+      endpointsFor: (node) => [
+        if (node == 'node-b')
+          {'host': '127.0.0.1', 'port': server.port, 'addressPath': '/outbounds/0/settings/servers/0/address', 'physical': true, 'supportsTcpProbe': true},
+      ],
+      domainSync: (operation, payload) => operation == 'profileEndpoints'
+          ? {'endpoints': const [], 'probeLanes': ['127.0.0.1', 'one.example'], 'probeAddressLanes': ['127.0.0.1']}
+          : liveDomain(operation, payload),
+      onCore: (request, _) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        if (request['method'] == 'reserveProbeStart') {
+          reserved.add([catalogMap(payload['target'])['outboundTag'], payload['keys']]);
+          return {'success': true, 'data': {'permitId': 'permit-${reserved.length}'}};
+        }
+        return {'success': true, 'data': {'delay': 5}};
+      },
+    );
+    await fixture.proxy.request('connect');
+    for (final type in ['tcp', 'proxy']) {
+      final result = await fixture.proxy.request('pingNode', {
+        'nodeId': 'node-b', 'protocol': type, 'timeout': 5, 'method': 'GET', 'mode': 'default',
+        'url': 'https://check.test/', 'expectedStatus': 204, 'expectedBody': '',
+      });
+      expect(result['status'], 'success', reason: type);
+    }
+    expect(reserved, [
+      [neutral, ['127.0.0.1']],
+      [neutral, ['127.0.0.1', 'one.example']],
+    ]);
+  });
+
   test('a server pick still waits for a recovery health check', () async {
     final hanging = Completer<void>(), release = Completer<void>();
     var killed = false;

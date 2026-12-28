@@ -1254,6 +1254,7 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
             "schemaVersion": 1,
             "endpoints": found.endpoints,
             "probeLanes": found.probe_lanes,
+            "probeAddressLanes": found.probe_address_lanes,
             "dnsSections": found.dns_sections,
         }));
     }

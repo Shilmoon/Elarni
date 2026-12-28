@@ -206,6 +206,7 @@ extension _ProxyProbes on DesktopProxy {
       releasePermit = await _acquireExternalProbePermit(
         catalog,
         id,
+        handshake: probeSendsHandshake(protocol),
         automatic: automatic,
         generation: generation,
         manualProbe: manualProbe,
@@ -464,9 +465,13 @@ extension _ProxyProbes on DesktopProxy {
 
   List<String> _normalizedExternalProbeKeys(
     DesktopCatalog catalog,
-    String nodeId,
-  ) {
-    final raw = catalog.probeLanes(catalog.node(nodeId));
+    String nodeId, {
+    required bool handshake,
+  }) {
+    final raw = catalog.probeLanes(
+      catalog.node(nodeId),
+      handshake: handshake,
+    );
     final out = <String>[];
     final seen = <String>{};
     for (final item in raw) {
@@ -517,6 +522,7 @@ extension _ProxyProbes on DesktopProxy {
   Future<Future<void> Function()?> _acquireExternalProbePermit(
     DesktopCatalog catalog,
     String nodeId, {
+    required bool handshake,
     required bool automatic,
     required int generation,
     int? manualProbe,
@@ -526,7 +532,11 @@ extension _ProxyProbes on DesktopProxy {
   }) async {
     final session = _coreSessionId;
     if (_state != 'connected' || session == null) return null;
-    final keys = _normalizedExternalProbeKeys(catalog, nodeId);
+    final keys = _normalizedExternalProbeKeys(
+      catalog,
+      nodeId,
+      handshake: handshake,
+    );
     final target = _externalProbeTarget(catalog, nodeId, keys);
     if (target == null) throw desktopError('probe_scheduler_closed');
     final queue = Stopwatch()..start();

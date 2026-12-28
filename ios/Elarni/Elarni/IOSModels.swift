@@ -4,6 +4,8 @@ struct ServerNode: Identifiable {
   var probeKeys: Set<String> {
     Set(raw["probeKeys"] as? [String] ?? [])
   }
+  /// Those of `probeKeys` that are hosts and addresses; nil for a record saved before it.
+  var probeAddressKeys: Set<String>? { (raw["probeAddressKeys"] as? [String]).map(Set.init) }
   let raw: [String: Any]
   let subscriptionID: String
   var id: String { raw["id"] as? String ?? "" }

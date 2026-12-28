@@ -1723,6 +1723,10 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
             "hop.example"
         ])
     );
+    assert_eq!(
+        reply["probeAddressLanes"],
+        json!(["192.0.2.9", "hop.example"])
+    );
 
     let (status, response) = ffi(
         "profileEndpoints",

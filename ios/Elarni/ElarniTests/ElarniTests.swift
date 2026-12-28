@@ -8117,6 +8117,41 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
   }
 
+  /// TCP tests send no TLS name, so servers of one name are tested together; proxy tests of them stay 0.5 s apart.
+  func testTCPTestsOfOneNameStartTogether() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let previous = model.preferences
+    // Nothing listens there: every test ends at once, as refused.
+    let links = try (0..<6).map {
+      "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:\(try DarwinNetworkProbe.freePort())?security=tls&sni=one.example#Named%20\($0)"
+    }
+    let group = try await importLocal(model, links.joined(separator: "\n"))
+    addTeardownBlock { @MainActor in
+      try? model.savePreferences(previous)
+      for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
+    }
+    let name = "one-name"
+    // The simulator has one loopback address, so each server gets a key of its own in its place.
+    let servers = group.nodes.enumerated().map { index, node in
+      var raw = node.raw
+      raw["probeKeys"] = ["address-\(index)", name]
+      raw["probeAddressKeys"] = ["address-\(index)"]
+      return ServerNode(raw: raw, subscriptionID: node.subscriptionID)
+    }
+    XCTAssertEqual(servers.count, 6)
+    var preferences = previous
+    preferences.probeMode = "tcp"
+    try model.savePreferences(preferences)
+    let started = ProcessInfo.processInfo.systemUptime
+    model.testServers(servers)
+    while model.probes.count < 6, ProcessInfo.processInfo.systemUptime - started < 10 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(model.probes.count, 6)
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 2, "six tests of one name, 0.5 s apart, take 2.5 s")
+    XCTAssertEqual(model.probeStarts.earliestStart([name]), -.infinity, "a TCP test held the name")
+  }
+
   func testIOSProbeModeSpacingLegacyKeysAndDeadline() async throws {
     // 1. prepareProbe forwards "mode" so libXray budgets doubleModeGap (500 ms) on op.ctx.
     let prepare = IOSAppModel.prepareProbePayload(["timeout": 5, "mode": "double"], operationID: "op-1")
@@ -8180,6 +8215,13 @@ final class ElarniTests: XCTestCase {
       XCTFail("expected deadline failure after oversleeping")
     } catch AutomationFailure.deadline {}
     XCTAssertEqual(model.probeStarts.earliestStart(keys), earliestBefore, accuracy: 1e-6)
+
+    // A test without a handshake (TCP, ICMP) waits for the address alone; a record saved before it was told apart keeps all.
+    XCTAssertEqual(model.pacingKeys(for: node, handshake: false), [probeFingerprint("192.0.2.1")])
+    XCTAssertEqual(keys, [probeFingerprint("192.0.2.1"), probeFingerprint("example.com")])
+    var older = node.raw
+    older.removeValue(forKey: "probeAddressKeys")
+    XCTAssertEqual(model.pacingKeys(for: ServerNode(raw: older, subscriptionID: node.subscriptionID), handshake: false), keys)
 
     // 4. Legacy profile without persisted probeKeys resolves full address + SNI pacing keys.
     let fixture = try CatalogFixture()

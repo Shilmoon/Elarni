@@ -1231,6 +1231,92 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	}
 }
 
+// While the VPN runs, the desktop app reserves the start of every test of another server on an
+// outbound without a host (a freedom or a blackhole one), and names what the test dials itself.
+func TestReservationsOnHostlessOutboundPaceByCallerKeys(t *testing.T) {
+	sched, clock := newTestProbeScheduler(t, ProbeSchedulerOptions{MaxGlobalConcurrency: 8})
+	sched.UpdateConfigDescriptorsVersioned(`{"outbounds":[
+		{"tag":"proxy","protocol":"vless","settings":{"address":"192.0.2.250"}},
+		{"tag":"direct","protocol":"freedom"},
+		{"tag":"moved","protocol":"freedom","settings":{"redirect":"192.0.2.99:443"}}]}`, 1)
+	var held []string
+	reserve := func(tag string, keys ...string) error {
+		t.Helper()
+		noWait := int64(0)
+		permit, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
+			Session: "sess", Target: &ProbeReserveTarget{OutboundTag: tag}, Keys: keys, MaxQueueWaitMs: &noWait,
+		})
+		if err != nil && !errors.Is(err, ErrProbeQueueTimeout) {
+			t.Fatalf("reserve on %s with %v: %v", tag, keys, err)
+		}
+		if err == nil {
+			held = append(held, permit.PermitID)
+		}
+		return err
+	}
+	next := func() {
+		for _, id := range held {
+			sched.release(id)
+		}
+		held = nil
+		clock.Advance(DefaultProbeKeySpacing)
+	}
+
+	// Different addresses and names start together, up to the global limit.
+	for i := range 8 {
+		if err := reserve("direct", fmt.Sprintf("192.0.2.%d", i), fmt.Sprintf("s%d.example", i)); err != nil {
+			t.Fatalf("server %d waited for a server it shares nothing with: %v", i, err)
+		}
+	}
+	if err := reserve("direct", "192.0.2.8", "s8.example"); err == nil {
+		t.Fatal("a ninth probe passed the global limit")
+	}
+	next()
+
+	// A shared address or name keeps its 500 ms and its two at a time.
+	for _, shared := range []string{"192.0.2.1", "shared.example"} {
+		if err := reserve("direct", shared, "a.example"); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(DefaultProbeKeySpacing - time.Millisecond)
+		if err := reserve("direct", shared, "b.example"); err == nil {
+			t.Fatalf("a second start on %s within 500 ms", shared)
+		}
+		clock.Advance(time.Millisecond)
+		if err := reserve("direct", shared, "b.example"); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(DefaultProbeKeySpacing)
+		if err := reserve("direct", shared, "c.example"); err == nil {
+			t.Fatalf("a third probe on %s beside two", shared)
+		}
+		next()
+	}
+
+	// Without keys of the caller the outbound's own stand-in paces.
+	if err := reserve("direct"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserve("direct"); err == nil {
+		t.Fatal("two reservations without any key started together")
+	}
+	next()
+
+	// The keys the outbound's configuration names are always added.
+	for _, target := range []struct{ tag, host string }{{"proxy", "192.0.2.250"}, {"moved", "192.0.2.99"}} {
+		if err := reserve(target.tag, "x.example"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reserve("direct", target.host); err == nil {
+			t.Fatalf("the host of %s was not reserved with the caller's key", target.tag)
+		}
+		next()
+	}
+	if got := sched.staticDescriptorKeys("direct"); !slices.Equal(got, []string{"outbound:direct"}) {
+		t.Fatalf("a reservation changed the outbound's keys: %v", got)
+	}
+}
+
 // Regression for P1 Finding #2: PingRunningCore and TransferRunningCore MUST route through
 // coreProbeScheduler, sharing 500 ms spacing and concurrency caps with external permits and
 // starting per-request timeouts / transfer limits strictly AFTER admission.

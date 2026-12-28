@@ -4768,11 +4768,16 @@ struct NativeControlChecks {
     let subscriptions = store.snapshot()["subscriptions"] as! [[String: Any]]
     guard let nodes = subscriptions.first(where: { $0["id"] as? String == id })?["nodes"] as? [[String: Any]],
           let node = nodes.first(where: { $0["name"] as? String == "Ping" })?["id"] as? String else { throw Failure(message: "ping fixture import") }
+    _ = try await store.registerProfiles(
+      "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:\(UInt16(bigEndian: address.sin_port))?security=tls&sni=one.example#Named")
+    _ = try await store.refresh(id: id)
+    guard let named = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap({ $0["nodes"] as? [[String: Any]] ?? [] })
+      .first(where: { $0["name"] as? String == "Named" })?["id"] as? String else { throw Failure(message: "ping fixture with a name") }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
-    func ping(_ pingProtocol: String) async throws -> [String: Any] {
-      try await messenger.call("pingNode", arguments: ["nodeId": node, "protocol": pingProtocol,
+    func ping(_ pingProtocol: String, _ server: String? = nil) async throws -> [String: Any] {
+      try await messenger.call("pingNode", arguments: ["nodeId": server ?? node, "protocol": pingProtocol,
         "method": "GET", "mode": "default", "timeout": 5, "url": ""])
     }
     var pingClock = 100.0
@@ -4786,6 +4791,20 @@ struct NativeControlChecks {
     guard pingClock >= 100.5 - 1e-6 else {
       throw Failure(message: "manual pingNode did not space consecutive probes via shared probeStarts: \(pingClock)")
     }
+    // A TCP test sends no name: it waits only for the address, as Dart starts it, and holds only that.
+    let name: Set<String> = [probeFingerprint("one.example")]
+    pingClock = 200
+    controller.probeStarts.started(name, at: pingClock)
+    _ = try await ping("tcp", named)
+    guard pingClock == 200 else { throw Failure(message: "a TCP test waited for a name it does not send: \(pingClock)") }
+    pingClock = 300
+    _ = try await ping("tcp", named)
+    guard pingClock == 300, controller.probeStarts.earliestStart(name) <= 300 else {
+      throw Failure(message: "a TCP test held a name it does not send")
+    }
+    // A proxy test of the same server right after it still waits for the address.
+    try await controller.spaceProbe(named)
+    guard abs(pingClock - 300.5) < 1e-6 else { throw Failure(message: "a proxy test did not wait after a TCP test: \(pingClock)") }
     do { _ = try await ping("proxy"); throw Failure(message: "proxy ping accepted an empty test URL") }
     catch let failure as Failure where failure.message == "pingNode: operation_failed" {}
     print("PASS TCP ping needs no test URL; proxy ping still requires one")

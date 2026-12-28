@@ -99,6 +99,60 @@
       ]
     },
     {
+      "name": "spacing_tcp_and_proxy_tests_share_the_address_not_the_name",
+      "kind": "spacing",
+      "steps": [
+        {"op": "start", "nowMs": 0, "keys": ["192.0.2.1"]},
+        {"op": "check", "nowMs": 100, "keys": ["192.0.2.1", "sni-shared.example"], "expectDelayMs": 400},
+        {"op": "check", "nowMs": 100, "keys": ["192.0.2.2", "sni-shared.example"], "expectDelayMs": 0},
+        {"op": "start", "nowMs": 100, "keys": ["192.0.2.2", "sni-shared.example"]},
+        {"op": "check", "nowMs": 200, "keys": ["192.0.2.2"], "expectDelayMs": 400},
+        {"op": "check", "nowMs": 200, "keys": ["192.0.2.3"], "expectDelayMs": 0},
+        {"op": "start", "nowMs": 200, "keys": ["192.0.2.3"]},
+        {"op": "check", "nowMs": 300, "keys": ["192.0.2.4", "sni-shared.example"], "expectDelayMs": 300}
+      ]
+    },
+    {
+      "name": "lanes_tcp_batch_waits_for_addresses_only",
+      "kind": "lanes",
+      "items": [{"id": "t1", "keys": ["192.0.2.1"]}, {"id": "t2", "keys": ["192.0.2.2"]}, {"id": "t3", "keys": ["192.0.2.3"]}, {"id": "t4", "keys": ["192.0.2.1"]}, {"id": "t5", "keys": ["192.0.2.1"]}],
+      "steps": [
+        {"op": "next", "nowMs": 0, "expectId": "t1"},
+        {"op": "next", "nowMs": 0, "expectId": "t2"},
+        {"op": "next", "nowMs": 0, "expectId": "t3"},
+        {"op": "next", "nowMs": 0, "expectId": null},
+        {"op": "nextDelay", "nowMs": 0, "expectDelayMs": 500},
+        {"op": "next", "nowMs": 500, "expectId": "t4"},
+        {"op": "next", "nowMs": 1000, "expectId": null},
+        {"op": "finish", "keys": ["192.0.2.1"]},
+        {"op": "next", "nowMs": 1000, "expectId": "t5"}
+      ]
+    },
+    {
+      "name": "lanes_proxy_batch_after_a_tcp_batch",
+      "kind": "lanes",
+      "items": [{"id": "p1", "keys": ["192.0.2.1", "sni-shared.example"]}, {"id": "p2", "keys": ["192.0.2.2", "sni-shared.example"]}, {"id": "p3", "keys": ["192.0.2.9", "sni-shared.example"]}],
+      "steps": [
+        {"op": "externalStart", "nowMs": 0, "keys": ["192.0.2.1"]},
+        {"op": "externalStart", "nowMs": 0, "keys": ["192.0.2.2"]},
+        {"op": "next", "nowMs": 100, "expectId": "p3"},
+        {"op": "next", "nowMs": 599, "expectId": null},
+        {"op": "next", "nowMs": 600, "expectId": "p1"},
+        {"op": "next", "nowMs": 600, "expectId": null}
+      ]
+    },
+    {
+      "name": "lanes_tcp_batch_after_a_proxy_batch",
+      "kind": "lanes",
+      "items": [{"id": "t1", "keys": ["192.0.2.1"]}, {"id": "t2", "keys": ["192.0.2.2"]}],
+      "steps": [
+        {"op": "externalStart", "nowMs": 0, "keys": ["192.0.2.1", "sni-shared.example"]},
+        {"op": "next", "nowMs": 100, "expectId": "t2"},
+        {"op": "next", "nowMs": 499, "expectId": null},
+        {"op": "next", "nowMs": 500, "expectId": "t1"}
+      ]
+    },
+    {
       "name": "probe_budget_seconds_and_double_mode_gap",
       "kind": "budget",
       "cases": [

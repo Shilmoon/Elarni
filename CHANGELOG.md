@@ -10,6 +10,17 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Changed
+
+- Direct TCP and ICMP tests of servers that share a TLS name no longer wait for each other: such a test does not send the name. 300
+  servers with one name are tested in seconds instead of two and a half minutes, also at launch. Tests of one address, and all
+  proxy tests, stay 0.5 s apart. iPhone and Mac: a server saved before needs one refresh of its subscription first.
+
+### Fixed
+
+- Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
+  other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed
