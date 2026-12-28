@@ -97,10 +97,10 @@ func TestAnAnswerCountsAlthoughASendFollowsIt(t *testing.T) {
 // The same at the last moment, between the last look and the verdict.
 func TestAnAnswerAtTheVerdictCountsAlthoughASendFollowsIt(t *testing.T) {
 	inBubble(t, false, 0, func(t *testing.T, d *doubted) {
-		start, late := time.Now(), false
+		var late atomic.Bool
+		start := time.Now()
 		d.CarrierDoubt.probe.Route = func() RouteState { // read last before the verdict
-			if !late && time.Since(start) > testSilence+testPatience/2 {
-				late = true
+			if time.Since(start) > testSilence+testPatience/2 && late.CompareAndSwap(false, true) {
 				d.received.Add(1)
 				d.Sent()
 			}
@@ -108,8 +108,8 @@ func TestAnAnswerAtTheVerdictCountsAlthoughASendFollowsIt(t *testing.T) {
 		}
 		d.Sent()
 		time.Sleep(testSilence + testPatience + time.Millisecond)
-		if !late || d.Frozen() {
-			t.Fatalf("the answer came %v, frozen %v", late, d.isFrozen())
+		if !late.Load() || d.Frozen() {
+			t.Fatalf("the answer came %v, frozen %v", late.Load(), d.isFrozen())
 		}
 	})
 }
