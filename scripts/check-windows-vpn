@@ -141,6 +141,19 @@ def http_target(address, port, expect_success=True, expected_body=None):
     assert good == expect_success, 'Unexpected traffic result for synthetic ' + address
 
 
+def finish_request(connection):
+    """The answer to a request whose first line was sent before; nothing when the connection was ended."""
+    answer = b''
+    with connection:
+        try:
+            connection.sendall(b'\r\n')
+            while chunk := connection.recv(65536):
+                answer += chunk
+        except ConnectionError:
+            pass
+    return answer
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     content = body
     def do_GET(self):
@@ -711,10 +724,13 @@ try:
                     dns_probe(False)
             broker.stdin.close()
         elif mode == 'per-app-reload':
-            # A per-app change goes to the running tunnel: the adapter and the elevated owner stay, and so
-            # does a connection that is open, on the route it has.
+            # A change of the rules goes to the running tunnel: the adapter and the elevated owner stay. An open
+            # connection that the new rules block is ended, and one whose route they leave as it is goes on.
             index = powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex")
-            held = socket.create_connection(('198.18.0.1', http_server.server_port), timeout=5)
+            moved, kept = (socket.create_connection((address, http_server.server_port), timeout=5) for address in ('198.18.0.1', '2001:db8::1'))
+            for address, connection in (('198.18.0.1', moved), ('2001:db8::1', kept)):
+                connection.sendall(b'GET /synthetic-fixture HTTP/1.0\r\n')
+                http_target(address, http_server.server_port)  # one after it was answered, so the core has routed it
             changed = json.loads(json.dumps(current))
             changed['outbounds'].append({'tag': 'block', 'protocol': 'blackhole'})
             changed['routing'] = {'rules': [{'type': 'field', 'ip': ['198.18.0.1/32'], 'outboundTag': 'block'}]}
@@ -722,15 +738,10 @@ try:
             assert reloaded.get('helperPid', ready['helperPid']) == ready['helperPid'], 'The reload replaced the elevated owner'
             http_target('198.18.0.1', http_server.server_port, False)
             http_target('2001:db8::1', http_server.server_port)
-            held.sendall(b'GET /synthetic-fixture HTTP/1.0\r\n\r\n')
-            answer = b''
-            while True:
-                chunk = held.recv(65536)
-                if not chunk:
-                    break
-                answer += chunk
-            held.close()
-            assert answer.endswith(body), 'The reload cut an open connection: ' + repr(answer)
+            answer = finish_request(moved)
+            assert answer == b'', 'A connection went on that the new rules block: ' + repr(answer)
+            answer = finish_request(kept)
+            assert answer.endswith(body), 'The reload cut a connection that its rules leave alone: ' + repr(answer)
             # More than rules and their outbounds: refused, and the tunnel routes as before.
             try:
                 request(broker, 'reloadVPN', {'configJSON': json.dumps(changed), **options, 'memoryLimitMB': 128})
