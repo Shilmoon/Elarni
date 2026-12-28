@@ -94,6 +94,7 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
     }
     companion object {
         const val MAX_BYTES = 12 * 1024 * 1024
+        private const val PIECE = 64 * 1024
         /** A free name beside [file] under which it stays when another takes its place, as on the desktops and Apple systems. */
         internal fun aside(file: File, now: Instant = Instant.now()): File {
             val stamp = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC).format(now)
@@ -130,8 +131,8 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
             cipher.updateAAD(aad)
-            val encrypted = cipher.doFinal(plain)
-            return "RVAD1".toByteArray(Charsets.US_ASCII) + cipher.iv + encrypted
+            val header = "RVAD1".toByteArray(Charsets.US_ASCII) + cipher.iv
+            return header.copyOf(header.size + plain.size + 16).also { cipher.finish(plain, 0, it, header.size) }
         }
         /** Checks the header before asking for [key], so a damaged file reads as corrupt, not locked. */
         fun unseal(bytes: ByteArray, aad: ByteArray, key: () -> SecretKey): ByteArray {
@@ -139,7 +140,16 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(5, 17)))
             cipher.updateAAD(aad)
-            return cipher.doFinal(bytes.copyOfRange(17, bytes.size))
+            // Nothing is returned, so nothing is read, before the last call has checked the tag.
+            return ByteArray(bytes.size - 33).also { cipher.finish(bytes, 17, it, 0) }
+        }
+        /** What one [Cipher.doFinal] makes of [input] from [from] on, into [output] at [at]. The Keystore's cipher takes a call's
+         *  input in parts of its own and joins all of their outputs anew for each, so one call took time by the square of the size. */
+        private fun Cipher.finish(input: ByteArray, from: Int, output: ByteArray, at: Int) {
+            var read = from; var written = at
+            while (input.size - read > PIECE) { written += update(input, read, PIECE, output, written); read += PIECE }
+            written += doFinal(input, read, input.size - read, output, written)
+            check(written == output.size)
         }
     }
 }

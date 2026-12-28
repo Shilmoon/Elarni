@@ -461,6 +461,38 @@ class AndroidE2E {
         file.delete()
         keys.deleteEntry("${context.packageName}.$name.v1")
     }
+    /** The Keystore's own cipher takes a large catalog in pieces; the version before gave it the whole one in one call. */
+    @Test fun e_aLargeCatalogOpensInTheVersionBeforeAndBack() {
+        val context = ui.activity; val name = "e2e-${System.nanoTime()}"; val alias = "${context.packageName}.$name.v1"; val aad = alias.toByteArray()
+        val store = EncryptedStore(context, name); val file = File(context.noBackupFilesDir, "$name.v1.enc")
+        fun cipher(mode: Int, sealed: ByteArray? = null) = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding").apply {
+            val key = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(alias, null)
+            if (sealed == null) init(mode, key) else init(mode, key, javax.crypto.spec.GCMParameterSpec(128, sealed.copyOfRange(5, 17)))
+            updateAAD(aad)
+        }
+        try {
+            // {"text":"..."} takes 11 bytes: catalogs at the edges of a piece and one of 1.5 MB.
+            for (size in listOf(11, 65_535, 65_536, 65_537, 1_500_000)) {
+                val value = obj("text" to "a".repeat(size - 11)); val plain = value.toString().toByteArray()
+                assertEquals(size, plain.size)
+                store.save(value)
+                assertEquals("$size bytes", value.toString(), store.load().toString())
+                val sealed = file.readBytes()
+                assertArrayEquals("$size bytes in the version before", plain, cipher(javax.crypto.Cipher.DECRYPT_MODE, sealed).doFinal(sealed.copyOfRange(17, sealed.size)))
+                val before = cipher(javax.crypto.Cipher.ENCRYPT_MODE)
+                file.writeBytes("RVAD1".toByteArray() + before.iv + before.doFinal(plain))
+                assertEquals("$size bytes from the version before", value.toString(), store.load().toString())
+            }
+            val good = file.readBytes()
+            for (bad in listOf(good.clone().also { it[17 + 65_536] = (it[17 + 65_536].toInt() xor 1).toByte() }, good.copyOf(good.size - 1), good.copyOf(17 + 2 * 65_536))) {
+                file.writeBytes(bad)
+                assertEquals("${bad.size} bytes", "storage_corrupt", expectFailure { store.load() })
+            }
+        } finally {
+            file.delete()
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
+        }
+    }
     private fun setAside(file: File) = file.parentFile!!.listFiles { it: File -> it.name.startsWith("${file.nameWithoutExtension}.unreadable-") }!!.toList()
     @Test fun e_aRefusedSettingCostsOnlyItself() {
         val store = EncryptedStore(ui.activity)
