@@ -684,11 +684,6 @@ extension _ProxyProbes on DesktopProxy {
   }) {
     final node = catalog.node(id);
     final revision = node['configurationRevision'] ?? id;
-    // Servers that left the catalog leave their entries behind.
-    if (_probeTargets.length > catalog.serverCount) {
-      final shown = catalog.serverIds;
-      _probeTargets.removeWhere((id, _) => !shown.contains(id));
-    }
     final known = _probeTargets[id];
     if (known != null && known.revision == revision) return known.target;
     void forget(Object _) {

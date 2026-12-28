@@ -287,7 +287,7 @@ void main() {
       {
         ...DesktopCatalog.empty(), 'version': 2, 'revision': 1, 'policyBindings': <Object?>[], 'selectedNodeId': 'plain',
         'subscriptions': [
-          {'id': 'a', 'name': 'A', 'format': 'source', 'status': 'ready', 'hiddenNodes': <Object?>[], 'nodes': [
+          {'id': 'a', 'name': 'A', 'url': 'https://provider.test/a', 'format': 'source', 'status': 'ready', 'hiddenNodes': <Object?>[], 'nodes': [
             server('plain', [vless('proxy', '192.0.2.1', 1081)]),
             server('chained', [vless('proxy', '192.0.2.2', 1082, through: 'entry'), vless('entry', '192.0.2.3', 1083)]),
             server('named', [vless('proxy', 'named.example.test', 1084)]),
@@ -313,7 +313,7 @@ void main() {
     });
     // One subscription has the route, the other none.
     catalog.data['assignments'] = {'a': route};
-    var committed = copyCatalog(catalog.data), revision = 1;
+    var committed = copyCatalog(catalog.data), revision = 1, named = '192.0.2.4';
     final dialed = <String>[];
     final proxy = DesktopProxy(
       corePath: 'unused-core', domainPath: liveDomainPath, domainSync: liveDomain, releaseCheckpoint: PolicyReleaseCheckpoint.groups, livenessTargets: const [],
@@ -328,7 +328,7 @@ void main() {
         'success': true,
         'data': switch (request['method']) {
           'policyCapabilities' => {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0},
-          'profileHostMappings' => {'named.example.test': {'addresses': ['192.0.2.4']}},
+          'profileHostMappings' => {'named.example.test': {'addresses': [named]}},
           'importClientProfiles' => {'profiles': [server('edited', [vless('proxy', '192.0.2.7', 1087)])]},
           _ => <String, Object?>{},
         },
@@ -345,6 +345,18 @@ void main() {
     dialed.clear();
     await test('member');
     expect(dialed, ['192.0.2.7:1087']);
+    // So is one that was hidden while its route's DNS changed.
+    await test('named');
+    await proxy.request('deleteNode', {'nodeId': 'named'});
+    await proxy.request('updateRoutingProfile', {
+      'id': route, 'policy': catalog.route(route!)['policy'],
+      'content': jsonEncode({'Name': 'Work', 'GlobalProxy': 'true', 'DnsHosts': {'named.example.test': '192.0.2.9'}}),
+    });
+    named = '192.0.2.9';
+    await proxy.request('showNode', {'nodeId': 'named'});
+    dialed.clear();
+    await test('named');
+    expect(dialed, ['192.0.2.9:1084']);
   });
 
   // Above 2,048 servers the remembered ones were all dropped, over and over.

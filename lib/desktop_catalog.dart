@@ -1598,18 +1598,6 @@ final class DesktopCatalog {
     return held();
   }
 
-  /// How many servers are shown.
-  int get serverCount => [
-    for (final Map source in data['subscriptions'] as List? ?? const [])
-      (source['nodes'] as List? ?? const []).length,
-  ].fold(0, (sum, count) => sum + count);
-
-  /// The ids of the shown servers.
-  Set<Object?> get serverIds => {
-    for (final Map source in data['subscriptions'] as List? ?? const [])
-      for (final Map node in source['nodes'] as List? ?? const []) node['id'],
-  };
-
   void putSource(CatalogMap value) {
     final items = sources;
     final index = items.indexWhere((item) => item['id'] == value['id']);
