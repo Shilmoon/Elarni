@@ -1284,7 +1284,7 @@ class Repository(private val app: ElarniApplication) {
         runCatching { Native.call("setLogLevel", obj("level" to catalog.settings.string("logLevel", "warning"))) }
         // The DNS tunnel labels go with the catalog they describe, read once per change and server revision ([DnsTunnels]).
         val changed = copied != edits
-        val copy = if (!changed) mutable.value.catalog else catalog.data.copy().also { copied = edits }
+        val copy = if (!changed) mutable.value.catalog else catalog.data.copySharingConfigs().also { copied = edits }
         val dnsTunnels = if (!changed) mutable.value.dnsTunnels else engine.dnsTunnels.of(catalog)
         mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
             approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist,
