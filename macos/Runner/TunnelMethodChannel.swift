@@ -3209,12 +3209,14 @@ final class TunnelMethodChannel {
       self.maintenanceTimer = nil
       self.maintenanceWork = Task { @MainActor in
         defer { self.maintenanceWork = nil; self.scheduleMaintenance() }
-        // Snapshot once: wake/startup never replays missed periodic intervals.
+        // Snapshot once: wake/startup never replays missed periodic intervals. What the user refreshed or changed since is
+        // due no more on its turn.
         let subscriptions = store.dueSubscriptions()
         let sources = store.routing.dueManagedSources()
         let geofiles = store.routing.dueGeofiles()
         for id in subscriptions {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.dueSubscriptions().contains(id) else { continue }
           _ = try? await store.refresh(id: id, interactive: false)
           // The window's reload shows the notice, as Windows and Linux show theirs.
           self.channel.invokeMethod("subscriptionsChanged",
@@ -3222,12 +3224,14 @@ final class TunnelMethodChannel {
         }
         for source in sources {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.routing.dueManagedSources().contains(where: { $0 == source }) else { continue }
           try? await Self.$automaticPublication.withValue(true) {
             try await store.routing.refreshManaged(id: source.profileID, sourceID: source.sourceID)
           }
         }
         for id in geofiles {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.routing.dueGeofiles().contains(id) else { continue }
           _ = try? await Self.$automaticPublication.withValue(true) {
             try await store.routing.refreshGeofiles(id: id)
           }

@@ -3168,7 +3168,58 @@ struct NativeControlChecks {
     guard sleepDelays.contains(where: { $0 == 0 }), clockMessenger.subscriptionsChangedCount > beforeClockChanged else {
       throw Failure(message: "clock correction did not replace future timer with immediate refresh (delays=\(sleepDelays))")
     }
-    print("PASS idle maintenance guard, loadManager negative cache, clock/catalog recovery, and stable nextRefreshAt snapshots")
+
+    // 7. A subscription that is due no more when its turn comes in the pass is not asked.
+    let turnDir = dir.appendingPathComponent("turn")
+    try FileManager.default.createDirectory(at: turnDir, withIntermediateDirectories: true)
+    var turnClock = Date(timeIntervalSince1970: 1_800_000_000)
+    try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1,
+      "subscriptions": ["first", "second"].map { id in [
+        "id": id,
+        "providerName": id,
+        "sourceRef": "turn-ref",
+        "nodes": [],
+        "status": "ready",
+        "isLocal": false,
+        "lastSuccessfulFetch": turnClock.addingTimeInterval(-4 * 3600).timeIntervalSinceReferenceDate,
+        "refreshInterval": 4 * 3600,
+        "refreshSchedule": ["nextRefreshAt": turnClock.addingTimeInterval(60).timeIntervalSinceReferenceDate, "retryIndex": 0, "paused": false],
+      ] as [String: Any] },
+    ]).write(to: turnDir.appendingPathComponent("subscriptions-v1.json"))
+    let turnKeychain = FixtureKeychain()
+    turnKeychain.values["turn-ref"] = Data("https://127.0.0.1:1/feed".utf8)
+    let turnStore = try keychainStore(turnDir, group: "TEST.com.elarni.turn-checks", keychain: turnKeychain).store
+    turnStore.now = { turnClock }
+    let turnMessenger = ControlMessenger()
+    let turnController = TunnelMethodChannel(messenger: turnMessenger, defaults: defaults,
+      observesSystem: true, makeSubscriptions: { turnStore }, loadPreferences: { [] })
+    defer { withExtendedLifetime(turnController) {} }
+    turnController.maintenanceNow = { turnClock }
+    var turnWaits = 0
+    turnController.automationSleep = { delay in
+      guard delay > 1 else { return }
+      turnWaits += 1
+      try await Task.sleep(for: .seconds(60))
+    }
+    for _ in 0..<200 where turnWaits == 0 { try await Task.sleep(for: .milliseconds(5)) }
+    // A path report would end the pass.
+    turnController.pathMonitors.forEach { $0.cancel() }
+    try await Task.sleep(for: .milliseconds(25))
+    turnClock.addTimeInterval(120)
+    guard turnWaits > 0, turnStore.dueSubscriptions() == ["first", "second"] else {
+      throw Failure(message: "turn fixture: \(turnStore.dueSubscriptions()) are due after \(turnWaits) waits")
+    }
+    // Between the two, the second one's time moves ahead of the clock again.
+    var turnRefreshes = 0
+    turnMessenger.onSubscriptionsChanged = { turnRefreshes += 1; turnClock.addTimeInterval(-120) }
+    turnWaits = 0
+    turnController.handleSystemClockChange()
+    for _ in 0..<1000 where turnWaits == 0 { try await Task.sleep(for: .milliseconds(5)) }
+    guard turnWaits > 0, turnRefreshes == 1 else {
+      throw Failure(message: "a maintenance pass asked for a subscription that was due no more (\(turnRefreshes) refreshes)")
+    }
+    print("PASS idle maintenance guard, loadManager negative cache, clock/catalog recovery, stable nextRefreshAt snapshots, and a due check at each turn")
   }
 
   // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
@@ -10738,6 +10789,8 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
   /// Errors the handler showed through subscriptionsChanged.
   var notices: [String] = []
   var subscriptionsChangedCount = 0
+  /// Runs as a reload is asked for, between two refreshes of one maintenance pass.
+  var onSubscriptionsChanged: (() -> Void)?
   /// What the handler said about changes that wait for their turn.
   var waits: [Bool] = []
   /// The last call's error, whose details the thrown failure leaves out.
@@ -10753,6 +10806,7 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
       if let error = (call.arguments as? [String: Any])?["error"] as? String {
         notices.append(error)
       }
+      onSubscriptionsChanged?()
     }
   }
   func setMessageHandlerOnChannel(_ channel: String, binaryMessageHandler handler: FlutterBinaryMessageHandler?) -> FlutterBinaryMessengerConnection {

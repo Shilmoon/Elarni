@@ -690,28 +690,7 @@ final class IOSAppModel {
     await restartStoppedCoreIfNeeded()
     await applyRecoveryPlan()
     await followCore()
-    for id in store.dueSubscriptions() {
-      guard foreground, !busy, !Task.isCancelled else { return }
-      await refreshScheduled {
-        _ = try await store.refresh(id: id, interactive: false)
-      }
-    }
-    for item in store.routing.dueManagedSources() {
-      guard foreground, !busy, !Task.isCancelled else { return }
-      await refreshScheduled {
-        try await AutomaticPublication.$active.withValue(true) {
-          try await store.routing.refreshManaged(id: item.profileID, sourceID: item.sourceID)
-        }
-      }
-    }
-    for id in store.routing.dueGeofiles() {
-      guard foreground, !busy, !Task.isCancelled else { return }
-      await refreshScheduled {
-        _ = try await AutomaticPublication.$active.withValue(true) {
-          try await store.routing.refreshGeofiles(id: id)
-        }
-      }
-    }
+    guard await refreshDue(store) else { return }
     // On its own: a notification service that does not answer must not hold recovery.
     if remindersTask == nil {
       remindersTask = Task { [weak self] in
@@ -720,6 +699,37 @@ final class IOSAppModel {
       }
     }
     await recoverIfNeeded()
+  }
+
+  /// Refreshes what is due, one after another. A command may refresh or change the later ones while one downloads, so
+  /// each is looked at again on its turn. False when a command or the end of the pass came first.
+  func refreshDue(_ store: SubscriptionStore) async -> Bool {
+    for id in store.dueSubscriptions() {
+      guard foreground, !busy, !Task.isCancelled else { return false }
+      await refreshScheduled {
+        guard store.dueSubscriptions().contains(id) else { return }
+        _ = try await store.refresh(id: id, interactive: false)
+      }
+    }
+    for item in store.routing.dueManagedSources() {
+      guard foreground, !busy, !Task.isCancelled else { return false }
+      await refreshScheduled {
+        guard store.routing.dueManagedSources().contains(where: { $0 == item }) else { return }
+        try await AutomaticPublication.$active.withValue(true) {
+          try await store.routing.refreshManaged(id: item.profileID, sourceID: item.sourceID)
+        }
+      }
+    }
+    for id in store.routing.dueGeofiles() {
+      guard foreground, !busy, !Task.isCancelled else { return false }
+      await refreshScheduled {
+        guard store.routing.dueGeofiles().contains(id) else { return }
+        _ = try await AutomaticPublication.$active.withValue(true) {
+          try await store.routing.refreshGeofiles(id: id)
+        }
+      }
+    }
+    return true
   }
 
   @ObservationIgnored private var scheduledRefresh: Task<Void, Never>?

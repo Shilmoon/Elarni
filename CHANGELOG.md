@@ -16,6 +16,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   subscription, a routing list or geofiles by itself. With a provider that did not answer, that took up to 30 seconds. On iPhone, iPad
   and Mac, your own refresh or edit of a subscription no longer waits for that update or fails because of it: it replaces the update.
 
+### Fixed
+
+- Mac: Reset device ID while the app updated that subscription by itself kept the provider's answer to the old ID, so the new ID was not
+  sent at once. And a subscription, list or geofile you had just refreshed or switched off could be asked for once more in the same
+  update pass.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed
