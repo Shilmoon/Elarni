@@ -300,7 +300,9 @@ void main() {
       },
       (_, _) async => {}, liveDomain, releaseCheckpoint: PolicyReleaseCheckpoint.groups,
     );
-    catalog.data['settings'] = catalog.settings.copyWith(xrayTunEnabled: true, perAppMode: 'bypass', perAppProcesses: ['/opt/one'], perAppTargets: {'/opt/one': 'node:app'}).toMap();
+    // The library takes only a path of the platform the proxy runs for.
+    final program = Platform.isLinux ? '/opt/one' : r'C:\Apps\one.exe';
+    catalog.data['settings'] = catalog.settings.copyWith(xrayTunEnabled: true, perAppMode: 'bypass', perAppProcesses: [program], perAppTargets: {program: 'node:app'}).toMap();
     final route = catalog.importRouting(jsonEncode({
       'Name': 'Work', 'GlobalProxy': 'true', 'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1', 'DomesticDNSType': 'DoU', 'DomesticDNSIP': '8.8.8.8',
       'DnsHosts': {'named.example.test': '192.0.2.4'},
