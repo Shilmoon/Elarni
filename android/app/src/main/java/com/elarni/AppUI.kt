@@ -550,6 +550,8 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
     LaunchedEffect(activity.interaction.importDestination) {
         activity.interaction.importDestination?.let { destination -> activity.interaction.importDestination = null; primary(destination) }
     }
+    // The effect lives until the next event, and a catalog it held would stay in memory with it.
+    val latestCatalog by rememberUpdatedState(catalog)
     LaunchedEffect(state.event) {
         // The event's own code: a command that worked since may have cleared the state's error, which Troubleshooting shows.
         val opened = activity.interaction.openedEvent ?: state.event.also { activity.interaction.openedEvent = it }
@@ -557,7 +559,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             if (activity.interaction.lastErrorEvent != state.event) {
                 activity.interaction.lastErrorEvent = state.event
                 // A failed refresh names its provider and offers its support link.
-                val source = state.eventSource?.let { id -> catalog.sources.firstOrNull { it.string("id") == id } }
+                val source = state.eventSource?.let { id -> latestCatalog.sources.firstOrNull { it.string("id") == id } }
                 if (source == null) {
                     // Only a reset gets past a saved catalog that cannot be read, damaged or with its key gone; unavailable storage can come
                     // back by itself, so it offers Retry, and Troubleshooting the reset as well.
