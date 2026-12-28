@@ -174,12 +174,15 @@ object Native {
             "expectedRevision" to expectedRevision,
         ))
 
-    fun cancellable(method: String, payload: JSONObject, id: String = UUID.randomUUID().toString()): JSONObject {
+    /** [begin] looks once more whether [method] is still wanted, and throws when it is not: once the operation can be cancelled,
+     *  and before it runs. */
+    fun cancellable(method: String, payload: JSONObject, id: String = UUID.randomUUID().toString(), begin: () -> Unit = {},
+        call: (String, JSONObject) -> JSONObject = { name, request -> Native.call(name, request) }): JSONObject {
         val kind = kind(method)
         val request = payload.copy().put("operationId", id)
         call("prepare$kind", request)
         operations[id] = method
-        try { return call(method, request) }
+        try { begin(); return call(method, request) }
         finally {
             operations.remove(id)
             runCatching { call("release$kind", obj("operationId" to id)) }

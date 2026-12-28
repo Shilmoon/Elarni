@@ -10,7 +10,7 @@ internal class ScheduledDownload(
     val command: String,
     val id: String,
     private val requests: List<Pair<String, JSONObject>>,
-    private val ask: (String, JSONObject, String) -> JSONObject = Native::cancellable,
+    private val ask: (String, JSONObject, String, () -> Unit) -> JSONObject = Native::cancellable,
     private val end: (String) -> Unit = Native::cancelOperation,
     private val proxy: () -> String? = { Engine.fetchProxy },
 ) {
@@ -34,11 +34,13 @@ internal class ScheduledDownload(
 
     fun run() {
         for ((method, request) in requests) {
-            if (replaced) return
-            if (outdated(request)) { ended = true; return }
             operation = UUID.randomUUID().toString()
-            replies[key(method, request)] = try { Result.success(ask(method, request, operation)) }
+            // Looked at once the operation can be cancelled: whoever ends this later ends it too.
+            val reply = try { Result.success(ask(method, request, operation) { if (replaced || outdated(request)) throw AppFailure("fetch_cancelled") }) }
                 catch (error: AppFailure) { if (error.code in listOf("cancelled", "fetch_cancelled")) { ended = true; return }; Result.failure(error) }
+            replies[key(method, request)] = reply
+            // The review comes first; what applies this stops there too.
+            if (reply.getOrNull()?.has("warning") == true) return
         }
     }
     fun replace() { replaced = true; end(operation) }
