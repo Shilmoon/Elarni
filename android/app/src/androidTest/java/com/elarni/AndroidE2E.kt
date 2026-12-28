@@ -1848,7 +1848,7 @@ class AndroidE2E {
         assertEquals(first.objects("nodes").single().getString("id"), joined.objects("nodes").first().getString("id"))
     }
     @Test fun e_aCheckedServerIsCheckedAgainOnlyWhenWhatItCompilesChanges() {
-        val ports = List(3) { 20000 + (System.nanoTime() % 20000).toInt() + it }
+        val port = 20000 + (System.nanoTime() % 20000).toInt(); val ports = List(3) { port + it }
         call("import", obj("text" to ports.joinToString("\n") { link("Server $it", it) }))
         call("saveRouting", obj("text" to storedProfile("Name" to "Checked", "DirectSites" to JSONArray(listOf("domain:one.test"))).toString()))
         var compiled = 0

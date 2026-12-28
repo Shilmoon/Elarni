@@ -491,15 +491,15 @@ class Repository(private val app: ElarniApplication) {
             val previousMemberId = existingGroup.string("selectedMemberId").ifEmpty {
                 previousSnapshot?.objects("groups")?.firstOrNull { it.string("groupId") == groupId }?.string("activeMemberId").orEmpty()
             }
-            // Before the core switches: a copy that does not fit the memory changes nothing.
+            // Before the core switches: a catalog that does not fit the memory, or is refused, changes nothing.
             val nextCatalog = currentCatalog.copy()
-            val snap = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
             nextCatalog.ensureV2()
             nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
             nextCatalog.data.put("revision", maxOf(currentCatalog.revision + 1L, nextCatalog.revision))
             validateCatalog(nextCatalog)
-            try {
-                persistCatalog(nextCatalog)
+            val snap = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+            val published = try {
+                withinMemory { snap.copy().also { persistCatalog(nextCatalog) } }
             } catch (persistErr: Exception) {
                 val generation = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.getLong("generation")
                 if (previousMemberId.isNotEmpty() && previousMemberId != memberId && generation != null) runCatching {
@@ -510,7 +510,7 @@ class Repository(private val app: ElarniApplication) {
             return LivePolicySelectionOutcome(
                 response = obj("snapshot" to snap, "persisted" to true),
                 nextCatalog = nextCatalog,
-                publishedSnapshot = snap.copy(),
+                publishedSnapshot = published,
             )
         }
         /**
@@ -1750,9 +1750,10 @@ class Repository(private val app: ElarniApplication) {
      *  removed, another network) starts as before; with no listed app left, no app enters it ([packagesChanged]).
      *  [answers]: the server's names, looked up before ([Engine.lookUp]). A tunnel built with its app lists ends lockdown's
      *  notice, which no longer holds. [decision]: the network path a restart or switch of the running core was decided on,
-     *  which must still hold when the start begins and right before it stops that core ([dropped]). */
+     *  which must still hold when the start begins and right before it stops that core ([dropped]). [runs] is called as soon
+     *  as the core runs [value]: what fails after that leaves it running. */
     private fun start(value: Catalog, generation: Long, keepTunnel: Boolean = wantsRecovery(), requireListedApp: Boolean = false,
-        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap(), decision: PathDecision? = null, beforeStop: () -> Unit = {}) {
+        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap(), decision: PathDecision? = null, beforeStop: () -> Unit = {}, runs: () -> Unit = {}) {
         check(generation)
         decision?.check()
         // Before the running tunnel stops.
@@ -1766,6 +1767,7 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         withinMemory { engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }, networkGeneration = watch.generation) { check(generation) } }
+        runs()
         captureRevisionLabels(value, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L, exactInstall = true)
         resetSleepClock(running = true)
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
@@ -1848,16 +1850,15 @@ class Repository(private val app: ElarniApplication) {
                 if (candidate.selected.isEmpty()) { state("connecting"); engine.stop(); candidate.data.put("connectionIntent", false) }
                 else if (canTryLiveReload) {
                     val reloaded = try {
-                        engine.reloadRouting(candidate) { check(generation) }
-                        liveReloaded = true
+                        engine.reloadRouting(candidate, taken = { liveReloaded = true }) { check(generation) }
                         true
                     } catch (error: AppFailure) {
                         if (error.code == "restart_needed") false else throw error
                     }
-                    if (!reloaded) { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp); started = true }
+                    if (!reloaded) { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp) { started = true } }
                 }
-                else if (decision != null) { start(candidate, generation, requireListedApp = requireListedApp, decision = decision, beforeStop = { state("connecting") }); started = true }
-                else { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp); started = true }
+                else if (decision != null) { start(candidate, generation, requireListedApp = requireListedApp, decision = decision, beforeStop = { state("connecting") }) { started = true } }
+                else { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp) { started = true } }
             },
             commit = {
                 check(generation)
