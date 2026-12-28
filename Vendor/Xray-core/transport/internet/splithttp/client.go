@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // interface to abstract between use of browser dialer, vs net/http
@@ -45,7 +46,19 @@ type DefaultDialerClient struct {
 	preconnect     *preconnect   // where HTTP/2 is possible
 	open           *atomic.Int32 // HTTP/2 and HTTP/3 connections up
 	endDials       context.CancelFunc
+	doubt          atomic.Pointer[internet.CarrierDoubt] // whether the latest of them still passes packets
+	persistent     atomic.Bool                           // see persist
 }
+
+// sent tells the doubt of the HTTP/2 or HTTP/3 connection of a request, or of a part of one.
+func (c *DefaultDialerClient) sent() { c.doubt.Load().Sent() }
+
+// persist has the client, which replaces a frozen one, dial HTTP/3 as long as HTTP/2: for the whole setup bound. A
+// QUIC handshake ends after 5 s, in which a silent server may not be back, and its sessions would end with it.
+func (c *DefaultDialerClient) persist() { c.persistent.Store(true) }
+
+// frozen reports whether the client's connection stopped passing packets.
+func (c *DefaultDialerClient) frozen() bool { return c.doubt.Load().Frozen() }
 
 func (c *DefaultDialerClient) IsClosed() bool {
 	return c.closed.Load()
@@ -63,6 +76,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	// this is done when the TCP/UDP connection to the server was established,
 	// and we can unblock the Dial function and print correct net addresses in
 	// logs
+	c.sent()
 	lifetime := newRequestLifetime(ctx)
 	type acquisition struct {
 		remote, local net.Addr
@@ -90,7 +104,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	}
 	var requestReader io.Reader
 	if body != nil {
-		requestReader = requestBody{Reader: body, lifetime: lifetime, uploadOnly: uploadOnly}
+		requestReader = requestBody{Reader: body, lifetime: lifetime, uploadOnly: uploadOnly, sent: c.sent}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, requestReader)
 	if err != nil {
@@ -206,6 +220,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 	}
 
 	if dialH1 == nil {
+		c.sent()
 		resp, err := c.client.Do(req)
 		status := 0
 		if resp != nil {

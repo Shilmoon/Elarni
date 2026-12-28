@@ -49,6 +49,9 @@ type Client struct {
 	retired  []*upstream // keep their flows after a socket path change
 	unwatch  func()
 	closed   bool
+
+	replacement internet.CarrierReplacement // of a current upstream that stopped passing packets
+	replacing   *upstream                   // the one that is being dialed for that
 }
 
 // upstream is one sing-quic client, which holds one connection, and the sockets it dialed.
@@ -102,6 +105,13 @@ func (c *Client) initialize(ctx context.Context) (*upstream, error) {
 	if c.unwatch == nil {
 		c.unwatch = internet.WatchSocketPath(probeBound, c.moved)
 	}
+	u, err := c.newUpstream(ctx)
+	c.current = u
+	return u, err
+}
+
+// newUpstream makes an upstream, which dials for its first flow.
+func (c *Client) newUpstream(ctx context.Context) (*upstream, error) {
 	destination := xnet.UDPDestination(c.config.Address.AsAddress(), xnet.Port(c.config.Port))
 	owner := &session.Outbound{Target: destination, Name: "tuic"}
 	c.parent.SetOutboundGateway(ctx, owner)
@@ -127,8 +137,114 @@ func (c *Client) initialize(ctx context.Context) (*upstream, error) {
 		cancel()
 		return nil, errors.New("invalid TUIC options")
 	}
-	c.current = &upstream{Client: client, sockets: sockets, cancel: cancel, handshakes: sockets.handshakes}
-	return c.current, nil
+	return &upstream{Client: client, sockets: sockets, cancel: cancel, handshakes: sockets.handshakes}, nil
+}
+
+// carrier is the socket whose connection carries the upstream's flows; nil without one.
+func (u *upstream) carrier() *ownedSocket {
+	var dialed *ownedSocket
+	for _, socket := range u.sockets.open() {
+		if conn := socket.quic.Load(); conn != nil && conn.Context().Err() == nil {
+			if closed(conn.HandshakeComplete()) {
+				return socket
+			}
+			dialed = socket // 0-RTT: its server did not answer yet
+		}
+	}
+	return dialed
+}
+
+// carrierOf is carrier of the upstream that client belongs to.
+func (c *Client) carrierOf(client *quic.Client) *ownedSocket {
+	c.mu.Lock()
+	upstreams := append(slices.Clone(c.retired), c.current)
+	c.mu.Unlock()
+	for _, u := range upstreams {
+		if u != nil && u.Client == client {
+			return u.carrier()
+		}
+	}
+	return nil
+}
+
+// replaceFrozen has the current upstream replaced if its connection stopped passing packets, and waits for that no
+// longer than it makes sense (see internet.CarrierReplacement).
+func (c *Client) replaceFrozen(ctx context.Context) {
+	c.mu.Lock()
+	u := c.current
+	c.mu.Unlock()
+	if u == nil {
+		return
+	}
+	if socket := u.carrier(); socket != nil && socket.doubt.Frozen() {
+		c.replacement.Do(ctx, socket.doubt, func() error { return c.replace(ctx, u) })
+	}
+}
+
+// replace dials the upstream that takes over from frozen, which keeps its flows, unchecked: they go on if it is
+// heard again, else its idle timeout ends them.
+func (c *Client) replace(ctx context.Context, frozen *upstream) error {
+	fresh, err := c.newUpstream(ctx)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.closed || c.current != frozen {
+		c.mu.Unlock()
+		fresh.close()
+		return nil
+	}
+	c.replacing = fresh
+	c.mu.Unlock()
+	err = fresh.connect(context.WithoutCancel(ctx))
+	c.mu.Lock()
+	c.replacing = nil
+	if err != nil || c.closed || c.current != frozen {
+		c.mu.Unlock()
+		fresh.close()
+		return err
+	}
+	c.current = fresh
+	drained := c.takeDrainedLocked()
+	c.retired = append(c.retired, frozen)
+	c.mu.Unlock()
+	frozen.retire()
+	for _, u := range drained {
+		u.close()
+	}
+	return nil
+}
+
+// connect dials the server without a flow, and returns once it answered.
+func (u *upstream) connect(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	conn, err := u.ListenPacket(ctx) // sing-quic dials for a flow only; this one sends nothing but its end
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	for _, socket := range u.sockets.open() {
+		if conn := socket.quic.Load(); conn != nil { // a 0-RTT dial returns before the answer
+			select {
+			case <-conn.HandshakeComplete():
+				return nil
+			case <-conn.Context().Done():
+			case <-ctx.Done():
+			}
+		}
+	}
+	return errEarlyEnded
+}
+
+// retire leaves the upstream to its flows: it closes after the last, and dials no more.
+func (u *upstream) retire() {
+	u.sockets.retire()
+	// the flows waiting for its next handshake take the new upstream's, which starts at once
+	u.handshakes.Reset()
+	u.SetKeepIdleConnections(false)
+	// a dial that finished meanwhile has no flow left
+	time.AfterFunc(probeBound, u.CloseIdleConnections)
 }
 
 // moved hands new flows to a new connection and checks the old ones that still carry flows: one
@@ -137,14 +253,7 @@ func (c *Client) initialize(ctx context.Context) (*upstream, error) {
 // that answered after one change is checked again after the next.
 func (c *Client) moved() {
 	c.mu.Lock()
-	var drained []*upstream
-	c.retired = slices.DeleteFunc(c.retired, func(u *upstream) bool {
-		if len(u.sockets.open()) == 0 {
-			drained = append(drained, u)
-			return true
-		}
-		return false
-	})
+	drained := c.takeDrainedLocked()
 	old := c.current
 	if old != nil {
 		c.current = nil
@@ -161,12 +270,20 @@ func (c *Client) moved() {
 		u.check()
 	}
 	if old != nil {
-		// the flows waiting for its next handshake take the new upstream's, which starts at once
-		old.handshakes.Reset()
-		old.SetKeepIdleConnections(false)
-		// a dial that finished meanwhile has no flow left
-		time.AfterFunc(probeBound, old.CloseIdleConnections)
+		old.retire()
 	}
+}
+
+// takeDrainedLocked takes the retired upstreams without a connection left out of the list, for the caller to close.
+func (c *Client) takeDrainedLocked() (drained []*upstream) {
+	c.retired = slices.DeleteFunc(c.retired, func(u *upstream) bool {
+		if len(u.sockets.open()) == 0 {
+			drained = append(drained, u)
+			return true
+		}
+		return false
+	})
+	return drained
 }
 
 // check checks the upstream's connections after the latest network change.
@@ -209,20 +326,57 @@ func refused(err error) bool {
 
 // dialTCP opens a TCP flow on the connection new flows take (see open).
 func (c *Client) dialTCP(ctx context.Context, target xnet.Destination) (conn net.Conn, err error) {
+	var socket *ownedSocket
 	err = c.open(ctx, func(ctx context.Context, client *quic.Client) (err error) {
 		conn, err = client.DialConn(ctx, M.ParseSocksaddr(target.NetAddr()))
+		socket = c.carrierOf(client)
 		return err
 	})
-	return conn, err
+	if err != nil {
+		return nil, err
+	}
+	return &doubtedConn{Conn: conn, socket: socket}, nil
 }
 
 // listenUDP opens a UDP flow on the connection new flows take (see open).
 func (c *Client) listenUDP(ctx context.Context) (conn net.PacketConn, err error) {
+	var socket *ownedSocket
 	err = c.open(ctx, func(ctx context.Context, client *quic.Client) (err error) {
 		conn, err = client.ListenPacket(ctx)
+		socket = c.carrierOf(client)
 		return err
 	})
-	return conn, err
+	if err != nil {
+		return nil, err
+	}
+	return &doubtedPackets{PacketConn: conn, socket: socket}, nil
+}
+
+// doubtedConn and doubtedPackets are flows that tell the doubt of their connection what they send.
+type doubtedConn struct {
+	net.Conn
+	socket *ownedSocket
+}
+
+func (c *doubtedConn) Write(p []byte) (int, error) {
+	c.socket.sent()
+	return c.Conn.Write(p)
+}
+
+// NeedHandshake reports whether the request for the target still waits for the first payload.
+func (c *doubtedConn) NeedHandshake() bool {
+	lazy, ok := c.Conn.(interface{ NeedHandshake() bool })
+	return ok && lazy.NeedHandshake()
+}
+
+type doubtedPackets struct {
+	net.PacketConn
+	socket *ownedSocket
+}
+
+func (c *doubtedPackets) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.socket.sent()
+	return c.PacketConn.WriteTo(p, addr)
 }
 
 // open runs flow on the connection new flows take. When a fresh dial fails because the new path
@@ -235,6 +389,7 @@ func (c *Client) listenUDP(ctx context.Context) (conn net.PacketConn, err error)
 // path change retired the upstream initialize just returned (errRetired), it retries on the new
 // current connection before trying fallback.
 func (c *Client) open(ctx context.Context, flow func(context.Context, *quic.Client) error) error {
+	c.replaceFrozen(ctx)
 	var u *upstream
 	var err error
 	for range 2 {
@@ -338,6 +493,9 @@ func (c *Client) Close() error {
 	all := c.retired
 	if c.current != nil {
 		all = append(all, c.current)
+	}
+	if c.replacing != nil {
+		all = append(all, c.replacing)
 	}
 	c.current, c.retired = nil, nil
 	unwatch := c.unwatch
@@ -538,6 +696,7 @@ func (d *socketDialer) dial(ctx context.Context, destination xnet.Destination) (
 	}
 	owned := &ownedSocket{Conn: conn, closed: make(chan struct{}), route: internet.PacketRouteState(ctx, destination, d.sockopt, conn.RemoteAddr())}
 	owned.done = func() { done(); d.mu.Lock(); delete(d.sockets, owned); d.mu.Unlock() }
+	owned.doubt = internet.NewCarrierDoubt(owned.carrier(), owned.roundTrip)
 	d.mu.Lock()
 	if d.closed || d.retired {
 		err := os.ErrClosed
@@ -680,6 +839,25 @@ type ownedSocket struct {
 	quic   atomic.Pointer[quicgo.Conn]
 	route  func() internet.RouteState // whether the server can be reached now
 	watch  internet.CarrierWatch      // the check of the connection over it after network changes
+	doubt  *internet.CarrierDoubt     // whether the connection over it still passes packets
+}
+
+// sent tells the doubt of what a flow is about to send. A connection whose server did not answer yet (0-RTT) has the
+// bound of its handshake instead.
+func (c *ownedSocket) sent() {
+	if c == nil {
+		return
+	}
+	if conn := c.quic.Load(); conn != nil && closed(conn.HandshakeComplete()) {
+		c.doubt.Sent()
+	}
+}
+
+func (c *ownedSocket) roundTrip() time.Duration {
+	if conn := c.quic.Load(); conn != nil {
+		return conn.ConnectionStats().SmoothedRTT
+	}
+	return 0
 }
 
 // PacketConn hands quic-go the unconnected socket behind Xray's wrapper, with its batched
@@ -732,12 +910,14 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			c.Close()
 		},
 		StallFails: true,
+		Quic:       true,
 	}
 }
 
 func (c *ownedSocket) Close() error {
 	var err error
 	c.once.Do(func() {
+		c.doubt.Stop()
 		err = c.Conn.Close()
 		close(c.closed)
 		c.done()

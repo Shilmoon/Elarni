@@ -2527,6 +2527,11 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 		// There will only be a new ACK after receiving new packets.
 		// SendAck is only returned when we're congestion limited, so we don't need to set the pacing timer.
 		c.blocked = blockModeCongestionLimited
+		// Elarni: a tracked PING asks whether the path still works, as a probe timeout's packet does, which the window
+		// does not hold back either (RFC 9002, 7.5): behind unanswered data it waited for that timeout, seconds away.
+		if c.handshakeConfirmed && c.framer.HasTrackedPing() {
+			return c.sendProbePacket(ackhandler.SendPTOAppData, now)
+		}
 		return c.maybeSendAckOnlyPacket(now)
 	case ackhandler.SendPTOInitial, ackhandler.SendPTOHandshake, ackhandler.SendPTOAppData:
 		if err := c.sendProbePacket(sendMode, now); err != nil {
