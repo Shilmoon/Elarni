@@ -7,6 +7,49 @@ import 'package:flutter_test/flutter_test.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/subscriptions_page.dart';
 
+/// The control of a connected desktop core that runs server groups.
+final class _PolicyControl extends FakeTunnelControl
+    implements RoutingPolicyControl {
+  int asked = 0, sequence = 1, latency = 40;
+  bool fails = false;
+  Map<String, Object?> repair = {};
+
+  @override
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus() async {
+    asked++;
+    if (fails) throw PlatformException(code: 'operation_failed');
+    return LivePolicyGroupsSnapshot.decode({
+      'active': true,
+      'session': 'session',
+      'revision': 1,
+      'policySequence': sequence,
+      'groups': [
+        {
+          'groupId': 'group',
+          'slot': 0,
+          'generation': 1,
+          'strategy': 'url-test',
+          'state': 'ready',
+          'active': 0,
+          'activeMemberId': 'member',
+          'members': [
+            {
+              'memberId': 'member',
+              'slot': 0,
+              'state': 'active',
+              'latencyMs': latency,
+              'sampleAgeMs': asked * 5000,
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  @override
+  Future<Map<String, Object?>> policyRepairState() async => {...repair};
+}
+
 SubscriptionSnapshot _servers(int count, {bool pickers = false}) =>
     SubscriptionSnapshot(
       selectedNodeId: '0',
@@ -150,5 +193,103 @@ void main() {
     final shown = tester.getRect(find.byKey(const ValueKey('node:5')));
     expect(shown.top, greaterThanOrEqualTo(page.top));
     expect(shown.bottom, lessThanOrEqualTo(page.bottom));
+  });
+
+  group('the periodic reading of the server groups', () {
+    late _PolicyControl control;
+    late int drawn;
+
+    Future<void> connected(WidgetTester tester) async {
+      control = _PolicyControl()
+        ..phase = 'connected'
+        ..snapshot = _servers(3);
+      await _open(tester, control);
+      drawn = 0;
+      debugOnRebuildDirtyWidget = (element, _) {
+        if (element.widget is ElarniHome) drawn++;
+      };
+    }
+
+    /// Runs [body], then takes the counter back before the test's own checks.
+    Future<void> counting(
+      WidgetTester tester,
+      Future<void> Function() body,
+    ) async {
+      try {
+        await connected(tester);
+        await body();
+      } finally {
+        debugOnRebuildDirtyWidget = null;
+      }
+      await tester.pumpWidget(const SizedBox());
+    }
+
+    Future<void> read(WidgetTester tester) async {
+      final asked = control.asked;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump();
+      expect(control.asked, greaterThan(asked));
+    }
+
+    testWidgets('draws nothing when no widget shows a difference', (
+      tester,
+    ) async {
+      await counting(tester, () async {
+        await read(tester);
+        drawn = 0;
+        for (var i = 0; i < 4; i++) {
+          // The core moved on, and its latency samples are older.
+          control.sequence++;
+          await read(tester);
+        }
+        expect(drawn, 0);
+      });
+    });
+
+    testWidgets('draws a changed group, a changed repair and a failure', (
+      tester,
+    ) async {
+      await counting(tester, () async {
+        await read(tester);
+        for (final change in [
+          () => control
+            ..sequence += 1
+            ..latency = 90,
+          () => control.repair = {'runningSnapshotDiverged': true},
+          () => control.fails = true,
+        ]) {
+          drawn = 0;
+          change();
+          await read(tester);
+          expect(drawn, greaterThan(0));
+          // A second failure in a row still changes the state, to unknown.
+          await read(tester);
+          drawn = 0;
+          await read(tester);
+          expect(drawn, 0);
+        }
+      });
+    });
+
+    testWidgets('draws a server test that went stale', (tester) async {
+      await counting(tester, () async {
+        final now = DateTime.now().millisecondsSinceEpoch / 1000;
+        control.onPing = (id) async => PingResult(
+          nodeId: id,
+          status: 'success',
+          latencyMs: 40,
+          timestamp: now - 297,
+        );
+        await tester.tap(find.byKey(const ValueKey('ping:1')));
+        await tester.pump();
+        await tester.pump();
+        expect(find.textContaining('stale'), findsNothing);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 3200)),
+        );
+        await read(tester);
+        expect(find.textContaining('stale'), findsOneWidget);
+      });
+    });
   });
 }
