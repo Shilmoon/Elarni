@@ -13,7 +13,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Changed
 
 - Direct TCP and ICMP tests of servers that share a TLS name no longer wait for each other: such a test does not send the name. 300
-  servers with one name are tested in about a second instead of two and a half minutes, also at launch. Tests of one address, and all
+  servers with one name are tested in seconds instead of two and a half minutes, also at launch. Tests of one address, and all
   proxy tests, stay 0.5 s apart. iPhone and Mac: a server saved before needs one refresh of its subscription first.
 
 ### Fixed
