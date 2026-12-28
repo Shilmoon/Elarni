@@ -2487,6 +2487,54 @@ void main() {
       );
     }
 
+  test('one update of many servers is an update of each', () {
+    DesktopCatalog catalog() => DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'installationID': 'same',
+        'inboundCredentials': null,
+        'subscriptions': [
+          for (final source in ['a', 'b', 'c'])
+            {
+              'id': source,
+              'name': source,
+              'nodes': [
+                for (var i = 0; i < 4; i++)
+                  {'id': '$source$i', 'name': 'n', 'configurationRevision': 'old'},
+              ],
+              'hiddenNodes': [
+                {'id': '${source}h', 'configurationRevision': 'old'},
+              ],
+            },
+        ],
+      },
+      (_, _) async => {},
+      (_, _) => {},
+    );
+    final changes = {
+      for (final id in ['c3', 'a0', 'a2', 'c0'])
+        id: <String, Object?>{'configurationRevision': 'new-$id', 'note': id},
+    };
+    final each = catalog(), once = catalog();
+    changes.forEach(each.updateNode);
+    once.updateNodes(changes);
+    expect(jsonEncode(once.data), jsonEncode(each.data));
+    expect(once.node('c3')['configurationRevision'], 'new-c3');
+    expect(once.node('b1')['configurationRevision'], 'old');
+
+    final same = catalog();
+    final before = jsonEncode(same.data);
+    same.updateNodes({});
+    expect(jsonEncode(same.data), before);
+    // A hidden server and one that is gone are no servers of the list.
+    for (final unknown in ['ah', 'gone']) {
+      expect(
+        () => same.updateNodes({'a0': {}, unknown: {}}),
+        refused('invalid_profile'),
+      );
+    }
+  });
+
   group('PR 27 Windows and Linux catalog v2', () {
     CatalogMap vlessServer(
       String id, {

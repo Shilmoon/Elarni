@@ -369,6 +369,9 @@ final class SubscriptionStore {
   typealias ServerCompiler = ([String: Any], [String: Any]?, String?) throws -> @Sendable () throws -> [String: Any]
   /// A compiler that keeps the app's settings as they are now, however long the servers of a catalog take.
   var compilePreview: (() throws -> ServerCompiler)?
+  /// The request compilePreview sends for one server, for `validate` to ask for many at once.
+  typealias ServerRequest = ([String: Any], [String: Any]?, String?) throws -> CompileRequest
+  var previewRequest: (() throws -> ServerRequest)?
   var previewContext: () -> String = { "" }
   /// What compilePreview reads besides previewContext; validate compiles a server again when it changes.
   var compileContext: () -> String = { "" }
@@ -2164,8 +2167,11 @@ final class SubscriptionStore {
   /// The servers of a catalog that have not compiled with their secret, routes and settings yet, and those settings.
   struct UncheckedServers {
     fileprivate let compiler: ServerCompiler?
+    fileprivate let request: ServerRequest?
     fileprivate let reads: SecretReads?
-    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, key: String)] = []
+    /// Servers of one `group` differ only in their secret.
+    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, group: String, key: String)] = []
+    var isEmpty: Bool { servers.isEmpty }
   }
 
   /// What `validate` has to compile for the catalog and routing as they are now, so for a candidate while it is
@@ -2175,7 +2181,7 @@ final class SubscriptionStore {
 
   private func uncheckedServers(reads: SecretReads?) throws -> UncheckedServers {
     let context = previewContext() + "\n" + compileContext()
-    var result = UncheckedServers(compiler: try compilePreview?(), reads: reads)
+    var result = UncheckedServers(compiler: try compilePreview?(), request: try previewRequest?(), reads: reads)
     for source in catalog.subscriptions {
       let scope = try revisionScope(subscriptionID: source.id, context: context)
       let pending = source.nodes.map { node in
@@ -2183,7 +2189,7 @@ final class SubscriptionStore {
       }.filter { !validated.contains($0.key) }
       if pending.isEmpty { continue }
       let routes = try routing.previewRoutes(subscriptionID: source.id)
-      result.servers += pending.map { ($0.node, routes, $0.key) }
+      result.servers += pending.map { ($0.node, routes, "\($0.node.ipPreference ?? "")\n\(scope.key)", $0.key) }
     }
     return result
   }
@@ -2192,8 +2198,11 @@ final class SubscriptionStore {
   /// list take seconds, so the main actor only reads one secret at a time and the compiles run off it, all under the
   /// settings `uncheckedServers` found, which the keys name.
   func validate(_ unchecked: UncheckedServers) async throws {
-    for (node, routes, key) in unchecked.servers {
+    var ahead = 0
+    for (index, (node, routes, _, key)) in unchecked.servers.enumerated() {
       try Task.checkCancellation()
+      if index >= ahead { ahead = try await validateTogether(unchecked, from: index) }
+      if validated.contains(key) { continue }
       do {
         if let compile = try previewCompile(node, routes: routes, in: unchecked) {
           try await Task.detached(priority: .userInitiated) { _ = try autoreleasepool { try compile() } }.value
@@ -2202,9 +2211,57 @@ final class SubscriptionStore {
       // A catalog restored on another device names servers whose secrets stayed behind. Such a server cannot
       // connect until its subscription refreshes, but it must not refuse every other change until then.
       catch SubscriptionError.keychainFailure where secretIsMissing(ref: node.outboundRef) { continue }
-      if validated.count >= 16384 { validated.removeAll() }
-      validated.insert(key)
+      remember(key)
     }
+  }
+
+  /// Compiles the servers from `index` on that differ only in their secret in one request, as the rules they share cost
+  /// more than the servers. Those that compile count as validated; `validate` compiles the others alone, which tells why
+  /// one is refused. Returns the index after them.
+  private func validateTogether(_ unchecked: UncheckedServers, from index: Int) async throws -> Int {
+    let servers = unchecked.servers, first = servers[index]
+    guard unchecked.compiler != nil, let request = unchecked.request else { return servers.count }
+    var keys: [String] = [], profiles: [[String: Any]] = [], size = 0, next = index
+    while next < servers.count, next - index < 256, size < 1 << 20, servers[next].group == first.group {
+      let (node, _, _, key) = servers[next]
+      next += 1
+      if node.format != "telegram", let secret = try? unchecked.reads?.secrets[node.outboundRef] ?? readSecret(ref: node.outboundRef),
+         let config = (try? JSONSerialization.jsonObject(with: secret)) as? [String: Any], Self.compilesTogether(config) {
+        keys.append(key)
+        profiles.append(config)
+        size += secret.count
+      }
+      // The window goes on between two servers, as it does between two compiles.
+      await Task.yield()
+      try Task.checkCancellation()
+    }
+    guard keys.count > 1, var shared = try? request(profiles[0], first.routes, first.node.ipPreference).payload else { return next }
+    shared["profile"] = nil
+    let together = CompileRequest(operation: "compileDigests", payload: ["shared": shared, "profiles": profiles])
+    let compiled = await Task.detached(priority: .userInitiated) {
+      autoreleasepool {
+        let reply = try? RoutingDomainDecoder.request(together.operation, payload: together.payload)
+        return (reply?["servers"] as? [[String: Any]] ?? []).map { $0["digest"] is String }
+      }
+    }.value
+    for (key, compiled) in zip(keys, compiled) where compiled { remember(key) }
+    return next
+  }
+
+  /// A lone outbound has a request of its own. iOS refuses a server with a process rule, which only its whole config shows.
+  private static func compilesTogether(_ config: [String: Any]) -> Bool {
+    guard config["outbounds"] != nil else { return false }
+#if os(iOS)
+    guard let text = try? JSONSerialization.data(withJSONObject: config) else { return false }
+    return !String(decoding: text, as: UTF8.self).lowercased().contains("process")
+#else
+    return true
+#endif
+  }
+
+  private func remember(_ key: String) {
+    if validated.count >= 16384 { validated.removeAll() }
+    validated.insert(key)
   }
 
   /// The routing `mutation` leads to, as a checkpoint to restore, after every server compiled with it. `mutation`

@@ -1299,13 +1299,14 @@ class Catalog(
         if (chained.isNotEmpty()) throw AppFailure("per_app_target_chained", apps = chained)
         return rules
     }
-    /** Compiles each server in turn, which validates it: 4,096 compiled trees at once outgrew the API 30 heap.
+    /** Compiles the servers, which validates them, never all in one call: 4,096 compiled trees at once outgrew the API 30 heap.
      *  A request that compiled before is not compiled again, so an edit costs the servers it changes.
      *  With [refused], only the subscription [only] is compiled, or of it only the servers [ids], and a server the compiler refuses is collected, not thrown.
      *  [hidden]: its hidden servers too, as a refresh pairs them. */
-    fun validateNodes(only: String? = null, ids: Set<String>? = null, refused: MutableList<JSONObject>? = null, hidden: Boolean = false, valid: () -> Unit = {}) {
+    fun validateNodes(only: String? = null, ids: Set<String>? = null, refused: MutableList<JSONObject>? = null, hidden: Boolean = false,
+                      settingsOverride: JSONObject? = null, domain: (String, JSONObject) -> JSONObject = Native::domain, valid: () -> Unit = {}) {
         // Resolve settings and each source's route once; per-node lookups were quadratic.
-        val setting = settings
+        val setting = settingsOverride ?: settings
         val vpn = setting.getBoolean("xrayTunEnabled")
         val assigned = assignments
         val allRoutes = routes
@@ -1316,23 +1317,51 @@ class Catalog(
             valid()
             val routeId = assigned.string(source.string("id"))
             val route = allRoutes.firstOrNull { it.string("id") == routeId && it.optBoolean("enabled", true) }
-            (source.objects("nodes") + if (hidden) source.objects("hiddenNodes") else emptyList()).forEach { node ->
-                if (node.getString("format") != "xrayProfile" || ids != null && node.string("id") !in ids) return@forEach
+            val nodes = (source.objects("nodes") + if (hidden) source.objects("hiddenNodes") else emptyList())
+                .filter { it.getString("format") == "xrayProfile" && (ids == null || it.string("id") in ids) }
+            var ahead = 0
+            nodes.forEachIndexed { index, node ->
                 val (request, policyActive, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
                     val (req, active, _) = buildCompileRequest(node, route, setting, null, vpn, null, emptyList(), requireManagedLists = false)
                     Triple(req, active, sha256(req.toString()))
                 }
                 val profile = node.getJSONObject("config")
                 val key = sha256(context + profile.toString())
-                if (synchronized(validated) { validated[key] } != null) return@forEach
-                try { compiled(request.put("profile", profile), policyActive) }
+                if (synchronized(validated) { validated[key] } != null) return@forEachIndexed
+                if (index >= ahead && !policyActive) {
+                    valid()
+                    ahead = index + validateTogether(request, context, nodes.subList(index, nodes.size), domain)
+                    if (synchronized(validated) { validated[key] } != null) return@forEachIndexed
+                }
+                try { compiled(request.put("profile", profile), policyActive, domain) }
                 catch (error: AppFailure) {
                     if (refused == null || error.code != "unsupported_profile" && !error.code.startsWith("policy_")) throw error
-                    refused.add(node); return@forEach
+                    refused.add(node); return@forEachIndexed
                 }
                 synchronized(validated) { validated[key] = true }
             }
         }
+    }
+    /** Compiles the first of [nodes] in one call, those with the first one's IP preference, as the rules they share cost
+     *  more than the servers. Those that compile count as validated; [validateNodes] compiles the others alone, which
+     *  tells why one is refused. Returns how many it went through. */
+    private fun validateTogether(request: JSONObject, context: String, nodes: List<JSONObject>, domain: (String, JSONObject) -> JSONObject): Int {
+        val keys = ArrayList<String>(); val profiles = JSONArray()
+        var size = 0; var count = 0
+        for (node in nodes) {
+            if (count == 256 || size >= 1 shl 20 || node.string("ipPreference") != nodes[0].string("ipPreference")) break
+            count++
+            val profile = node.optJSONObject("config") ?: continue
+            val text = profile.toString(); val key = sha256(context + text)
+            if (synchronized(validated) { validated[key] } != null) continue
+            keys.add(key); profiles.put(profile); size += text.length
+        }
+        if (keys.size < 2) return count
+        request.remove("profile")
+        val servers = try { domain("compileDigests", obj("shared" to request, "profiles" to profiles)).objects("servers") }
+            catch (_: AppFailure) { return count }
+        synchronized(validated) { keys.zip(servers) { key, server -> if (server.string("digest").isNotEmpty()) validated[key] = true } }
+        return count
     }
     fun share(
         id: String,

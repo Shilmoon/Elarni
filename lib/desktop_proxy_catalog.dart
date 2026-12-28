@@ -925,6 +925,7 @@ extension _ProxyCatalog on DesktopProxy {
       _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
       final candidateSemantics = await _semantics(candidate);
+      final revised = <String, CatalogMap>{};
       for (final MapEntry(key: id, value: node) in candidateSemantics.entries) {
         final old = beforeSemantics[id];
         if (old != null &&
@@ -934,9 +935,10 @@ extension _ProxyCatalog on DesktopProxy {
                 old.key != node.key &&
                     DesktopCatalog.identity(old.config) !=
                         DesktopCatalog.identity(node.config))) {
-          candidate.updateNode(id, {'configurationRevision': desktopID()});
+          revised[id] = {'configurationRevision': desktopID()};
         }
       }
+      candidate.updateNodes(revised);
       _checkGeneration(generation);
       if (!subscriptionRefresh) {
         final newlyChained = candidate.perAppTargetsChainedSince(before);

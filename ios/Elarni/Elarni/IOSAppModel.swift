@@ -505,13 +505,19 @@ final class IOSAppModel {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(self.settings).base64EncodedString()) ?? "unavailable"
       }
-      catalog.compilePreview = { [weak self, weak catalog] in
+      catalog.previewRequest = { [weak self, weak catalog] in
         guard let self, let catalog else { throw IOSAppError.busy }
         let settings = self.settings, credentials = catalog.rememberedInboundCredentials()
         return { config, routes, preference in
           let prepared = try self.compilePayload(config, routes: routes, preference: preference, port: settings.socksPort,
             settings: settings, credentials: credentials)
-          let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+          return CompileRequest(operation: prepared.operation, payload: prepared.payload)
+        }
+      }
+      catalog.compilePreview = { [weak catalog] in
+        guard let prepare = try catalog?.previewRequest?() else { throw IOSAppError.busy }
+        return { config, routes, preference in
+          let request = try prepare(config, routes, preference)
           return { try Self.compiled(request) }
         }
       }

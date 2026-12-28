@@ -9342,6 +9342,15 @@ final class ElarniTests: XCTestCase {
         for _ in 0..<6 { guard let c = op2.warning?.challenge else { break }; op2 = try await store.refresh(id: backupSub, challenge: c) }
         XCTFail("SubscriptionStore.refresh preview accepted iOS process rule (\(variant.label))")
       } catch IOSAppError.unsupportedProcessRouting {}
+      // Nor is it accepted among servers that are compiled together.
+      let mixedFeed = try IOSAssetFixtureServer { _ in .data(Data("[\(policyStr),\(primaryStr),\(backupStr)]".utf8)) }
+      defer { mixedFeed.stop() }
+      let mixedSub = try store.register(urlText: "http://127.0.0.1:\(mixedFeed.port)/mixed")
+      do {
+        var op3 = try await store.refresh(id: mixedSub)
+        for _ in 0..<6 { guard let c = op3.warning?.challenge else { break }; op3 = try await store.refresh(id: mixedSub, challenge: c) }
+        XCTFail("SubscriptionStore.refresh accepted a process rule among other servers (\(variant.label))")
+      } catch IOSAppError.unsupportedProcessRouting {}
       // 2b-ii. Even if a legacy backup with process rules is already persisted in the catalog without a routing
       // revision (bypassing compilePreview), IOSAppModel.makePlan MUST still reject it on iOS.
       let savedPreview = store.compilePreview

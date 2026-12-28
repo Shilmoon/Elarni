@@ -396,6 +396,51 @@ class CatalogTest {
         assertEquals("sharing_disabled", disabledErr?.code)
     }
 
+    @Test fun serversOfOneSubscriptionAreCompiledTogetherAndRefusedAsAlone() {
+        val route = backupRoute("route").put("routeModel", obj("rules" to JSONArray(listOf(obj("action" to "direct", "domains" to JSONArray(listOf("domain:example.org")), "ips" to JSONArray()))),
+            "dnsServers" to JSONArray(listOf("1.1.1.1")), "fallbackAction" to "proxy"))
+        // A server that compiled once is not compiled again: each case has servers of its own.
+        fun catalog(case: String, broken: Set<Int> = setOf(5, 257)) = backupCatalog(null, listOf(backupSource("s", "S", (0 until 300).map { index ->
+            val server = obj("protocol" to if (index in broken) "nope" else "vless", "settings" to obj("address" to "$case$index.example", "port" to 443,
+                "id" to "00000000-0000-4000-8000-000000000001", "encryption" to "none"))
+            obj("id" to "n$index", "name" to "n$index", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(server))))
+                .apply { if (index == 9) put("ipPreference", "ipv6") }
+        })), listOf(route), obj("s" to "route"))
+        val operations = mutableListOf<String>()
+        val counted = { operation: String, payload: JSONObject -> operations += operation; Native.domain(operation, payload) }
+        fun count(operation: String) = operations.count { it == operation }.also { operations.clear() }
+        fun compiles() = operations.count { it == "compileDigests" } to operations.count { it == "compileProfile" }
+
+        val refused = mutableListOf<JSONObject>()
+        val together = catalog("together")
+        together.validateNodes(only = "s", refused = refused, settingsOverride = tunnelSettings(), domain = counted)
+        assertEquals(listOf("n5", "n257"), refused.map { it.string("id") })
+        // Alone: the two refused ones and the one with an IP preference of its own.
+        assertEquals(3 to 3, compiles())
+        operations.clear(); refused.clear()
+        together.validateNodes(only = "s", refused = refused, settingsOverride = tunnelSettings(), domain = counted)
+        assertEquals("The accepted ones are not compiled again", listOf("n5", "n257"), refused.map { it.string("id") })
+        assertEquals(0 to 2, compiles())
+
+        // A call that fails as a whole says nothing about its servers.
+        operations.clear(); refused.clear()
+        catalog("alone").validateNodes(only = "s", refused = refused, settingsOverride = tunnelSettings(), domain = { operation, payload ->
+            if (operation == "compileDigests") throw AppFailure("invalid_input") else counted(operation, payload)
+        })
+        assertEquals(listOf("n5", "n257"), refused.map { it.string("id") })
+        assertEquals(300, count("compileProfile"))
+
+        assertEquals("unsupported_profile", assertThrows(AppFailure::class.java) { catalog("thrown").validateNodes(settingsOverride = tunnelSettings(), domain = counted) }.code)
+        assertEquals(1 to 1, compiles())
+
+        operations.clear()
+        var calls = 0
+        assertEquals("fetch_cancelled", assertThrows(AppFailure::class.java) {
+            catalog("cancelled", emptySet()).validateNodes(settingsOverride = tunnelSettings(), domain = counted) { if (compiles().first == 1 && calls++ == 1) throw AppFailure("fetch_cancelled") }
+        }.code)
+        assertEquals(1, count("compileDigests"))
+    }
+
     @Test fun hidingTheResetNoticeChangesNothingElse() {
         // Neither of these passes the checks of a configuration change, which would turn recovery off or refuse to save.
         val catalog = backupCatalog("one", listOf(backupSource("source", "Provider", listOf(backupNode("one", "fixture.example"),

@@ -812,6 +812,7 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
             }
             response
         }
+        "compileDigests" => compile_digests(raw, payload)?,
         "compileOutbound" => {
             let mut request: CompileOutboundRequest =
                 compile_request(raw, payload, INVALID_OUTBOUND_PAYLOAD)?;
@@ -1654,6 +1655,75 @@ impl CompileProfileRequest {
         );
         response
     }
+}
+
+/// `compileDigests`: many servers compiled under one set of rules and settings. `shared` is the
+/// payload of `compileProfile` without its "profile", `profiles` the servers. Answers
+/// `{schemaVersion: 1, servers: [...]}` in their order, each with a `digest`, another one exactly
+/// when `compileProfile` answers another config, or with the `status` and the `error` it refuses the
+/// server with. The digest is no digest of that config. Not for policy routing, whose rules name
+/// servers, nor for a tunnel with backups.
+fn compile_digests(raw: &[u8], payload: Value) -> Result<Value, Refused> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Payload {
+        shared: Value,
+        profiles: Vec<Value>,
+    }
+    let error = json!({"error": INVALID_PROFILE_PAYLOAD});
+    strict::<UniqueJsonValue>(raw, invalid(error.clone()))?;
+    let mut payload: Payload = decode(payload, error.clone())?;
+    if payload_requests_policy_compilation(&payload.shared) {
+        return Err(policy_invalid(INVALID_PROFILE_PAYLOAD));
+    }
+    if let Some(shared) = payload.shared.as_object_mut() {
+        shared.insert("profile".to_owned(), Value::Null);
+    }
+    let mut request: CompileProfileRequest = decode_object(payload.shared, error.clone())?;
+    let runtime = &mut request.runtime;
+    if !runtime.failover_servers.is_empty() || !runtime.failover_candidates.is_empty() {
+        return Err(invalid(error));
+    }
+    runtime.policy_group_import_version = crate::profile::POLICY_GROUP_IMPORT_DISABLED;
+    let small = crate::shared_routes::stand_in(request.routes.as_ref(), runtime);
+    let room = small.room;
+    let mut custom_dns = std::mem::replace(&mut runtime.custom_dns, small.custom_dns);
+    let mut routes = std::mem::replace(&mut request.routes, small.routes);
+    let mut swap_lists = |request: &mut CompileProfileRequest| {
+        std::mem::swap(&mut request.routes, &mut routes);
+        std::mem::swap(&mut request.runtime.custom_dns, &mut custom_dns);
+    };
+    // As elarni_request refuses a reply that is too large.
+    let fits = |request: &CompileProfileRequest, compiled: &CompiledProfile, room| {
+        response_len(&request.response(compiled), room).map_err(|status| (status, Value::Null))
+    };
+    let mut digest = |profile: Value| {
+        request.profile = profile.clone();
+        let compiled = request.compile();
+        let settled = match (&compiled, room) {
+            (Ok(compiled), Some(room)) => fits(&request, compiled, room).is_ok(),
+            (Err(_), Some(_)) => true,
+            (_, None) => false,
+        };
+        if !settled {
+            // The shared lists themselves decide: only the whole config tells.
+            swap_lists(&mut request);
+            request.profile = profile;
+            let whole = request
+                .compile()
+                .and_then(|whole| fits(&request, &whole, 0));
+            swap_lists(&mut request);
+            whole?;
+        }
+        compiled.map(|compiled| crate::catalog::sha256_hex(&compiled.config))
+    };
+    let servers: Vec<Value> = (payload.profiles.into_iter())
+        .map(|profile| match digest(profile) {
+            Ok(digest) => json!({"digest": digest}),
+            Err((status, error)) => json!({"status": status, "error": error}),
+        })
+        .collect();
+    Ok(json!({"schemaVersion": 1, "servers": servers}))
 }
 
 /// `directSources`: the payload of `compileProfile` (with "profile") or of `compileOutbound`, and

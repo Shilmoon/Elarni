@@ -3335,16 +3335,29 @@ final class DesktopCatalog {
     _settlePolicies();
   }
 
-  void updateNode(String id, CatalogMap fields) {
-    for (final source in sources) {
-      final nodes = catalogList(source['nodes']);
-      final index = nodes.indexWhere((node) => node['id'] == id);
-      if (index < 0) continue;
-      nodes[index] = {...nodes[index], ...fields};
-      putSource({...source, 'nodes': nodes});
-      return;
-    }
-    throw desktopError('invalid_profile');
+  void updateNode(String id, CatalogMap fields) => updateNodes({id: fields});
+
+  /// Each server of [changes], by ID, with its fields over the ones it has.
+  void updateNodes(Map<String, CatalogMap> changes) {
+    if (changes.isEmpty) return;
+    final left = {...changes};
+    final updated = [
+      for (final source in sources)
+        () {
+          if (left.isEmpty) return source;
+          final nodes = catalogList(source['nodes']);
+          var changed = false;
+          for (final (index, node) in nodes.indexed) {
+            final fields = left.remove(node['id']);
+            if (fields == null) continue;
+            nodes[index] = {...node, ...fields};
+            changed = true;
+          }
+          return changed ? {...source, 'nodes': nodes} : source;
+        }(),
+    ];
+    if (left.isNotEmpty) throw desktopError('invalid_profile');
+    data['subscriptions'] = updated;
   }
 
   /// A hand edit must still parse as one Xray server; the provider's next

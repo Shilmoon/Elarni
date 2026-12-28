@@ -36,6 +36,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Pages open again within about 5 seconds when the connection to the server silently stops working while the server itself is fine,
   for example after a provider froze it or the server restarted. Hysteria2 and TUIC waited 30 seconds, XHTTP 16 and gRPC up to 16
   minutes. Downloads on the old connection are not cut.
+- A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is
+  the first change after a start: Elarni compiles the shared rules once, not once for each server.
 
 ## 0.8.1 - 2026-12-26
 
