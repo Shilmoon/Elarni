@@ -2982,7 +2982,7 @@ extension _HomePages on _ElarniHomeState {
 
   /// Brings the routing profile, which is under the table, into view.
   void _revealSubscriptionFooter() {
-    void show({required bool retry}) {
+    void show({double? from}) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         final footer = _subscriptionFooter.currentContext;
@@ -2998,18 +2998,20 @@ extension _HomePages on _ElarniHomeState {
                 ? ScrollPositionAlignmentPolicy.explicit
                 : ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
           );
-        } else if (retry && _subscriptionsScroll.hasClients) {
-          // Under a long table they are not built until scrolled to.
-          _subscriptionsScroll.jumpTo(
-            _subscriptionsScroll.position.maxScrollExtent,
-          );
-          show(retry: false);
+        } else if (_subscriptionsScroll.hasClients) {
+          // Not built until scrolled to. The end is an estimate while rows
+          // above it were never laid out, so go on until it stops moving.
+          final position = _subscriptionsScroll.position;
+          if (position.pixels == from) return;
+          final here = position.pixels;
+          position.jumpTo(position.maxScrollExtent);
+          show(from: here);
         }
       });
       WidgetsBinding.instance.ensureVisualUpdate();
     }
 
-    show(retry: true);
+    show();
   }
 
   /// The Subscriptions page under its title: one subscription, chosen in a
@@ -3217,87 +3219,77 @@ extension _HomePages on _ElarniHomeState {
           ],
         ),
       const SizedBox(height: 12),
-      Card(
+      ElarniSliverCard(
         key: ValueKey('subscription:${group.id}'),
-        clipBehavior: Clip.antiAlias,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Opacity(
-              opacity: noServers ? 0.45 : 1,
-              child: Padding(
-                // The latency heads the column left of the star and the menu, on
-                // the edge of its text rather than of its button.
-                padding: EdgeInsets.fromLTRB(24, 10, selecting ? 30 : 90, 10),
-                child: Row(
-                  children: [
-                    Expanded(child: Text(l10n.serverColumn, style: columnStyle)),
-                    Text(l10n.latencyColumn, style: columnStyle),
-                  ],
+        slivers: [
+          SliverToBoxAdapter(
+            child: Column(
+              key: ValueKey('subscription-columns:${group.id}'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Opacity(
+                  opacity: noServers ? 0.45 : 1,
+                  child: Padding(
+                    // The latency heads the column left of the star and the menu, on
+                    // the edge of its text rather than of its button.
+                    padding: EdgeInsets.fromLTRB(24, 10, selecting ? 30 : 90, 10),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(l10n.serverColumn, style: columnStyle),
+                        ),
+                        Text(l10n.latencyColumn, style: columnStyle),
+                      ],
+                    ),
+                  ),
                 ),
+                Divider(height: 1, color: scheme.outlineVariant),
+                const SizedBox(height: 6),
+                if (nodes.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      group.nodes.isEmpty
+                          ? l10n.noServersInSubscription
+                          : l10n.noMatchingServers,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          // The card counts as one item of the page, whatever is on screen.
+          SliverList.builder(
+            addSemanticIndexes: false,
+            itemCount: nodes.length,
+            itemBuilder: (context, index) => ElarniTableRow(
+              key: ValueKey('row:${nodes[index].id}'),
+              child: _subscriptionRow(nodes[index], group, selecting: selecting),
+            ),
+          ),
+          ElarniLateSliver(
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (group.hiddenNodes.isNotEmpty)
+                    ListTile(
+                      key: ValueKey('hidden-servers:${group.id}'),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+                      leading: const Icon(CupertinoIcons.eye_slash, size: 19),
+                      title: Text(
+                        l10n.hiddenServersCount(group.hiddenNodes.length),
+                      ),
+                      trailing: TextButton(
+                        onPressed: _busy ? null : () => _showHiddenServers(group),
+                        child: Text(l10n.showAgain),
+                      ),
+                    ),
+                  const SizedBox(height: 6),
+                ],
               ),
             ),
-            Divider(height: 1, color: scheme.outlineVariant),
-            const SizedBox(height: 6),
-            if (nodes.isEmpty)
-              Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(
-                  group.nodes.isEmpty
-                      ? l10n.noServersInSubscription
-                      : l10n.noMatchingServers,
-                ),
-              ),
-            for (final node in nodes) ...[
-              _serverRow(
-                node,
-                group,
-                subscriptionView: true,
-                selecting: selecting,
-              ),
-              for (final choice in node.groups)
-                if (choice.isManualSelect)
-                  Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 8,
-                  ),
-                  child: ElarniSelect<String>(
-                    key: ValueKey('${node.id}:${choice.name}'),
-                    value: choice.selected,
-                    isExpanded: true,
-                    label: choice.name,
-                    items: choice.options
-                        .map(
-                          (option) => DropdownMenuItem(
-                            value: option,
-                            child: Text(option),
-                          ),
-                        )
-                        .toList(),
-                    onChanged: _busy
-                        ? null
-                        : (value) {
-                            if (value != null)
-                              _selectProfileGroup(node.id, choice.name, value);
-                          },
-                  ),
-                ),
-            ],
-            if (group.hiddenNodes.isNotEmpty)
-              ListTile(
-                key: ValueKey('hidden-servers:${group.id}'),
-                contentPadding: const EdgeInsets.symmetric(horizontal: 24),
-                leading: const Icon(CupertinoIcons.eye_slash, size: 19),
-                title: Text(l10n.hiddenServersCount(group.hiddenNodes.length)),
-                trailing: TextButton(
-                  onPressed: _busy ? null : () => _showHiddenServers(group),
-                  child: Text(l10n.showAgain),
-                ),
-              ),
-            const SizedBox(height: 6),
-          ],
-        ),
+          ),
+        ],
       ),
       Padding(
         key: _subscriptionFooter,
@@ -3386,6 +3378,41 @@ extension _HomePages on _ElarniHomeState {
       ),
     ];
   }
+
+  /// A server in the table, with a picker under it for each group to choose in.
+  Widget _subscriptionRow(
+    SubscriptionNode node,
+    SubscriptionGroup group, {
+    required bool selecting,
+  }) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _serverRow(node, group, subscriptionView: true, selecting: selecting),
+      for (final choice in node.groups)
+        if (choice.isManualSelect)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+            child: ElarniSelect<String>(
+              key: ValueKey('${node.id}:${choice.name}'),
+              value: choice.selected,
+              isExpanded: true,
+              label: choice.name,
+              items: choice.options
+                  .map(
+                    (option) =>
+                        DropdownMenuItem(value: option, child: Text(option)),
+                  )
+                  .toList(),
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      if (value != null)
+                        _selectProfileGroup(node.id, choice.name, value);
+                    },
+            ),
+          ),
+    ],
+  );
 
   /// The country a server's name names, or 'other' for none.
   static String _locationKey(SubscriptionNode node) =>

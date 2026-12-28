@@ -855,8 +855,9 @@ void main() {
       )
       ..accountInfo = {'enabled': true, 'online': true};
     await _openSubscription(tester, control);
+    // The column heads are as wide as the table.
     final table = tester.getRect(
-      find.byKey(const ValueKey('subscription:acme')),
+      find.byKey(const ValueKey('subscription-columns:acme')),
     );
     Rect text(String label, {Finder? within}) => tester.getRect(
       within == null
