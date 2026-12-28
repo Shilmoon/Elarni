@@ -13,14 +13,16 @@ type Path struct {
 	addr   net.Addr
 	mu     sync.Mutex
 	conns  []*conn
-	silent chan struct{} // while the whole path is silent, new connections too: closed when that ends
+	silent chan struct{}  // while the whole path is silent, new connections too: closed when that ends
+	flows  sync.WaitGroup // see Carrier.Try
 }
 
 type conn struct {
 	frozen chan struct{} // while it is frozen: closed when it thaws
 }
 
-// New opens a path to server ("tcp" or "udp") until the test ends.
+// New opens a path to server ("tcp" or "udp") until the test ends. The client is to be made after it, and so closes
+// before it.
 func New(t testing.TB, network string, server net.Addr) *Path {
 	t.Helper()
 	p := &Path{}
@@ -29,7 +31,10 @@ func New(t testing.TB, network string, server net.Addr) *Path {
 	} else {
 		p.tcp(t, server)
 	}
-	t.Cleanup(p.Thaw) // what a frozen connection holds back must not outlive the test
+	t.Cleanup(func() { // neither what a frozen connection holds back nor a flow must outlive the test
+		p.Thaw()
+		p.flows.Wait()
+	})
 	return p
 }
 

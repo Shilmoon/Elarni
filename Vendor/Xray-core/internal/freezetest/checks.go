@@ -93,6 +93,10 @@ func (c *Carrier) Works() bool {
 	return Echoes(conn, 250*time.Millisecond) == nil
 }
 
+// Try is Works for a flow that nobody waits for before the test ends. A dial that outlived the test read the times that
+// the next one sets.
+func (c *Carrier) Try() { c.flows.Go(func() { c.Works() }) }
+
 func (c *Carrier) recovers(t *testing.T) {
 	t.Helper()
 	for start := time.Now(); time.Since(start) < bound; time.Sleep(10 * time.Millisecond) {

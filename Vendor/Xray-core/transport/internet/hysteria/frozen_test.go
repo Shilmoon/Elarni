@@ -67,7 +67,7 @@ func TestCloseEndsAReplacementUnderWay(t *testing.T) {
 		if time.Since(start) > 4*time.Second {
 			t.Fatal("no replacement was dialed")
 		}
-		go carrier.Works()
+		carrier.Try()
 	}
 	pool.Close()
 	select {

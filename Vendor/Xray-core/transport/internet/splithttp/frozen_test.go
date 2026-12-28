@@ -69,7 +69,7 @@ func TestAnHTTP3ConnectionThatIsBeingSetUpIsNotFrozen(t *testing.T) {
 	carrier := frozenCarrier(t, true, oneConnection)
 	carrier.Silence()
 	for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(100 * time.Millisecond) {
-		go carrier.Works()
+		carrier.Try()
 	}
 	if n := carrier.Connections(); n != 1 {
 		t.Fatalf("%d connections, want 1", n)
@@ -89,7 +89,7 @@ func TestSessionsOnAReplacementOutliveALongSilence(t *testing.T) {
 		if time.Since(start) > 5*time.Second {
 			t.Fatal("no replacement was dialed")
 		}
-		go carrier.Works()
+		carrier.Try()
 	}
 	result := make(chan error, 1)
 	go func() {
