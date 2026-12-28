@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Changed
+
+- Android: with thousands of servers, choosing a server and every other small change take a fraction of the time and memory they took, and
+  a change that does not fit the memory is refused instead of ending the app and its connection.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed
