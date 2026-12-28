@@ -233,8 +233,9 @@ whose target the change leaves as it is stay open. An app the change puts into t
 has the connections it opened outside the tunnel closed, as when the tunnel starts (see
 below). A server that the change leaves without any rule is closed, and with it the
 connections that shared one session to it (WireGuard, TUIC, ShadowQUIC, XHTTP or a
-multiplexed transport). A change of anything else (the server, the routing profile, routes,
-DNS, listeners) restarts the tunnel.
+multiplexed transport). A change of a routing profile's rules goes to the running tunnel too, and
+closes the open connections that the new rules send elsewhere or block. A change of anything else
+(the server, routes, DNS, listeners, new geofiles) restarts the tunnel.
 
 On macOS a change restarts the tunnel. While an app's server no longer exists, a change that
 keeps that server is refused and the connection is left as it is; a change made while the

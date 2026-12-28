@@ -24,6 +24,7 @@ type FlowRoute struct {
 	ownership FlowOwnership
 	hasOwner  bool
 	resolved  atomic.Pointer[net.Address]
+	shared    atomic.Bool
 }
 
 func NewFlowRoute() *FlowRoute {
@@ -97,6 +98,12 @@ func (f *FlowRoute) Resolved() net.Address {
 	}
 	return nil
 }
+
+// Share notes that another peer than the first may ride the connection, by the same route.
+func (f *FlowRoute) Share() { f.shared.Store(true) }
+
+// Shared reports whether the connection's first decision does not tell the route of all it carries.
+func (f *FlowRoute) Shared() bool { return f.shared.Load() }
 
 type flowRouteKey struct{}
 

@@ -199,9 +199,14 @@ type DefaultDispatcher struct {
 	// Elarni: the open connections that the router routed, the lock that one check of them
 	// against changed rules holds, and the number of such checks begun; dispatch takes the lock
 	// only for a connection that a check may have missed (open_connections.go).
-	open           openConnections
-	rerouting      sync.Mutex
-	generation     atomic.Uint64
+	open       openConnections
+	rerouting  sync.Mutex
+	generation atomic.Uint64
+	// The last check that was about every connection, by generation, under rerouting, and the router's
+	// routeGeneration at it.
+	rulesGeneration      uint64
+	rulesRouteGeneration atomic.Uint64
+
 	reapSeq        atomic.Uint64
 	revocations    []ownerRevocation // under rerouting
 	inFlightMu     sync.Mutex        // leaf lock: never acquire another lock under inFlightMu

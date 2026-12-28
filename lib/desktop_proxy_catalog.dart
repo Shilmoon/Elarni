@@ -23,11 +23,14 @@ extension _ProxyCatalog on DesktopProxy {
   // servers than one started from [before], or other pages to tell a working
   // server by: then the tunnel starts again. A backup whose config a refresh
   // changed stays as the core has it until then: one that no longer answers
-  // is passed over, and a restart for it would cut every connection.
+  // is passed over, and a restart for it would cut every connection. A tunnel
+  // that takes new rules as it runs ([reload]) does not start again for a
+  // server that they alone gave another revision.
   Future<bool> _coreInputsChanged(
     DesktopCatalog before,
-    DesktopCatalog candidate,
-  ) async {
+    DesktopCatalog candidate, {
+    bool reload = false,
+  }) async {
     final was = _coreBackups(before), now = _coreBackups(candidate);
     if (was.isEmpty && now.isEmpty) return false;
     // The pages, and which servers are a provider's reserve: a refresh that
@@ -41,8 +44,13 @@ extension _ProxyCatalog on DesktopProxy {
         for (final target in catalogList(config['targets'])) target['url'],
         ...?reserve,
         if (reserve != null)
-          for (final id in config['nodeIDs'] as List? ?? const [])
-            catalog.node(id as String)['configurationRevision'] ?? id,
+          for (final id in (config['nodeIDs'] as List? ?? const []).cast<String>())
+            if (reload) ...[
+              id,
+              catalog.node(id)['config'],
+              catalog.node(id)['ipPreference'],
+            ] else
+              catalog.node(id)['configurationRevision'] ?? id,
       ];
     }
 
@@ -1126,8 +1134,9 @@ extension _ProxyCatalog on DesktopProxy {
           }
         }
       }
-      // A change of routing rules alone, as per-app routing makes, goes to the
-      // running tunnel, which keeps its connections; a restart cuts them all.
+      // A change of routing rules alone goes to the running tunnel, whose core
+      // ends the connections it moves and keeps the others; a restart cuts
+      // them all.
       if (restart &&
           !forceRestart &&
           !coreLeft &&

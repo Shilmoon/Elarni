@@ -38,6 +38,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   minutes. Downloads on the old connection are not cut.
 - A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is
   the first change after a start: Elarni compiles the shared rules once, not once for each server.
+- Windows and Linux: a change of routing rules while connected no longer rebuilds the VPN. Connections whose route stays the same go
+  on, and only those that the new rules send elsewhere or block are closed. Android closes those too now.
 
 ## 0.8.1 - 2026-12-26
 
