@@ -108,9 +108,16 @@ fn replace_custom_names(fields: &mut Value, model: &RouteModel, lists: &mut List
     if fields.get("DomesticDNSDomains").is_some() {
         fields["DomesticDNSDomains"] = small(&policy.domestic_domains);
     }
-    // The model holds the resolvers in their order.
-    for (index, lookup) in policy.lookups.iter().enumerate() {
-        fields["DnsLookups"]["Resolvers"][index]["Domains"] = small(&lookup.domains);
+    // The model holds the resolvers in their order. One written as an array keeps its names.
+    let resolvers = fields.pointer_mut("/DnsLookups/Resolvers");
+    let resolvers = resolvers
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten();
+    for (resolver, lookup) in resolvers.zip(&policy.lookups) {
+        if let Some(resolver) = resolver.as_object_mut() {
+            resolver.insert("Domains".to_owned(), small(&lookup.domains));
+        }
     }
 }
 

@@ -479,6 +479,21 @@ fn custom_dns_and_a_profile_with_the_same_dns_give_one_digest() {
 }
 
 #[test]
+fn a_resolver_written_as_an_array_is_compiled_too() {
+    // Settings accept one: its fields in their order.
+    let custom = json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU",
+        "DomesticDNSIP": "1.1.1.1", "DnsLookups": {"Version": 1, "Resolvers": [
+            ["DoU", "", "9.9.9.9", [D], []], {"Type": "DoU", "IP": "8.8.8.8", "Domains": [E]},
+            {"Type": "DoU", "IP": "1.1.1.1"}]}});
+    let shared = json!({"socksPort": 10890,
+        "runtime": {"profileDnsMode": "custom", "customDns": custom}});
+    assert!(today(&shared, &plain(1)).is_ok());
+    let digests = digests(&shared, &[plain(1), plain(2)]);
+    assert!(digests.iter().all(Result::is_ok), "{digests:?}");
+    assert_ne!(digests[0], digests[1]);
+}
+
+#[test]
 fn lists_that_are_too_long_only_together_refuse_who_reads_them() {
     let many: Vec<String> = (0..100_000)
         .map(|index| format!("domain:m{index}"))
