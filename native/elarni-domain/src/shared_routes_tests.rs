@@ -229,6 +229,41 @@ fn contexts() -> Vec<(String, Value)> {
             });
         }
     }
+    for (name, custom) in [
+        ("names", json!({"DomesticDNSDomains": [D]})),
+        ("no resolver", Value::Null),
+        (
+            "a fixed name",
+            json!({"DomesticDNSDomains": [D], "DnsHosts": {"a.example.com": "192.0.2.1"}}),
+        ),
+        (
+            "fake DNS",
+            json!({"DomesticDNSDomains": [D], "FakeDNS": "true"}),
+        ),
+        (
+            "refused: names",
+            json!({"DomesticDNSDomains": ["two words"]}),
+        ),
+        (
+            "refused: a list",
+            json!({"DomesticDNSDomains": ["geosite:ru"]}),
+        ),
+        ("refused: a type", json!({"DomesticDNSDomains": [D, 1]})),
+        (
+            "refused: a field",
+            json!({"DomesticDNSDomains": [D], "DirectSites": [D]}),
+        ),
+        ("refused: no object", json!([D])),
+    ] {
+        for alone in [false, true] {
+            more(&format!("Custom DNS, {name}, alone: {alone}"), &|context| {
+                context["runtime"] = json!({"profileDnsMode": "custom", "customDns": custom});
+                if alone {
+                    context.as_object_mut().unwrap().remove("routes");
+                }
+            });
+        }
+    }
     more("fake DNS", &|context| {
         context["routes"]["dnsPolicy"] = dns(json!([D]));
         context["routes"]["fakeDns"] = json!(true);
@@ -349,6 +384,100 @@ fn a_digest_changes_exactly_when_the_compiled_config_does() {
     assert!(refusals >= 4, "{refusals}");
 }
 
+/// The same resolvers and lists as a routing profile gives them, as Custom DNS does over a profile
+/// with a DNS of its own, and as Custom DNS does without any profile.
+fn equal_dns() -> Vec<(String, Value)> {
+    let resolver = |address: &str| json!({"address": address});
+    let named = |domains: Value| {
+        let policy = json!({"remote": resolver("1.1.1.1"), "domestic": resolver("9.9.9.9"),
+            "domesticDomains": domains});
+        let custom = json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+            "DomesticDNSType": "DoU", "DomesticDNSIP": "9.9.9.9", "DomesticDNSDomains": domains});
+        (policy, custom)
+    };
+    let ordered = |first: Value, second: Value| {
+        let policy = json!({"remote": resolver("9.9.9.9"), "domestic": resolver("8.8.8.8"),
+            "lookups": [{"address": "9.9.9.9", "domains": first},
+                {"address": "8.8.8.8", "domains": second}, {"address": "1.1.1.1"}]});
+        let custom = json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+            "DomesticDNSType": "DoU", "DomesticDNSIP": "1.1.1.1", "DnsLookups": {"Version": 1, "Resolvers": [
+            {"Type": "DoU", "IP": "9.9.9.9", "Domains": first},
+            {"Type": "DoU", "IP": "8.8.8.8", "Domains": second}, {"Type": "DoU", "IP": "1.1.1.1"}]}});
+        (policy, custom)
+    };
+    let mut contexts = Vec::new();
+    for (name, (policy, custom)) in [
+        ("names d", named(json!([D]))),
+        ("names d, e", named(json!([D, E]))),
+        ("names e, d", named(json!([E, D]))),
+        ("names empty", named(json!([]))),
+        ("names unset", named(Value::Null)),
+        ("ordered d; e", ordered(json!([D]), json!([E]))),
+        ("ordered e; d", ordered(json!([E]), json!([D]))),
+        ("ordered d; none", ordered(json!([D]), json!([]))),
+        ("ordered d; all", ordered(json!([D]), Value::Null)),
+    ] {
+        for backend in ["xrayTun", "nativeTun2Proxy"] {
+            let shared = |runtime: Value, routes: Value| {
+                with(
+                    json!({"socksPort": 10890, "packetBackend": backend, "runtime": runtime}),
+                    |shared| {
+                        if !routes.is_null() {
+                            shared["routes"] = routes.clone();
+                        }
+                    },
+                )
+            };
+            let routes = |rules: Value, policy: &Value| json!({"rules": rules, "dnsServers": ["1.1.1.1"], "dnsPolicy": policy});
+            let chosen = || json!({"profileDnsMode": "custom", "customDns": custom});
+            let other = named(json!(["domain:other.example"])).0;
+            for (from, context) in [
+                (
+                    "a profile",
+                    shared(
+                        json!({}),
+                        routes(json!([rule("direct", &[D], &[])]), &policy),
+                    ),
+                ),
+                (
+                    "Custom DNS",
+                    shared(chosen(), routes(json!([rule("direct", &[D], &[])]), &other)),
+                ),
+                (
+                    "a profile without rules",
+                    shared(json!({}), routes(json!([]), &policy)),
+                ),
+                ("Custom DNS alone", shared(chosen(), Value::Null)),
+            ] {
+                contexts.push((format!("{name} by {from}, {backend}"), context));
+            }
+        }
+    }
+    contexts
+}
+
+#[test]
+fn custom_dns_and_a_profile_with_the_same_dns_give_one_digest() {
+    let contexts = equal_dns();
+    for pair in contexts.chunks(2) {
+        for (name, server) in [("plain", plain(1)), ("whole", whole())] {
+            assert_eq!(
+                today(&pair[0].1, &server),
+                today(&pair[1].1, &server),
+                "{name} | {} <> {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+    }
+    let (accepted, configs, refusals) = compare(&servers(), &contexts);
+    assert!(
+        accepted >= 2 * configs && configs >= 288,
+        "{accepted} {configs}"
+    );
+    assert!(refusals >= 3, "{refusals}");
+}
+
 #[test]
 fn lists_that_are_too_long_only_together_refuse_who_reads_them() {
     let many: Vec<String> = (0..100_000)
@@ -390,29 +519,43 @@ fn a_config_too_large_to_answer_is_refused() {
             .map(|index| format!("domain:{index:05}{}", "a".repeat(240)))
             .collect()
     };
-    let shared = json!({"socksPort": 10890, "runtime": {}, "routes": {
-        "rules": [{"action": "direct", "domains": long(20_000), "ips": []}],
-        "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy",
-        "dnsPolicy": {"remote": {"address": "1.1.1.1"}, "domestic": {"address": "9.9.9.9"},
-            "domesticDomains": long(10_000)}}});
+    let routes = json!({"rules": [{"action": "direct", "domains": long(20_000), "ips": []}],
+        "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"});
+    let custom = |count: usize| {
+        json!({"profileDnsMode": "custom", "customDns": {"RemoteDNSType": "DoU",
+            "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "9.9.9.9",
+            "DomesticDNSDomains": long(count)}})
+    };
     let sized = |bytes: usize| {
         with(plain(1), |server| {
             server["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"] =
                 json!(["a".repeat(bytes)]);
         })
     };
-    // Each letter of the name is one more byte of the reply.
-    let request = with(shared.clone(), |request| request["profile"] = sized(0));
-    let reply = ffi("compileProfile", request).1.to_string().len();
-    let under = crate::ffi::MAX_RESPONSE_BYTES - reply;
-    let over = under + 1;
-    assert!(today(&shared, &sized(under)).is_ok() && today(&shared, &sized(over)).is_err());
-    let answers = digests(&shared, &[sized(under), sized(over), plain(2)]);
-    assert!(answers[0].is_ok() && answers[2].is_ok(), "{answers:?}");
-    assert_eq!(
-        answers[1],
-        Err(format!("{ELARNI_STATUS_RESPONSE_TOO_LARGE} null"))
-    );
+    for shared in [
+        with(
+            json!({"socksPort": 10890, "runtime": {}, "routes": routes}),
+            |shared| {
+                shared["routes"]["dnsPolicy"] = json!({"remote": {"address": "1.1.1.1"},
+                "domestic": {"address": "9.9.9.9"}, "domesticDomains": long(10_000)});
+            },
+        ),
+        json!({"socksPort": 10890, "runtime": custom(10_000), "routes": routes}),
+        json!({"socksPort": 10890, "runtime": custom(30_000)}),
+    ] {
+        // Each letter of the name is one more byte of the reply.
+        let request = with(shared.clone(), |request| request["profile"] = sized(0));
+        let reply = ffi("compileProfile", request).1.to_string().len();
+        let under = crate::ffi::MAX_RESPONSE_BYTES - reply;
+        let over = under + 1;
+        assert!(today(&shared, &sized(under)).is_ok() && today(&shared, &sized(over)).is_err());
+        let answers = digests(&shared, &[sized(under), sized(over), plain(2)]);
+        assert!(answers[0].is_ok() && answers[2].is_ok(), "{answers:?}");
+        assert_eq!(
+            answers[1],
+            Err(format!("{ELARNI_STATUS_RESPONSE_TOO_LARGE} null"))
+        );
+    }
 }
 
 #[test]

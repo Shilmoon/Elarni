@@ -1684,14 +1684,13 @@ fn compile_digests(raw: &[u8], payload: Value) -> Result<Value, Refused> {
         return Err(invalid(error));
     }
     runtime.policy_group_import_version = crate::profile::POLICY_GROUP_IMPORT_DISABLED;
-    let mut routes = request.routes.take();
-    let room = match &routes {
-        Some(routes) => {
-            let (small, room) = crate::shared_routes::stand_in(routes, runtime);
-            request.routes = Some(small);
-            room
-        }
-        None => Some(0),
+    let small = crate::shared_routes::stand_in(request.routes.as_ref(), runtime);
+    let room = small.room;
+    let mut custom_dns = std::mem::replace(&mut runtime.custom_dns, small.custom_dns);
+    let mut routes = std::mem::replace(&mut request.routes, small.routes);
+    let mut swap_lists = |request: &mut CompileProfileRequest| {
+        std::mem::swap(&mut request.routes, &mut routes);
+        std::mem::swap(&mut request.runtime.custom_dns, &mut custom_dns);
     };
     // As elarni_request refuses a reply that is too large.
     let fits = |request: &CompileProfileRequest, compiled: &CompiledProfile, room| {
@@ -1707,12 +1706,12 @@ fn compile_digests(raw: &[u8], payload: Value) -> Result<Value, Refused> {
         };
         if !settled {
             // The shared lists themselves decide: only the whole config tells.
-            std::mem::swap(&mut request.routes, &mut routes);
+            swap_lists(&mut request);
             request.profile = profile;
             let whole = request
                 .compile()
                 .and_then(|whole| fits(&request, &whole, 0));
-            std::mem::swap(&mut request.routes, &mut routes);
+            swap_lists(&mut request);
             whole?;
         }
         compiled.map(|compiled| crate::catalog::sha256_hex(&compiled.config))
