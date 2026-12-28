@@ -1872,6 +1872,45 @@ class AndroidE2E {
         assertEquals("unsupported_profile", expectFailure { refused.copy().validateNodes() })
         assertEquals("The first catalog still passes", 0, checks(catalog))
     }
+    @Test fun e_aChangeThatRunsOutOfMemoryLeavesTheConnectionAndTheSavedCatalog() {
+        call("import", obj("text" to link("First", 18080) + "\n" + link("Second", 18081)))
+        val (first, second) = snapshot().nodes.map { it.getString("id") }
+        call("settings", obj("settings" to obj("xrayTunEnabled" to false)))
+        call("select", obj("id" to first))
+        runBlocking { repo.requestConnect() }
+        ui.waitUntil(15_000) { repo.state.value.connection in listOf("connected", "failed") }
+        assertEquals("Connection error: ${repo.state.value.error}", "connected", repo.state.value.connection)
+        val store = EncryptedStore(ui.activity); val saved = store.load().toString(); val data = snapshot().data
+        val field = Repository::class.java.getDeclaredField("catalog").apply { isAccessible = true }
+        fun refused(where: String, catalog: JSONObject) {
+            field.set(repo, Catalog(catalog))
+            assertEquals(where, "input_too_large", expectFailure { call("select", obj("id" to second)) })
+            assertEquals(where, "connected", repo.state.value.connection)
+            assertEquals(where, first, snapshot().selected)
+            assertEquals(where, saved, store.load().toString()); assertFalse(where, store.hasPending())
+            java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", snapshot().settings.getInt("socksPort")), 1500) }
+        }
+        refused("In the copy", object : JSONObject(data.toString()) { override fun keys(): MutableIterator<String> = throw OutOfMemoryError("test") })
+        // The second server's port, which fails the [failing]th time the store writes it: the staged change, then the saved one.
+        class Port(private val failing: Int) : Number() {
+            private var written = 0
+            override fun toDouble(): Double {
+                if (Throwable().stackTrace.any { "EncryptedStore" in it.className } && ++written == failing) throw OutOfMemoryError("test")
+                return 18081.0
+            }
+            override fun toLong() = 18081L
+            override fun toInt() = 18081
+            override fun toFloat() = 18081f
+            override fun toShort() = 18081.toShort()
+            override fun toByte() = 18081.toByte()
+        }
+        for ((failing, where) in listOf(1 to "In the staged save", 2 to "In the save, after the core restarted")) refused(where, data.copy().also { copy ->
+            Catalog(copy).node(second).getJSONObject("config").getJSONArray("outbounds").getJSONObject(0).getJSONObject("settings").put("port", Port(failing))
+        })
+        field.set(repo, Catalog(data))
+        call("select", obj("id" to second))
+        assertEquals(second, snapshot().selected); assertEquals("connected", repo.state.value.connection)
+    }
     @Test fun e_overlongNameSaysWhichLimit() {
         // N-5: the core cleans every imported server's name once; one over 256 code points takes the generated
         // "protocol · transport · security" label, so an import no longer reaches the catalog's 1,024-character limit.

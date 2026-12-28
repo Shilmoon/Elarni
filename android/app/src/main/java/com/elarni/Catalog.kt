@@ -123,7 +123,7 @@ class Catalog(
         val moved = Catalog.routeInstead(value, ids)
         if (moved !== value) data.put("settings", moved)
     }
-    fun copy() = Catalog(data.copySharingConfigs(), domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
+    fun copy() = Catalog(withinMemory { data.copySharingConfigs() }, domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
     fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
     fun node(id: String) = nodeOrNull(id) ?: throw AppFailure("not_found")

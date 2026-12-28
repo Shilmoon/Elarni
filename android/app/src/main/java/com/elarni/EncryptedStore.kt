@@ -80,7 +80,7 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
     @Synchronized fun clearPending() {
         pendingFile.delete()
     }
-    private fun writeAtomic(target: AtomicFile, targetAad: ByteArray, value: JSONObject) {
+    private fun writeAtomic(target: AtomicFile, targetAad: ByteArray, value: JSONObject) = withinMemory {
         val plain = value.toString().toByteArray(Charsets.UTF_8)
         if (plain.size > MAX_BYTES) throw AppFailure("input_too_large")
         try {
@@ -89,7 +89,7 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
             try {
                 output.write(sealed)
                 target.finishWrite(output)
-            } catch (error: Exception) { target.failWrite(output); throw error }
+            } catch (error: Throwable) { target.failWrite(output); throw error }
         } catch (error: Exception) { throw if (error is AppFailure) error else AppFailure(saveFailure(error)) }
     }
     companion object {

@@ -387,9 +387,11 @@ class Repository(private val app: ElarniApplication) {
         ) {
             var journal = false
             try {
-                if (stageJournal) { stage(); journal = true }
-                if (runtimeChanged) applyRuntime()
-                commit()
+                withinMemory {
+                    if (stageJournal) { stage(); journal = true }
+                    if (runtimeChanged) applyRuntime()
+                    commit()
+                }
             } catch (error: Exception) {
                 if (journal) {
                     if (runtimeChanged) rollbackRuntime(error)
@@ -489,8 +491,9 @@ class Repository(private val app: ElarniApplication) {
             val previousMemberId = existingGroup.string("selectedMemberId").ifEmpty {
                 previousSnapshot?.objects("groups")?.firstOrNull { it.string("groupId") == groupId }?.string("activeMemberId").orEmpty()
             }
-            val snap = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+            // Before the core switches: a copy that does not fit the memory changes nothing.
             val nextCatalog = currentCatalog.copy()
+            val snap = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
             nextCatalog.ensureV2()
             nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
             nextCatalog.data.put("revision", maxOf(currentCatalog.revision + 1L, nextCatalog.revision))
@@ -1284,7 +1287,9 @@ class Repository(private val app: ElarniApplication) {
         runCatching { Native.call("setLogLevel", obj("level" to catalog.settings.string("logLevel", "warning"))) }
         // The DNS tunnel labels go with the catalog they describe, read once per change and server revision ([DnsTunnels]).
         val changed = copied != edits
-        val copy = if (!changed) mutable.value.catalog else catalog.data.copySharingConfigs().also { copied = edits }
+        // Without the memory for it the screens keep the catalog they have, and the next call tries again: the change is saved.
+        val copy = if (!changed) mutable.value.catalog else try { catalog.data.copySharingConfigs().also { copied = edits } }
+            catch (_: OutOfMemoryError) { published = null; mutable.value.catalog }
         val dnsTunnels = if (!changed) mutable.value.dnsTunnels else engine.dnsTunnels.of(catalog)
         mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
             approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist,
@@ -1760,7 +1765,7 @@ class Repository(private val app: ElarniApplication) {
             if (route.string("assetRevision").isEmpty() || value.assetsStale(route.getString("id"))) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
-        engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }, networkGeneration = watch.generation) { check(generation) }
+        withinMemory { engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }, networkGeneration = watch.generation) { check(generation) } }
         captureRevisionLabels(value, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L, exactInstall = true)
         resetSleepClock(running = true)
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
@@ -1974,7 +1979,7 @@ class Repository(private val app: ElarniApplication) {
             mutable.update { it.copy(working = true) }
             // Every save counts here, a failed one too: a command that failed with it unchanged committed nothing.
             val saves = edits
-            try { dispatch(command, args, generation, ended = unless).also { mutable.update { succeeded(it) } } }
+            try { withinMemory { dispatch(command, args, generation, ended = unless) }.also { mutable.update { succeeded(it) } } }
             catch (error: Exception) {
                 val code = code(error)
                 val source = (error as? AppFailure)?.source

@@ -35,6 +35,9 @@ private fun copied(value: Any?): Any = when (value) {
     // Text gives a number its smallest type, 60.0 becoming 60, and whatever else a caller stored its JSON.
     else -> JSONArray(JSONArray().put(value).toString()).get(0)
 }
+/** [work], or `input_too_large` where the catalog does not fit the memory: an OutOfMemoryError is no Exception, so nothing that
+ *  undoes a change that failed would see it, and it would end the app and the tunnel with it. */
+internal inline fun <T> withinMemory(work: () -> T): T = try { work() } catch (error: OutOfMemoryError) { throw AppFailure("input_too_large", error) }
 internal fun JSONObject.objects(key: String): List<JSONObject> = optJSONArray(key)?.objects() ?: emptyList()
 internal fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
 internal fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }
