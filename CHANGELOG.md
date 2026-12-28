@@ -20,6 +20,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
   other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
+- Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
+  copy of all the others.
 
 ## 0.8.1 - 2026-12-26
 

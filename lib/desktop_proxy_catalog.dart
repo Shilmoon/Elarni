@@ -1201,6 +1201,9 @@ extension _ProxyCatalog on DesktopProxy {
       await _save({'version': 1, 'committed': candidate.data});
       _checkGeneration(generation);
       _catalog = candidate;
+      // A server that left may come back under another route or DNS, with the
+      // revision it had: a test must not dial what it dialed before.
+      _probeTargets.removeWhere((id, _) => !candidateSemantics.containsKey(id));
       // Invalidate any in-flight F3 repair lookup/preparation from before this
       // mutation so a stale manifest copy (including one captured before a live
       // manual selection) can never overwrite or reverse the committed choice.

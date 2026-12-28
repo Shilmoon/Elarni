@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/routing_policy.dart';
 
 import 'support/connected_proxy.dart';
 import 'support/fake_core.dart';
@@ -252,6 +254,142 @@ void main() {
       expect(methods.where((method) => method == 'profileHostMappings').length, asks ? 1 : 0, reason: rule);
       await fixture.proxy.dispose();
     }
+  });
+
+  // Each test of a large catalog sent all of it to a new isolate.
+  test('a direct probe compiles its server alone, with the servers its apps are sent through', () async {
+    final sent = <Object?, Set<Object?>>{};
+    final fixture = await connectedProxy(
+      nodes: [for (var i = 0; i < 9; i++) 'node-$i', 'node-a', 'node-b'],
+      livenessTargets: const [], transferTargets: const [],
+      xrayTunEnabled: true,
+      settings: (settings) => settings.copyWith(perAppMode: 'bypass', perAppProcesses: ['/opt/one'], perAppTargets: {'/opt/one': 'node:node-7'}),
+      tcpDial: (_, _) async => (connected: Future<void>.value(), cancel: () {}),
+      endpoints: [{'physical': true, 'supportsTcpProbe': true, 'host': '192.0.2.8', 'port': 443}],
+      onCompile: (payload) => sent[payload['nodeId']] = {
+        for (final source in catalogList(catalogMap(payload['catalog'])['subscriptions']))
+          for (final node in catalogList(source['nodes'])) node['id'],
+      },
+      onCore: (request, _) async => {'success': true, 'data': <String, Object?>{}},
+    );
+    await fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': 'tcp', 'timeout': 2});
+    expect(sent, {'node-b': {'node-b', 'node-7'}});
+  });
+
+  test('a direct probe through the real library dials the first hop of what its server compiles to', () async {
+    CatalogMap server(String id, List<CatalogMap> outbounds) => {'id': id, 'name': id, 'format': 'xrayProfile', 'configurationRevision': 'rev-$id', 'config': {'outbounds': outbounds}};
+    CatalogMap vless(String tag, String address, int port, {String? through}) => {
+      'tag': tag, 'protocol': 'vless',
+      'settings': {'vnext': [{'address': address, 'port': port, 'users': [{'id': '11111111-1111-4111-8111-111111111111', 'encryption': 'none'}]}]},
+      'streamSettings': {'network': 'tcp', 'security': 'tls', 'tlsSettings': {'serverName': 'sni.example.test'}, if (through != null) 'sockopt': {'dialerProxy': through}},
+    };
+    final catalog = DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(), 'version': 2, 'revision': 1, 'policyBindings': <Object?>[], 'selectedNodeId': 'plain',
+        'subscriptions': [
+          {'id': 'a', 'name': 'A', 'url': 'https://provider.test/a', 'format': 'source', 'status': 'ready', 'hiddenNodes': <Object?>[], 'nodes': [
+            server('plain', [vless('proxy', '192.0.2.1', 1081)]),
+            server('chained', [vless('proxy', '192.0.2.2', 1082, through: 'entry'), vless('entry', '192.0.2.3', 1083)]),
+            server('named', [vless('proxy', 'named.example.test', 1084)]),
+          ]},
+          {'id': 'b', 'name': 'B', 'format': 'source', 'status': 'ready', 'hiddenNodes': <Object?>[], 'nodes': [
+            server('member', [vless('proxy', '192.0.2.5', 1085)]), server('app', [vless('proxy', '192.0.2.6', 1086)]),
+          ]},
+        ],
+        'policyGroups': [{'id': 'g', 'name': 'G', 'strategy': 'select', 'selectedMemberId': 'm', 'members': [{'id': 'm', 'server': {'subscriptionId': 'b', 'nodeId': 'member'}}]}],
+      },
+      (_, _) async => {}, liveDomain, releaseCheckpoint: PolicyReleaseCheckpoint.groups,
+    );
+    catalog.data['settings'] = catalog.settings.copyWith(xrayTunEnabled: true, perAppMode: 'bypass', perAppProcesses: ['/opt/one'], perAppTargets: {'/opt/one': 'node:app'}).toMap();
+    final route = catalog.importRouting(jsonEncode({
+      'Name': 'Work', 'GlobalProxy': 'true', 'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1', 'DomesticDNSType': 'DoU', 'DomesticDNSIP': '8.8.8.8',
+      'DnsHosts': {'named.example.test': '192.0.2.4'},
+    }), policy: {
+      'version': 1,
+      'rules': [
+        {'kind': 'custom', 'id': 'r', 'domains': ['domain:corp.example'], 'target': {'kind': 'group', 'groupId': 'g'}},
+        {'kind': 'builtin', 'action': 'block'}, {'kind': 'builtin', 'action': 'direct'}, {'kind': 'builtin', 'action': 'proxy'},
+      ],
+    });
+    // One subscription has the route, the other none.
+    catalog.data['assignments'] = {'a': route};
+    var committed = copyCatalog(catalog.data), revision = 1, named = '192.0.2.4';
+    final dialed = <String>[];
+    final proxy = DesktopProxy(
+      corePath: 'unused-core', domainPath: liveDomainPath, domainSync: liveDomain, releaseCheckpoint: PolicyReleaseCheckpoint.groups, livenessTargets: const [],
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
+        if (method == 'saveCatalog') committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
+        return {'revision': '${++revision}'};
+      },
+      platformIO: (_, _) async => {},
+      tcpDial: (address, port) async { dialed.add('${address.address}:$port'); return (connected: Future<void>.value(), cancel: () {}); },
+      startProcess: (_) async => FakeSessionProcess((request) async => {
+        'success': true,
+        'data': switch (request['method']) {
+          'policyCapabilities' => {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0},
+          'profileHostMappings' => {'named.example.test': {'addresses': [named]}},
+          'importClientProfiles' => {'profiles': [server('edited', [vless('proxy', '192.0.2.7', 1087)])]},
+          _ => <String, Object?>{},
+        },
+      }),
+    );
+    addTearDown(proxy.dispose);
+    Future<void> test(String id) => proxy.request('pingNode', {'nodeId': id, 'protocol': 'tcp', 'timeout': 5});
+    for (final id in ['plain', 'chained', 'named', 'member', 'app']) {
+      await test(id);
+    }
+    expect(dialed, ['192.0.2.1:1081', '192.0.2.3:1083', '192.0.2.4:1084', '192.0.2.5:1085', '192.0.2.6:1086']);
+    // An edited server is compiled again.
+    await proxy.request('updateNodeConfig', {'nodeId': 'member', 'content': 'edited'});
+    dialed.clear();
+    await test('member');
+    expect(dialed, ['192.0.2.7:1087']);
+    // So is one that was hidden while its route's DNS changed.
+    await test('named');
+    await proxy.request('deleteNode', {'nodeId': 'named'});
+    await proxy.request('updateRoutingProfile', {
+      'id': route, 'policy': catalog.route(route!)['policy'],
+      'content': jsonEncode({'Name': 'Work', 'GlobalProxy': 'true', 'DnsHosts': {'named.example.test': '192.0.2.9'}}),
+    });
+    named = '192.0.2.9';
+    await proxy.request('showNode', {'nodeId': 'named'});
+    dialed.clear();
+    await test('named');
+    expect(dialed, ['192.0.2.9:1084']);
+  });
+
+  // Above 2,048 servers the remembered ones were all dropped, over and over.
+  test('testing every server again compiles only those that changed', () async {
+    final nodes = ['node-a', for (var i = 0; i < 2100; i++) 'node-$i'];
+    final compiled = <Object?>[];
+    final fixture = await connectedProxy(
+      nodes: nodes, sourceURL: 'https://provider.test/feed',
+      livenessTargets: const [], transferTargets: const [],
+      tcpDial: (_, _) async => (connected: Future<void>.value(), cancel: () {}),
+      endpoints: [{'physical': true, 'supportsTcpProbe': true, 'host': '192.0.2.8', 'port': 443}],
+      onCompile: (payload) => compiled.add(payload['nodeId']),
+      onCore: (request, _) async => {'success': true, 'data': <String, Object?>{}},
+    );
+    Future<void> test(Iterable<String> ids) async {
+      compiled.clear();
+      for (final id in ids) {
+        await fixture.proxy.request('pingNode', {'nodeId': id, 'protocol': 'tcp', 'timeout': 2});
+      }
+    }
+
+    await test(nodes);
+    expect(compiled, nodes);
+    await test(nodes);
+    expect(compiled, isEmpty);
+    // A server that left the catalog is forgotten: back in it, it compiles again.
+    await fixture.proxy.request('deleteNode', {'nodeId': 'node-5'});
+    await test(nodes.where((id) => id != 'node-5'));
+    expect(compiled, isEmpty);
+    await fixture.proxy.request('showNode', {'nodeId': 'node-5'});
+    await fixture.proxy.request('renameNode', {'nodeId': 'node-6', 'name': 'Renamed'});
+    await test(nodes);
+    expect(compiled, ['node-5']);
   });
 
   test('transfer check preempts manual probe preparation DNS workers before lookup releases', () async {

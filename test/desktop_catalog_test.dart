@@ -289,6 +289,175 @@ void main() {
     );
   });
 
+  // Testing a server compiles it from its slice (only). Whatever the whole catalog would have compiled it to, or
+  // refused it with, the slice must too.
+  group('a server compiles from its slice as from the whole catalog', () {
+    CatalogMap server(String id, String address, {CatalogMap? stream, List<CatalogMap> more = const [], CatalogMap fields = const {}}) => {
+      'id': id, 'name': 'Server $id', 'format': 'xrayProfile', 'configurationRevision': 'rev-$id',
+      'config': {
+        'outbounds': [
+          {
+            'tag': 'proxy', 'protocol': 'vless',
+            'settings': {'vnext': [{'address': address, 'port': 443, 'users': [{'id': '11111111-1111-4111-8111-111111111111', 'encryption': 'none'}]}]},
+            'streamSettings': {'network': 'tcp', 'security': 'tls', 'tlsSettings': {'serverName': '$id.example.test'}, ...?stream},
+          },
+          ...more,
+        ],
+      },
+      ...fields,
+    };
+
+    DesktopCatalog catalog({
+      TunnelSettings Function(TunnelSettings)? settings,
+      CatalogMap? policy,
+      bool routed = true,
+      bool enabled = true,
+      CatalogMap more = const {},
+    }) {
+      final empty = DesktopCatalog.empty();
+      final data = <String, Object?>{
+        ...empty,
+        'version': 2, 'revision': 7, 'policyBindings': <Object?>[],
+        'selectedNodeId': 'a-0',
+        'subscriptions': [
+          {
+            'id': 'a', 'name': 'A', 'format': 'source', 'status': 'ready', 'manualRouting': true,
+            'reserve': {'primary': ['a-0', 'a-1'], 'reserve': ['a-2']},
+            'nodes': [
+              for (var i = 0; i < 4; i++) server('a-$i', '192.0.2.${i + 1}'),
+              server('a-chain', 'chained.example.test', stream: {'sockopt': {'dialerProxy': 'entry'}}, more: [
+                {'tag': 'entry', 'protocol': 'socks', 'settings': {'servers': [{'address': 'entry.example.test', 'port': 1080}]}},
+              ]),
+              server('a-own', 'own.example.test', fields: {'ipPreference': 'ipv6', 'manualName': 'Mine', 'favorite': true}),
+            ],
+            'hiddenNodes': [server('a-hidden', '192.0.2.90')],
+          },
+          {
+            'id': 'b', 'name': 'B', 'format': 'source', 'status': 'ready',
+            'nodes': [
+              server('b-0', '198.51.100.1'),
+              server('b-1', '198.51.100.2', fields: {'ipPreference': 'ipv4'}),
+              server('b-chain', 'chained.example.test', stream: {'sockopt': {'dialerProxy': 'entry'}}, more: [
+                {'tag': 'entry', 'protocol': 'socks', 'settings': {'servers': [{'address': 'entry.example.test', 'port': 1080}]}},
+              ]),
+            ],
+            'hiddenNodes': const <Object?>[],
+          },
+        ],
+        'policyGroups': [
+          // Unused before the one a rule names: slots count only the named ones.
+          {'id': 'g0', 'name': 'Unused', 'strategy': 'select', 'selectedMemberId': 'x0', 'members': [{'id': 'x0', 'server': {'subscriptionId': 'b', 'nodeId': 'b-0'}}]},
+          {'id': 'g1', 'name': 'Fast', 'strategy': 'url-test', 'members': [
+            {'id': 'm0', 'server': {'subscriptionId': 'b', 'nodeId': 'b-1'}},
+            {'id': 'm1', 'server': {'subscriptionId': 'a', 'nodeId': 'a-3'}},
+          ]},
+        ],
+        ...more,
+      };
+      final result = policyCatalog(data);
+      if (settings != null) result.data['settings'] = settings(result.settings).toMap();
+      final id = result.importRouting(jsonEncode({
+        'Name': 'Work', 'GlobalProxy': 'true', 'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1', 'DomesticDNSType': 'DoU', 'DomesticDNSIP': '8.8.8.8',
+        'DnsHosts': {'own.example.test': '192.0.2.77'},
+        'DirectSites': ['domain:direct.example'], 'BlockSites': ['domain:block.example'],
+      }));
+      result.importRouting(jsonEncode({'Name': 'Another', 'GlobalProxy': 'true', 'BlockSites': ['domain:another.example']}), asNew: true);
+      result.data['profiles'] = [
+        for (final item in result.routes) {...item, if (item['id'] == id) ...{'enabled': enabled, 'policy': ?policy}},
+      ];
+      result.data['assignments'] = {if (routed) ...{'a': id, 'b': id}};
+      return result;
+    }
+
+    // The whole reply (config, policy manifest and slots, use of the server), or the refusal with what it names.
+    String compiled(DesktopCatalog catalog, String id) {
+      try {
+        return jsonEncode(DesktopProxy.compileProfileForTest(liveDomain, catalog, catalog.node(id)));
+      } on PlatformException catch (error) {
+        return 'refused ${error.code} ${error.details}';
+      }
+    }
+
+    CatalogMap rules(List<CatalogMap> targets) => {
+      'version': 1,
+      'rules': [
+        for (final (i, target) in targets.indexed) customRule('r$i', 'domain:r$i.example', target),
+        {'kind': 'builtin', 'action': 'block'}, {'kind': 'builtin', 'action': 'direct'}, {'kind': 'builtin', 'action': 'proxy'},
+      ],
+    };
+    const group = {'kind': 'group', 'groupId': 'g1'};
+    TunnelSettings apps(TunnelSettings settings, String target) => settings.copyWith(
+      xrayTunEnabled: true, perAppMode: 'bypass', perAppProcesses: ['/opt/one', '/opt/two'], perAppTargets: {'/opt/one': target, '/opt/two': 'direct'},
+    );
+
+    for (final (name, make, refusal) in <(String, DesktopCatalog Function(), String?)>[
+      ('without a route', () => catalog(routed: false), null),
+      ('with a route and its DNS hosts', catalog, null),
+      ('with a route that is off', () => catalog(enabled: false, policy: rules([group])), null),
+      ('with a policy group', () => catalog(policy: rules([group])), null),
+      ('with servers of both subscriptions in rules', () => catalog(policy: rules([toServer('b', 'b-0'), group, toServer('a', 'a-1')])), null),
+      ('with recovery on', () => catalog(more: {'automation': {'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback', 'subscriptionID': 'a', 'nodeIDs': ['a-0', 'a-1']}}), null),
+      ('with settings of its own', () => catalog(settings: (s) => s.copyWith(xrayTunEnabled: false, preferredIP: 'ipv4', socksPort: 23456)), null),
+      ('with an app sent through another server', () => catalog(settings: (s) => apps(s, 'node:b-1')), null),
+      ('with an app sent through another server and a policy', () => catalog(policy: rules([group]), settings: (s) => apps(s, 'node:b-0')), null),
+      ('with a rule of an app that is off', () => catalog(settings: (s) => apps(s, 'node:gone').copyWith(perAppMode: 'off')), null),
+      ('with an app whose server is gone', () => catalog(settings: (s) => apps(s, 'node:gone')), 'per_app_target_missing'),
+      ('with an app whose server is hidden', () => catalog(settings: (s) => apps(s, 'node:a-hidden')), 'per_app_target_missing'),
+      ('with an app sent through a chained server', () => catalog(settings: (s) => apps(s, 'node:b-chain')), 'per_app_target_chained'),
+      ('with a rule whose server is gone', () => catalog(policy: rules([toServer('b', 'gone')])), 'policy_reference_missing'),
+      ('with a rule whose server is hidden', () => catalog(policy: rules([toServer('a', 'a-hidden')])), 'policy_reference_missing'),
+      ('with a route that is gone', () => catalog()..data['assignments'] = {'a': 'gone', 'b': 'gone'}, 'invalid_routing'),
+    ]) {
+      test(name, () {
+        final whole = make();
+        final before = jsonEncode(whole.data);
+        final seen = <String>{};
+        for (final id in ['a-0', 'a-1', 'a-2', 'a-3', 'a-chain', 'a-own', 'b-0', 'b-1', 'b-chain']) {
+          final expected = compiled(whole, id);
+          expect(compiled(whole.only(id, const {}), id), expected, reason: id);
+          expect(expected, refusal == null ? isNot(startsWith('refused')) : startsWith('refused $refusal '), reason: id);
+          seen.add(expected);
+        }
+        if (refusal == null) expect(seen, hasLength(9), reason: 'the servers compile to configs of their own');
+        expect(jsonEncode(whole.data), before);
+      });
+    }
+  });
+
+  test('a server is found by its id after every kind of change', () {
+    CatalogMap node(String id, [String name = '']) => {'id': id, 'name': name, 'format': 'xrayProfile', 'config': <String, Object?>{}};
+    CatalogMap source(String id, List<String> nodes) => {'id': id, 'nodes': [for (final item in nodes) node(item)]};
+    final catalog = DesktopCatalog(
+      {...DesktopCatalog.empty(), 'subscriptions': [source('a', ['a-0', 'a-1', 'a-2']), source('b', ['b-0'])]},
+      (method, _) async => throw StateError(method), (operation, _) => throw StateError(operation),
+    );
+    String name(String id) => catalog.node(id)['name']! as String;
+    void gone(String id) => expect(() => catalog.node(id), refused('invalid_profile'), reason: id);
+    expect(catalog.node('a-2')['id'], 'a-2');
+    gone('c-0');
+    // The same place, another map.
+    catalog.updateNode('a-2', {'name': 'renamed'});
+    expect(name('a-2'), 'renamed');
+    // Places move, and one is another server's.
+    catalog.putSource(source('a', ['a-2', 'a-1']));
+    gone('a-0');
+    expect(catalog.node('a-2')['id'], 'a-2');
+    expect(name('a-2'), '');
+    catalog.putSource(source('c', ['c-0']));
+    expect(catalog.node('c-0')['id'], 'c-0');
+    // The lists themselves change, and a whole subscription goes.
+    ((catalog.data['subscriptions']! as List)[1] as Map)['nodes'] = [node('b-1')];
+    gone('b-0');
+    expect(catalog.node('b-1')['id'], 'b-1');
+    catalog.data['subscriptions'] = [source('c', ['c-0'])];
+    gone('a-2');
+    expect(catalog.node('c-0')['id'], 'c-0');
+    // A copy looks in its own data.
+    final copy = catalog.copy()..putSource(source('d', ['d-0']));
+    expect(copy.node('d-0')['id'], 'd-0');
+    gone('d-0');
+  });
+
   group('a backup', () {
     CatalogMap node(String id, String address, {bool hideURL = false}) => {
       'id': id,
