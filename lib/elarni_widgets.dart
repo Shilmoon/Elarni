@@ -1410,7 +1410,13 @@ class ElarniPageList extends StatelessWidget {
       if (item is! ElarniSliverCard) continue;
       list(index);
       slivers.add(
-        SliverPadding(padding: const EdgeInsets.only(bottom: 8), sliver: item),
+        _SliverIndex(
+          index: index,
+          sliver: SliverPadding(
+            padding: const EdgeInsets.only(bottom: 8),
+            sliver: item,
+          ),
+        ),
       );
       start = index + 1;
     }
@@ -1483,6 +1489,40 @@ class ElarniLateSliver extends StatelessWidget {
         ? sliver
         : const SliverToBoxAdapter(),
   );
+}
+
+/// [IndexedSemantics] for a sliver: which item of the page it is, for a screen
+/// reader. A list says it of its own items.
+class _SliverIndex extends SingleChildRenderObjectWidget {
+  const _SliverIndex({required this.index, required Widget sliver})
+    : super(child: sliver);
+
+  final int index;
+
+  @override
+  _RenderSliverIndex createRenderObject(BuildContext context) =>
+      _RenderSliverIndex(index);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderSliverIndex sliver) =>
+      sliver.index = index;
+}
+
+class _RenderSliverIndex extends RenderProxySliver {
+  _RenderSliverIndex(this._index);
+
+  int _index;
+  set index(int value) {
+    if (value == _index) return;
+    _index = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  void describeSemanticsConfiguration(SemanticsConfiguration config) {
+    super.describeSemanticsConfiguration(config);
+    config.indexInParent = _index;
+  }
 }
 
 class _SliverCardPaint extends SingleChildRenderObjectWidget {
@@ -1593,8 +1633,8 @@ class _ElarniTableRowState extends State<ElarniTableRow>
   }
 }
 
-/// Moves the focus from [row], once it is back on screen: a row that is only
-/// kept has no place among the others.
+/// Moves the focus from [row], once what has it is back on screen: the rows
+/// next to one that was scrolled away may not be built.
 class _MoveFromRow<T extends Intent> extends Action<T> {
   _MoveFromRow(this.move, this.row);
 
@@ -1603,13 +1643,22 @@ class _MoveFromRow<T extends Intent> extends Action<T> {
 
   @override
   Object? invoke(T intent) {
-    if (!row.findRenderObject()!.getTransformTo(null).isZero())
+    final focused = primaryFocus!.context!;
+    final target = focused.findRenderObject()!;
+    final viewport = RenderAbstractViewport.of(target);
+    final position = Scrollable.of(row).position;
+    // How far the page is scrolled as the target enters and leaves it.
+    final enters =
+        viewport.getOffsetToReveal(target, 1).offset - target.paintBounds.height;
+    final leaves =
+        viewport.getOffsetToReveal(target, 0).offset + target.paintBounds.height;
+    if (position.pixels > enters && position.pixels < leaves)
       return move.invoke(intent);
     for (final edge in const [
       ScrollPositionAlignmentPolicy.keepVisibleAtStart,
       ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
     ]) {
-      Scrollable.ensureVisible(row, alignmentPolicy: edge);
+      Scrollable.ensureVisible(focused, alignmentPolicy: edge);
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (row.mounted) move.invoke(intent);

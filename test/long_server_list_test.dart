@@ -1,6 +1,8 @@
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/tunnel_channel.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -193,6 +195,142 @@ void main() {
     final shown = tester.getRect(find.byKey(const ValueKey('node:5')));
     expect(shown.top, greaterThanOrEqualTo(page.top));
     expect(shown.bottom, lessThanOrEqualTo(page.bottom));
+  });
+
+  // A row just above or under the window is built, and the one beyond it is
+  // not: the focus has nowhere to go until the row is back on screen.
+  for (final (name, key, shift, under) in const [
+    ('Tab under the window', LogicalKeyboardKey.tab, false, true),
+    ('Shift+Tab over the window', LogicalKeyboardKey.tab, true, false),
+    ('Down under the window', LogicalKeyboardKey.arrowDown, false, true),
+    ('Up over the window', LogicalKeyboardKey.arrowUp, false, false),
+  ]) {
+    testWidgets('$name goes on from the last row that is built', (
+      tester,
+    ) async {
+      await _open(tester, FakeTunnelControl()..snapshot = _servers(300));
+      final list = find.byKey(const ValueKey('subscriptions-list'));
+      final page = tester.getRect(list);
+      final position = _scroll(tester, 'subscriptions-list');
+      Finder row(int id) =>
+          find.byKey(ValueKey('node:$id'), skipOffstage: false);
+      Key? focused() => FocusManager.instance.primaryFocus!.context!
+          .findAncestorWidgetOfExactType<ListTile>()
+          ?.key;
+      Future<void> press() async {
+        if (shift) await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+        await tester.sendKeyEvent(key);
+        if (shift) await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+        await tester.pumpAndSettle();
+      }
+
+      // Away from both ends, with the focus on the last button of the row, or
+      // on the first one when the way is up.
+      position.jumpTo(8000);
+      await tester.pumpAndSettle();
+      const from = 105;
+      expect(row(from), findsOneWidget);
+      Focus.of(tester.element(find.byKey(const ValueKey('ping:$from'))))
+          .requestFocus();
+      await tester.pump();
+      for (var i = 0; i < 9; i++) {
+        final before = FocusManager.instance.primaryFocus!;
+        if (under) {
+          before.nextFocus();
+        } else {
+          before.previousFocus();
+        }
+        await tester.pump();
+        if (focused() == const ValueKey('node:$from')) continue;
+        before.requestFocus();
+        break;
+      }
+      await tester.pumpAndSettle();
+      expect(focused(), const ValueKey('node:$from'));
+
+      // The wheel turns until the next row is gone, and this one is not.
+      final wanted = under ? from + 1 : from - 1;
+      for (var i = 0; i < 200 && row(wanted).evaluate().isNotEmpty; i++) {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            position: page.center,
+            scrollDelta: Offset(0, under ? -10 : 10),
+          ),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(row(wanted), findsNothing);
+      final left = tester.getRect(row(from));
+      expect(left.isFinite, isTrue, reason: 'only kept, not in the cache');
+      expect(left.overlaps(page), isFalse);
+
+      await press();
+      expect(focused(), ValueKey('node:$wanted'));
+      final button = FocusManager.instance.primaryFocus!.rect;
+      expect(button.top, greaterThanOrEqualTo(page.top));
+      expect(button.bottom, lessThanOrEqualTo(page.bottom));
+    });
+  }
+
+  testWidgets('the focus moves without a scroll from a row on screen', (
+    tester,
+  ) async {
+    await _open(tester, FakeTunnelControl()..snapshot = _servers(300));
+    final position = _scroll(tester, 'subscriptions-list');
+    position.jumpTo(8000);
+    await tester.pumpAndSettle();
+    final page = tester.getRect(
+      find.byKey(const ValueKey('subscriptions-list')),
+    );
+    final ids = [
+      for (final row in _rows.evaluate())
+        if (page.contains(tester.getRect(find.byWidget(row.widget)).topLeft) &&
+            page.contains(
+              tester.getRect(find.byWidget(row.widget)).bottomLeft,
+            ))
+          (row.widget.key! as ValueKey<String>).value,
+    ];
+    Focus.of(
+      tester.element(
+        find.byKey(ValueKey(ids[3].replaceFirst('node', 'ping'))),
+      ),
+    ).requestFocus();
+    await tester.pumpAndSettle();
+    for (final key in [
+      LogicalKeyboardKey.tab,
+      LogicalKeyboardKey.arrowDown,
+      LogicalKeyboardKey.arrowUp,
+    ]) {
+      final before = FocusManager.instance.primaryFocus;
+      await tester.sendKeyEvent(key);
+      // At once, not after a frame that brings the row back.
+      expect(FocusManager.instance.primaryFocus, isNot(before));
+      await tester.pumpAndSettle();
+      expect(position.pixels, 8000);
+    }
+  });
+
+  testWidgets('a screen reader is told which item of the page is on top', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    await _open(tester, FakeTunnelControl()..snapshot = _servers(300));
+    _scroll(tester, 'subscriptions-list').jumpTo(8000);
+    await tester.pumpAndSettle();
+    final indexes = <int>[];
+    void visit(SemanticsNode node) {
+      if (node.scrollIndex case final index?) indexes.add(index);
+      node.visitChildren((child) {
+        visit(child);
+        return true;
+      });
+    }
+
+    visit(tester.getSemantics(find.byType(ElarniHome)));
+    // The table fills the window; it is one item of the page.
+    expect(indexes, [7]);
+    semantics.dispose();
   });
 
   testWidgets('each row has a ticker switch of its own that follows the page', (
