@@ -195,6 +195,51 @@ void main() {
     expect(shown.bottom, lessThanOrEqualTo(page.bottom));
   });
 
+  testWidgets('each row has a ticker switch of its own that follows the page', (
+    tester,
+  ) async {
+    // Every animated widget listens to the nearest switch. With one for all
+    // rows, dropping many of them at once takes quadratic time.
+    for (final (page, list) in const [
+      (false, 'servers-list'),
+      (true, 'subscriptions-list'),
+    ]) {
+      final parent = ValueNotifier(true);
+      addTearDown(parent.dispose);
+      await tester.binding.setSurfaceSize(const Size(1200, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        ValueListenableBuilder(
+          valueListenable: parent,
+          builder: (context, enabled, child) =>
+              TickerMode(enabled: enabled, child: child!),
+          child: ElarniApp(
+            tunnelControl: FakeTunnelControl()..snapshot = _servers(20),
+            windows: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (page) {
+        await tester.tap(find.byKey(const Key('nav-subscriptions')));
+        await tester.pumpAndSettle();
+      }
+      final rows = _rows.evaluate().toList();
+      expect(rows.length, greaterThan(1), reason: list);
+      expect(
+        {for (final row in rows) TickerMode.getValuesNotifier(row)}.length,
+        rows.length,
+        reason: list,
+      );
+      parent.value = false;
+      await tester.pump();
+      for (final row in _rows.evaluate()) {
+        expect(TickerMode.valuesOf(row).enabled, isFalse, reason: list);
+      }
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
   group('the periodic reading of the server groups', () {
     late _PolicyControl control;
     late int drawn;

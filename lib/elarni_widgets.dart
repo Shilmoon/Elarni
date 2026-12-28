@@ -1575,17 +1575,19 @@ class _ElarniTableRowState extends State<ElarniTableRow>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return Actions(
-      actions: _moves,
-      child: Focus(
-        canRequestFocus: false,
-        skipTraversal: true,
-        includeSemantics: false,
-        onFocusChange: (focused) {
-          _focused = focused;
-          updateKeepAlive();
-        },
-        child: widget.child,
+    return ElarniRowTicker(
+      child: Actions(
+        actions: _moves,
+        child: Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
+          includeSemantics: false,
+          onFocusChange: (focused) {
+            _focused = focused;
+            updateKeepAlive();
+          },
+          child: widget.child,
+        ),
       ),
     );
   }
@@ -1618,6 +1620,19 @@ class _MoveFromRow<T extends Intent> extends Action<T> {
   @override
   KeyEventResult toKeyEventResult(T intent, Object? invokeResult) =>
       move.toKeyEventResult(intent, invokeResult);
+}
+
+/// Gives a row of a long list its own [TickerMode], which follows the page's.
+/// Each animated widget listens to the nearest one, and leaving it searches
+/// all its listeners: with one for the page, dropping many rows at once takes
+/// quadratic time.
+class ElarniRowTicker extends StatelessWidget {
+  const ElarniRowTicker({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => TickerMode(enabled: true, child: child);
 }
 
 /// A message over the page, with a button for it when it has one.

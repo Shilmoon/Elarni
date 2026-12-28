@@ -10,6 +10,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Changed
+
+- Windows, macOS and Linux: Elarni stays quick with hundreds or thousands of servers. Changes no longer take longer on a long
+  Subscriptions page, a far jump in Home's long server list holds the window for much less time, and server groups that did not
+  change no longer redraw the window every five seconds.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed

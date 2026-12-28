@@ -3713,7 +3713,8 @@ extension _HomePages on _ElarniHomeState {
           return ListView.builder(
             key: const ValueKey('home-list'),
             itemCount: items.length,
-            itemBuilder: (context, index) => items[index](),
+            itemBuilder: (context, index) =>
+                ElarniRowTicker(child: items[index]()),
           );
         }
         final servers = _serverItems();
@@ -3753,7 +3754,8 @@ extension _HomePages on _ElarniHomeState {
                       key: const ValueKey('servers-list'),
                       padding: const EdgeInsets.only(bottom: 16),
                       itemCount: servers.length,
-                      itemBuilder: (context, index) => servers[index](),
+                      itemBuilder: (context, index) =>
+                          ElarniRowTicker(child: servers[index]()),
                     ),
                   ),
                 ],
