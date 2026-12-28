@@ -61,7 +61,8 @@ class CatalogBackup(private val domain: (String, JSONObject) -> JSONObject = Nat
     }
 }
 
-/** Value catalog: every editor works on a copy; only Repository publishes it.
+/** Value catalog: every editor works on a copy; only Repository publishes it. The copies share the servers' `config` objects,
+ *  which nobody changes in place ([copySharingConfigs]).
  *  A [snapshot] is a published copy that nothing edits, such as the one the screens read many times in a frame:
  *  it reads its lists and settings once. */
 class Catalog(
@@ -122,7 +123,7 @@ class Catalog(
         val moved = Catalog.routeInstead(value, ids)
         if (moved !== value) data.put("settings", moved)
     }
-    fun copy() = Catalog(data.copy(), domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
+    fun copy() = Catalog(withinMemory { data.copySharingConfigs() }, domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
     fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
     fun node(id: String) = nodeOrNull(id) ?: throw AppFailure("not_found")
@@ -867,11 +868,13 @@ class Catalog(
         previous.isNotEmpty() && selected.isNotEmpty() && selected != previous && nodeOrNull(previous) == null
     fun selectGroup(nodeId: String, groupName: String, choice: String) {
         val node = node(nodeId)
-        val group = node.mapObject("config").objects("elarniGroups").firstOrNull { it.string("name") == groupName } ?: throw AppFailure("invalid_input")
+        // Its own copy: the running and the saved catalog hold the stored one too.
+        val config = node.mapObject("config").copy()
+        val group = config.objects("elarniGroups").firstOrNull { it.string("name") == groupName } ?: throw AppFailure("invalid_input")
         if (group.string("type", "select") != "select") throw AppFailure(PolicyRouting.ERR_STRATEGY_UNSUPPORTED)
         if (choice !in group.strings("options")) throw AppFailure("invalid_input")
         group.put("selected", choice)
-        node.put("groupOverrides", node.mapObject("groupOverrides").put(groupName, choice)).put("configurationRevision", newId())
+        node.put("config", config).put("groupOverrides", node.mapObject("groupOverrides").put(groupName, choice)).put("configurationRevision", newId())
     }
     /** Once the user assigns a subscription's routing, the provider's directives no longer change it; refreshes still update the provider's own profile. */
     fun assignRouting(sourceId: String, routeId: String?, byUser: Boolean = true) {
@@ -1304,7 +1307,7 @@ class Catalog(
      *  With [refused], only the subscription [only] is compiled, or of it only the servers [ids], and a server the compiler refuses is collected, not thrown.
      *  [hidden]: its hidden servers too, as a refresh pairs them. */
     fun validateNodes(only: String? = null, ids: Set<String>? = null, refused: MutableList<JSONObject>? = null, hidden: Boolean = false,
-                      settingsOverride: JSONObject? = null, domain: (String, JSONObject) -> JSONObject = Native::domain, valid: () -> Unit = {}) {
+                      settingsOverride: JSONObject? = null, domain: (String, JSONObject) -> JSONObject = this.domain, valid: () -> Unit = {}) {
         // Resolve settings and each source's route once; per-node lookups were quadratic.
         val setting = settingsOverride ?: settings
         val vpn = setting.getBoolean("xrayTunEnabled")
@@ -1326,19 +1329,22 @@ class Catalog(
                     Triple(req, active, sha256(req.toString()))
                 }
                 val profile = node.getJSONObject("config")
+                if (synchronized(validated) { checked[profile] } == context) return@forEachIndexed
                 val key = sha256(context + profile.toString())
-                if (synchronized(validated) { validated[key] } != null) return@forEachIndexed
+                // Also recognised by its text, and remembered by its object from then on.
+                fun known() = synchronized(validated) { validated[key]?.also { checked[profile] = context } } != null
+                if (known()) return@forEachIndexed
                 if (index >= ahead && !policyActive) {
                     valid()
                     ahead = index + validateTogether(request, context, nodes.subList(index, nodes.size), domain)
-                    if (synchronized(validated) { validated[key] } != null) return@forEachIndexed
+                    if (known()) return@forEachIndexed
                 }
                 try { compiled(request.put("profile", profile), policyActive, domain) }
                 catch (error: AppFailure) {
                     if (refused == null || error.code != "unsupported_profile" && !error.code.startsWith("policy_")) throw error
                     refused.add(node); return@forEachIndexed
                 }
-                synchronized(validated) { validated[key] = true }
+                synchronized(validated) { validated[key] = true; checked[profile] = context }
             }
         }
     }
@@ -1951,6 +1957,9 @@ class Catalog(
         private val validated = object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>) = size > 8192
         }
+        // What each `config` object in use last passed under, so that the next change need not read its text: an object never
+        // changes, and JSONObject has no equality but identity. Under [validated]'s lock.
+        private val checked = java.util.WeakHashMap<JSONObject, String>()
         private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         /** The index of the outbound a server's transport summary describes ([protocolParts]): the first of its [profile]'s

@@ -43,7 +43,14 @@ class AndroidE2E {
     @get:Rule(order = 0) val battery = BatteryExemption()
     @get:Rule(order = 1) val ui = createAndroidComposeRule<MainActivity>()
     private val repo get() = ui.activity.repository
-    private fun call(command: String, args: JSONObject = JSONObject()) = runBlocking { repo.execute(command, args) }
+    /** Runs [command]. The catalog published before it, which shares its servers' `config` objects with the edited copy, reads
+     *  the same after it; the text of a large one would take longer than the command. */
+    private fun call(command: String, args: JSONObject = JSONObject()): JSONObject {
+        val published = repo.state.value.catalog.takeIf { data -> data.objects("subscriptions").sumOf { it.objects("nodes").size + it.objects("hiddenNodes").size } <= 64 }
+        val before = published?.toString()
+        try { return runBlocking { repo.execute(command, args) } }
+        finally { assertEquals("$command changed the catalog published before it", before, published?.toString()) }
+    }
     private fun snapshot() = Catalog(call("read"))
     /** A routing profile with [fields] and DNS servers. */
     private fun storedProfile(vararg fields: Pair<String, Any?>) = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
@@ -453,6 +460,38 @@ class AndroidE2E {
         kept.forEach(File::delete)
         file.delete()
         keys.deleteEntry("${context.packageName}.$name.v1")
+    }
+    /** The Keystore's own cipher takes a large catalog in pieces; the version before gave it the whole one in one call. */
+    @Test fun e_aLargeCatalogOpensInTheVersionBeforeAndBack() {
+        val context = ui.activity; val name = "e2e-${System.nanoTime()}"; val alias = "${context.packageName}.$name.v1"; val aad = alias.toByteArray()
+        val store = EncryptedStore(context, name); val file = File(context.noBackupFilesDir, "$name.v1.enc")
+        fun cipher(mode: Int, sealed: ByteArray? = null) = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding").apply {
+            val key = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(alias, null)
+            if (sealed == null) init(mode, key) else init(mode, key, javax.crypto.spec.GCMParameterSpec(128, sealed.copyOfRange(5, 17)))
+            updateAAD(aad)
+        }
+        try {
+            // {"text":"..."} takes 11 bytes: catalogs at the edges of a piece and one of 1.5 MB.
+            for (size in listOf(11, 65_535, 65_536, 65_537, 1_500_000)) {
+                val value = obj("text" to "a".repeat(size - 11)); val plain = value.toString().toByteArray()
+                assertEquals(size, plain.size)
+                store.save(value)
+                assertEquals("$size bytes", value.toString(), store.load().toString())
+                val sealed = file.readBytes()
+                assertArrayEquals("$size bytes in the version before", plain, cipher(javax.crypto.Cipher.DECRYPT_MODE, sealed).doFinal(sealed.copyOfRange(17, sealed.size)))
+                val before = cipher(javax.crypto.Cipher.ENCRYPT_MODE)
+                file.writeBytes("RVAD1".toByteArray() + before.iv + before.doFinal(plain))
+                assertEquals("$size bytes from the version before", value.toString(), store.load().toString())
+            }
+            val good = file.readBytes()
+            for (bad in listOf(good.clone().also { it[17 + 65_536] = (it[17 + 65_536].toInt() xor 1).toByte() }, good.copyOf(good.size - 1), good.copyOf(17 + 2 * 65_536))) {
+                file.writeBytes(bad)
+                assertEquals("${bad.size} bytes", "storage_corrupt", expectFailure { store.load() })
+            }
+        } finally {
+            file.delete()
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
+        }
     }
     private fun setAside(file: File) = file.parentFile!!.listFiles { it: File -> it.name.startsWith("${file.nameWithoutExtension}.unreadable-") }!!.toList()
     @Test fun e_aRefusedSettingCostsOnlyItself() {
@@ -1807,6 +1846,73 @@ class AndroidE2E {
         assertEquals("My servers", joined.string("name"))
         assertEquals(listOf("Synthetic Android server", "Other"), joined.objects("nodes").map { it.string("name") })
         assertEquals(first.objects("nodes").single().getString("id"), joined.objects("nodes").first().getString("id"))
+    }
+    @Test fun e_aCheckedServerIsCheckedAgainOnlyWhenWhatItCompilesChanges() {
+        val ports = List(3) { 20000 + (System.nanoTime() % 20000).toInt() + it }
+        call("import", obj("text" to ports.joinToString("\n") { link("Server $it", it) }))
+        call("saveRouting", obj("text" to storedProfile("Name" to "Checked", "DirectSites" to JSONArray(listOf("domain:one.test"))).toString()))
+        var compiled = 0
+        val catalog = Catalog(snapshot().data, domain = { operation, request ->
+            when (operation) { "compileProfile" -> compiled++; "compileDigests" -> compiled += request.getJSONArray("profiles").length() }
+            Native.domain(operation, request)
+        })
+        val source = catalog.sources.single().getString("id")
+        fun checks(of: Catalog) = run { compiled = 0; of.validateNodes(); compiled }
+        assertEquals("The import checked them", 0, checks(catalog))
+        fun changed(change: (Catalog) -> Unit) = catalog.copy().also(change)
+        fun JSONObject.moved(port: Int) = put("config", JSONObject(getJSONObject("config").toString().replace(string("name").removePrefix("Server "), "$port")))
+        assertEquals(0, checks(catalog.copy()))
+        val one = changed { it.nodes.first().moved(ports.last() + 1) }
+        assertEquals("A new configuration", 1, checks(one)); assertEquals(0, checks(one)); assertEquals(0, checks(one.copy()))
+        assertEquals("An IP preference", 1, checks(changed { it.nodes.first().put("ipPreference", "ipv6") }))
+        assertEquals("The settings", 3, checks(changed { it.data.getJSONObject("settings").put("socksPort", ports.first()) }))
+        val routed = changed { it.assignRouting(source, it.routes.single().getString("id")) }
+        assertEquals("A route", 3, checks(routed)); assertEquals(0, checks(routed.copy()))
+        assertEquals("Its rules", 3, checks(routed.copy().also { it.importRouting(storedProfile("Name" to "Checked", "DirectSites" to JSONArray(listOf("domain:two.test"))).toString(), update = it.routes.single().getString("id"), own = true) }))
+        // Refused is never remembered, neither for the object nor for its copy's.
+        val refused = changed { it.nodes.first().put("config", obj("outbounds" to JSONArray(listOf(obj("protocol" to "unknown"))))) }
+        repeat(2) { assertEquals("unsupported_profile", expectFailure { refused.validateNodes() }) }
+        assertEquals("unsupported_profile", expectFailure { refused.copy().validateNodes() })
+        assertEquals("The first catalog still passes", 0, checks(catalog))
+    }
+    @Test fun e_aChangeThatRunsOutOfMemoryLeavesTheConnectionAndTheSavedCatalog() {
+        call("import", obj("text" to link("First", 18080) + "\n" + link("Second", 18081)))
+        val (first, second) = snapshot().nodes.map { it.getString("id") }
+        call("settings", obj("settings" to obj("xrayTunEnabled" to false)))
+        call("select", obj("id" to first))
+        runBlocking { repo.requestConnect() }
+        ui.waitUntil(15_000) { repo.state.value.connection in listOf("connected", "failed") }
+        assertEquals("Connection error: ${repo.state.value.error}", "connected", repo.state.value.connection)
+        val store = EncryptedStore(ui.activity); val saved = store.load().toString(); val data = snapshot().data
+        val field = Repository::class.java.getDeclaredField("catalog").apply { isAccessible = true }
+        fun refused(where: String, catalog: JSONObject) {
+            field.set(repo, Catalog(catalog))
+            assertEquals(where, "input_too_large", expectFailure { call("select", obj("id" to second)) })
+            assertEquals(where, "connected", repo.state.value.connection)
+            assertEquals(where, first, snapshot().selected)
+            assertEquals(where, saved, store.load().toString()); assertFalse(where, store.hasPending())
+            java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", snapshot().settings.getInt("socksPort")), 1500) }
+        }
+        refused("In the copy", object : JSONObject(data.toString()) { override fun keys(): MutableIterator<String> = throw OutOfMemoryError("test") })
+        // The second server's port, which fails the [failing]th time the store writes it: the staged change, then the saved one.
+        class Port(private val failing: Int) : Number() {
+            private var written = 0
+            override fun toDouble(): Double {
+                if (Throwable().stackTrace.any { "EncryptedStore" in it.className } && ++written == failing) throw OutOfMemoryError("test")
+                return 18081.0
+            }
+            override fun toLong() = 18081L
+            override fun toInt() = 18081
+            override fun toFloat() = 18081f
+            override fun toShort() = 18081.toShort()
+            override fun toByte() = 18081.toByte()
+        }
+        for ((failing, where) in listOf(1 to "In the staged save", 2 to "In the save, after the core restarted")) refused(where, data.copy().also { copy ->
+            Catalog(copy).node(second).getJSONObject("config").getJSONArray("outbounds").getJSONObject(0).getJSONObject("settings").put("port", Port(failing))
+        })
+        field.set(repo, Catalog(data))
+        call("select", obj("id" to second))
+        assertEquals(second, snapshot().selected); assertEquals("connected", repo.state.value.connection)
     }
     @Test fun e_overlongNameSaysWhichLimit() {
         // N-5: the core cleans every imported server's name once; one over 256 code points takes the generated

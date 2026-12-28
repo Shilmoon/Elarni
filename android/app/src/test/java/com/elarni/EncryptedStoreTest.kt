@@ -2,7 +2,10 @@ package com.elarni
 
 import org.junit.Assert.*
 import org.junit.Test
+import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
+import kotlin.random.Random
 
 // The Android Keystore key and AtomicFile need a device; this covers the file format they protect and how a missing key is told apart.
 class EncryptedStoreTest {
@@ -16,6 +19,40 @@ class EncryptedStoreTest {
         assertEquals("RVAD1", String(sealed, 0, 5, Charsets.US_ASCII))
         assertEquals(5 + 12 + plain.size + 16, sealed.size)
         assertArrayEquals(plain, EncryptedStore.unseal(sealed, aad) { key })
+    }
+
+    // The file as the versions before the cipher took it in pieces wrote and read it.
+    private fun inOneCall(plain: ByteArray): ByteArray = Cipher.getInstance("AES/GCM/NoPadding").run {
+        init(Cipher.ENCRYPT_MODE, key); updateAAD(aad)
+        "RVAD1".toByteArray() + iv + doFinal(plain)
+    }
+    private fun openInOneCall(bytes: ByteArray): ByteArray = Cipher.getInstance("AES/GCM/NoPadding").run {
+        init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(5, 17))); updateAAD(aad)
+        doFinal(bytes.copyOfRange(17, bytes.size))
+    }
+
+    @Test fun filesOfEverySizeOpenInTheVersionBeforeAndBack() {
+        val piece = 64 * 1024
+        for (size in listOf(0, 1, piece - 1, piece, piece + 1, 2 * piece, 8 * 1024 * 1024)) {
+            val plain = Random(size).nextBytes(size); val sealed = EncryptedStore.seal(plain, aad, key)
+            assertEquals("$size bytes", 5 + 12 + size + 16, sealed.size)
+            assertArrayEquals("$size bytes", plain, EncryptedStore.unseal(sealed, aad) { key })
+            assertArrayEquals("$size bytes in the version before", plain, openInOneCall(sealed))
+            assertArrayEquals("$size bytes from the version before", plain, EncryptedStore.unseal(inOneCall(plain), aad) { key })
+        }
+    }
+
+    @Test fun damageInAnyPieceReadsAsCorrupt() {
+        val piece = 64 * 1024; val sealed = EncryptedStore.seal(Random(1).nextBytes(3 * piece + 5), aad, key)
+        val changed = listOf(17, 17 + piece - 1, 17 + piece, 17 + 3 * piece, sealed.size - 17, sealed.size - 1).associate { at ->
+            "byte $at" to sealed.copyOf().also { it[at] = (it[at].toInt() xor 1).toByte() }
+        } + listOf(sealed.size - 1, 17 + 2 * piece, 17 + piece + 16, 17 + piece, 33).associate { "cut to $it bytes" to sealed.copyOf(it) } +
+            ("one piece twice" to sealed.copyOfRange(0, 17 + piece) + sealed.copyOfRange(17, sealed.size)) +
+            ("two pieces swapped" to sealed.copyOfRange(0, 17) + sealed.copyOfRange(17 + piece, 17 + 2 * piece) + sealed.copyOfRange(17, 17 + piece) + sealed.copyOfRange(17 + 2 * piece, sealed.size))
+        changed.forEach { (name, bytes) ->
+            val error = runCatching { EncryptedStore.unseal(bytes, aad) { key } }.exceptionOrNull()
+            assertEquals(name, "storage_corrupt", EncryptedStore.openFailure(error as Exception))
+        }
     }
 
     @Test fun everySaveUsesAFreshNonce() {

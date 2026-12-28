@@ -1210,7 +1210,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 core.nodes.values.associateWith { id -> catalog.node(id).string("configurationRevision", id) }) }
             activePrimaryOutboundTag = prepared.config.objects("outbounds").firstOrNull()?.string("tag")?.takeIf(String::isNotEmpty)
             recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, auth?.copy(), backups)
-        } catch (error: Exception) { stop(releaseTunnel = !keepTunnel); throw error }
+        } catch (error: Throwable) { stop(releaseTunnel = !keepTunnel); throw error }
     }
     /** Looks up the names of the running core's [missing] servers again, as its start did, and hands the core the outbounds of
      *  those that have an address now, pinned as at a start: the core takes them without a restart and the tunnel stays on
@@ -1237,6 +1237,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val backups = catalog.coreBackups()
         val prepared = prepareTunnel(catalog, catalog.selected, sessionAuth, emptyMap(), backups, revisionOverride = nextRev,
             link = physical()?.let { runCatching { link(it) }.getOrNull() })
+        // Before the core takes the reload: a copy that does not fit the memory changes nothing.
+        val recovery = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups)
         valid()
         val snap = policy.reloadRouting(
             configUtf8 = prepared.configUtf8,
@@ -1248,7 +1250,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             online = physical() != null,
         )
         takeReload(prepared)
-        recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups)
+        recoveryContext = recovery
         snap
     }
     /** The engine's state after the core took [prepared] by a live reload. */
