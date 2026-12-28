@@ -505,15 +505,15 @@ extension _ProxyCatalog on DesktopProxy {
         ? (preparedOutbounds.first as Map)['tag']! as String
         : null;
     String? neutralTag = preparedManifest?['blockTag'] as String?;
-    if (neutralTag == null) {
-      for (final item in preparedOutbounds) {
-        if (item is Map &&
-            item['tag'] is String &&
-            const {'blackhole', 'freedom'}.contains(item['protocol'])) {
-          neutralTag = item['tag']! as String;
-          break;
-        }
-      }
+    // A blackhole names no host. A freedom outbound with a redirect, such as a
+    // provider's own, does: every test reserved on it would share that host.
+    for (final protocol in const ['blackhole', 'freedom']) {
+      neutralTag ??= preparedOutbounds
+          .whereType<Map>()
+          .where((item) => item['protocol'] == protocol)
+          .map((item) => item['tag'])
+          .whereType<String>()
+          .firstOrNull;
     }
     final policySpecs = _policyControllerSpecs(catalog, preparedManifest);
     final policyFallback = policySpecs.fallback;

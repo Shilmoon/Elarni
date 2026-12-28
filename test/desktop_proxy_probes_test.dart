@@ -563,7 +563,17 @@ void main() {
     }
   });
 
-  test('a TCP test beside the running core reserves its addresses, a proxy test its name too', () async {
+  // A provider's own outbounds come before the app's, and a freedom one with a
+  // redirect has an address, which every test reserved on it would share.
+  for (final (outbounds, neutral) in [
+    ([{'tag': 'direct', 'protocol': 'freedom'}, {'tag': 'other', 'protocol': 'freedom'}], 'direct'),
+    ([
+      {'tag': 'own', 'protocol': 'freedom', 'settings': {'redirect': '192.0.2.99:443'}},
+      {'tag': 'direct', 'protocol': 'freedom'},
+      {'tag': 'block', 'protocol': 'blackhole'},
+    ], 'block'),
+  ])
+  test('a TCP test beside the running core reserves its addresses on $neutral, a proxy test its name too', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(server.close);
     final reserved = <Object?>[];
@@ -573,7 +583,7 @@ void main() {
       compiled: (_) => {
         'outbounds': [
           {'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}},
-          {'tag': 'direct', 'protocol': 'freedom'},
+          ...outbounds,
         ],
       },
       endpointsFor: (node) => [
@@ -601,8 +611,8 @@ void main() {
       expect(result['status'], 'success', reason: type);
     }
     expect(reserved, [
-      ['direct', ['127.0.0.1']],
-      ['direct', ['127.0.0.1', 'one.example']],
+      [neutral, ['127.0.0.1']],
+      [neutral, ['127.0.0.1', 'one.example']],
     ]);
   });
 
