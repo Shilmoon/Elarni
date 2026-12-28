@@ -552,6 +552,17 @@ class Catalog(
         return Native.call("subscriptionDeviceID", obj("url" to feedURL(source, source.string("format", "source")), "installationId" to data.getString("installationID"),
             "httpHost" to source.mapObject("fetchOptions").string("httpHost"), "deviceSalt" to source.string("deviceSalt"))).getString("deviceId")
     }
+    /** What a refresh of [id] in [format] asks the core for. */
+    fun feedRequest(id: String, format: String = source(id).string("format", "source"), approval: JSONArray? = null): JSONObject {
+        val source = source(id)
+        return fetchRequest(source, feedURL(source, format),
+            approval ?: if (format == source.string("format")) source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
+            .put("fallbackHosts", source.optJSONArray("fallbackHosts") ?: JSONArray())
+            // A 3x-ui account page leads the core to the feed it names (D-4).
+            .put("followAccountPage", true)
+            // The provider's backup URL stands in for its main URL, not for other formats.
+            .apply { if (format == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) }
+    }
     /** Fetches [id]'s feed in [format] (its current one by default) and applies it. Returns the approval warning when the answer
      *  needs the user's approval; the source then waits for it ([awaitApproval]). [explicitImport]: the user's import, which
      *  selects a server when none is selected (D-6). */
@@ -572,13 +583,7 @@ class Catalog(
         val targetFormat = format ?: source.string("format", "source")
         if (targetFormat !in listOf("source", "raw", "json", "clash")) throw AppFailure("invalid_input")
         val url = feedURL(source, targetFormat)
-        val request = fetchRequest(source, url,
-            approval ?: if (targetFormat == source.string("format")) source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
-            .put("fallbackHosts", source.optJSONArray("fallbackHosts") ?: JSONArray())
-            // A 3x-ui account page leads the core to the feed it names (D-4).
-            .put("followAccountPage", true)
-            // The provider's backup URL stands in for its main URL, not for other formats.
-            .apply { if (targetFormat == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) }
+        val request = feedRequest(id, targetFormat, approval)
         val feed = if (fetchFeed != null) fetchFeed(request) else Native.cancellable("fetchSubscription", request)
         feed.optJSONObject("warning")?.let {
             awaitApproval(id, it.optJSONArray("riskCodes"))
@@ -970,7 +975,8 @@ class Catalog(
     // A full refresh updates each list on its own: a failed one keeps its last download,
     // and the route records the first error and retries on the subscription schedule.
     fun refreshManaged(id: String, sourceId: String = "", onlyMissing: Boolean = false, time: Double = now(),
-        fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains").getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
+        ask: (String, JSONObject) -> JSONObject = { method, request -> Native.cancellable(method, request) },
+        fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains", ask = ask).getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
         parse: (String, String) -> JSONArray = { t, m -> Native.domain("parseManagedDomains", obj("text" to t, "matchMode" to m)).getJSONArray("domains") },
         merge: (JSONObject, JSONObject) -> JSONObject = { p, l -> Native.domain("mergeManagedRouting", obj("profile" to p, "lists" to l)).getJSONObject("routeModel") },
         domain: (String, JSONObject) -> JSONObject = Native::domain) {
@@ -1041,13 +1047,17 @@ class Catalog(
             .put("managedFailures", outcome.getInt("failures"))
             .put("nextManagedRefreshAt", outcome.getDouble("nextRefreshAt"))
     }
-    /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.
-     *  A geofile goes to [destination] as it arrives, and the reply has its size instead of a body. */
-    fun resource(routeID: String, url: String, kind: String, validators: JSONObject = JSONObject(), destination: java.io.File? = null): JSONObject {
-        val feed = Native.cancellable("fetchResource", obj("url" to url, "resourceKind" to kind,
+    /** What [resource] asks the core for. */
+    fun resourceRequest(routeID: String, url: String, kind: String, validators: JSONObject = JSONObject(), destination: java.io.File? = null): JSONObject =
+        obj("url" to url, "resourceKind" to kind,
             "approvedChain" to (route(routeID).mapObject("approvedResources").optJSONArray(url) ?: JSONArray()),
             "etag" to validators.string("etag"), "lastModified" to validators.string("lastModified"))
-            .put("proxy", Engine.fetchProxy ?: JSONObject.NULL).put("destination", destination?.absolutePath))
+            .put("proxy", Engine.fetchProxy ?: JSONObject.NULL).put("destination", destination?.absolutePath)
+    /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.
+     *  A geofile goes to [destination] as it arrives, and the reply has its size instead of a body. */
+    fun resource(routeID: String, url: String, kind: String, validators: JSONObject = JSONObject(), destination: java.io.File? = null,
+        ask: (String, JSONObject) -> JSONObject = { method, request -> Native.cancellable(method, request) }): JSONObject {
+        val feed = ask("fetchResource", resourceRequest(routeID, url, kind, validators, destination))
         feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it, kind) }
         return feed
     }

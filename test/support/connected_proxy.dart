@@ -38,6 +38,8 @@ connectedProxy({
   bool xrayTunEnabled = false,
   Map<String, Object?>? dns,
   Duration replyTimeout = const Duration(seconds: 2),
+  // Changes the stored catalog before the controller loads it.
+  void Function(DesktopCatalog catalog)? stored,
   TunnelSettings Function(TunnelSettings)? settings,
   DomainRequest? domainSync,
   // Replaces parts of the config a node compiles to.
@@ -48,6 +50,7 @@ connectedProxy({
   CatalogMap Function(CatalogMap payload)? prepare,
   String? sourceURL,
   Duration? refreshInterval,
+  DateTime Function()? clock,
   // The core is given backups behind node-a and moves among them by itself.
   void Function(String method)? onRuntimeCommand,
   bool coreFailover = false,
@@ -82,6 +85,7 @@ connectedProxy({
       .copyWith(xrayTunEnabled: xrayTunEnabled, socksPort: socksPort, httpPort: httpPort ?? catalog.settings.httpPort, httpInboundEnabled: httpPort != null, systemProxyEnabled: httpPort != null)
       .toMap();
   if (settings != null) catalog.data['settings'] = settings(catalog.settings).toMap();
+  stored?.call(catalog);
   var committed = copyCatalog(catalog.data), revision = 1;
   final proxy = DesktopProxy(
     corePath: 'unused-core', domainPath: 'unused-domain',
@@ -89,7 +93,7 @@ connectedProxy({
     coreFailover: coreFailover, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
     transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
     automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
-    systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? liveDomain, refreshInterval: refreshInterval,
+    systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? liveDomain, refreshInterval: refreshInterval, clock: clock,
     catalogIO: (method, payload) async {
       if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
       if (method == 'saveCatalog') {

@@ -237,6 +237,13 @@ final class DesktopCatalog {
   }
   DesktopCatalog copy() => _with(copyCatalog(data), facts: _facts);
 
+  /// A copy that shares its servers, the bulk of a catalog, with this one: for
+  /// work that changes none of them.
+  DesktopCatalog draft() => _with({
+    ...copyCatalog({...data}..remove('subscriptions')),
+    'subscriptions': sources,
+  }, facts: _facts);
+
   /// This catalog's host values over other [data]. Only a whole copy shares
   /// [facts]: the cache drops what the catalog that asks lacks.
   DesktopCatalog _with(
@@ -3526,6 +3533,17 @@ final class DesktopCatalog {
     return refused;
   }
 
+  /// Imports the routing [id]'s [imported] feed brings, unless its provider
+  /// turned that off; as [importProviderRouting].
+  bool importFeedRouting(String id, CatalogMap imported) {
+    final provider = catalogMap(imported['provider'] ?? const {});
+    return provider['routingEnabled'] != false &&
+        importProviderRouting([
+          for (final link in provider['routing'] as List? ?? const [])
+            if (link is String) link,
+        ], id);
+  }
+
   /// [value] when it is a link Elarni fetches or opens. A [display] link (a
   /// provider's support, account or banner page) may have a fragment, such
   /// as a page's `/#/support` route; a feed link may not (D-9c).
@@ -3619,12 +3637,14 @@ final class DesktopCatalog {
   /// Fetches [id]'s feed in [format] (its current one by default) and imports
   /// it without changing the catalog: `{'warning': …}` when the answer needs
   /// the user's approval (recorded here, retried on the schedule), else what
-  /// [applyFeed] takes.
+  /// [applyFeed] takes. [fetch], when given, asks instead of [native].
   Future<CatalogMap> fetchFeed(
     String id, {
     List<String>? approval,
     String? format,
+    DesktopRequest? fetch,
   }) async {
+    final ask = fetch ?? native;
     final current = source(id);
     if (current['url'] == null) throw desktopError('invalid_profile');
     final targetFormat = format ?? current['format'] as String? ?? 'source';
@@ -3633,7 +3653,7 @@ final class DesktopCatalog {
     final links = catalogMap(current['links'] ?? {});
     final url = targetFormat == 'source' ? current['url'] : links[targetFormat];
     if (url is! String) throw desktopError('invalid_format');
-    final feed = await native('fetchSubscription', {
+    final feed = await ask('fetchSubscription', {
       'url': url,
       'installationID': data['installationID'],
       if (current['deviceSalt'] is String) 'deviceSalt': current['deviceSalt'],
@@ -3668,7 +3688,7 @@ final class DesktopCatalog {
     }
     final body = feed['body']! as String;
     final feedHeaders = catalogMap(feed['headers'] ?? {});
-    final imported = await native('importClientProfiles', {
+    final imported = await ask('importClientProfiles', {
       'text': body,
       'sourceURL': url,
       // The core reads what the provider said (headers, body directives).
@@ -3855,11 +3875,7 @@ final class DesktopCatalog {
       'format': migratedURL == null ? targetFormat : 'source',
       'approvedChain': migratedURL == null ? feed['approvedChain'] : <String>[],
     });
-    if (metadata['routingEnabled'] != false &&
-        importProviderRouting([
-          for (final link in provider['routing'] as List? ?? const [])
-            if (link is String) link,
-        ], id))
+    if (importFeedRouting(id, imported))
       putSource({
         ...source(id),
         'metadata': {...metadata, 'directiveNotice': _directiveNotice},
@@ -4396,7 +4412,7 @@ final class DesktopCatalog {
   // Only [sourceId], when given; its success says nothing of the other lists,
   // so it leaves the route's error and schedule as they were. Returns the
   // first download the user can approve, else the recorded error. [fetch], when given, downloads instead of
-  // [native]: Connect bounds its downloads.
+  // [native]: Connect bounds its downloads, and a scheduled refresh applies one already made.
   Future<PlatformException?> refreshManaged(
     String id, {
     String? sourceId,

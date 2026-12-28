@@ -22,6 +22,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
 - Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
   copy of all the others.
+- Windows, Linux, Android, iPhone, iPad: Connect, choosing a server and every other change no longer wait while the app updates a
+  subscription, a routing list or geofiles by itself. With a provider that did not answer, that took up to 30 seconds. On iPhone, iPad
+  and Mac, your own refresh or edit of a subscription no longer waits for that update or fails because of it: it replaces the update.
+
+### Fixed
+
+- Mac: Reset device ID while the app updated that subscription by itself kept the provider's answer to the old ID, so the new ID was not
+  sent at once. And a subscription, list or geofile you had just refreshed or switched off could be asked for once more in the same
+  update pass.
 
 ## 0.8.1 - 2026-12-26
 

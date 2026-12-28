@@ -5522,7 +5522,22 @@ struct SubscriptionChecks {
     _ = try await store.refresh(id: id, interactive: false)
     try expect(status() == "ready", "the refresh after a device ID reset failed")
     print("PASS a device reply is asked again an interval later, and at once after Reset device ID")
-    return 2
+
+    // A reset while the old ID's request is on its way: neither answer to it counts, and the refresh stays due.
+    for answer in ["baseline", "device_limit"] {
+      try await mode("held")
+      let old = Task { try await store.refresh(id: id, interactive: false) }
+      _ = try await URLSession.shared.data(from: fixture.appendingPathComponent("arrived"))
+      _ = try store.resetDeviceID(subscriptionID: id)
+      try await mode(answer)
+      do { _ = try await old.value; throw Failure(message: "the old device ID's answer (\(answer)) was stored for the new one") }
+      catch is CancellationError { }
+      try expect(status() == "ready" && store.dueSubscriptions() == [id], "the old device ID's answer (\(answer)) took the place of the new one's refresh")
+    }
+    try await mode("baseline")
+    _ = try await store.refresh(id: id, interactive: false)
+    print("PASS Reset device ID drops the scheduled refresh the old ID began")
+    return 3
   }
 
   static func refreshConcurrencyChecks(fixture: URL) async throws -> Int {
@@ -5565,7 +5580,7 @@ struct SubscriptionChecks {
     }
 
     blockNext = true
-    let owner = Task { try await store.refresh(id: id, interactive: false) }
+    let owner = Task { try await store.refresh(id: id) }
     _ = await enteredIterator.next()
     let cancelledWaiter = enqueue(format: "json")
     _ = await enqueuedIterator.next()
@@ -5582,15 +5597,19 @@ struct SubscriptionChecks {
     _ = await enteredIterator.next()
     let foreground = enqueue(format: "json")
     _ = await enqueuedIterator.next()
-    release!.resume()
-    let backgroundResult = try await automatic.value
+    // The user's refresh waits for neither the app's own nor its end.
     let foregroundResult = try await foreground.value
-    try expect(backgroundResult.warning == nil && foregroundResult.warning != nil,
-      "foreground format or interactive approval was replaced by the background result")
-    print("PASS queued foreground refresh retains its format and interactive approval")
+    try expect(foregroundResult.warning != nil, "a scheduled refresh replaced the user's format or approval")
+    let published = store.snapshot()["subscriptions"] as! [[String: Any]]
+    release!.resume()
+    do { _ = try await automatic.value; throw Failure(message: "a replaced scheduled refresh published") }
+    catch is CancellationError { }
+    try expect(NSArray(array: published).isEqual(to: store.snapshot()["subscriptions"] as! [[String: Any]]),
+      "a replaced scheduled refresh changed the catalog")
+    print("PASS the user's refresh replaces a scheduled one and keeps its format and approval")
 
     blockNext = true
-    let beforeApproval = Task { try await store.refresh(id: id, interactive: false) }
+    let beforeApproval = Task { try await store.refresh(id: id) }
     _ = await enteredIterator.next()
     let approved = enqueue(format: "json", challenge: foregroundResult.warning!.challenge)
     _ = await enqueuedIterator.next()

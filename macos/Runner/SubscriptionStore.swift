@@ -304,7 +304,7 @@ final class SubscriptionStore {
   private(set) var coordinatedRevision: UInt64 = 0
   private(set) var lastRestoreRepairSummary: [String: Any]? = nil
   private let catalogURL: URL
-  private var refreshTasks: [String: [(id: UUID, task: Task<SubscriptionOperationResult, Error>)]] = [:]
+  private var refreshTasks: [String: [(id: UUID, scheduled: Bool, task: Task<SubscriptionOperationResult, Error>)]] = [:]
   private var refreshGenerations: [String: UUID] = [:]
   private let transactionURL: URL
   private var transaction: RefreshTransaction?
@@ -756,6 +756,9 @@ final class SubscriptionStore {
     guard !publicationRecoveryRequired else { throw SubscriptionError.invalidState }
     guard catalog.subscriptions.contains(where: { $0.id == id }) else { throw SubscriptionError.notFound }
     try Task.checkCancellation()
+    // The app's own refresh gives way to one that already runs, and to the user's, which would download the same again.
+    if !interactive, refreshTasks[id] != nil { throw CancellationError() }
+    if interactive { dropScheduledRefresh(id) }
     let generation = UUID()
     let predecessor = refreshTasks[id]?.last?.task
     let task = Task { @MainActor in
@@ -771,12 +774,22 @@ final class SubscriptionStore {
       return try await self.prepareRefresh(id: id, generation: generation, interactive: interactive, challenge: challenge,
         format: format, explicitImport: explicitImport)
     }
-    refreshTasks[id, default: []].append((generation, task))
+    refreshTasks[id, default: []].append((generation, !interactive, task))
     defer {
       refreshTasks[id]?.removeAll { $0.id == generation }
       if refreshTasks[id]?.isEmpty == true { refreshTasks.removeValue(forKey: id) }
     }
     return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+  }
+
+  /// Ends the app's own refresh of `id` for a change of the user, which would wait for its download or be refused.
+  /// Nothing waits for that end either: without its generation it stores and publishes nothing more. One that
+  /// publishes already stays.
+  private func dropScheduledRefresh(_ id: String) {
+    guard transaction == nil, let running = refreshTasks[id], running.allSatisfy(\.scheduled) else { return }
+    running.forEach { $0.task.cancel() }
+    refreshTasks.removeValue(forKey: id)
+    refreshGenerations.removeValue(forKey: id)
   }
 
   /// Calls Rust `catalogMutation` v1 and strictly validates `schemaVersion == 1` (rejecting missing, non-integer, boolean, or mismatched versions).
@@ -1937,6 +1950,8 @@ final class SubscriptionStore {
     guard transaction == nil else { throw SubscriptionError.invalidState }
     guard let index = catalog.subscriptions.firstIndex(where: { $0.id == subscriptionID }),
           catalog.subscriptions[index].isLocal != true else { throw SubscriptionError.notFound }
+    // The answer to the old ID says nothing about the new one.
+    dropScheduledRefresh(subscriptionID)
     let previous = catalog
     catalog.subscriptions[index].deviceSalt = UUID().uuidString.lowercased()
     // The next scheduled refresh sends it at once: after a device reply the provider may take this one.
@@ -3849,6 +3864,7 @@ final class SubscriptionStore {
   }
 
   func setNodeIPPreference(nodeID: String, preference: String?) async throws -> SubscriptionOperationResult {
+    if let id = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) })?.id { dropScheduledRefresh(id) }
     guard preference == nil || ["automatic", "ipv4", "ipv6"].contains(preference!),
           transaction == nil, !publicationRecoveryRequired,
           var record = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
@@ -3871,6 +3887,7 @@ final class SubscriptionStore {
   }
 
   func selectProfileGroup(nodeID: String, group: String, choice: String) async throws -> SubscriptionOperationResult {
+    if let id = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) })?.id { dropScheduledRefresh(id) }
     guard transaction == nil, !publicationRecoveryRequired,
           let record = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
           refreshTasks[record.id] == nil,
@@ -3921,6 +3938,7 @@ final class SubscriptionStore {
   /// other change. As a refresh that changes a server's config does, the edit gets a new secret, and so
   /// a new configuration revision, and is published like a group choice.
   func replaceNodeConfig(nodeID: String, content: String) async throws -> [String: Any] {
+    if let id = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) })?.id { dropScheduledRefresh(id) }
     guard let found = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
           let position = found.nodes.firstIndex(where: { $0.id == nodeID }) else { throw SubscriptionError.notFound }
     guard transaction == nil, !publicationRecoveryRequired, refreshTasks[found.id] == nil else {

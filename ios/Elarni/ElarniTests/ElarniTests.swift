@@ -8515,6 +8515,176 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(SubscriptionStore.hostDeviceClass, "ios")
   }
 
+  /// The app's own refresh holds no command back while it downloads, and gives way to the user's.
+  @MainActor
+  func testScheduledRefreshHoldsNoCommand() async throws {
+    let lock = NSLock()
+    nonisolated(unsafe) var held = false, asked = 0
+    let server = try IOSAssetFixtureServer { _ in
+      lock.withLock { asked += 1 }
+      if lock.withLock({ held }) { return .hang(onStarted: {}) }
+      return .data(Data("socks://127.0.0.1:1080#Beside%20One\nsocks://127.0.0.1:1081#Beside%20Two\n".utf8))
+    }
+    defer { server.stop() }
+    func requests() -> Int { lock.withLock { asked } }
+    func hold(_ on: Bool) { lock.withLock { held = on } }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let source = try await importFeed(model, port: server.port, path: "/beside")
+    addTeardownBlock { @MainActor in try? await model.delete(source) }
+    let store = try XCTUnwrap(model.store)
+    try await model.select(try XCTUnwrap(source.nodes.first))
+
+    func scheduled() async throws -> Task<Void, Never> {
+      let before = requests()
+      let pass = Task { @MainActor in await model.refreshScheduled { _ = try await store.refresh(id: source.id, interactive: false) } }
+      for _ in 0..<500 where requests() == before { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertGreaterThan(requests(), before, "the scheduled refresh asked nothing")
+      return pass
+    }
+    func stored() -> ServerSubscription? { model.subscriptions.first { $0.id == source.id } }
+    hold(true)
+    let pass = try await scheduled()
+    XCTAssertFalse(model.busy, "a scheduled download shows as a command")
+    var took = await ContinuousClock().measure { await command(model) { try await model.select(try XCTUnwrap(source.nodes.last)) } }
+    XCTAssertLessThan(took, .seconds(3), "a selection waited \(took) for the app’s own download")
+    // The user's refresh asks once and ends the app's, which records no failure.
+    hold(false)
+    let before = requests()
+    took = await ContinuousClock().measure { await command(model) { try await model.refresh(source.id) } }
+    XCTAssertLessThan(took, .seconds(5), "the user’s refresh waited \(took) for the app’s own download")
+    await pass.value
+    XCTAssertEqual(requests(), before + 1)
+    XCTAssertEqual(model.selectedID, source.nodes.last?.id)
+    XCTAssertEqual(store.dueSubscriptions(), [])
+
+    // One that waits for its turn to publish ends for a command that holds the turn and wants its own refresh.
+    var second: Task<Void, Never>?
+    await command(model) {
+      let asked = requests()
+      second = Task { @MainActor in await model.refreshScheduled { _ = try await store.refresh(id: source.id, interactive: false) } }
+      for _ in 0..<500 where requests() == asked { try await Task.sleep(for: .milliseconds(10)) }
+      try await Task.sleep(for: .milliseconds(300))
+      try await model.refresh(source.id)
+    }
+    await second?.value
+    XCTAssertEqual(stored()?.nodes.count, 2)
+  }
+
+  /// What stopped being due while another item downloaded is not asked when its turn comes.
+  @MainActor
+  func testAScheduledPassLooksAgainWhatIsDue() async throws {
+    let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var held = false, asked: [String: Int] = [:]
+    let server = try IOSAssetFixtureServer { path in
+      let hold = lock.withLock { asked[path, default: 0] += 1; return held }
+      if hold, path == "/due-a" { gate.wait() }
+      if hold, path == "/due-b" { return .data(Data()) }
+      return .data(Data("socks://127.0.0.1:1080#Due\n".utf8))
+    }
+    defer { gate.signal(); server.stop() }
+    func requests(_ path: String) -> Int { lock.withLock { asked[path, default: 0] } }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let store = try XCTUnwrap(model.store)
+    let a = try await importFeed(model, port: server.port, path: "/due-a"), b = try await importFeed(model, port: server.port, path: "/due-b")
+    addTeardownBlock { @MainActor in try? await model.delete(a); try? await model.delete(b) }
+    let clock = store.now, foreground = model.foreground
+    defer { store.now = clock; model.foreground = foreground }
+    store.now = { clock().addingTimeInterval(8 * 24 * 3600) }
+    model.foreground = true
+    XCTAssertTrue(Set(store.dueSubscriptions()).isSuperset(of: [a.id, b.id]))
+
+    lock.withLock { held = true }
+    let before = requests("/due-a")
+    let pass = Task { @MainActor in await model.refreshDue(store) }
+    for _ in 0..<500 where requests("/due-a") == before { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(requests("/due-a"), before + 1, "the pass asked nothing")
+    // The user's own refresh of the next one fails.
+    let failed = await model.perform(reportError: false) { try await model.refresh(b.id) }
+    XCTAssertFalse(failed)
+    XCTAssertFalse(store.dueSubscriptions().contains(b.id))
+    let tries = requests("/due-b")
+    gate.signal()
+    let finished = await pass.value
+    XCTAssertTrue(finished)
+    XCTAssertEqual(requests("/due-b"), tries, "a provider was asked again before its retry time")
+  }
+
+  /// The same for a routing profile switched off while another one's list or geofiles downloaded.
+  @MainActor
+  func testAScheduledPassAsksNothingForAProfileSwitchedOffMeanwhile() async throws {
+    let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var held = false, lists: [String] = []
+    let server = try IOSAssetFixtureServer { path in
+      if lock.withLock({ lists.append(path); return held }) { gate.wait() }
+      return .data(Data("due.test\n".utf8))
+    }
+    defer { lock.withLock { held = false }; gate.signal(); server.stop() }
+    func asked() -> [String] { lock.withLock { lists } }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let store = try XCTUnwrap(model.store), routing = store.routing
+    var profiles: [String] = []
+    for name in ["Due one", "Due two"] {
+      let list = "http://127.0.0.1:\(server.port)/\(name.suffix(3))"
+      try await model.importInput("happ://routing/add/" + JSONSerialization.data(withJSONObject: [
+        "Name": name, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8",
+        "Geositeurl": "https://127.0.0.1:1/geosite.dat", "BlockSites": ["geosite:test"],
+        "ManagedSources": [["id": "list", "url": list, "destination": "block", "matchMode": "subdomains"]],
+      ] as [String: Any]).base64EncodedString())
+      model.reload()
+      let id = try XCTUnwrap(model.routingProfiles.first { $0.name == name }).id
+      addTeardownBlock { @MainActor in try? await model.editRouting { _ = try $0.delete(id: id) } }
+      do { try await routing.refreshManaged(id: id, sourceID: "list"); XCTFail("the list needed no approval") }
+      catch let need as RoutingApprovalRequirement { try routing.approveResource(id: id, url: list, chain: need.need.candidateChain) }
+      profiles.append(id)
+    }
+    let clock = store.now, routingClock = routing.now, prepare = routing.prepareRoutingAssets, foreground = model.foreground
+    defer { store.now = clock; routing.now = routingClock; routing.prepareRoutingAssets = prepare; model.foreground = foreground }
+    var later = 8 * 24 * 3600.0, geofiles = 0
+    var release: CheckedContinuation<Void, Never>?
+    routing.now = { routingClock().addingTimeInterval(later) }
+    routing.prepareRoutingAssets = { _ in
+      geofiles += 1
+      await withCheckedContinuation { release = $0 }
+      throw URLError(.timedOut)
+    }
+    model.foreground = true
+    func off(_ off: Bool) async { await command(model) { try await model.editRouting { _ = try $0.setEnabled(id: profiles[1], enabled: !off) } } }
+
+    XCTAssertEqual(routing.dueManagedSources().map(\.profileID), profiles)
+    lock.withLock { held = true }
+    let listed = asked().count
+    var pass = Task { @MainActor in await model.refreshDue(store) }
+    for _ in 0..<500 where asked().count == listed { try await Task.sleep(for: .milliseconds(10)) }
+    await off(true)
+    lock.withLock { held = false }; gate.signal()
+    for _ in 0..<500 where release == nil { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(Array(asked()[listed...]), ["/one"], "a list of a profile switched off meanwhile was asked for")
+    release?.resume(); release = nil
+    _ = await pass.value
+
+    await off(false)
+    later += 8 * 24 * 3600; geofiles = 0
+    XCTAssertEqual(routing.dueGeofiles(), profiles)
+    pass = Task { @MainActor in await model.refreshDue(store) }
+    for _ in 0..<500 where release == nil { try await Task.sleep(for: .milliseconds(10)) }
+    await off(true)
+    release?.resume(); release = nil
+    // One asked for wrongly would wait here for its own answer.
+    let second = Task { @MainActor in
+      for _ in 0..<100 where release == nil { try await Task.sleep(for: .milliseconds(10)) }
+      release?.resume(); release = nil
+    }
+    _ = await pass.value
+    second.cancel()
+    XCTAssertEqual(geofiles, 1, "geofiles of a profile switched off meanwhile were asked for")
+  }
+
   @MainActor
   func testPR29Verify2F7ClashAndRevisionFixes() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }

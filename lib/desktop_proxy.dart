@@ -391,6 +391,15 @@ final class DesktopProxy {
         })
       >{};
   final _refreshBackoff = <String, ({DateTime until, int failures})>{};
+  // The refresh that is due and downloads now; it holds nothing (_refreshDue).
+  _Download? _download;
+  // The sweep of unused geofiles that runs, and whether one is still owed:
+  // none may start while a download puts files there no profile names yet.
+  Future<void>? _sweeping;
+  bool _sweepOwed = false;
+  // How often a tunnel began to start, came up, failed or stopped: a download
+  // that broke across such a change says nothing about its provider.
+  int _tunnelChanges = 0;
   // Subscriptions whose scheduled refresh met a risky answer since their last
   // update; each is announced once.
   final _reviewNoticed = <String>{};
@@ -512,6 +521,7 @@ final class DesktopProxy {
   set _state(String value) {
     if (_currentState == value) return;
     _currentState = value;
+    if (value != 'disconnected' && value != 'prepared') _tunnelChanges++;
     _lastReportedLiveness = value == 'connected' ? _reportedLiveness : null;
     if (value == 'disconnected' || value == 'prepared') _otherVPNs.rest();
     if (!_disposed) {
@@ -942,16 +952,20 @@ final class DesktopProxy {
     if (!(Platform.isWindows || Platform.isLinux) ||
         _storageLost ||
         _disposed ||
-        _catalog == null)
+        _catalog == null ||
+        _download?.files == true)
       return null;
+    _sweepOwed = false;
     try {
-      final result = await _native('retireRoutingAssets', {
+      final sweep = _native('retireRoutingAssets', {
         'keep': _catalog!.routes
             .map((route) => route['assetRevision'])
             .whereType<String>()
             .toSet()
             .toList(),
       });
+      _sweeping = sweep.then((_) {}, onError: (Object _) {});
+      final result = await sweep;
       return switch (result['root']) {
         final String root when root.isNotEmpty => root,
         _ => null,
@@ -1957,6 +1971,66 @@ final class _PolicyRepairState {
     failures++;
     nextRetryAt =
         now + min(max(seconds, 300.0), seconds * (1 << min(failures, 4)));
+  }
+}
+
+/// A refresh the app began itself, whose downloads hold nothing. It keeps what
+/// the core answered, and the change that applies it asks here instead: one
+/// that asks for anything else, since the address, the options, the approvals
+/// or the rules changed meanwhile, is not this download's.
+final class _Download {
+  _Download(this.kind, this.id, this.mark, this.generation, this.tunnel);
+
+  /// What it refreshes: 'source', 'managed' (a profile's lists) or 'geo'.
+  final String kind, id;
+
+  /// What the refresh before it left (_refreshMark), and the controller's
+  /// generation and tunnel it began in.
+  final String? mark;
+  final int generation, tunnel;
+
+  /// Completed by what ends this one: the user's own refresh, or [tunnelUp].
+  final replaced = Completer<void>();
+  final _replies = <String, ({CatalogMap? data, PlatformException? error})>{};
+
+  /// It puts geofiles in the folder that no profile names yet.
+  bool files = false;
+
+  /// A list or a geofile is on its way, through [proxy], the running tunnel's.
+  bool routed = false;
+  String? proxy;
+
+  /// A tunnel came up with [current] for its own: what is still to come would
+  /// go around it, so this ends, and is made again through it.
+  void tunnelUp(String current) {
+    if (routed && proxy != current && !replaced.isCompleted) replaced.complete();
+  }
+
+  String get key => '$kind:$id';
+  bool get failed => _replies.values.any((reply) => reply.error != null);
+
+  // The way a request goes does not matter to who applies its answer.
+  static String _request(String method, CatalogMap payload) => jsonEncode([
+    method,
+    {...payload}..remove('proxy'),
+  ]);
+
+  void keep(
+    String method,
+    CatalogMap payload, {
+    CatalogMap? data,
+    PlatformException? error,
+  }) => _replies[_request(method, payload)] = (data: data, error: error);
+
+  bool answers(String method, CatalogMap payload) =>
+      _replies.containsKey(_request(method, payload));
+
+  Future<CatalogMap> reply(String method, CatalogMap payload) async {
+    // The window has its turn here, as it had while the network answered.
+    await Future<void>.delayed(Duration.zero);
+    final reply = _replies[_request(method, payload)];
+    if (reply == null) throw desktopError('cancelled');
+    return reply.data ?? (throw reply.error!);
   }
 }
 

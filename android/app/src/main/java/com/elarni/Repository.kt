@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
@@ -727,7 +728,7 @@ class Repository(private val app: ElarniApplication) {
             return savedId
         }
 
-        internal fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
+        internal inline fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
             val chained = LinkedHashSet<String>()
             try { for (source in sources) if (isDue(source)) refresh(source.getString("id"))?.let { chained.addAll(it.strings("perAppTargetsChained")) } }
             finally { if (chained.isNotEmpty()) onNotice(AppFailure("per_app_target_server_chained", apps = chained.toList())) }
@@ -1084,6 +1085,10 @@ class Repository(private val app: ElarniApplication) {
     /** Routes whose background refresh raised an approval, until when the other routes go first. A subscription's wait is stored
      *  with it ([Catalog.awaitApproval]). */
     private val approvalBackoff = mutableMapOf<String, Double>()
+    /** Held by the one pass of [maintenance] that runs: [mutex] is free while it downloads. */
+    private val maintaining = Mutex()
+    /** The refresh [maintenance] downloads now, without the lock. */
+    private var scheduled: ScheduledDownload? = null
     /** Counts changes to [catalog], so that publishing copies it only when it changed. */
     private var edits = 0L
     private var copied = -1L
@@ -1218,6 +1223,8 @@ class Repository(private val app: ElarniApplication) {
     // Retiring superseded asset directories is best-effort: a busy or locked directory stays for the next sweep
     // rather than failing startup (open) or rolling back a committed save (apply).
     private fun retireAssets() {
+        // A scheduled download puts files there that no route names yet; the sweep follows once it is applied or dropped.
+        if (scheduled?.files == true) return
         runCatching { assets.retire(catalog.routes.flatMap { listOf(it.string("assetRevision"), it.string("originalAssetRevision")) }.toSet()) }
     }
     suspend fun awaitReady() = ready.await()
@@ -1761,6 +1768,7 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }, networkGeneration = watch.generation) { check(generation) }
+        scheduled?.rerouted()
         captureRevisionLabels(value, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L, exactInstall = true)
         resetSleepClock(running = true)
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
@@ -1998,13 +2006,16 @@ class Repository(private val app: ElarniApplication) {
         return obj("results" to results)
     }
     /** [manual]: the user started [command], not the background pass; a manual refresh that fails starts the short retries again.
-     *  [ended]: as for [apply]. */
-    private fun dispatch(command: String, args: JSONObject, generation: Long, manual: Boolean = true, ended: () -> Boolean = { false }): JSONObject = try {
-        dispatchUnchecked(command, args, generation, manual, ended)
+     *  [download]: the scheduled refresh whose answers this applies. [ended]: as for [apply]. */
+    private fun dispatch(command: String, args: JSONObject, generation: Long, manual: Boolean = true, download: ScheduledDownload? = null, ended: () -> Boolean = { false }): JSONObject = try {
+        // The user's own refresh takes the place of the app's.
+        scheduled?.takeIf { it.id == args.string("id") && (command == it.command || command == "refreshRouting" && it.command != "refresh") }?.replace()
+        dispatchUnchecked(command, args, generation, manual, download, ended)
     } catch (review: ResourceReview) {
         check(generation); challengeResource(review, command, args)
     }
-    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long, manual: Boolean, ended: () -> Boolean): JSONObject {
+    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long, manual: Boolean, download: ScheduledDownload?, ended: () -> Boolean): JSONObject {
+        fun ask(method: String, request: JSONObject) = download?.reply(method, request) ?: Native.cancellable(method, request)
         val id = args.string("id")
         when (command) {
             "read" -> return catalog.data.copy()
@@ -2232,7 +2243,8 @@ class Repository(private val app: ElarniApplication) {
             }
             "refresh" -> {
                 val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
-                return publishRefresh(id, candidate, generation, manual, ended = ended) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty), policyGroupImportVersion = negotiatedGroupImport) }
+                return publishRefresh(id, candidate, generation, manual, ended = ended) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty), policyGroupImportVersion = negotiatedGroupImport,
+                    fetchFeed = { request -> ask("fetchSubscription", request) }) }
             }
             "approveSource" -> {
                 // A subscription's review runs its refresh again on the catalog as it is now, so the refreshes of other
@@ -2322,7 +2334,11 @@ class Repository(private val app: ElarniApplication) {
                 source.put("fetchOptions", validated.fetchOptions)
                 source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
-            "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            "updateNodeConfig" -> {
+                candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+                // An answer asked for before would take the edit back.
+                scheduled?.takeIf { it.command == "refresh" && it.id == candidate.sourceFor(id).string("id") }?.replace()
+            }
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
             "nodeIP" -> {
                 if (args.getString("value") !in listOf("inherit", "automatic", "ipv4", "ipv6")) throw AppFailure("invalid_settings")
@@ -2376,8 +2392,8 @@ class Repository(private val app: ElarniApplication) {
                 candidate.assignments.keys().asSequence().toList().filter { candidate.assignments.string(it) == id }.forEach(candidate.assignments::remove)
                 candidate.reconcilePolicy()
             }
-            "refreshManaged" -> candidate.refreshManaged(id, args.string("sourceId"))
-            "refreshGeofiles" -> assets.prepare(candidate, id, refresh = true, only = args.string("kind"))
+            "refreshManaged" -> candidate.refreshManaged(id, args.string("sourceId"), ask = ::ask)
+            "refreshGeofiles" -> assets.prepare(candidate, id, refresh = true, only = args.string("kind"), ask = ::ask)
             "refreshRouting" -> {
                 val hasManaged = candidate.route(id).mapObject("profile").objects("ManagedSources").isNotEmpty()
                 runRoutingRefresh(hasManaged, args, { candidate.refreshManaged(id) }, { assets.prepare(candidate, id, refresh = true) })?.let { pause ->
@@ -3279,10 +3295,40 @@ class Repository(private val app: ElarniApplication) {
         catalog = changed; revision++; if (approval?.command?.isEmpty() != true) approval = null
         publish()
     }
-    /** The refresh job [wait]s for the lock; a pass the 2 s tick or an action holds back would be its only run. */
+    /** Downloads what the scheduled [command] on [id] needs with the lock given back, so a change of the user never waits for the
+     *  network, and takes the lock again in turn. Null when that is no longer wanted: the user refreshed, changed or deleted
+     *  [id] meanwhile, a review now [held]s it back, or something else than its provider ended it; what is due comes again. */
+    private suspend fun download(command: String, id: String, generation: Long, held: () -> Boolean): ScheduledDownload? {
+        // A request that cannot be made fails again, and is recorded, where the refresh applies.
+        val download = ScheduledDownload(command, id, runCatching { when (command) {
+            "refresh" -> listOf("fetchSubscription" to catalog.feedRequest(id))
+            "refreshManaged" -> catalog.route(id).getJSONObject("profile").objects("ManagedSources").map { "fetchResource" to catalog.resourceRequest(id, it.getString("url"), "domains") }
+            else -> listOf("prepareRoutingAssets" to assets.request(catalog, id, refresh = true))
+        } }.getOrDefault(emptyList()))
+        val mark = ScheduledDownload.mark(catalog, command, id)
+        fun tunnel() = engine.endpoints to mutable.value.connection
+        val tunnel = tunnel()
+        publish()
+        scheduled = download
+        mutex.unlock()
+        try { download.run() } finally { withContext(NonCancellable) { mutex.lock() }; scheduled = null }
+        val wanted = generation == epoch.get() && storageFailure == null && !download.replaced && !download.ended && !held() &&
+            mark != null && ScheduledDownload.mark(catalog, command, id) == mark &&
+            // One that broke while the tunnel changed says nothing about its provider.
+            !(download.failed && (tunnel.first !== engine.endpoints || tunnel.second != mutable.value.connection))
+        if (!wanted && download.files) retireAssets()
+        check(generation) { storageFailure != null }
+        return download.takeIf { wanted }
+    }
+    /** The refresh job [wait]s for the lock; a pass the 2 s tick or an action holds back would be its only run. One pass runs at a
+     *  time, and holds the lock except while it downloads. */
     suspend fun maintenance(time: Double = now(), wait: Boolean = false) {
         ready.await()
-        if (wait) mutex.lock() else if (!mutex.tryLock()) return
+        if (wait) maintaining.lock() else if (!maintaining.tryLock()) return
+        try { if (wait) mutex.withLock { maintain(time) } else if (mutex.tryLock()) try { maintain(time) } finally { mutex.unlock() } }
+        finally { maintaining.unlock() }
+    }
+    private suspend fun maintain(time: Double) {
         val generation = epoch.get()
         try {
             // An unanswered approval lapses like a rejection, so background refresh resumes.
@@ -3292,8 +3338,13 @@ class Repository(private val app: ElarniApplication) {
             // a route's review holds back the pass, as it did.
             if (approval?.command.isNullOrEmpty()) runScheduledRefreshes(
                 catalog.sources,
-                isDue = { source -> check(generation); catalog.refreshDue(source, time) },
-                refresh = { id -> try { dispatch("refresh", obj("id" to id), generation, manual = false) } catch (_: Exception) { check(generation); null } },
+                // An earlier download may have met a change of the user.
+                isDue = { source -> check(generation); catalog.sources.firstOrNull { it.string("id") == source.string("id") }?.let { catalog.refreshDue(it, time) } == true },
+                refresh = { id ->
+                    download("refresh", id, generation) { !approval?.command.isNullOrEmpty() }?.let {
+                        try { dispatch("refresh", obj("id" to id), generation, manual = false, download = it) } catch (_: Exception) { check(generation); null }
+                    }
+                },
                 onNotice = ::report,
             )
             if (approval == null) for (id in catalog.routes.map { it.getString("id") }) {
@@ -3305,7 +3356,8 @@ class Repository(private val app: ElarniApplication) {
                     // Managed lists refresh daily, geofiles weekly.
                     val longest = if (command == "refreshManaged") 86400.0 else 7 * 86400.0
                     if (route()?.let { !it.isNull(next) && Catalog.refreshDue(it.optDouble(next), time, longest) } != true || (approvalBackoff["$command $id"] ?: 0.0) > time) continue
-                    try { dispatch(command, obj("id" to id), generation) }
+                    val download = download(command, id, generation) { approval != null } ?: continue
+                    try { dispatch(command, obj("id" to id), generation, download = download) }
                     catch (failure: Exception) {
                         // A Cancel or Stop ends the pass, and a network change only its download; neither failed.
                         check(generation)
@@ -3328,6 +3380,6 @@ class Repository(private val app: ElarniApplication) {
             currentCoroutineContext().ensureActive()
             if (code(error) != "cancelled") report(error)
         }
-        finally { publish(); mutex.unlock() }
+        finally { publish() }
     }
 }
