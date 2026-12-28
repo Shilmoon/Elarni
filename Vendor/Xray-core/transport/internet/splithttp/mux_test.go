@@ -332,6 +332,38 @@ func TestXmuxCapsSessionsPerHTTP3Connection(t *testing.T) {
 	}
 }
 
+type freezingConn struct{ up, stuck, persistent bool }
+
+func (c *freezingConn) IsClosed() bool { return false }
+func (c *freezingConn) warm() bool     { return c.up }
+func (c *freezingConn) frozen() bool   { return c.stuck }
+func (c *freezingConn) persist()       { c.persistent = true }
+
+// The connection dialed for a frozen one keeps dialing past the 5 s of a QUIC handshake, for whatever reason the pool
+// had room for it. Only the one for a pool without a passing connection did.
+func TestXmuxReplacementsOfFrozenConnectionsPersist(t *testing.T) {
+	for name, connections := range map[string]int32{"beside a passing one": 3, "beside a full one": 1} {
+		t.Run(name, func(t *testing.T) {
+			var conns []*freezingConn
+			m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: connections, To: connections}}, func() XmuxConn {
+				conns = append(conns, &freezingConn{})
+				return conns[len(conns)-1]
+			})
+			m.sessionLimit = 1
+			m.GetXmuxClient(context.Background()).AddRunning()
+			m.GetXmuxClient(context.Background()).AddRunning()
+			if len(conns) != 2 || conns[0].persistent || conns[1].persistent {
+				t.Fatal("want two ordinary connections")
+			}
+			conns[0].up, conns[1].up, conns[0].stuck = true, true, true
+			m.GetXmuxClient(context.Background())
+			if len(conns) != 3 || !conns[2].persistent {
+				t.Fatalf("%d connections, want a third that persists", len(conns))
+			}
+		})
+	}
+}
+
 // managerDialer returns an open dialer whose connections m manages.
 func managerDialer(t *testing.T, m *XmuxManager) *dialer {
 	d := OpenDialer(t, &internet.MemoryStreamConfig{}).(*dialer)

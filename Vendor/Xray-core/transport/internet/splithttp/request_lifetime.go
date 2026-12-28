@@ -109,10 +109,14 @@ type requestBody struct {
 	io.Reader
 	lifetime   *requestLifetime
 	uploadOnly bool
+	sent       func() // tells the connection's doubt of a payload
 }
 
 func (b requestBody) Read(p []byte) (int, error) {
 	n, err := b.Reader.Read(p)
+	if n > 0 && b.sent != nil {
+		b.sent()
+	}
 	if n > 0 && !b.uploadOnly {
 		b.lifetime.awaitResponse()
 	}

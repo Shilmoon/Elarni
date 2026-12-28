@@ -691,6 +691,17 @@ and a path that ends with `/` for the whole folder.
   HTTP/2) is checked after a network change: one that answers keeps its flows, one that is dead is
   closed at once, and one without any route waits for the next network. Test:
   `transport/internet/carrier_watch_test.go`.
+- `transport/internet/carrier_doubt.go`: a pooled connection can stop passing packets with no network
+  change (a frozen flow, a lost NAT entry, a restarted server). When something was sent on it and
+  nothing at all arrived for 2 s, it is asked with the probe of the check above; one that answers
+  nothing for 2 s more is frozen. Both times grow with a long round trip, an idle connection has no
+  timer, and without a route or across a network change there is no verdict. New flows go to another
+  connection. The frozen one is not closed: it is asked for 30 s more, its flows go on if it is heard
+  again, and new ones take it again if no other could be had. A QUIC one that is heard again gets a
+  run of 24 PINGs within 1.2 s (`resume`, `CarrierProbe.Quic`), because its server learns only from an
+  acknowledgement that it may go on sending, and asks for one with every 20th answer. The
+  replacements for one server keep a growing distance, as a censor cuts off an address after a burst
+  of handshakes. Upstream has no such check. Test: `transport/internet/carrier_doubt_test.go`.
 - `transport/internet/udp_candidates.go`: Hysteria2, TUIC and XHTTP/3 race up to four addresses of a
   server name within their existing dial budget, capped at the caller's deadline. The next address
   starts when an attempt fails or after 2 s, earlier attempts keep running, and the first success
@@ -840,6 +851,11 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/splithttp/dialer.go`: after a network change a connection that does not answer
   is closed, one without any route waits, and a burst of changes is handled once. Test:
   `transport/internet/splithttp/{path_change,setup_path_change,gap}_test.go`.
+- `transport/internet/splithttp/{dialer,client,mux,request_lifetime}.go`: new sessions keep off a
+  connection that stops passing packets (`carrier_doubt.go`) instead of joining it until the setup
+  bound of 16 s. It leaves the pool once another one is up. Over HTTP/3 the other one dials for that
+  whole bound (`persist`), as HTTP/2 does: a handshake ends after 5 s, and its sessions ended with
+  it in an outage that the old connection outlived. Test: `transport/internet/splithttp/frozen_test.go`.
 - `transport/internet/splithttp/dialer.go`: a REALITY handshake that the cover site answered leaves
   the socket to the spider, as RAW and gRPC do, instead of closing it at once; a disconnect still
   closes it. Test: `transport/internet/splithttp/reality_spider_test.go`.
@@ -874,6 +890,10 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/grpc/dial.go`: after a network change new flows go to a new connection and the
   old one closes once its flows end, or at once when it does not answer a health check. Test:
   `transport/internet/grpc/path_test.go`.
+- `transport/internet/grpc/dial.go`: a connection that stops passing packets is replaced for new
+  flows (`carrier_doubt.go`) instead of taking them until TCP gives up after 16 minutes. The question
+  is a health check, asked only after a silence, because a server closes a connection that pings
+  often. Test: `transport/internet/grpc/frozen_test.go`.
 - `transport/internet/httpupgrade/dialer.go`, `transport/internet/raw/dialer.go`: the TLS and
   upgrade handshakes have a time limit and release their socket on failure, since a handshake that a
   censor swallows waits for the kernel to give up. HTTPUpgrade keeps the bytes that came with the
@@ -1020,6 +1040,10 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/hysteria/dialer.go`: after a network change a connection that answers keeps
   its streams, a dead one is closed and one without a route waits for the next network. Test:
   `transport/internet/hysteria/{path,gap,unreachable_unix,unreachable_windows}_test.go`.
+- `transport/internet/hysteria/{dialer,conn}.go`: a connection that stops passing packets is replaced
+  for new streams (`carrier_doubt.go`) instead of taking them until its idle timeout of 30 s. The
+  dial is one like any other, with the same spacing after failures. Test:
+  `transport/internet/hysteria/frozen_test.go`.
 - `transport/internet/hysteria/dialer.go`, `proxy/tuic/client.go`: when the dial after a network
   change fails, new flows go on over the old connection only if no address of the server's name
   refused it and one was out of reach (`UDPDialFailures` in `transport/internet/udp_candidates.go`).
@@ -1071,6 +1095,9 @@ and a path that ends with `/` for the whole folder.
   are checked: a dead one is closed, one that answers closes after its last flow, one without a
   route waits. The client and its sessions end with the outbound. Test:
   `proxy/tuic/{path,gap}_test.go`.
+- `proxy/tuic/client.go`: a connection that stops passing packets is replaced for new flows
+  (`transport/internet/carrier_doubt.go`) instead of taking them until its idle timeout of 30 s.
+  The new client dials before a flow uses it. Test: `proxy/tuic/frozen_test.go`.
 
 ## WireGuard and AmneziaWG
 
@@ -1398,6 +1425,8 @@ and a path that ends with `/` for the whole folder.
 - `internal/handshaketest/handshaketest.go`: a server whose handshake fails and the check that a
   dial to it ends in time and closes its socket, for the tests of the RAW, WebSocket and HTTPUpgrade
   clients.
+- `internal/freezetest/{freezetest,checks}.go`: a network that stops passing the packets of the
+  connections open at one moment, and what each pooled transport must do then.
 - `internal/udptest/{udptest,sockopt_unix,sockopt_windows}.go`: silent UDP sockets, names of
   loopback addresses, a log of dials and the receive buffer of a socket, for the tests of the QUIC
   and WireGuard clients.

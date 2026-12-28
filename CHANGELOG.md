@@ -10,6 +10,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Fixed
+
+- Pages open again within about 5 seconds when the connection to the server silently stops working while the server itself is fine,
+  for example after a provider froze it or the server restarted. Hysteria2 and TUIC waited 30 seconds, XHTTP 16 and gRPC up to 16
+  minutes. Downloads on the old connection are not cut.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed
