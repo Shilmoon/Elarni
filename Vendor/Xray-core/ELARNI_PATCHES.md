@@ -120,7 +120,8 @@ and a path that ends with `/` for the whole folder.
   of a FakeDNS name and only names are resolved. Test: `app/dispatcher/ip_on_demand_test.go`.
 - `app/dispatcher/quic_names.go`: remembers the name of a QUIC flow by its pair of sockets, so a
   flow that goes on after an idle pause, when no ClientHello comes any more, is routed as before.
-  Test: `app/dispatcher/quic_names_test.go`.
+  A change of the rules that ends a flow remembers its name again (`open_connections.go`).
+  Tests: `app/dispatcher/quic_names_test.go`, `app/dispatcher/rule_change_test.go`.
 - `app/dispatcher/{quic_names,default}.go`: `DefaultDispatcher.TakeQUICNames` copies these names
   from the core that a switch replaces, after the new one started. A resumed QUIC flow also carries
   the protocol `quic`, for the rules that ask for it. Test: `app/dispatcher/quic_switch_test.go`.

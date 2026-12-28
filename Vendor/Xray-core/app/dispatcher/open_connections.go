@@ -597,8 +597,26 @@ func (d *DefaultDispatcher) moved(connection *openConnection, all bool) bool {
 		}
 	}
 	connection.ended = true
+	d.keepQUICName(connection.link)
 	connection.end()
 	return true
+}
+
+// keepQUICName remembers the name that a QUIC flow was routed by for its two sockets again, before a change of the
+// rules ends the flow: it may have been open for longer than the name is kept, and its next packet does not tell it.
+func (d *DefaultDispatcher) keepQUICName(link *routing_session.Context) {
+	if link.Inbound == nil || link.Outbound == nil || link.Content == nil || link.Content.Protocol != "quic" {
+		return
+	}
+	source, ob := link.Inbound.Source, link.Outbound
+	if d.quic.recall(source, ob.OriginalTarget) != "" {
+		return
+	}
+	routed := ob.Target
+	if ob.RouteTarget.IsValid() {
+		routed = ob.RouteTarget
+	}
+	d.quic.remember(source, ob.OriginalTarget, routed.Address.String())
 }
 
 // keepsRoute reports whether the rules in use certainly send the connection where it goes: at its first

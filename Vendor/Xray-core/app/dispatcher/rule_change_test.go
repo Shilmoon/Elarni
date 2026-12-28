@@ -296,3 +296,30 @@ func (h *stuckHandler) Dispatch(ctx context.Context, link *buf.Link) {
 	h.opened <- openedOutbound{ctx, link}
 	<-h.release
 }
+
+// The name of a QUIC connection is kept for ten minutes from its first packet, and the connection may be open longer.
+// Its next packet after a change ended its flow has a short header, and the rules still have to know it by its name.
+func TestAChangeOfTheOrdinaryRulesKeepsTheNameOfAQUICConnection(t *testing.T) {
+	rest := fromInbound("", "elarni-tun", "elarni-app-0")
+	f := newOpenFixture(t, rest)
+	f.d.fdns = fakePool{}
+	blocked := make(chan openedOutbound, 1)
+	f.handlers.handlers["elarni-block"] = &openHandler{tag: "elarni-block", opened: blocked}
+	app := session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, 50001)}
+	site := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
+	go enterSniffed(f.d, app, site, []string{"quic"}, quicInitial(t, "video.test"))
+	soon(t, f.opened, "no outbound took the QUIC connection")
+	f.d.quic.Lock()
+	f.d.quic.names[quicNameKey{app.Source, site}] = quicName{"video.test", time.Now().Add(-time.Second)}
+	f.d.quic.Unlock()
+
+	f.change(t, 1, forName(t, "elarni-tun", "video.test", "elarni-block"), rest)
+	go enterSniffed(f.d, app, site, []string{"quic"}, append([]byte{0x40}, make([]byte, 23)...))
+	select {
+	case <-blocked:
+	case <-f.opened:
+		t.Fatal("the blocked QUIC connection went on by its address")
+	case <-time.After(5 * time.Second):
+		t.Fatal("no outbound took the connection's next packet")
+	}
+}
