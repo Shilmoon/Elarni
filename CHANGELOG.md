@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Changed
+
+- Windows and Linux: a change of routing rules while connected no longer rebuilds the VPN. Connections whose route stays the same go
+  on, and only those that the new rules send elsewhere or block are closed. Android closes those too now.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed
