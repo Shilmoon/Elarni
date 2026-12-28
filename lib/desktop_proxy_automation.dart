@@ -154,10 +154,10 @@ extension _ProxyAutomation on DesktopProxy {
     }
   }
 
-  // Makes every request of [download] on a copy of [catalog], which is then
+  // Makes every request of [download] on a draft of [catalog], which is then
   // dropped: only the answers count.
   Future<void> _downloadDue(_Download download, DesktopCatalog catalog) async {
-    final copy = catalog.copy(), id = download.id;
+    final copy = catalog.draft(), id = download.id;
     Future<CatalogMap> ask(String method, CatalogMap payload) =>
         _askFor(download, method, payload);
     switch (download.kind) {

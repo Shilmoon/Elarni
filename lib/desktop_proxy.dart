@@ -2001,6 +2001,8 @@ final class _Download {
       _replies.containsKey(_request(method, payload));
 
   Future<CatalogMap> reply(String method, CatalogMap payload) async {
+    // The window has its turn here, as it had while the network answered.
+    await Future<void>.delayed(Duration.zero);
     final reply = _replies[_request(method, payload)];
     if (reply == null) throw desktopError('cancelled');
     return reply.data ?? (throw reply.error!);

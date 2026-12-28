@@ -232,6 +232,13 @@ final class DesktopCatalog {
   }
   DesktopCatalog copy() => _with(copyCatalog(data), facts: _facts);
 
+  /// A copy that shares its servers, the bulk of a catalog, with this one: for
+  /// work that changes none of them.
+  DesktopCatalog draft() => _with({
+    ...copyCatalog({...data}..remove('subscriptions')),
+    'subscriptions': sources,
+  }, facts: _facts);
+
   /// This catalog's host values over other [data]. Only a whole copy shares
   /// [facts]: the cache drops what the catalog that asks lacks.
   DesktopCatalog _with(
