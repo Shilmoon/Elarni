@@ -2151,6 +2151,8 @@ class Repository(private val app: ElarniApplication) {
                 // Ping runs as this app, so inside a tunnel this app alone enters its echo would measure the tunnel; the TCP
                 // check, bound to the physical network, stands in for it and the result says so.
                 val probing = if (args.string("protocol") == "icmp" && engine.service?.selfOnly == true) args.copy().put("protocol", "tcp") else args
+                // Each check keeps its options until it ends, without the list of every server tested.
+                val each = JSONObject().merge(probing).apply { remove("ids") }
                 if (trace) mutable.update { it.copy(exits = it.exits + ids.associateWith { nodeID -> obj("nodeId" to nodeID, "status" to "pending") }) }
                 val workers = Executors.newFixedThreadPool(minOf(32, ids.size))
                 val completed = ExecutorCompletionService<JSONObject>(workers)
@@ -2167,7 +2169,7 @@ class Repository(private val app: ElarniApplication) {
                 try {
                     fun submitNext(): Boolean {
                         val (nodeID, used) = lanes.next(android.os.SystemClock.elapsedRealtime()) ?: return false
-                        val options = probing.copy()
+                        val options = each.copy()
                         keys[nodeID] = used; running++
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
