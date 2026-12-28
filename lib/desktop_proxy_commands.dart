@@ -1141,6 +1141,12 @@ extension _ProxyCommands on DesktopProxy {
             args['nodeId']! as String,
             args['content']! as String,
           );
+          // An answer asked for before would take the edit back.
+          for (final source in candidate.sources)
+            if (catalogList(
+              source['nodes'],
+            ).any((node) => node['id'] == args['nodeId']))
+              _replaceDownload('source', source['id']! as String);
         case 'selectProfileGroup':
           candidate.selectGroup(
             args['nodeId']! as String,

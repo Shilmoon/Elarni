@@ -21,11 +21,12 @@ _Reply _failed(String code) => {'success': false, 'error': code};
 _Reply _feed([String body = 'feed']) =>
     _ok({'url': _url, 'body': body, 'approvedChain': const <String>[]});
 
-CatalogMap _server(String name) => {
+CatalogMap _server(String name, {String? remarks}) => {
   'name': name,
   'format': 'xrayProfile',
   'config': {
     'id': name,
+    'remarks': ?remarks,
     'outbounds': [
       {'protocol': 'vless'},
     ],
@@ -79,6 +80,11 @@ final class _Bench {
             return reply.future;
           case 'importClientProfiles':
             final [name, ...routing] = (payload['text']! as String).split('|');
+            // A server's configuration edited by hand holds one server.
+            if (name == 'edit')
+              return _ok({
+                'profiles': [_server('node-a', remarks: 'mine')],
+              });
             return _ok({
               'profiles': [
                 _server('node-a'),
@@ -365,6 +371,49 @@ void main() {
       await waitUntil(() => b.servers.contains('node-new'));
       expect(b.servers, ['node-a', 'node-b', 'node-new']);
       expect(b.downloads.last.payload['userAgent'], 'Fixture');
+      expect(b.notices, isEmpty);
+    },
+  );
+
+  test(
+    'an answer asked for before a server configuration was edited is dropped',
+    () async {
+      final b = await bench(
+        catalog: (catalog) => catalog.putSource({
+          ...catalog.source('source'),
+          'metadata': {'hideURL': false},
+        }),
+      );
+      final fetched = await b.download(0);
+      await b.proxy.request('updateNodeConfig', {
+        'nodeId': 'node-a',
+        'content': 'edit',
+      });
+      fetched.complete(_feed('node-old'));
+      await b.looks();
+      final config = catalogMap(catalogList(b.source['nodes']).first['config']);
+      expect(config['remarks'], 'mine');
+      expect(b.servers, isNot(contains('node-old')));
+      expect(b.notices, isEmpty);
+      // The subscription is still due and is asked again.
+      (await b.download(1)).complete(_feed('node-new'));
+      await waitUntil(() => b.servers.contains('node-new'));
+    },
+  );
+
+  test(
+    'an answer to the old device ID is dropped and the new one is sent',
+    () async {
+      final b = await bench();
+      final fetched = await b.download(0);
+      await b.proxy.request('resetSubscriptionDeviceID', {'id': 'source'});
+      fetched.complete(_failed('device_limit'));
+      (await b.download(1)).complete(_feed('node-new'));
+      await waitUntil(() => b.servers.contains('node-new'));
+      final sent = [for (final d in b.downloads) d.payload['deviceSalt']];
+      expect(sent.first, isNot(sent.last));
+      expect(sent.last, b.source['deviceSalt']);
+      expect(b.source['failures'] ?? 0, 0);
       expect(b.notices, isEmpty);
     },
   );

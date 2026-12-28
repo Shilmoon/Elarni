@@ -2333,7 +2333,11 @@ class Repository(private val app: ElarniApplication) {
                 source.put("fetchOptions", validated.fetchOptions)
                 source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
-            "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            "updateNodeConfig" -> {
+                candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+                // An answer asked for before would take the edit back.
+                scheduled?.takeIf { it.command == "refresh" && it.id == candidate.sourceFor(id).string("id") }?.replace()
+            }
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
             "nodeIP" -> {
                 if (args.getString("value") !in listOf("inherit", "automatic", "ipv4", "ipv6")) throw AppFailure("invalid_settings")

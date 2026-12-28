@@ -1974,6 +1974,13 @@ class AndroidE2E {
             assertEquals("the refresh applies beside the change", nodes[1], snapshot().selected)
             assertEquals("ready", source().string("status", "ready"))
             during("setting", feed, sourceDue()) { call("settings", obj("settings" to obj("expiryReminders" to false))) }
+            // A server's configuration saved meanwhile stays: the answer asked for before is dropped, and the subscription stays due.
+            val due = source().getDouble("nextRefreshAt")
+            during("configuration", feed, sourceDue()) {
+                call("updateNodeConfig", obj("id" to nodes[1], "text" to snapshot().node(nodes[1]).getJSONObject("config").toString(2).replace("18082", "18089")))
+            }
+            assertTrue(snapshot().node(nodes[1]).getJSONObject("config").toString().contains("18089"))
+            assertEquals(due, source().getDouble("nextRefreshAt"), 0.0)
             // The user's own refresh takes the place of the app's, which then applies and records nothing.
             feed.body = link("Provider one", 18081)
             val asked = feed.requests.get()
