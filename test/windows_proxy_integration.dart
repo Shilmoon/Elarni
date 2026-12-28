@@ -7457,6 +7457,104 @@ $passOnLocked
     timeout: const Timeout(Duration(seconds: 120)),
   );
 
+  // An edit of the rules gives each server of a provider's reserve group another
+  // revision; the core has the same servers, and stays on the one it moved to.
+  test('a change of rules reaches a running tunnel with a provider reserve', () async {
+    await backend.control.updateTunnelSettings(
+      (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true, blockWithoutVPN: true, enforceRoutes: false),
+    );
+    String server(int number, {int? user}) => Uri.parse(profile.replaceFirst(
+      userID, '00000000-0000-4000-8000-00000000010${user ?? number}',
+    )).replace(fragment: 'S$number').toString();
+    final group = (await backend.control.importClientProfiles(
+      content: [server(1), server(2), server(3)].join('\n'),
+    )).snapshot.subscriptions.single;
+    final ids = [for (final node in group.nodes) node.id];
+    await backend.control.selectNode(ids.first);
+    CatalogMap rules(String site) =>
+        {'Name': 'Rules', ...plainDNS, 'DirectSites': ['full:$site']};
+    final route = (await backend.control.importRouting(
+      jsonEncode(rules('one.example')),
+    )).profiles.single.id;
+    await backend.control.assignRoutingProfile(group.id, route);
+    // A feed names its reserve over HTTPS only.
+    final committed = catalogMap(storedCatalog!['committed']);
+    storedCatalog = {...storedCatalog!, 'committed': {...committed, 'subscriptions': [
+      {
+        ...catalogList(committed['subscriptions']).single,
+        'reserve': {'primary': ids.sublist(0, 2), 'reserve': [ids.last]},
+      },
+    ]}};
+    await backend.dispose();
+    backend = createBackend(
+      coreFailover: true,
+      livenessTargets: [fixtureTarget().toMap()],
+      // The stand-in's listeners pass no traffic, and it never exits.
+      livenessInterval: const Duration(hours: 1),
+      helperExitGrace: const Duration(milliseconds: 500),
+    );
+    final events = File.fromUri(temporary.uri.resolve('reserve-events'));
+    final move = File.fromUri(temporary.uri.resolve('reserve-move'));
+    await useStub('''
+import json, os, socket, subprocess, sys, threading, time
+listeners = []
+members = []
+output = threading.Lock()
+def say(value):
+    with output: print(json.dumps(value), flush=True)
+${watchMoves(move)}
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        members = request['payload']['failover']['members']
+        config = json.loads(request['payload']['configJSON'])
+$bindInbounds
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+    if method in ('runVPN', 'reloadVPN', 'stopVPN'):
+        with open(${jsonEncode(events.path)}, 'a') as log: print(method, file=log)
+        say({'success': True, 'data': {}})
+    else:
+$passOnLocked
+''');
+    Future<Object?> active() async => catalogMap(
+      (await backend.control.automationStatus())['core'] ?? const {},
+    )['activeNodeID'];
+    // What the tunnel is told by [change].
+    Future<List<String>> told(Future<Object?> Function() change) async {
+      if (await events.exists()) await events.delete();
+      await change();
+      expect(await backend.control.state(), 'connected');
+      return await events.exists() ? events.readAsLines() : const [];
+    }
+
+    expect(await told(backend.control.connect), ['runVPN']);
+    await move.writeAsString('1');
+    for (var i = 0; i < 200 && await active() != ids[1]; i++)
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    final perApp = (await backend.control.tunnelSettings()).copyWith(
+      perAppMode: 'bypass', perAppProcesses: ['fixture.exe']);
+    for (final change in [
+      () => backend.control.updateTunnelSettings(perApp),
+      () => backend.control.updateRoutingProfile(route, jsonEncode(rules('two.example'))),
+    ]) {
+      expect(await told(change), ['reloadVPN']);
+      expect(await active(), ids[1]);
+    }
+    // Another server behind the same name, or another address of it, is not in
+    // the running core.
+    for (final change in [
+      () => backend.control.updateNodeConfig(ids.last, server(3, user: 4)),
+      () => backend.control.setNodeIPPreference(ids.last, 'ipv6'),
+    ]) {
+      expect(await told(change), ['stopVPN', 'runVPN']);
+    }
+    await backend.control.disconnect();
+  });
+
   // The core of a server reads the geofiles of that server's profile for the
   // rules of the backups it holds too, so a profile's files keep the codes of
   // the other profiles over the same links.

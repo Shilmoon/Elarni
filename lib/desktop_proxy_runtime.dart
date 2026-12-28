@@ -1333,7 +1333,7 @@ extension _ProxyRuntime on DesktopProxy {
           !before.settings.xrayTunEnabled ||
           jsonEncode(before.node(before.selected!)['config']) !=
               jsonEncode(candidate.node(candidate.selected!)['config']) ||
-          await _coreInputsChanged(before, candidate))
+          await _coreInputsChanged(before, candidate, reload: true))
         return false;
     } else if (candidate.settings.xrayTunEnabled && launch != _vpnSession) {
       return false;
