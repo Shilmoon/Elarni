@@ -13,6 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 class Handler(BaseHTTPRequestHandler):
     _lock = threading.Lock()
     mode = "baseline"
+    # In the mode "held" a feed request waits for the next mode, which answers it; "/arrived" waits for that request.
+    arrived, released = threading.Event(), threading.Event()
     # Requests for a 3x-ui account page ("?format=info"), which only the details view asks for (D-4).
     info_requests = 0
 
@@ -29,7 +31,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with Handler._lock:
                 Handler.mode = raw_mode.replace("\r", "").replace("\n", "")
+                if Handler.mode == "held":
+                    Handler.arrived.clear()
+                    Handler.released.clear()
+                else:
+                    Handler.released.set()
             body = b"ok"
+        elif target.path == "/arrived":
+            body = b"ok" if Handler.arrived.wait(10) else b"no request"
         elif target.path == "/info-requests":
             with Handler._lock:
                 count = Handler.info_requests
@@ -60,6 +69,11 @@ class Handler(BaseHTTPRequestHandler):
         elif target.path == "/feed":
             with Handler._lock:
                 version = Handler.mode
+            if version == "held":
+                Handler.arrived.set()
+                Handler.released.wait(10)
+                with Handler._lock:
+                    version = Handler.mode
             if version.startswith("status_"):
                 self.send_response(int(version[len("status_"):]))
                 self.send_header("Content-Length", "0")

@@ -1942,6 +1942,8 @@ final class SubscriptionStore {
     guard transaction == nil else { throw SubscriptionError.invalidState }
     guard let index = catalog.subscriptions.firstIndex(where: { $0.id == subscriptionID }),
           catalog.subscriptions[index].isLocal != true else { throw SubscriptionError.notFound }
+    // The answer to the old ID says nothing about the new one.
+    dropScheduledRefresh(subscriptionID)
     let previous = catalog
     catalog.subscriptions[index].deviceSalt = UUID().uuidString.lowercased()
     // The next scheduled refresh sends it at once: after a device reply the provider may take this one.
