@@ -13,6 +13,9 @@ enum ConnectionIntents {
     catch RunnerTunnelError.notPrepared { throw ConnectionIntentError.noServer }
     catch RoutingStoreError.noSelectedSubscription { throw ConnectionIntentError.noServer }
     catch RunnerTunnelError.unsupportedProtection { throw ConnectionIntentError.unsupportedProtection }
+    catch RoutingStoreError.policy(let refusal) where refusal.code == "policy_runtime_unsupported" {
+      throw ConnectionIntentError.unsupportedPolicy
+    }
     catch { throw ConnectionIntentError.failed }
   }
 
@@ -27,7 +30,7 @@ enum ConnectionIntents {
 }
 
 enum ConnectionIntentError: Error, CustomLocalizedStringResourceConvertible {
-  case noServer, failed, unavailable, unsupportedProtection
+  case noServer, failed, unavailable, unsupportedProtection, unsupportedPolicy
 
   var localizedStringResource: LocalizedStringResource {
     switch self {
@@ -35,6 +38,7 @@ enum ConnectionIntentError: Error, CustomLocalizedStringResourceConvertible {
     case .failed: "Elarni could not change the connection. Try it in the Elarni window to see why."
     case .unavailable: "Elarni did not finish opening. Try again."
     case .unsupportedProtection: "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server."
+    case .unsupportedPolicy: "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one."
     }
   }
 }

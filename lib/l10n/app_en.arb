@@ -3274,7 +3274,7 @@
   "policyErrorStrategyUnsupported": "This group selection strategy is not supported.",
   "policyErrorGroupCycle": "Server groups cannot reference each other in a cycle.",
   "policyErrorAssetsMissing": "Required routing lists or geodata are missing. Refresh them and try again.",
-  "policyErrorRuntimeUnsupported": "This version of Elarni does not support rules for a chosen server or server group. Reset the routing profile or choose another one.",
+  "policyErrorRuntimeUnsupported": "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one.",
   "policyErrorAutoGroupImportDisabled": "Importing automatic Clash/Mihomo server groups (fallback or url-test) is disabled in this build.",
   "policyErrorInvalid": "The routing policy or group settings are invalid. Check your entries and try again.",
   "policyErrorSessionChanged": "The active tunnel session changed. Refresh and try again.",

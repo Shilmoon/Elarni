@@ -201,10 +201,15 @@ struct PolicyPlan {
   /// that every other change is saved.
   static func requireRuns(_ plan: Data, store: SubscriptionStore) throws {
     guard let policy = (try JSONSerialization.jsonObject(with: plan) as? [String: Any])?["policy"] as? [String: Any] else { return }
+    try requireRuns(groups: !(policy["groups"] as? [Any] ?? []).isEmpty, store: store)
+  }
+
+  /// Refuses rules for a server, and for a group when `groups`, in a build that does not run them.
+  static func requireRuns(groups: Bool, store: SubscriptionStore) throws {
     guard store.trustedFixedTargetsEnabled else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
     }
-    guard (policy["groups"] as? [Any] ?? []).isEmpty || store.trustedPolicyGroupsEnabled else {
+    guard !groups || store.trustedPolicyGroupsEnabled else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
     }
   }

@@ -9671,6 +9671,41 @@ struct NativeControlChecks {
     // A provider whose core stopped is restarted by Connect, which is refused as well.
     try await refusedConnect(.reasserting, "protectedFailure")
     try await refusedConnect(.disconnected, nil)
+    // From the window, a link or Shortcuts, also after an interrupted switch, which a Connect would settle by a stop:
+    // the reason is named, and the running tunnel, its On Demand rule and the intent stay.
+    let reason = "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one."
+    defer { TunnelMethodChannel.shared = nil }
+    for pending in [false, true] {
+      for entry in ["window", "link", "Shortcuts"] {
+        let running = SwitchManager(plan: Data(#"{"outboundFormat":"xrayProfile"}"#.utf8)), session = running.fixtureSession
+        session.fixtureStatus = .connected; session.startable = true
+        running.isOnDemandEnabled = true; running.onDemandRules = [NEOnDemandRuleConnect()]
+        try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+        if pending && !store.runtimeReconciliationRequired {
+          try store.beginSelectionPublication(); try store.rollbackPublication(recoveringAfterInterruption: true)
+        }
+        let (window, connected) = channel(defaults, store, running)
+        connected.confirmLinkAction = { _, _ in true }; TunnelMethodChannel.shared = connected
+        let said: String
+        switch entry {
+        case "window":
+          do { _ = try await window.call("connect"); said = "nothing" }
+          catch let failure as Failure { said = failure.message == "connect: policy_runtime_unsupported" ? reason : failure.message }
+        case "link": await connected.processDeepLinks(["elarni://connect"]); said = window.notices.last ?? "nothing"
+        default:
+          do { try await ConnectionIntents.perform("connect"); said = "nothing" }
+          catch ConnectionIntentError.unsupportedPolicy { said = ConnectionIntentError.unsupportedPolicy.localizedStringResource.key }
+          catch { said = "\(error)" }
+        }
+        guard said == reason, session.starts == 0, session.stops == 0, session.switches == 0, session.fixtureStatus == .connected,
+              running.isOnDemandEnabled, connected.commands.intent == .connected, store.runtimeReconciliationRequired == pending else {
+          throw Failure(message: "\(entry) Connect, pending \(pending), said \(said): \(session.starts) starts, \(session.stops) stops, "
+            + "On Demand \(running.isOnDemandEnabled), intent \(connected.commands.intent?.rawValue ?? "none"), pending \(store.runtimeReconciliationRequired)")
+        }
+      }
+    }
+    try store.finishRuntimeReconciliation()
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let saved = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true])
     // On Demand may start the plan there is, so it carries the new settings.
     let kept = try JSONSerialization.jsonObject(with: manager.savedPlan ?? Data()) as? [String: Any]

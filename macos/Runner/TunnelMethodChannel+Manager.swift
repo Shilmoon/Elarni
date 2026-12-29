@@ -45,10 +45,17 @@ extension TunnelMethodChannel {
     throw RunnerTunnelError.unsupportedProtection
   }
 
-  func requireProtectionAllowsSelected() throws {
-    // Under another level a Connect opens the catalog where it did before this check.
-    guard settingsStore.current.includeAllNetworks else { return }
-    try requireProtectionAllows(nodeID: try subscriptionStore().selectedNodeID())
+  /// A user's Connect to the selected server is refused before it authorizes a teardown or changes the intent. The
+  /// policy is read from the profile, for the plan may need lists first; one of a backup is refused with the plan.
+  func requireSelectedCanConnect() throws {
+    if settingsStore.current.includeAllNetworks {
+      try requireProtectionAllows(nodeID: try subscriptionStore().selectedNodeID())
+    }
+    // A catalog that does not open is reported where Connect needs it.
+    guard let store = try? subscriptionStore(), let nodeID = store.selectedNodeID(),
+          let source = try? store.subscriptionID(nodeID: nodeID),
+          let policy = store.routing.assignedProfilePolicy(subscriptionID: source) else { return }
+    try PolicyPlan.requireRuns(groups: !policy.referencedGroupIDs.isEmpty, store: store)
   }
 
   /// `automatic` says the app, not the user, asked for this start: under failure protection it never stops a failed

@@ -396,17 +396,17 @@ final class TunnelMethodChannel {
           let allowsTeardown = Self.explicitTeardownMethods.contains(call.method)
           if explicitStop { self.explicitStopGeneration += 1 }
           let stopGeneration = self.explicitStopGeneration
-          // Refused under Strict before authorizing teardown or downloading lists; `admit` refuses again in turn before intent and recovery change.
-          if call.method == "connect" { try self.requireProtectionAllowsSelected() }
+          // Refused before authorizing teardown or downloading lists; `admit` refuses again in turn before intent and recovery change.
+          if call.method == "connect" { try self.requireSelectedCanConnect() }
           try await self.reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: allowsTeardown,
                                                       change: Self.changeMethods.contains(call.method),
-                                                      admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil)
+                                                      admit: call.method == "connect" ? self.requireSelectedCanConnect : nil)
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
           // The wait above may have been for a tunnel that is connected again.
           if call.method == "restoreCatalogBackup", !(try await self.backupRestorable()) { throw RunnerTunnelError.busy }
-          if call.method == "connect" { try self.requireProtectionAllowsSelected() }
+          if call.method == "connect" { try self.requireSelectedCanConnect() }
           else { self.automationCommandReceived(call.method) }
           if call.method == "setNodeIPPreference" {
             let arguments = try Self.arguments(call)
@@ -521,14 +521,14 @@ final class TunnelMethodChannel {
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
-          if call.method == "connect" { try self.requireProtectionAllowsSelected(); self.commands.invalidateAutomatic() }
+          if call.method == "connect" { try self.requireSelectedCanConnect(); self.commands.invalidateAutomatic() }
           let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"]
             .contains(call.method) ? .disconnected : (call.method == "connect" ? .connected : nil)
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly,
                                           change: Self.changeMethods.contains(call.method),
-                                          admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil) {
+                                          admit: call.method == "connect" ? self.requireSelectedCanConnect : nil) {
             if !["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(call.method) {
               try await self.reconcileDisconnectedIntent()
             }
@@ -1369,6 +1369,9 @@ final class TunnelMethodChannel {
       catch RunnerTunnelError.unsupportedProtection {
         failure = failure ?? String(localized: "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server.")
       }
+      catch RoutingStoreError.policy(let refusal) where refusal.code == "policy_runtime_unsupported" {
+        failure = failure ?? String(localized: "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one.")
+      }
       catch { failure = failure ?? "One or more client links could not be handled. Check the link and connection status." }
     }
     channel.invokeMethod("subscriptionsChanged", arguments: (failure ?? notice).map { ["error": $0] })
@@ -1391,24 +1394,24 @@ final class TunnelMethodChannel {
     }
     if stopping { explicitStopGeneration += 1 }
     let stopGeneration = explicitStopGeneration
-    // As the window's Connect: refused under Strict before authorizing teardown or downloading lists, and in turn before intent and recovery change.
-    if method == "connect" { try requireProtectionAllowsSelected() }
+    // As the window's Connect: refused before authorizing teardown or downloading lists, and in turn before intent and recovery change.
+    if method == "connect" { try requireSelectedCanConnect() }
     try await reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: method != "status",
-                                           admit: method == "connect" ? requireProtectionAllowsSelected : nil)
+                                           admit: method == "connect" ? requireSelectedCanConnect : nil)
     if !stopping && method != "status" && explicitStopGeneration != stopGeneration { throw CancellationError() }
     // The native control checks run no application, so NSApp is nil there.
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
     if method == "status" { return }
-    if !stopping { try requireProtectionAllowsSelected() }
+    if !stopping { try requireSelectedCanConnect() }
     invalidateManagerCache()
     if stopping { automationCommandReceived(method) }
     defer { scheduleAutomation(); scheduleMaintenance() }
     if !stopping { try await downloadMissingLists() }
     if !stopping && explicitStopGeneration != stopGeneration { throw CancellationError() }
-    if !stopping { try requireProtectionAllowsSelected(); commands.invalidateAutomatic() }
+    if !stopping { try requireSelectedCanConnect(); commands.invalidateAutomatic() }
     try await commands.perform(intent: stopping ? .disconnected : .connected,
-                               admit: stopping ? nil : requireProtectionAllowsSelected) {
+                               admit: stopping ? nil : requireSelectedCanConnect) {
       if stopping {
         try await self.disconnect()
       } else {
