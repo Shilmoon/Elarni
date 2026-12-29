@@ -419,7 +419,7 @@ class AcceptanceVerdict(unittest.TestCase):
                                       (('emulator-5554', 'emulator-5556'), True)):
             for case, cls, count, chain in (('catalog', 'com.elarni.AndroidE2E', 83, self.CATALOG_ORDER),
                                             ('ui', 'com.elarni.AndroidUIE2E', 72, []),
-                                            ('vpn', 'com.elarni.AndroidVpnE2E', 37, self.DEATH_ORDER)):
+                                            ('vpn', 'com.elarni.AndroidVpnE2E', 38, self.DEATH_ORDER)):
                 with self.subTest(case=case, emulators=len(serials), windows_host=windows_host):
                     methods, extras, pieces, output = self._run_sharded_case(case, serials, windows_host=windows_host)
                     self.assertEqual(len(methods), count, output)
