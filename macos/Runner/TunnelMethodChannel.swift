@@ -229,7 +229,7 @@ final class TunnelMethodChannel {
   var perAppUnresolvedNotified: (instanceID: String, generation: UInt64, configurationDigest: String)?
   // Whether the user was told that the Strict kill switch cuts off another VPN; cleared once a check finds none cut off.
   private var otherVPNNotified = false
-  var otherVPNRuns: () -> Bool = TunnelMethodChannel.anotherVPNRuns
+  var otherVPNRuns: () -> Bool? = TunnelMethodChannel.anotherVPNRuns
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   var automationSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
   var automationJitter: () -> Double = { Double.random(in: -1...1) }
@@ -1756,11 +1756,12 @@ final class TunnelMethodChannel {
       } else {
         perAppUnresolvedNotified = nil
       }
-      let cutOff = selected.protocolConfiguration?.includeAllNetworks == true && otherVPNRuns()
-      if cutOff, !otherVPNNotified {
-        channel.invokeMethod("subscriptionsChanged", arguments: ["error": "other_vpn_strict"])
+      if let cutOff = selected.protocolConfiguration?.includeAllNetworks == true ? otherVPNRuns() : false {
+        if cutOff, !otherVPNNotified {
+          channel.invokeMethod("subscriptionsChanged", arguments: ["error": "other_vpn_strict"])
+        }
+        otherVPNNotified = cutOff
       }
-      otherVPNNotified = cutOff
     }
     if object["state"] as? String == "connected", commands.intent == .connected,
        let instance = object["instanceID"] as? String, let generation = object["generation"] as? UInt64,

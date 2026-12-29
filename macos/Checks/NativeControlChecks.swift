@@ -4752,10 +4752,13 @@ struct NativeControlChecks {
   /// levels that let it work.
   static func otherVPNUnderStrictCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
     func interface(_ name: String, _ address: String) -> [String: [String: Any]] {
-      ["State:/Network/Interface/\(name)/IPv4": ["Addresses": [address]]]
+      ["State:/Network/Interface/\(name)/\(address.contains(":") ? "IPv6" : "IPv4")": ["Addresses": [address]]]
     }
-    let own = interface("utun4", "192.0.2.2").merging(interface("en0", "198.51.100.7")) { $1 }
-    guard !TunnelMethodChannel.anotherVPN(in: own), !TunnelMethodChannel.anotherVPN(in: interface("utun6", "169.254.7.7")),
+    let own = interface("utun4", "192.0.2.2").merging(interface("utun4", "2001:db8::2")) { $1 }
+      .merging(interface("en0", "198.51.100.7")) { $1 }.merging(interface("en0", "2001:db8:1::7")) { $1 }
+    guard !TunnelMethodChannel.anotherVPN(in: own),
+          !["169.254.7.7", "fe80::1", "fd00::1"].contains(where: { TunnelMethodChannel.anotherVPN(in: interface("utun6", $0)) }),
+          TunnelMethodChannel.anotherVPN(in: interface("utun5", "2001:db8:2::9")),
           ["utun5", "ppp0", "ipsec0"].allSatisfy({ name in
             TunnelMethodChannel.anotherVPN(in: own.merging(interface(name, "198.51.100.9")) { $1 })
           }) else { throw Failure(message: "another VPN's interface was not told from Elarni's and the system's") }
@@ -4764,12 +4767,12 @@ struct NativeControlChecks {
     manager.fixtureSession.providerState = "connected"
     let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    var runs = true
+    var runs: Bool? = true
     controller.otherVPNRuns = { runs }
     _ = try await messenger.call("state")
     guard messenger.notices.isEmpty else { throw Failure(message: "told of another VPN without Strict: \(messenger.notices)") }
     manager.protocolConfiguration?.includeAllNetworks = true
-    for step in [true, true, false, true] {
+    for step in [true, true, nil, true, false, true] {
       runs = step
       _ = try await messenger.call("state")
     }

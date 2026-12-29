@@ -76,5 +76,6 @@ rollback without using Reset on `storage_corrupt`, see [POLICY_ROUTING.md](POLIC
 ## What was measured
 
 Strict dropping Direct connections was reproduced on a Mac. Standard holding a failed tunnel was
-not yet measured against a real VPN connection, and neither level was measured on an iPhone or
-beside another VPN.
+not yet measured against a real VPN connection, and neither level was measured on an iPhone.
+Beside a WireGuard split tunnel on a Mac, Standard left it working and Strict blocked its network
+([OTHER_VPNS.md](OTHER_VPNS.md)).
