@@ -2108,7 +2108,9 @@ final class IOSAppModel {
       // so a failing plan build leaves the active tunnel, Kill Switch, and On Demand untouched.
       let nextPlan: Data?
       if wasConnected || waiting || nextOnDemandWaiting, let id = selectedID {
-        nextPlan = try await makePlan(nodeID: id, settings: next)
+        let plan = try await makePlan(nodeID: id, settings: next)
+        if wasConnected { try PolicyPlan.requireRuns(plan, store: catalog()) }
+        nextPlan = plan
       } else {
         nextPlan = nil
       }
@@ -3878,6 +3880,7 @@ final class IOSAppModel {
       do {
         try store.applyPreparedSelectionPublication(nodeID: node.id)
         let plan = try await makePlan(nodeID: node.id)
+        try PolicyPlan.requireRuns(plan, store: store)
         attemptedPlan = plan
         try await vpn.replacePlan(plan, settings: settings, automatic: true, allowBridgeRestart: {
           self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart()
@@ -3971,6 +3974,7 @@ final class IOSAppModel {
             let nodeID = store.selectedNodeID() else { return }
       try await self.changingTunnel { [self] in
         let plan = try await makePlan(nodeID: nodeID)
+        try PolicyPlan.requireRuns(plan, store: store)
         guard takeAutoBridgeRestart() else { return }
         var restartError: Error?
         var restarted = false
@@ -4240,6 +4244,7 @@ final class IOSAppModel {
           try await self.changingTunnel { [self] in
             // Build the replacement plan before any switch or teardown.
             let plan = try await makePlan(nodeID: node.id)
+            try PolicyPlan.requireRuns(plan, store: catalog())
             try Task.checkCancellation()
             if !vpn.allowsAutomaticProviderRestart(settings: settings) {
               // Never drop a kill-switch-protected tunnel automatically: recover via live in-provider switch.

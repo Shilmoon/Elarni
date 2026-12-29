@@ -705,9 +705,10 @@ extension TunnelMethodChannel {
     }
     let reference = try store.outboundRef(nodeID: nodeID)
     let revision = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: nodeID))
+    let plan = try makePlan(secretRef: reference, routingRevision: revision)
+    try PolicyPlan.requireRuns(plan, store: store)
     return AutomationContext(epoch: automation.epoch, intentRevision: commands.revision,
-      nodeID: nodeID, reference: reference,
-      plan: try makePlan(secretRef: reference, routingRevision: revision))
+      nodeID: nodeID, reference: reference, plan: plan)
   }
 
   private func requireAutomationContext(_ context: AutomationContext, allowOffline: Bool = false) throws {
