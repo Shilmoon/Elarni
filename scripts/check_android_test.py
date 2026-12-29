@@ -73,7 +73,7 @@ elif 'am instrument' in text:
         si = _re.search(r'shardIndex (\d+)', text)
         num_shards = int(ns.group(1)) if ns else 1
         shard_idx = int(si.group(1)) if si else 0
-        counts = {'com.elarni.AndroidE2E': 83, 'com.elarni.AndroidUIE2E': 72, 'com.elarni.AndroidVpnE2E': 37}
+        counts = {'com.elarni.AndroidE2E': 83, 'com.elarni.AndroidUIE2E': 72, 'com.elarni.AndroidVpnE2E': 38}
         with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-order.txt', 'a') as logf:
             logf.write(f'{serial} {cls}\n')
         if cls in counts:
