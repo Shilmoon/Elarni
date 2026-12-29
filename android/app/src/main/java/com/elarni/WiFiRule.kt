@@ -188,8 +188,9 @@ object WiFiRule {
             is Ssid.Named -> read.name
         }
         seen.edit().putString("join", join).apply()
-        // Android runs one VPN at a time, and a start by this rule would end another app's.
-        val taken = Repository.vpnTaken(ElarniVpnService.foreignVpn(app.getSystemService(ConnectivityManager::class.java)), settings)
+        // Android runs one VPN at a time, and a start by this rule would end another app's. The join counts as seen: like
+        // a Disconnect, that choice holds on this network, also when the other VPN restarts.
+        val taken = Repository.vpnTaken(ElarniVpnService.foreignVpn(app), settings)
         if (connects(name, trusted) && !taken) app.control(ACTION_CONNECT)
     }
 

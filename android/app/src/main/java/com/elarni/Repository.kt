@@ -1603,7 +1603,7 @@ class Repository(private val app: ElarniApplication) {
             storageFailure?.let { throw AppFailure(it) }
             if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
             // A start at boot or after an update leaves another app's VPN alone; prepare() below would already end it.
-            if (!manual && vpnTaken(ElarniVpnService.foreignVpn(app.getSystemService(android.net.ConnectivityManager::class.java)), catalog.settings)) { leaveToOtherVpn(); return@withLock }
+            if (!manual && vpnTaken(ElarniVpnService.foreignVpn(app), catalog.settings)) { leaveToOtherVpn(); return@withLock }
             if (catalog.settings.optBoolean("xrayTunEnabled") && VpnService.prepare(app) != null) throw AppFailure("vpn_consent_required")
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
