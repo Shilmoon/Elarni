@@ -85,5 +85,5 @@ The app and packet tunnel need the App Group and Network Extension
   rules handle background reconnects.
 - A new install's local proxy listeners require a generated login; set your own
   in Settings › Connection › Inbound credentials. Settings saved before keep their choice.
-- The packet tunnel targets a 30 MiB Go heap.
+- The packet tunnel targets a 30 MiB Go heap while its core starts and 40 MiB while it runs.
 - Backups carry servers, credentials and routing, not app settings.

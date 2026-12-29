@@ -121,6 +121,19 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(shared.contains("tuic"))
   }
 
+  /// A start runs under the small target; a core that kept it collected without a pause from about 150 connections on.
+  func testRunningCoreGetsMoreMemoryThanItsStart() async throws {
+    let core = NativeXrayCore(), attempt = ProviderBoundaryEvidence.reset()
+    let config = try prettyJSON(["log": ["loglevel": "none"], "outbounds": [["protocol": "freedom"]]])
+    func limit() throws -> Int? { try NativeAPI.invoke("getRuntimeMetrics")["memoryLimitBytes"] as? Int }
+    for _ in 0..<2 {
+      try await core.start(PreparedXray(config: config, addresses: [],
+        memoryLimitBytes: TunnelRuntimeSettings.defaults.memoryLimitBytes), attempt: attempt)
+      XCTAssertEqual(try limit(), 40 * 1_024 * 1_024)
+      try await core.stop()
+    }
+  }
+
   // UI cannot prove provider-only validation or first-start/restart heap policy.
   func testIOSPlanRejectsDesktopOnlyRuntimeAndBoundsMemory() throws {
     var runtime = TunnelRuntimeSettings.defaults

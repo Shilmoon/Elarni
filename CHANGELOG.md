@@ -26,6 +26,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   change no longer redraw the window every five seconds.
 - Android: with thousands of servers, choosing a server and every other small change take a fraction of the time and memory they took, and
   a change that does not fit the memory is refused instead of ending the app and its connection.
+- iPhone: with 150 to 225 open connections the VPN no longer keeps the processor busy freeing memory. On an iPhone 17 Pro Max with 200
+  open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
 
 ### Fixed
 
