@@ -44,8 +44,7 @@ struct PolicyPlan {
   private let policyRouting: [String: Any]
   private let models: [RouteModel]
 
-  /// Nil when neither the server nor a backup has a policy. A policy from another build, or from a newer one, that this
-  /// release stage does not run is refused by name, as on the other platforms: its core would only say that it did not start.
+  /// Nil when neither the server nor a backup has a policy.
   init?(store: SubscriptionStore, nodeID: String, failover: TunnelFailover?, budget: TunnelPolicyBudget = .current) throws {
     let own = try store.subscriptionID(nodeID: nodeID)
     // A backup that cannot be read is left to the extension, which passes it over.
@@ -57,9 +56,6 @@ struct PolicyPlan {
     var sources = [own]
     for case let node? in backupNodes where !sources.contains(node.source) && hasPolicy(node.source) { sources.append(node.source) }
     guard sources.count > 1 || hasPolicy(own) else { return nil }
-    guard store.trustedFixedTargetsEnabled else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
-    }
 
     let groups = store.routing.policyGroupsSnapshot()
     let reply = try RoutingDomainDecoder.requestPolicy("policyPlan", payload: [
@@ -71,10 +67,6 @@ struct PolicyPlan {
       try RouteModel($0["routesV2"] as? [String: Any] ?? [:], limit: budget.maxEffectiveRouteModelBytes)
     }
     guard models.count == sources.count else { throw RoutingStoreError.invalidImport }
-    let groupIDs = reply["groupIds"] as? [String] ?? []
-    guard groupIDs.isEmpty || store.trustedPolicyGroupsEnabled else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-    }
     var modelBySource = Dictionary(uniqueKeysWithValues: zip(sources, models))
 
     var servers: [TunnelPolicyRouting.Server] = [], runtimeServers: [[String: Any]] = []
@@ -95,7 +87,7 @@ struct PolicyPlan {
       policyServerBytes.append((secretRef, data.count))
     }
     var groupMappings: [Int: PolicyRevisionMapping.GroupMapping] = [:]
-    for (slot, id) in groupIDs.enumerated() {
+    for (slot, id) in (reply["groupIds"] as? [String] ?? []).enumerated() {
       guard let group = groups.first(where: { $0.id == id }) else { throw RoutingStoreError.invalidImport }
       let members = group.members.enumerated().map { index, member in
         (index, PolicyRevisionMapping.MemberMapping(slot: index, memberID: member.id, subscriptionID: member.server.subscriptionId,
@@ -201,6 +193,19 @@ struct PolicyPlan {
     }
     try Self.withinBudget {
       try budget.validateFinalConfig(configBytes: bytes, outboundsCount: (compiled["outbounds"] as? [Any])?.count ?? 0)
+    }
+  }
+
+  /// Refuses by name a plan with rules for a server or a group in a build that does not run them, before anything is
+  /// started: its core would only say that it did not start. Such rules come from another build; plans still carry them, so
+  /// that every other change is saved.
+  static func requireRuns(_ plan: Data, store: SubscriptionStore) throws {
+    guard let policy = (try JSONSerialization.jsonObject(with: plan) as? [String: Any])?["policy"] as? [String: Any] else { return }
+    guard store.trustedFixedTargetsEnabled else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
+    }
+    guard (policy["groups"] as? [Any] ?? []).isEmpty || store.trustedPolicyGroupsEnabled else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
     }
   }
 

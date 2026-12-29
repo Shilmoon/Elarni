@@ -9640,7 +9640,8 @@ struct NativeControlChecks {
       let (store, _) = try keychainStore(directory, group: group, keychain: keychain, releaseCheckpoint: stage)
       let (_, controller) = channel(defaults, store)
       defer { withExtendedLifetime(controller) {} }
-      do { _ = try controller.makePlan(secretRef: store.outboundRef(nodeID: nodes[0])); return "plan" }
+      let plan = try controller.makePlan(secretRef: store.outboundRef(nodeID: nodes[0]))
+      do { try PolicyPlan.requireRuns(plan, store: store); return "runs" }
       catch RoutingStoreError.policy(let refusal) { return "\(refusal.code) \(refusal.reason ?? "")" }
     }
     try save(.server(server))
@@ -9648,7 +9649,7 @@ struct NativeControlChecks {
     try save(.group("g"))
     got += [try plan(.legacy), try plan(.fixed), try plan(.groups)]
     let refused = "policy_runtime_unsupported fixedTargetsDisabled"
-    guard got == [refused, "plan", "plan", refused, "policy_runtime_unsupported policyGroupsDisabled", "plan"] else {
+    guard got == [refused, "runs", "runs", refused, "policy_runtime_unsupported policyGroupsDisabled", "runs"] else {
       throw Failure(message: "plans of a build without the rules: \(got)")
     }
     let (store, _) = try keychainStore(directory, group: group, keychain: keychain, releaseCheckpoint: .legacy)
@@ -9657,9 +9658,19 @@ struct NativeControlChecks {
     manager.fixtureSession.fixtureStatus = .disconnected
     let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    do { _ = try await messenger.call("connect"); throw Failure(message: "a build without the rules connected") }
-    catch let failure as Failure where failure.message == "connect: policy_runtime_unsupported" {}
-    guard manager.fixtureSession.starts == 0 else { throw Failure(message: "a refused policy started the tunnel") }
+    func refusedConnect(_ status: NEVPNStatus, _ provider: String?) async throws {
+      manager.fixtureSession.fixtureStatus = status
+      manager.fixtureSession.providerState = provider
+      do { _ = try await messenger.call("connect"); throw Failure(message: "a build without the rules connected") }
+      catch let failure as Failure where failure.message == "connect: policy_runtime_unsupported" {}
+      let session = manager.fixtureSession
+      guard session.starts == 0, session.stops == 0, session.switches == 0 else {
+        throw Failure(message: "a refused policy touched the tunnel: \(session.starts) starts, \(session.stops) stops, \(session.switches) switches")
+      }
+    }
+    // A provider whose core stopped is restarted by Connect, which is refused as well.
+    try await refusedConnect(.reasserting, "protectedFailure")
+    try await refusedConnect(.disconnected, nil)
     let saved = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true])
     // On Demand may start the plan there is, so it carries the new settings.
     let kept = try JSONSerialization.jsonObject(with: manager.savedPlan ?? Data()) as? [String: Any]

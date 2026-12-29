@@ -5,6 +5,7 @@ import NetworkExtension
 // NetworkExtension manager: connection lifecycle, saved plans and provider messages.
 extension TunnelMethodChannel {
   func prepareSelectedConnection() async throws {
+    try await requireSelectedPolicyRuns()
     invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
@@ -12,7 +13,7 @@ extension TunnelMethodChannel {
       let store = try subscriptionStore()
       guard let nodeID = store.selectedNodeID() else { throw RunnerTunnelError.notPrepared }
       try await store.routing.prepareAssets(subscriptionID: try store.subscriptionID(nodeID: nodeID))
-      try await synchronizeSelectedPlan(store, connecting: true)
+      try await synchronizeSelectedPlan(store)
       return
     }
     guard selected.connection.status == .disconnected,
@@ -24,7 +25,17 @@ extension TunnelMethodChannel {
     guard let nodeID = store.selectedNodeID() else { throw RunnerTunnelError.notPrepared }
     try await store.routing.prepareAssets(subscriptionID: try store.subscriptionID(nodeID: nodeID))
     // A cancelled switch may have saved its candidate without committing selection.
-    try await synchronizeSelectedPlan(store, connecting: true)
+    try await synchronizeSelectedPlan(store)
+  }
+  /// Before a Connect starts, stops or restarts anything. A plan that cannot be made is reported where it is needed.
+  private func requireSelectedPolicyRuns() async throws {
+    guard let store = try? subscriptionStore(), store.routing.hasV2PolicyState, !store.trustedPolicyGroupsEnabled,
+          let nodeID = store.selectedNodeID(), let source = try? store.subscriptionID(nodeID: nodeID) else { return }
+    try? await store.routing.prepareAssets(subscriptionID: source)
+    try Task.checkCancellation()
+    guard let plan = try? makePlan(secretRef: store.outboundRef(nodeID: nodeID),
+                                   routingRevision: store.routing.runtimeRevision(subscriptionID: source)) else { return }
+    try PolicyPlan.requireRuns(plan, store: store)
   }
   /// A user's Connect or switch to a server the extension would refuse under the Strict kill switch (its stored `xdns`;
   /// NativeAdapterError.unsupportedProtection) is refused here, so the user reads why. Automatic starts are left to the
@@ -442,6 +453,7 @@ extension TunnelMethodChannel {
       // For recovery as the caller leaves it, so that the tunnel is not switched a second time for it.
       let candidate = try makePlan(secretRef: requestedRef, routingRevision: revision,
         automation: automationConfiguration.afterManualChoice(nodeID: id, subscriptionID: requestedSubscriptionID))
+      try PolicyPlan.requireRuns(candidate, store: store)
       try store.beginSelectionPublication()
       var activated = false
       var restartedProvider = false
@@ -497,19 +509,13 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.invalidState
     }
   }
-  /// Whether it saved a plan. Rules this build does not run fail a Connect alone (`connecting`): other changes keep the
-  /// plan there is.
-  @discardableResult
-  func synchronizeSelectedPlan(_ store: SubscriptionStore, connecting: Bool = false) async throws -> Bool {
+  func synchronizeSelectedPlan(_ store: SubscriptionStore) async throws {
     try Task.checkCancellation()
-    guard let nodeID = store.selectedNodeID() else { return false }
-    do {
-      try await installPlan(
-        secretRef: store.outboundRef(nodeID: nodeID),
-        routingSubscriptionID: try store.subscriptionID(nodeID: nodeID)
-      )
-      return true
-    } catch RoutingStoreError.policy(let refusal) where !connecting && refusal.code == "policy_runtime_unsupported" { return false }
+    guard let nodeID = store.selectedNodeID() else { return }
+    try await installPlan(
+      secretRef: store.outboundRef(nodeID: nodeID),
+      routingSubscriptionID: try store.subscriptionID(nodeID: nodeID)
+    )
   }
   private func installPlan(
     secretRef: String,
@@ -993,14 +999,17 @@ extension TunnelMethodChannel {
       reply.finish(.failure(CancellationError()))
     }
   }
-  /// The plan, or nil when nothing runs and only a per-app target's server is gone or chained, or this build does not
-  /// run the routing rules: Connect reports that, and the saved plan keeps what it had until then.
+  /// The plan, or nil when nothing runs and only a per-app target's server is gone or chained:
+  /// Connect reports that, and the saved plan keeps what it had until then.
   func planUnlessTargetMissing(secretRef: String, routingRevision: RuntimeRoutingRevision?, active: Bool,
                                automation: AutomationConfiguration? = nil) throws -> Data? {
-    do { return try makePlan(secretRef: secretRef, routingRevision: routingRevision, automation: automation) }
+    do {
+      let plan = try makePlan(secretRef: secretRef, routingRevision: routingRevision, automation: automation)
+      if active { try PolicyPlan.requireRuns(plan, store: subscriptionStore()) }
+      return plan
+    }
     catch RunnerTunnelError.perAppTargetMissing where !active { return nil }
     catch RunnerTunnelError.perAppTargetChained where !active { return nil }
-    catch RoutingStoreError.policy(let refusal) where !active && refusal.code == "policy_runtime_unsupported" { return nil }
   }
   /// The servers the tunnel's core moves to by itself when `nodeID`'s fails, without the restart a
   /// change of server is otherwise (the plan's "failover"): the other servers recovery may use, in the

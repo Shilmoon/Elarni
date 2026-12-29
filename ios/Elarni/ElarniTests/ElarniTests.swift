@@ -10210,20 +10210,26 @@ final class ElarniTests: XCTestCase {
       guard case RoutingStoreError.policy(let refusal) = error else { return XCTFail("\(error)") }
       XCTAssertEqual(refusal.code, "policy_budget_exceeded")
     }
-    // A build that does not run the rules names them; the extension's core would only say that it did not start.
+    let planData = try await model.makePlan(nodeID: nodeA)
+    // A build that does not run the rules names them at Connect; the extension's core would only say that it did not start.
+    XCTAssertNoThrow(try PolicyPlan.requireRuns(planData, store: store))
     let running = store.policyCapabilitiesProvider
     for (fixed, reason) in [(false, "fixedTargetsDisabled"), (true, "policyGroupsDisabled")] {
       store.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupsEnabled: false, fixedTargetsEnabled: fixed) }
-      do {
-        _ = try await model.makePlan(nodeID: nodeA)
-        XCTFail("a plan with rules this build does not run")
-      } catch RoutingStoreError.policy(let refusal) {
+      XCTAssertThrowsError(try PolicyPlan.requireRuns(planData, store: store)) { error in
+        guard case RoutingStoreError.policy(let refusal) = error else { return XCTFail("\(error)") }
         XCTAssertEqual(refusal.code, "policy_runtime_unsupported")
         XCTAssertEqual(refusal.reason, reason)
       }
     }
+    let idle = FixtureTunnel(plan: planData)
+    idle.session.fixtureStatus = .disconnected
+    model.vpn.manager = idle
+    await model.connect()
+    XCTAssertEqual(model.errorMessage, IOSAppModel.describePolicyError(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled")))
+    XCTAssertEqual(idle.session.starts, 0)
+    model.vpn.manager = nil
     store.policyCapabilitiesProvider = running
-    let planData = try await model.makePlan(nodeID: nodeA)
     let installedRev = store.coordinatedRevision
     let tunnel = FixtureTunnel(plan: planData)
     model.vpn.manager = tunnel

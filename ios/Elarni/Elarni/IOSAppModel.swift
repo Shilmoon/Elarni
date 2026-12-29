@@ -1142,6 +1142,7 @@ final class IOSAppModel {
           let plan = try await makePlan(nodeID: node.id,
                                         automation: manual ? preferences.automation.afterManualChoice(nodeID: node.id, subscriptionID: node.subscriptionID) : nil,
                                         edited: manual)
+          if !waiting { try PolicyPlan.requireRuns(plan, store: store) }
           attemptedPlan = plan
           livePolicy.bump()
           if !waiting { try await vpn.replacePlan(plan, settings: settings, onMutated: { mutated = true }) }
@@ -1234,6 +1235,7 @@ final class IOSAppModel {
             try store.applyPreparedSelectionPublication(nodeID: id)
           }
           let plan = try await makePlan(nodeID: id)
+          try PolicyPlan.requireRuns(plan, store: store)
           attemptedPlan = plan
           if recoveringFailed {
             // A core that stopped by itself leaves the provider reasserting behind its routes;
@@ -1486,6 +1488,7 @@ final class IOSAppModel {
     if vpn.connected, let node = store.selectedNodeID() {
       let plan = try await makePlan(nodeID: node)
       if !TunnelPlan.sameEffectivePlan(vpn.savedPlan, plan) {
+        try PolicyPlan.requireRuns(plan, store: store)
         onPlanAttempted(plan)
         try await vpn.replacePlan(plan, settings: settings, automatic: automatic, allowBridgeRestart: {
           !automatic || (self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart())
