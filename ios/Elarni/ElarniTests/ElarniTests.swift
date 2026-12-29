@@ -10210,6 +10210,19 @@ final class ElarniTests: XCTestCase {
       guard case RoutingStoreError.policy(let refusal) = error else { return XCTFail("\(error)") }
       XCTAssertEqual(refusal.code, "policy_budget_exceeded")
     }
+    // A build that does not run the rules names them; the extension's core would only say that it did not start.
+    let running = store.policyCapabilitiesProvider
+    for (fixed, reason) in [(false, "fixedTargetsDisabled"), (true, "policyGroupsDisabled")] {
+      store.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupsEnabled: false, fixedTargetsEnabled: fixed) }
+      do {
+        _ = try await model.makePlan(nodeID: nodeA)
+        XCTFail("a plan with rules this build does not run")
+      } catch RoutingStoreError.policy(let refusal) {
+        XCTAssertEqual(refusal.code, "policy_runtime_unsupported")
+        XCTAssertEqual(refusal.reason, reason)
+      }
+    }
+    store.policyCapabilitiesProvider = running
     let planData = try await model.makePlan(nodeID: nodeA)
     let installedRev = store.coordinatedRevision
     let tunnel = FixtureTunnel(plan: planData)

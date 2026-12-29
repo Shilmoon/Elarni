@@ -4497,7 +4497,7 @@ final class IOSAppModel {
     case "policy_runtime_unsupported":
       return err.reason == "policyGroupsDisabled"
         ? String(localized: "Server groups are not enabled in this build.")
-        : String(localized: "This routing policy feature is not supported by this version of Elarni.")
+        : String(localized: "This version of Elarni does not support rules for a chosen server or server group. Reset the routing profile or choose another one.")
     case "policy_session_changed":
       return String(localized: "The active tunnel session changed. Refresh and try again.")
     case "routing_export_not_representable":

@@ -10,6 +10,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Fixed
+
+- macOS and iPhone: connecting with a routing profile that has rules for a chosen server or server group, in a version of Elarni that
+  does not support them, ended with a general start error. Elarni now names the cause and the way out, as on the other platforms, and
+  the message is clearer on all of them.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed
