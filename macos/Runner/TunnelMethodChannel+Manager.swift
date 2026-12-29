@@ -5,6 +5,7 @@ import NetworkExtension
 // NetworkExtension manager: connection lifecycle, saved plans and provider messages.
 extension TunnelMethodChannel {
   func prepareSelectedConnection() async throws {
+    try await requireSelectedPolicyRuns()
     invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
@@ -25,6 +26,16 @@ extension TunnelMethodChannel {
     try await store.routing.prepareAssets(subscriptionID: try store.subscriptionID(nodeID: nodeID))
     // A cancelled switch may have saved its candidate without committing selection.
     try await synchronizeSelectedPlan(store)
+  }
+  /// Before a Connect starts, stops or restarts anything. A plan that cannot be made is reported where it is needed.
+  private func requireSelectedPolicyRuns() async throws {
+    guard let store = try? subscriptionStore(), store.routing.hasV2PolicyState, !store.trustedPolicyGroupsEnabled,
+          let nodeID = store.selectedNodeID(), let source = try? store.subscriptionID(nodeID: nodeID) else { return }
+    try? await store.routing.prepareAssets(subscriptionID: source)
+    try Task.checkCancellation()
+    guard let plan = try? makePlan(secretRef: store.outboundRef(nodeID: nodeID),
+                                   routingRevision: store.routing.runtimeRevision(subscriptionID: source)) else { return }
+    try PolicyPlan.requireRuns(plan, store: store)
   }
   /// A user's Connect or switch to a server the extension would refuse under the Strict kill switch (its stored `xdns`;
   /// NativeAdapterError.unsupportedProtection) is refused here, so the user reads why. Automatic starts are left to the
@@ -442,6 +453,7 @@ extension TunnelMethodChannel {
       // For recovery as the caller leaves it, so that the tunnel is not switched a second time for it.
       let candidate = try makePlan(secretRef: requestedRef, routingRevision: revision,
         automation: automationConfiguration.afterManualChoice(nodeID: id, subscriptionID: requestedSubscriptionID))
+      try PolicyPlan.requireRuns(candidate, store: store)
       try store.beginSelectionPublication()
       var activated = false
       var restartedProvider = false
@@ -991,7 +1003,11 @@ extension TunnelMethodChannel {
   /// Connect reports that, and the saved plan keeps what it had until then.
   func planUnlessTargetMissing(secretRef: String, routingRevision: RuntimeRoutingRevision?, active: Bool,
                                automation: AutomationConfiguration? = nil) throws -> Data? {
-    do { return try makePlan(secretRef: secretRef, routingRevision: routingRevision, automation: automation) }
+    do {
+      let plan = try makePlan(secretRef: secretRef, routingRevision: routingRevision, automation: automation)
+      if active { try PolicyPlan.requireRuns(plan, store: subscriptionStore()) }
+      return plan
+    }
     catch RunnerTunnelError.perAppTargetMissing where !active { return nil }
     catch RunnerTunnelError.perAppTargetChained where !active { return nil }
   }

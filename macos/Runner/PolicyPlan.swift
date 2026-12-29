@@ -196,6 +196,19 @@ struct PolicyPlan {
     }
   }
 
+  /// Refuses by name a plan with rules for a server or a group in a build that does not run them, before anything is
+  /// started: its core would only say that it did not start. Such rules come from another build; plans still carry them, so
+  /// that every other change is saved.
+  static func requireRuns(_ plan: Data, store: SubscriptionStore) throws {
+    guard let policy = (try JSONSerialization.jsonObject(with: plan) as? [String: Any])?["policy"] as? [String: Any] else { return }
+    guard store.trustedFixedTargetsEnabled else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
+    }
+    guard (policy["groups"] as? [Any] ?? []).isEmpty || store.trustedPolicyGroupsEnabled else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
+    }
+  }
+
   /// Keeps the route models where the extension reads them.
   func writeRouteModels(to directory: URL) throws {
     for model in models {

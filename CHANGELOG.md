@@ -42,6 +42,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Pages open again within about 5 seconds when the connection to the server silently stops working while the server itself is fine,
   for example after a provider froze it or the server restarted. Hysteria2 and TUIC waited 30 seconds, XHTTP 16 and gRPC up to 16
   minutes. Downloads on the old connection are not cut.
+- macOS and iPhone: connecting with a routing profile that has rules for a chosen server or server group, in a version of Elarni that
+  does not support them, ended with a general start error. Elarni now names the cause and the way out, as on the other platforms, and
+  the message is clearer on all of them.
 
 ## 0.8.1 - 2026-12-26
 

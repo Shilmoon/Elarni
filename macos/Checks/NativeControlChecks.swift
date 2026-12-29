@@ -849,6 +849,7 @@ struct NativeControlChecks {
     await record("livePolicyControlAndConnectionsCheck") { try await livePolicyControlAndConnectionsCheck(defaults: defaults) }
     await record("livePolicyRecoveryAdoptionAndDirectSourcesCheck") { try await livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: defaults) }
     await record("protectedPolicyRepairPublicationCheck") { try await protectedPolicyRepairPublicationCheck(defaults: defaults) }
+    await record("unsupportedPolicyCheck") { try await unsupportedPolicyCheck(defaults: defaults) }
     await record("lostXrayTunSwitchReplyCheck") { try await lostXrayTunSwitchReplyCheck(defaults: defaults) }
     await record("headlessPolicyChannelParityCheck") { try await headlessPolicyChannelParityCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
@@ -9677,6 +9678,78 @@ struct NativeControlChecks {
       throw Failure(message: "diagnostics count \(String(describing: waiting)) rules to repair, then \(String(describing: repaired))")
     }
     print("PASS protected policy repair publication keeps live tunnel and secrets intact across consecutive refreshes")
+  }
+
+  /// Rules for a server or a group, saved by a build that runs them: a build that does not names them at Connect, starts
+  /// nothing, and still saves settings; without the rules the same profile connects.
+  static func unsupportedPolicyCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-unsupported-policy-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]), forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let group = "TEST.com.elarni.unsupported-policy"
+    let (seed, keychain) = try keychainStore(directory, group: group, releaseCheckpoint: .groups)
+    let subscription = try await seed.registerProfiles("socks://127.0.0.1:1080#A\nsocks://127.0.0.1:1081#B")
+    _ = try await seed.refresh(id: subscription)
+    let nodes = nodeIDs(seed, subscription)
+    try seed.commitSelection(nodeID: nodes[0])
+    let server = PolicyServerRef(subscriptionId: subscription, nodeId: nodes[1])
+    _ = try seed.savePolicyGroup(PolicyGroup(id: "g", name: "G", strategy: .select, members: [PolicyGroupMember(id: "m", server: server)],
+                                             selectedMemberId: "m"), expectedRevision: seed.coordinatedRevision)
+    let profile = try seed.routing.create(#"{"Name":"Rules","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try seed.routing.assign(subscriptionID: subscription, profileID: profile)
+    func save(_ target: PolicyTarget) throws {
+      _ = try seed.updateRoutingPolicy(profileID: profile, policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"), .custom(id: "r", domains: ["domain:a.example.invalid"], ips: [], target: target),
+        .builtin(action: "proxy"), .builtin(action: "direct"),
+      ]), expectedRevision: seed.coordinatedRevision)
+    }
+    func plan(_ stage: ApplePolicyReleaseCheckpoint) throws -> String {
+      let (store, _) = try keychainStore(directory, group: group, keychain: keychain, releaseCheckpoint: stage)
+      let (_, controller) = channel(defaults, store)
+      defer { withExtendedLifetime(controller) {} }
+      let plan = try controller.makePlan(secretRef: store.outboundRef(nodeID: nodes[0]))
+      do { try PolicyPlan.requireRuns(plan, store: store); return "runs" }
+      catch RoutingStoreError.policy(let refusal) { return "\(refusal.code) \(refusal.reason ?? "")" }
+    }
+    try save(.server(server))
+    var got = [try plan(.legacy), try plan(.fixed), try plan(.groups)]
+    try save(.group("g"))
+    got += [try plan(.legacy), try plan(.fixed), try plan(.groups)]
+    let refused = "policy_runtime_unsupported fixedTargetsDisabled"
+    guard got == [refused, "runs", "runs", refused, "policy_runtime_unsupported policyGroupsDisabled", "runs"] else {
+      throw Failure(message: "plans of a build without the rules: \(got)")
+    }
+    let (store, _) = try keychainStore(directory, group: group, keychain: keychain, releaseCheckpoint: .legacy)
+    let manager = SwitchManager(plan: Data(#"{"outboundFormat":"xrayProfile"}"#.utf8))
+    manager.fixtureSession.startable = true
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    func refusedConnect(_ status: NEVPNStatus, _ provider: String?) async throws {
+      manager.fixtureSession.fixtureStatus = status
+      manager.fixtureSession.providerState = provider
+      do { _ = try await messenger.call("connect"); throw Failure(message: "a build without the rules connected") }
+      catch let failure as Failure where failure.message == "connect: policy_runtime_unsupported" {}
+      let session = manager.fixtureSession
+      guard session.starts == 0, session.stops == 0, session.switches == 0 else {
+        throw Failure(message: "a refused policy touched the tunnel: \(session.starts) starts, \(session.stops) stops, \(session.switches) switches")
+      }
+    }
+    // A provider whose core stopped is restarted by Connect, which is refused as well.
+    try await refusedConnect(.reasserting, "protectedFailure")
+    try await refusedConnect(.disconnected, nil)
+    let saved = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true])
+    // On Demand may start the plan there is, so it carries the new settings.
+    let kept = try JSONSerialization.jsonObject(with: manager.savedPlan ?? Data()) as? [String: Any]
+    guard saved["muxEnabled"] as? Bool == true, (kept?["settings"] as? [String: Any])?["muxEnabled"] as? Bool == true else {
+      throw Failure(message: "settings beside rules this build does not run: \(saved), plan \(kept ?? [:])")
+    }
+    _ = try store.updateRoutingPolicy(profileID: profile, policy: nil, expectedRevision: store.coordinatedRevision)
+    _ = try controller.makePlan(secretRef: store.outboundRef(nodeID: nodes[0]))
+    print("PASS rules for a server or a group are refused by name in a build that does not run them")
   }
 
   /// Finding 5 pinning: lost Xray TUN atomic switch replies MUST NOT be treated as harmless refusals

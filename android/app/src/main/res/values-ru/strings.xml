@@ -1406,7 +1406,7 @@
     <string name="policy_error_budget_exceeded">Конфигурация превышает допустимые ограничения политики для Android. Удалите лишние серверы, группы или правила и повторите попытку.</string>
     <string name="policy_error_assets_missing">Необходимые списки маршрутизации или геоданные ещё не загружены.</string>
     <string name="policy_error_dns_conflict">Транспорт целевого сервера несовместим с настроенным UDP-резолвером DNS. Сначала настройте DoH или совместимый TCP-резолвер.</string>
-    <string name="policy_error_runtime_unsupported">Эта функция политики маршрутизации не поддерживается текущим ядром.</string>
+    <string name="policy_error_runtime_unsupported">Эта версия Elarni не поддерживает правила для выбранного сервера или группы серверов. Сбросьте профиль маршрутизации или выберите другой.</string>
     <string name="policy_error_revision_conflict">Каталог изменился во время редактирования. Проверьте актуальное состояние и повторите попытку.</string>
     <string name="policy_error_session_changed">Активное подключение перезапустилось во время применения выбора.</string>
     <string name="policy_error_export_not_representable">Этот профиль нельзя безопасно экспортировать как переносимый профиль Happ.</string>
