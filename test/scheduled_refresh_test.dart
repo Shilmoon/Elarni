@@ -2,6 +2,7 @@
 // longer fits is dropped.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
@@ -546,6 +547,8 @@ void main() {
         ['b' * 64],
       ]);
     },
+    // This backend sweeps the folder where it runs in the app.
+    skip: !Platform.isWindows && !Platform.isLinux,
   );
 
   test(
