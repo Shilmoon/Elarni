@@ -393,9 +393,8 @@ class ElarniVpnService : VpnService() {
         // the one after the system killed this process, must leave a VPN another app started meanwhile.
         // Repository.serviceStart re-evaluates xrayTunEnabled after the saved catalog finishes loading so
         // Local-Proxy mode survives a cold START_STICKY restart beside another VPN.
-        val foreignVpn = intent?.action != CONNECT && !alwaysOn && connectivity.allNetworks.any { network ->
-            connectivity.getNetworkCapabilities(network)?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && it.ownerUid != android.os.Process.myUid() } == true
-        }
+        val asked = intent?.action == CONNECT && intent.getBooleanExtra(ASKED, true)
+        val foreignVpn = !asked && !alwaysOn && foreignVpn(this)
         try { foreground(vpn && !foreignVpn && prepare(this) == null) }
         catch (_: Exception) { app.repository.report(AppFailure("foreground_start_denied")); stopSelf(); return START_NOT_STICKY }
         val generation = intent?.takeIf { it.hasExtra(GENERATION) }?.getLongExtra(GENERATION, -1)
@@ -580,7 +579,19 @@ class ElarniVpnService : VpnService() {
         const val CONNECT = "com.elarni.CONNECT"; const val DISCONNECT = "com.elarni.DISCONNECT"
         const val PENDING_CONNECT = "com.elarni.PENDING_CONNECT"
         const val EXTRA_PENDING_WORK = "pending_work"; const val EXTRA_PENDING_ACTION = "pending_action"
-        const val GENERATION = "generation"; const val BOOT = "boot"
+        const val GENERATION = "generation"; const val BOOT = "boot"; const val ASKED = "asked"
+        /** Whether another app holds the VPN of this Android user. */
+        fun foreignVpn(context: Context): Boolean {
+            val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            fun foreign(network: android.net.Network?) = connectivity.getNetworkCapabilities(network)
+                ?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && it.ownerUid != android.os.Process.myUid() } == true
+            @Suppress("DEPRECATION") return holdsVpn(carriesThisApp = foreign(connectivity.activeNetwork), anyUp = connectivity.allNetworks.any(::foreign),
+                profiles = context.getSystemService(android.os.UserManager::class.java).userProfiles.size)
+        }
+        /** Each profile, such as a work profile, has a VPN of its own, and Android does not say whose a VPN is. With several
+         *  [profiles] only one that [carriesThisApp] counts, so a work VPN never keeps this app from protecting its own profile;
+         *  with one, a VPN for chosen apps counts too. */
+        fun holdsVpn(carriesThisApp: Boolean, anyUp: Boolean, profiles: Int) = carriesThisApp || anyUp && profiles <= 1
         /** Starts this foreground service directly while a broadcast FGS exemption is still active (for Local Proxy connects). */
         internal fun startPendingConnect(context: Context, workKind: String, action: String = ACTION_CONNECT): Boolean =
             runCatching {

@@ -47,6 +47,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   does not support them, ended with a general start error. Elarni now names the cause and the way out, as on the other platforms, and
   the message is clearer on all of them.
 
+### Fixed
+
+- Android: Connect on untrusted Wi-Fi, launch at boot and the reconnect after an update leave another app's active VPN alone. They
+  used to end it, because Android runs one VPN at a time. Local Proxy mode starts as before.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed

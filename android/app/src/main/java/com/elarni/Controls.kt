@@ -304,8 +304,9 @@ fun openConnect(context: Context): Intent = Intent(context, MainActivity::class.
     .putExtra(EXTRA_CONNECT_TOKEN, internalConnectToken(context))
     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-/** Connects, disconnects or toggles; false when connecting needs the app: a server to choose or VPN consent. */
-suspend fun ElarniApplication.control(action: String): Boolean {
+/** Connects, disconnects or toggles; false when connecting needs the app: a server to choose or VPN consent. [asked]: the
+ *  user did it, not a rule. */
+suspend fun ElarniApplication.control(action: String, asked: Boolean = true): Boolean {
     repository.awaitReady()
     val state = repository.state.value
     val catalog = Catalog(state.catalog)
@@ -317,7 +318,7 @@ suspend fun ElarniApplication.control(action: String): Boolean {
     if (running) return true
     if (!connectsWithoutApp(this, catalog)) return false
     // VPN consent exempts this foreground-service start from Android 12+ background limits.
-    runConnectReporting({ repository.requestConnect() }, repository::report)
+    runConnectReporting({ repository.requestConnect(asked = asked) }, repository::report)
     return true
 }
 

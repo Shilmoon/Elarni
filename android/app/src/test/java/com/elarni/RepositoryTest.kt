@@ -365,6 +365,13 @@ class RepositoryTest {
         assertTrue("System VPN yields to foreign VPN on non-explicit start", Repository.vpnTaken(foreignVpn = true, settings = systemVpn))
         assertFalse(Repository.vpnTaken(foreignVpn = false, settings = systemVpn))
     }
+    @Test fun aWorkProfilesVpnIsNotTakenForThisUsers() {
+        assertTrue(ElarniVpnService.holdsVpn(carriesThisApp = true, anyUp = true, profiles = 1))
+        assertTrue("A VPN for chosen apps does not carry this one", ElarniVpnService.holdsVpn(carriesThisApp = false, anyUp = true, profiles = 1))
+        assertFalse("The work profile's VPN", ElarniVpnService.holdsVpn(carriesThisApp = false, anyUp = true, profiles = 2))
+        assertTrue(ElarniVpnService.holdsVpn(carriesThisApp = true, anyUp = true, profiles = 2))
+        assertFalse(ElarniVpnService.holdsVpn(carriesThisApp = false, anyUp = false, profiles = 1))
+    }
     @Test fun wakeResumeRetriesAfterFailedFirstAttemptWithoutRecoveryAndFinishesWhenExhausted() {
         // After a failed post-wake attempt (connection == "failed") with auto-reconnect/failover off, wakeResuming keeps tick entering.
         assertTrue(Repository.shouldTickRecovery(intent = true, sleeping = false, wantsRecovery = false, connection = "failed", wakeResuming = true))
