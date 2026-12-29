@@ -110,6 +110,13 @@ func (f *framer) QueueTrackedPing(packed func()) {
 	f.trackedPings = append(f.trackedPings, packed)
 }
 
+// HasTrackedPing (Elarni) reports whether a tracked PING waits for a packet.
+func (f *framer) HasTrackedPing() bool {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+	return len(f.trackedPings) > 0
+}
+
 // AppendStreamFrames appends STREAM frames.
 // If a stream or the connection becomes blocked on flow control,
 // the respective STREAM_DATA_BLOCKED or DATA_BLOCKED frame is appended to frames.

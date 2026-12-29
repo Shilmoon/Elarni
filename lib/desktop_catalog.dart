@@ -11,7 +11,12 @@ import 'tunnel_channel.dart';
 typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
-typedef _EndpointFacts = ({Set<String> lanes, bool? roles, bool dnsTunnel});
+typedef _EndpointFacts = ({
+  Set<String> lanes,
+  Set<String> addressLanes,
+  bool? roles,
+  bool dnsTunnel,
+});
 
 /// What the routing policy needs to know about a server: whether a rule may
 /// name it, and the digests that recognize it after a refresh.
@@ -232,6 +237,13 @@ final class DesktopCatalog {
   }
   DesktopCatalog copy() => _with(copyCatalog(data), facts: _facts);
 
+  /// A copy that shares its servers, the bulk of a catalog, with this one: for
+  /// work that changes none of them.
+  DesktopCatalog draft() => _with({
+    ...copyCatalog({...data}..remove('subscriptions')),
+    'subscriptions': sources,
+  }, facts: _facts);
+
   /// This catalog's host values over other [data]. Only a whole copy shares
   /// [facts]: the cache drops what the catalog that asks lacks.
   DesktopCatalog _with(
@@ -258,127 +270,119 @@ final class DesktopCatalog {
   /// What a compile of one server reads: that server alone in its
   /// subscription, the routing profile assigned to it, and this catalog's
   /// other values with [overrides] in their place. When
-  /// [includePolicyDependencies] is true (default), minimal cross-source
-  /// visible nodes and reachable policy groups referenced by the assigned
-  /// enabled policy are retained so compilation succeeds without deep copying
-  /// unrelated nodes; when false (standalone probe cores), policy state is
+  /// [includePolicyDependencies] is true (default), the shown servers that
+  /// apps are sent through, and those and the groups the assigned enabled
+  /// policy names, are kept too, so the server compiles to what it would from
+  /// the whole catalog; when false (standalone probe cores), policy state is
   /// stripped so the probed server compiles cleanly without policy markers.
   DesktopCatalog only(
     String nodeId,
     CatalogMap overrides, {
     bool includePolicyDependencies = true,
   }) {
-    final allSources = data['subscriptions'] as List? ?? const [];
-    final allProfiles = data['profiles'] as List? ?? const [];
-    for (final Map source in allSources) {
-      for (final Map node in source['nodes'] as List? ?? const []) {
-        if (node['id'] != nodeId) continue;
-        final sourceId = source['id'];
-        final routeId = (data['assignments'] as Map?)?[sourceId];
-        Map? matchedProfile;
-        for (final Map profile in allProfiles) {
-          if (profile['id'] == routeId) {
-            matchedProfile = profile;
-            break;
-          }
-        }
-        if (!includePolicyDependencies) {
-          final strippedProfile = matchedProfile == null
-              ? null
-              : matchedProfile['policy'] is Map
-              ? (catalogMap(matchedProfile)..remove('policy'))
-              : matchedProfile;
-          final sliced = <String, Object?>{
-            ...data,
-            'version': catalogVersionV1,
-            'subscriptions': [
-              {
-                ...catalogMap(source),
-                'nodes': [node],
-                'hiddenNodes': const <Object?>[],
-              },
-            ],
-            'profiles': [if (strippedProfile != null) strippedProfile],
-            ...overrides,
-          };
-          sliced.remove('policyGroups');
-          sliced.remove('policyBindings');
-          return _with(sliced);
-        }
-        final keptSubscriptions = <CatalogMap>[];
-        final keptGroupIds = <String>{};
-        final neededNodesBySource = <Object?, Set<Object?>>{
-          sourceId: {nodeId},
-        };
-        if (matchedProfile != null &&
-            matchedProfile['enabled'] == true &&
-            matchedProfile['policy'] is Map) {
-          final rawPolicy = matchedProfile['policy'] as Map;
-          final allGroups = data['policyGroups'] as List? ?? const [];
-          final groupById = <String, Map>{
-            for (final g in allGroups)
-              if (g is Map && g['id'] is String) g['id']! as String: g,
-          };
-          void keepServerRef(Object? ref) {
-            if (ref is Map &&
-                ref['subscriptionId'] != null &&
-                ref['nodeId'] != null) {
-              (neededNodesBySource[ref['subscriptionId']] ??= <Object?>{}).add(
-                ref['nodeId'],
-              );
-            }
-          }
+    final found = _find(nodeId);
+    if (found == null) throw desktopError('invalid_profile');
+    final (source, node) = found;
+    final routeId = (data['assignments'] as Map?)?[source['id']];
+    Map? matchedProfile;
+    for (final Map profile in data['profiles'] as List? ?? const []) {
+      if (profile['id'] == routeId) {
+        matchedProfile = profile;
+        break;
+      }
+    }
+    if (!includePolicyDependencies) {
+      final strippedProfile = matchedProfile == null
+          ? null
+          : matchedProfile['policy'] is Map
+          ? (catalogMap(matchedProfile)..remove('policy'))
+          : matchedProfile;
+      final sliced = <String, Object?>{
+        ...data,
+        'version': catalogVersionV1,
+        'subscriptions': [
+          {
+            ...catalogMap(source),
+            'nodes': [node],
+            'hiddenNodes': const <Object?>[],
+          },
+        ],
+        'profiles': [if (strippedProfile != null) strippedProfile],
+        ...overrides,
+      };
+      sliced.remove('policyGroups');
+      sliced.remove('policyBindings');
+      return _with(sliced);
+    }
+    final keptGroupIds = <String>{};
+    final needed = {nodeId};
+    // The servers apps are sent through, which the compile puts in too.
+    final settings = overrides['settings'] ?? data['settings'];
+    if (settings is Map && settings['perAppMode'] != 'off') {
+      for (final target
+          in (settings['perAppTargets'] as Map? ?? const {}).values) {
+        if (target is String && target.startsWith('node:'))
+          needed.add(target.substring(5));
+      }
+    }
+    if (matchedProfile != null &&
+        matchedProfile['enabled'] == true &&
+        matchedProfile['policy'] is Map) {
+      final rawPolicy = matchedProfile['policy'] as Map;
+      final allGroups = data['policyGroups'] as List? ?? const [];
+      final groupById = <String, Map>{
+        for (final g in allGroups)
+          if (g is Map && g['id'] is String) g['id']! as String: g,
+      };
+      void keepServerRef(Object? ref) {
+        if (ref is Map && ref['nodeId'] is String)
+          needed.add(ref['nodeId']! as String);
+      }
 
-          for (final rule in rawPolicy['rules'] as List? ?? const []) {
-            if (rule is! Map || rule['target'] is! Map) continue;
-            final target = rule['target'] as Map;
-            if (target['kind'] == 'server') {
-              keepServerRef(target['server']);
-            } else if (target['kind'] == 'group' &&
-                target['groupId'] is String) {
-              final gid = target['groupId']! as String;
-              if (keptGroupIds.add(gid)) {
-                final group = groupById[gid];
-                if (group != null) {
-                  for (final member in group['members'] as List? ?? const []) {
-                    if (member is Map) keepServerRef(member['server']);
-                  }
-                }
+      for (final rule in rawPolicy['rules'] as List? ?? const []) {
+        if (rule is! Map || rule['target'] is! Map) continue;
+        final target = rule['target'] as Map;
+        if (target['kind'] == 'server') {
+          keepServerRef(target['server']);
+        } else if (target['kind'] == 'group' && target['groupId'] is String) {
+          final gid = target['groupId']! as String;
+          if (keptGroupIds.add(gid)) {
+            final group = groupById[gid];
+            if (group != null) {
+              for (final member in group['members'] as List? ?? const []) {
+                if (member is Map) keepServerRef(member['server']);
               }
             }
           }
         }
-        for (final Map candidateSource in allSources) {
-          final sid = candidateSource['id'];
-          final needed = neededNodesBySource[sid];
-          if (needed == null) continue;
-          final keptNodes = <Object?>[
-            for (final Map item in candidateSource['nodes'] as List? ?? const [])
-              if (needed.contains(item['id'])) item,
-          ];
-          if (keptNodes.isEmpty) continue;
-          keptSubscriptions.add({
-            ...catalogMap(candidateSource),
-            'nodes': keptNodes,
-            'hiddenNodes': const <Object?>[],
-          });
-        }
-        final keptGroups = keptGroupIds.isEmpty
-            ? null
-            : [
-                for (final g in data['policyGroups'] as List? ?? const [])
-                  if (g is Map && keptGroupIds.contains(g['id'])) g,
-              ];
-        return _with({
-          ...data,
-          'subscriptions': keptSubscriptions,
-          'profiles': [if (matchedProfile != null) matchedProfile],
-          if (keptGroups != null) 'policyGroups': keptGroups,
-          ...overrides,
-        });
       }
     }
-    throw desktopError('invalid_profile');
+    final kept = Map<Map, List<Map>>.identity();
+    for (final id in needed) {
+      if (_find(id) case (final source, final node)?)
+        (kept[source] ??= []).add(node);
+    }
+    final keptGroups = keptGroupIds.isEmpty
+        ? null
+        : [
+            for (final g in data['policyGroups'] as List? ?? const [])
+              if (g is Map && keptGroupIds.contains(g['id'])) g,
+          ];
+    return _with({
+      ...data,
+      'subscriptions': [
+        for (final Map source in data['subscriptions'] as List? ?? const [])
+          if (kept[source] case final nodes?)
+            {
+              ...catalogMap(source),
+              'nodes': nodes,
+              'hiddenNodes': const <Object?>[],
+            },
+      ],
+      'profiles': [if (matchedProfile != null) matchedProfile],
+      if (keptGroups != null) 'policyGroups': keptGroups,
+      ...overrides,
+    });
   }
 
   static CatalogMap sharingSourceSummary(CatalogMap source) {
@@ -1574,13 +1578,36 @@ final class DesktopCatalog {
     throw desktopError('invalid_routing');
   }
 
-  CatalogMap node(String id) {
-    for (final Map source in data['subscriptions'] as List? ?? const []) {
-      for (final Map node in source['nodes'] as List? ?? const []) {
-        if (node['id'] == id) return catalogMap(node);
-      }
+  CatalogMap node(String id) => switch (_find(id)) {
+    (_, final node) => catalogMap(node),
+    null => throw desktopError('invalid_profile'),
+  };
+
+  // The places of the shown servers in [data]: the subscription's, then the
+  // server's in it. A test of every server looks each one up several times.
+  final _places = <String, (int, int)>{};
+
+  // A shown server and its subscription, neither copied. Edits move servers,
+  // so a place counts only while it holds its server.
+  (Map source, Map node)? _find(String id) {
+    final sources = data['subscriptions'] as List? ?? const [];
+    (Map, Map)? held() {
+      final place = _places[id];
+      if (place == null || place.$1 >= sources.length) return null;
+      final source = sources[place.$1] as Map;
+      final nodes = source['nodes'] as List? ?? const [];
+      if (place.$2 >= nodes.length) return null;
+      final node = nodes[place.$2] as Map;
+      return node['id'] == id ? (source, node) : null;
     }
-    throw desktopError('invalid_profile');
+
+    if (held() case final found?) return found;
+    _places.clear();
+    for (final (i, source) in sources.indexed) {
+      for (final (j, node) in ((source as Map)['nodes'] as List? ?? const []).indexed)
+        _places.putIfAbsent((node as Map)['id'] as String, () => (i, j));
+    }
+    return held();
   }
 
   void putSource(CatalogMap value) {
@@ -1729,6 +1756,7 @@ final class DesktopCatalog {
         'transport': 'Telegram',
         'security': 'MTProto',
         'probeKeys': const <String>[],
+        'probeAddressKeys': const <String>[],
       };
     }
     final outbounds = catalogList(catalogMap(node['config'])['outbounds']);
@@ -1768,6 +1796,7 @@ final class DesktopCatalog {
           ? 'TLS'
           : display(stream['security']) ?? (wireguard ? 'encrypted' : 'none'),
       'probeKeys': probeLanes(node).toList()..sort(),
+      'probeAddressKeys': probeLanes(node, handshake: false).toList()..sort(),
       if (_endpointFacts(node).dnsTunnel) 'dnsTunnel': true,
     };
   }
@@ -1777,7 +1806,12 @@ final class DesktopCatalog {
   /// WireGuard peer, never an interface address) and the SNI their handshakes
   /// send. TSPU counts handshakes per SNI and per server, so tests that share
   /// a lane start at least 500 ms apart and at most two run at a time.
-  Set<String> probeLanes(CatalogMap node) => _endpointFacts(node).lanes;
+  /// Without a [handshake] ([probeSendsHandshake]) a test sends no SNI, and
+  /// its lanes are the hosts and addresses alone.
+  Set<String> probeLanes(CatalogMap node, {bool handshake = true}) {
+    final facts = _endpointFacts(node);
+    return handshake ? facts.lanes : facts.addressLanes;
+  }
 
   /// Whether profileEndpoints names an endpoint of [node] with a role: the
   /// resolvers of an XDNS server, whose own address is never dialed. A check
@@ -1816,7 +1850,12 @@ final class DesktopCatalog {
   _EndpointFacts _endpointFacts(CatalogMap node) {
     final config = node['config'];
     if (config is! Map)
-      return (lanes: const {}, roles: null, dnsTunnel: false);
+      return (
+        lanes: const {},
+        addressLanes: const {},
+        roles: null,
+        dnsTunnel: false,
+      );
     return _endpoints[config] ??= () {
       try {
         final reply = domain('profileEndpoints', {
@@ -1826,11 +1865,13 @@ final class DesktopCatalog {
           final List endpoints => endpoints.whereType<Map>(),
           _ => const <Map>[],
         };
+        Set<String> lanes(String field) => {
+          for (final lane in reply[field] as List? ?? const [])
+            if (lane is String && lane.isNotEmpty) lane,
+        };
         return (
-          lanes: {
-            for (final lane in reply['probeLanes'] as List? ?? const [])
-              if (lane is String && lane.isNotEmpty) lane,
-          },
+          lanes: lanes('probeLanes'),
+          addressLanes: lanes('probeAddressLanes'),
           roles: endpointRoles(reply),
           dnsTunnel: endpoints.any(
             (endpoint) =>
@@ -1843,7 +1884,12 @@ final class DesktopCatalog {
         );
       } on Object {
         // A profile the domain rejects is not probed either.
-        return (lanes: const <String>{}, roles: null, dnsTunnel: false);
+        return (
+          lanes: const <String>{},
+          addressLanes: const <String>{},
+          roles: null,
+          dnsTunnel: false,
+        );
       }
     }();
   }
@@ -3289,16 +3335,29 @@ final class DesktopCatalog {
     _settlePolicies();
   }
 
-  void updateNode(String id, CatalogMap fields) {
-    for (final source in sources) {
-      final nodes = catalogList(source['nodes']);
-      final index = nodes.indexWhere((node) => node['id'] == id);
-      if (index < 0) continue;
-      nodes[index] = {...nodes[index], ...fields};
-      putSource({...source, 'nodes': nodes});
-      return;
-    }
-    throw desktopError('invalid_profile');
+  void updateNode(String id, CatalogMap fields) => updateNodes({id: fields});
+
+  /// Each server of [changes], by ID, with its fields over the ones it has.
+  void updateNodes(Map<String, CatalogMap> changes) {
+    if (changes.isEmpty) return;
+    final left = {...changes};
+    final updated = [
+      for (final source in sources)
+        () {
+          if (left.isEmpty) return source;
+          final nodes = catalogList(source['nodes']);
+          var changed = false;
+          for (final (index, node) in nodes.indexed) {
+            final fields = left.remove(node['id']);
+            if (fields == null) continue;
+            nodes[index] = {...node, ...fields};
+            changed = true;
+          }
+          return changed ? {...source, 'nodes': nodes} : source;
+        }(),
+    ];
+    if (left.isNotEmpty) throw desktopError('invalid_profile');
+    data['subscriptions'] = updated;
   }
 
   /// A hand edit must still parse as one Xray server; the provider's next
@@ -3487,6 +3546,17 @@ final class DesktopCatalog {
     return refused;
   }
 
+  /// Imports the routing [id]'s [imported] feed brings, unless its provider
+  /// turned that off; as [importProviderRouting].
+  bool importFeedRouting(String id, CatalogMap imported) {
+    final provider = catalogMap(imported['provider'] ?? const {});
+    return provider['routingEnabled'] != false &&
+        importProviderRouting([
+          for (final link in provider['routing'] as List? ?? const [])
+            if (link is String) link,
+        ], id);
+  }
+
   /// [value] when it is a link Elarni fetches or opens. A [display] link (a
   /// provider's support, account or banner page) may have a fragment, such
   /// as a page's `/#/support` route; a feed link may not (D-9c).
@@ -3580,12 +3650,14 @@ final class DesktopCatalog {
   /// Fetches [id]'s feed in [format] (its current one by default) and imports
   /// it without changing the catalog: `{'warning': …}` when the answer needs
   /// the user's approval (recorded here, retried on the schedule), else what
-  /// [applyFeed] takes.
+  /// [applyFeed] takes. [fetch], when given, asks instead of [native].
   Future<CatalogMap> fetchFeed(
     String id, {
     List<String>? approval,
     String? format,
+    DesktopRequest? fetch,
   }) async {
+    final ask = fetch ?? native;
     final current = source(id);
     if (current['url'] == null) throw desktopError('invalid_profile');
     final targetFormat = format ?? current['format'] as String? ?? 'source';
@@ -3594,7 +3666,7 @@ final class DesktopCatalog {
     final links = catalogMap(current['links'] ?? {});
     final url = targetFormat == 'source' ? current['url'] : links[targetFormat];
     if (url is! String) throw desktopError('invalid_format');
-    final feed = await native('fetchSubscription', {
+    final feed = await ask('fetchSubscription', {
       'url': url,
       'installationID': data['installationID'],
       if (current['deviceSalt'] is String) 'deviceSalt': current['deviceSalt'],
@@ -3629,7 +3701,7 @@ final class DesktopCatalog {
     }
     final body = feed['body']! as String;
     final feedHeaders = catalogMap(feed['headers'] ?? {});
-    final imported = await native('importClientProfiles', {
+    final imported = await ask('importClientProfiles', {
       'text': body,
       'sourceURL': url,
       // The core reads what the provider said (headers, body directives).
@@ -3816,11 +3888,7 @@ final class DesktopCatalog {
       'format': migratedURL == null ? targetFormat : 'source',
       'approvedChain': migratedURL == null ? feed['approvedChain'] : <String>[],
     });
-    if (metadata['routingEnabled'] != false &&
-        importProviderRouting([
-          for (final link in provider['routing'] as List? ?? const [])
-            if (link is String) link,
-        ], id))
+    if (importFeedRouting(id, imported))
       putSource({
         ...source(id),
         'metadata': {...metadata, 'directiveNotice': _directiveNotice},
@@ -4357,7 +4425,7 @@ final class DesktopCatalog {
   // Only [sourceId], when given; its success says nothing of the other lists,
   // so it leaves the route's error and schedule as they were. Returns the
   // first download the user can approve, else the recorded error. [fetch], when given, downloads instead of
-  // [native]: Connect bounds its downloads.
+  // [native]: Connect bounds its downloads, and a scheduled refresh applies one already made.
   Future<PlatformException?> refreshManaged(
     String id, {
     String? sourceId,

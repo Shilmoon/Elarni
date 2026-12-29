@@ -92,6 +92,9 @@ pub struct ProfileEndpoint {
 pub struct ProfileEndpoints {
     pub endpoints: Vec<ProfileEndpoint>,
     pub probe_lanes: Vec<String>,
+    /// The hosts and addresses among `probe_lanes`, without the names only a handshake sends: the
+    /// lanes of a test that sends none (direct TCP, ICMP).
+    pub probe_address_lanes: Vec<String>,
     /// The hosts the endpoints are found by, each as the config the core's `profileHostMappings`
     /// takes: `{"dns": {"hosts": …}}`.
     pub dns_sections: Vec<String>,
@@ -4442,6 +4445,12 @@ pub fn profile_endpoints_with_lanes(
         .map(|found| (found.endpoints, found.probe_lanes))
 }
 
+#[cfg(test)]
+pub fn profile_address_lanes(config: &Value) -> Result<Vec<String>, CompileError> {
+    profile_endpoints_internal(config, true, &EndpointContext::default())
+        .map(|found| found.probe_address_lanes)
+}
+
 /// Enumerates profile endpoints and probe lanes enriched with authoritative ownership metadata
 /// (outbound tag, owner kind, and policy group/member slots when `context.policy_manifest` is
 /// present). The caller has validated `context.policy_manifest` against `config`.
@@ -5201,14 +5210,15 @@ fn profile_endpoints_internal(
             endpoint.domain_strategy.clone_from(strategy);
         }
     }
-    let lanes = if include_lanes {
+    let (probe_lanes, probe_address_lanes) = if include_lanes {
         compute_probe_lanes(config, &endpoints)
     } else {
-        Vec::new()
+        Default::default()
     };
     Ok(ProfileEndpoints {
         endpoints,
-        probe_lanes: lanes,
+        probe_lanes,
+        probe_address_lanes,
         dns_sections: found_by.sections,
     })
 }
@@ -5284,10 +5294,13 @@ fn push_probe_name(
 }
 
 /// The deduplicated, lowercased lanes a probe of `config` dials: every physical endpoint's host,
-/// static bootstrap addresses, and handshake SNI, sorted deterministically.
-fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<String> {
+/// static bootstrap addresses, and handshake SNI, sorted deterministically. Then the same without the SNI.
+fn compute_probe_lanes(
+    config: &Value,
+    endpoints: &[ProfileEndpoint],
+) -> (Vec<String>, Vec<String>) {
     let outbounds = json_array(&config["outbounds"]);
-    let mut lanes = BTreeSet::new();
+    let (mut addresses, mut names) = (BTreeSet::new(), BTreeSet::new());
     for endpoint in endpoints {
         // A probe dials a server; an XDNS resolver is none.
         if !endpoint.physical || endpoint.role.is_some() {
@@ -5296,10 +5309,10 @@ fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<Str
         let Some(host) = normalize_probe_lane(&endpoint.host) else {
             continue;
         };
-        lanes.insert(host);
+        addresses.insert(host);
         for address in &endpoint.addresses {
             if let Some(lane) = normalize_probe_lane(address) {
-                lanes.insert(lane);
+                addresses.insert(lane);
             }
         }
         let stream = endpoint
@@ -5311,9 +5324,12 @@ fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<Str
         let outbound = outbound_index_from_path(&endpoint.address_path)
             .ok()
             .and_then(|index| outbounds.get(index));
-        push_probe_name(outbound, stream, &endpoint.host, &mut lanes);
+        push_probe_name(outbound, stream, &endpoint.host, &mut names);
     }
-    lanes.into_iter().collect()
+    (
+        addresses.union(&names).cloned().collect(),
+        addresses.into_iter().collect(),
+    )
 }
 
 fn endpoint_strategy<'a>(outbound: &'a Value, stream: Option<&'a Value>) -> Option<&'a str> {

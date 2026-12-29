@@ -304,7 +304,7 @@ final class SubscriptionStore {
   private(set) var coordinatedRevision: UInt64 = 0
   private(set) var lastRestoreRepairSummary: [String: Any]? = nil
   private let catalogURL: URL
-  private var refreshTasks: [String: [(id: UUID, task: Task<SubscriptionOperationResult, Error>)]] = [:]
+  private var refreshTasks: [String: [(id: UUID, scheduled: Bool, task: Task<SubscriptionOperationResult, Error>)]] = [:]
   private var refreshGenerations: [String: UUID] = [:]
   private let transactionURL: URL
   private var transaction: RefreshTransaction?
@@ -369,6 +369,9 @@ final class SubscriptionStore {
   typealias ServerCompiler = ([String: Any], [String: Any]?, String?) throws -> @Sendable () throws -> [String: Any]
   /// A compiler that keeps the app's settings as they are now, however long the servers of a catalog take.
   var compilePreview: (() throws -> ServerCompiler)?
+  /// The request compilePreview sends for one server, for `validate` to ask for many at once.
+  typealias ServerRequest = ([String: Any], [String: Any]?, String?) throws -> CompileRequest
+  var previewRequest: (() throws -> ServerRequest)?
   var previewContext: () -> String = { "" }
   /// What compilePreview reads besides previewContext; validate compiles a server again when it changes.
   var compileContext: () -> String = { "" }
@@ -756,6 +759,9 @@ final class SubscriptionStore {
     guard !publicationRecoveryRequired else { throw SubscriptionError.invalidState }
     guard catalog.subscriptions.contains(where: { $0.id == id }) else { throw SubscriptionError.notFound }
     try Task.checkCancellation()
+    // The app's own refresh gives way to one that already runs, and to the user's, which would download the same again.
+    if !interactive, refreshTasks[id] != nil { throw CancellationError() }
+    if interactive { dropScheduledRefresh(id) }
     let generation = UUID()
     let predecessor = refreshTasks[id]?.last?.task
     let task = Task { @MainActor in
@@ -771,12 +777,22 @@ final class SubscriptionStore {
       return try await self.prepareRefresh(id: id, generation: generation, interactive: interactive, challenge: challenge,
         format: format, explicitImport: explicitImport)
     }
-    refreshTasks[id, default: []].append((generation, task))
+    refreshTasks[id, default: []].append((generation, !interactive, task))
     defer {
       refreshTasks[id]?.removeAll { $0.id == generation }
       if refreshTasks[id]?.isEmpty == true { refreshTasks.removeValue(forKey: id) }
     }
     return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+  }
+
+  /// Ends the app's own refresh of `id` for a change of the user, which would wait for its download or be refused.
+  /// Nothing waits for that end either: without its generation it stores and publishes nothing more. One that
+  /// publishes already stays.
+  private func dropScheduledRefresh(_ id: String) {
+    guard transaction == nil, let running = refreshTasks[id], running.allSatisfy(\.scheduled) else { return }
+    running.forEach { $0.task.cancel() }
+    refreshTasks.removeValue(forKey: id)
+    refreshGenerations.removeValue(forKey: id)
   }
 
   /// Calls Rust `catalogMutation` v1 and strictly validates `schemaVersion == 1` (rejecting missing, non-integer, boolean, or mismatched versions).
@@ -1560,6 +1576,14 @@ final class SubscriptionStore {
     return node.probeKeys.map(Set.init)
   }
 
+  /// The persisted lanes a test without a handshake (TCP, ICMP) uses, with no Keychain read; `nil` for records saved
+  /// before `probeAddressKeys` existed, whose tests keep every lane.
+  func persistedAddressKeys(nodeID: String) -> Set<String>? {
+    guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }) else { return nil }
+    if node.format == "telegram" { return [] }
+    return node.probeAddressKeys.map(Set.init)
+  }
+
   /// The server's persisted hashed pacing lanes, with no Keychain read; falls back to legacy `probeKey`
   /// when saved before `probeKeys`, or empty when absent or Telegram.
   func pacingKeys(nodeID: String) -> Set<String> {
@@ -1929,6 +1953,8 @@ final class SubscriptionStore {
     guard transaction == nil else { throw SubscriptionError.invalidState }
     guard let index = catalog.subscriptions.firstIndex(where: { $0.id == subscriptionID }),
           catalog.subscriptions[index].isLocal != true else { throw SubscriptionError.notFound }
+    // The answer to the old ID says nothing about the new one.
+    dropScheduledRefresh(subscriptionID)
     let previous = catalog
     catalog.subscriptions[index].deviceSalt = UUID().uuidString.lowercased()
     // The next scheduled refresh sends it at once: after a device reply the provider may take this one.
@@ -2141,8 +2167,11 @@ final class SubscriptionStore {
   /// The servers of a catalog that have not compiled with their secret, routes and settings yet, and those settings.
   struct UncheckedServers {
     fileprivate let compiler: ServerCompiler?
+    fileprivate let request: ServerRequest?
     fileprivate let reads: SecretReads?
-    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, key: String)] = []
+    /// Servers of one `group` differ only in their secret.
+    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, group: String, key: String)] = []
+    var isEmpty: Bool { servers.isEmpty }
   }
 
   /// What `validate` has to compile for the catalog and routing as they are now, so for a candidate while it is
@@ -2152,7 +2181,7 @@ final class SubscriptionStore {
 
   private func uncheckedServers(reads: SecretReads?) throws -> UncheckedServers {
     let context = previewContext() + "\n" + compileContext()
-    var result = UncheckedServers(compiler: try compilePreview?(), reads: reads)
+    var result = UncheckedServers(compiler: try compilePreview?(), request: try previewRequest?(), reads: reads)
     for source in catalog.subscriptions {
       let scope = try revisionScope(subscriptionID: source.id, context: context)
       let pending = source.nodes.map { node in
@@ -2160,7 +2189,7 @@ final class SubscriptionStore {
       }.filter { !validated.contains($0.key) }
       if pending.isEmpty { continue }
       let routes = try routing.previewRoutes(subscriptionID: source.id)
-      result.servers += pending.map { ($0.node, routes, $0.key) }
+      result.servers += pending.map { ($0.node, routes, "\($0.node.ipPreference ?? "")\n\(scope.key)", $0.key) }
     }
     return result
   }
@@ -2169,8 +2198,11 @@ final class SubscriptionStore {
   /// list take seconds, so the main actor only reads one secret at a time and the compiles run off it, all under the
   /// settings `uncheckedServers` found, which the keys name.
   func validate(_ unchecked: UncheckedServers) async throws {
-    for (node, routes, key) in unchecked.servers {
+    var ahead = 0
+    for (index, (node, routes, _, key)) in unchecked.servers.enumerated() {
       try Task.checkCancellation()
+      if index >= ahead { ahead = try await validateTogether(unchecked, from: index) }
+      if validated.contains(key) { continue }
       do {
         if let compile = try previewCompile(node, routes: routes, in: unchecked) {
           try await Task.detached(priority: .userInitiated) { _ = try autoreleasepool { try compile() } }.value
@@ -2179,9 +2211,57 @@ final class SubscriptionStore {
       // A catalog restored on another device names servers whose secrets stayed behind. Such a server cannot
       // connect until its subscription refreshes, but it must not refuse every other change until then.
       catch SubscriptionError.keychainFailure where secretIsMissing(ref: node.outboundRef) { continue }
-      if validated.count >= 16384 { validated.removeAll() }
-      validated.insert(key)
+      remember(key)
     }
+  }
+
+  /// Compiles the servers from `index` on that differ only in their secret in one request, as the rules they share cost
+  /// more than the servers. Those that compile count as validated; `validate` compiles the others alone, which tells why
+  /// one is refused. Returns the index after them.
+  private func validateTogether(_ unchecked: UncheckedServers, from index: Int) async throws -> Int {
+    let servers = unchecked.servers, first = servers[index]
+    guard unchecked.compiler != nil, let request = unchecked.request else { return servers.count }
+    var keys: [String] = [], profiles: [[String: Any]] = [], size = 0, next = index
+    while next < servers.count, next - index < 256, size < 1 << 20, servers[next].group == first.group {
+      let (node, _, _, key) = servers[next]
+      next += 1
+      if node.format != "telegram", let secret = try? unchecked.reads?.secrets[node.outboundRef] ?? readSecret(ref: node.outboundRef),
+         let config = (try? JSONSerialization.jsonObject(with: secret)) as? [String: Any], Self.compilesTogether(config) {
+        keys.append(key)
+        profiles.append(config)
+        size += secret.count
+      }
+      // The window goes on between two servers, as it does between two compiles.
+      await Task.yield()
+      try Task.checkCancellation()
+    }
+    guard keys.count > 1, var shared = try? request(profiles[0], first.routes, first.node.ipPreference).payload else { return next }
+    shared["profile"] = nil
+    let together = CompileRequest(operation: "compileDigests", payload: ["shared": shared, "profiles": profiles])
+    let compiled = await Task.detached(priority: .userInitiated) {
+      autoreleasepool {
+        let reply = try? RoutingDomainDecoder.request(together.operation, payload: together.payload)
+        return (reply?["servers"] as? [[String: Any]] ?? []).map { $0["digest"] is String }
+      }
+    }.value
+    for (key, compiled) in zip(keys, compiled) where compiled { remember(key) }
+    return next
+  }
+
+  /// A lone outbound has a request of its own. iOS refuses a server with a process rule, which only its whole config shows.
+  private static func compilesTogether(_ config: [String: Any]) -> Bool {
+    guard config["outbounds"] != nil else { return false }
+#if os(iOS)
+    guard let text = try? JSONSerialization.data(withJSONObject: config) else { return false }
+    return !String(decoding: text, as: UTF8.self).lowercased().contains("process")
+#else
+    return true
+#endif
+  }
+
+  private func remember(_ key: String) {
+    if validated.count >= 16384 { validated.removeAll() }
+    validated.insert(key)
   }
 
   /// The routing `mutation` leads to, as a checkpoint to restore, after every server compiled with it. `mutation`
@@ -2974,7 +3054,7 @@ final class SubscriptionStore {
       transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
       groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
       ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
-      manualName: provider == nil ? nil : node.name, probeKeys: facts.probeKeys.sorted(), xdns: facts.xdns ? true : nil,
+      manualName: provider == nil ? nil : node.name, probeKeys: facts.probeKeys.sorted(), probeAddressKeys: facts.addressKeys.sorted(), xdns: facts.xdns ? true : nil,
       serverRouting: node.serverRouting, policyFacts: try requestNodeFacts([(node.format, node.outbound)]).first)
   }
 
@@ -3464,6 +3544,7 @@ final class SubscriptionStore {
             lastSuccessRevision: nodePlan["lastSuccessRevision"] as? String,
             lastSuccessSession: nodePlan["lastSuccessSession"] as? String,
             probeKeys: facts.probeKeys.sorted(),
+            probeAddressKeys: facts.addressKeys.sorted(),
             xdns: facts.xdns ? true : nil,
             feedIndex: feedIndex,
             serverRouting: parsedNode.serverRouting,
@@ -3519,6 +3600,7 @@ final class SubscriptionStore {
             lastSuccessRevision: previous.lastSuccessRevision,
             lastSuccessSession: previous.lastSuccessSession,
             probeKeys: facts.probeKeys.sorted(),
+            probeAddressKeys: facts.addressKeys.sorted(),
             xdns: facts.xdns ? true : nil,
             feedIndex: position,
             serverRouting: parsedNode.serverRouting,
@@ -3839,6 +3921,7 @@ final class SubscriptionStore {
   }
 
   func setNodeIPPreference(nodeID: String, preference: String?) async throws -> SubscriptionOperationResult {
+    if let id = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) })?.id { dropScheduledRefresh(id) }
     guard preference == nil || ["automatic", "ipv4", "ipv6"].contains(preference!),
           transaction == nil, !publicationRecoveryRequired,
           var record = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
@@ -3861,6 +3944,7 @@ final class SubscriptionStore {
   }
 
   func selectProfileGroup(nodeID: String, group: String, choice: String) async throws -> SubscriptionOperationResult {
+    if let id = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) })?.id { dropScheduledRefresh(id) }
     guard transaction == nil, !publicationRecoveryRequired,
           let record = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
           refreshTasks[record.id] == nil,
@@ -3911,6 +3995,7 @@ final class SubscriptionStore {
   /// other change. As a refresh that changes a server's config does, the edit gets a new secret, and so
   /// a new configuration revision, and is published like a group choice.
   func replaceNodeConfig(nodeID: String, content: String) async throws -> [String: Any] {
+    if let id = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) })?.id { dropScheduledRefresh(id) }
     guard let found = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
           let position = found.nodes.firstIndex(where: { $0.id == nodeID }) else { throw SubscriptionError.notFound }
     guard transaction == nil, !publicationRecoveryRequired, refreshTasks[found.id] == nil else {
@@ -3951,6 +4036,7 @@ final class SubscriptionStore {
       lastSuccessRevision: old.lastSuccessRevision,
       lastSuccessSession: old.lastSuccessSession,
       probeKeys: facts.probeKeys.sorted(),
+      probeAddressKeys: facts.addressKeys.sorted(),
       xdns: facts.xdns ? true : nil,
       feedIndex: old.feedIndex,
       serverRouting: edit.serverRouting,
@@ -4122,6 +4208,7 @@ final class SubscriptionStore {
         ]
         // Only an XDNS server carries the key, so every other server's map is as before.
         if node.xdns == true { map["dnsTunnel"] = true }
+        if let keys = node.probeAddressKeys { map["probeAddressKeys"] = keys }
         return map
       },
     ]
@@ -5184,6 +5271,9 @@ private struct SubscriptionNode: Codable {
   /// Its probes' lanes (`probeKeys(outbound:)`, hashed): computed at import, refresh and edit, so a
   /// snapshot reads no Keychain item. Nil in records saved before it until their next refresh.
   var probeKeys: [String]? = nil
+  /// Those of `probeKeys` that are hosts and addresses, without the names only a handshake sends. Nil in records saved
+  /// before it until their next refresh or edit.
+  var probeAddressKeys: [String]? = nil
   /// True when its own outbound reaches it through XDNS resolvers (`storedEndpointFacts`), computed with `probeKeys`;
   /// nil otherwise, and in records saved before it.
   var xdns: Bool? = nil

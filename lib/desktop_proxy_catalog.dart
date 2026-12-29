@@ -23,11 +23,14 @@ extension _ProxyCatalog on DesktopProxy {
   // servers than one started from [before], or other pages to tell a working
   // server by: then the tunnel starts again. A backup whose config a refresh
   // changed stays as the core has it until then: one that no longer answers
-  // is passed over, and a restart for it would cut every connection.
+  // is passed over, and a restart for it would cut every connection. A tunnel
+  // that takes new rules as it runs ([reload]) does not start again for a
+  // server that they alone gave another revision.
   Future<bool> _coreInputsChanged(
     DesktopCatalog before,
-    DesktopCatalog candidate,
-  ) async {
+    DesktopCatalog candidate, {
+    bool reload = false,
+  }) async {
     final was = _coreBackups(before), now = _coreBackups(candidate);
     if (was.isEmpty && now.isEmpty) return false;
     // The pages, and which servers are a provider's reserve: a refresh that
@@ -41,8 +44,13 @@ extension _ProxyCatalog on DesktopProxy {
         for (final target in catalogList(config['targets'])) target['url'],
         ...?reserve,
         if (reserve != null)
-          for (final id in config['nodeIDs'] as List? ?? const [])
-            catalog.node(id as String)['configurationRevision'] ?? id,
+          for (final id in (config['nodeIDs'] as List? ?? const []).cast<String>())
+            if (reload) ...[
+              id,
+              catalog.node(id)['config'],
+              catalog.node(id)['ipPreference'],
+            ] else
+              catalog.node(id)['configurationRevision'] ?? id,
       ];
     }
 
@@ -505,15 +513,15 @@ extension _ProxyCatalog on DesktopProxy {
         ? (preparedOutbounds.first as Map)['tag']! as String
         : null;
     String? neutralTag = preparedManifest?['blockTag'] as String?;
-    if (neutralTag == null) {
-      for (final item in preparedOutbounds) {
-        if (item is Map &&
-            item['tag'] is String &&
-            const {'blackhole', 'freedom'}.contains(item['protocol'])) {
-          neutralTag = item['tag']! as String;
-          break;
-        }
-      }
+    // A blackhole names no host. A freedom outbound with a redirect, such as a
+    // provider's own, does: every test reserved on it would share that host.
+    for (final protocol in const ['blackhole', 'freedom']) {
+      neutralTag ??= preparedOutbounds
+          .whereType<Map>()
+          .where((item) => item['protocol'] == protocol)
+          .map((item) => item['tag'])
+          .whereType<String>()
+          .firstOrNull;
     }
     final policySpecs = _policyControllerSpecs(catalog, preparedManifest);
     final policyFallback = policySpecs.fallback;
@@ -643,6 +651,7 @@ extension _ProxyCatalog on DesktopProxy {
     String id, {
     bool refresh = false,
     String? file,
+    DesktopRequest? fetch,
   }) async {
     final route = candidate.route(id),
         profile = catalogMap(candidate.route(id)['profile']);
@@ -678,7 +687,7 @@ extension _ProxyCatalog on DesktopProxy {
       for (final MapEntry(:key, :value) in files.entries)
         if (approved[value] case final List chain) key: chain,
     };
-    final assets = await _native('prepareRoutingAssets', {
+    final assets = await (fetch ?? _native)('prepareRoutingAssets', {
       'files': files,
       'previous': route['assetRevision'] ?? '',
       ..._assetSelectors(candidate, route),
@@ -701,6 +710,66 @@ extension _ProxyCatalog on DesktopProxy {
       'nextGeoRefreshAt': candidate.now + 604800,
       'geoFailures': 0,
     });
+  }
+
+  // Prepares the geofiles of the profiles of [candidate] whose links or lists
+  // changed since [before], and those the running tunnel's profile [needed]
+  // lacks; a failure is recorded on the profile. Returns that of [needed].
+  Future<PlatformException?> _refreshChangedGeofiles(
+    DesktopCatalog before,
+    DesktopCatalog candidate, {
+    required String? needed,
+    required int generation,
+    DesktopRequest? fetch,
+  }) async {
+    PlatformException? failure;
+    for (final route in candidate.routes) {
+      final old = before.routes
+          .where((old) => old['id'] == route['id'])
+          .firstOrNull;
+      if (old?['assetRevision'] != route['assetRevision']) continue;
+      final profile = catalogMap(route['profile']);
+      final oldProfile = catalogMap(old?['profile'] ?? {});
+      final changedURLs = [
+        'Geoipurl',
+        'Geositeurl',
+      ].any((key) => profile[key] != oldProfile[key]);
+      final hasGeofileLinks = DesktopAutomation.geofileLinks(
+        route,
+      ).any((link) => link is String && link.isNotEmpty);
+      // Skipped codes depend on the rules with complete files too.
+      final assetInputsChanged =
+          old != null &&
+          !changedURLs &&
+          (profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
+              (hasGeofileLinks &&
+                  jsonEncode(_assetSelectors(candidate, route)) !=
+                      jsonEncode(_assetSelectors(before, old))));
+      final needsSelectedAssets = route['id'] == needed;
+      final pendingURLMismatch =
+          old != null &&
+          jsonEncode(profile) != jsonEncode(oldProfile) &&
+          _geofileURLMismatches(route).isNotEmpty;
+      if (old != null &&
+          !changedURLs &&
+          !assetInputsChanged &&
+          !needsSelectedAssets &&
+          !pendingURLMismatch)
+        continue;
+      try {
+        await _refreshGeofiles(
+          candidate,
+          route['id']! as String,
+          refresh: changedURLs,
+          fetch: fetch,
+        );
+      } on PlatformException catch (error) {
+        _checkGeneration(generation);
+        candidate.geofilesFailed(route['id']! as String, error);
+        if (needsSelectedAssets) failure = error;
+      }
+    }
+    return failure;
   }
 
   // Direct and Block rules and domestic DNS domains may name codes the geofiles
@@ -741,6 +810,8 @@ extension _ProxyCatalog on DesktopProxy {
     int? automationEpoch,
     // The arguments of `selectPolicyMember`: its group, and what the caller read of the running tunnel.
     CatalogMap? selection,
+    // The scheduled refresh whose answers this change applies.
+    _Download? download,
   }) async {
     if (_disposed) throw desktopError('cancelled');
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
@@ -755,6 +826,15 @@ extension _ProxyCatalog on DesktopProxy {
     ({int group, int member, CatalogMap? undo})? livePolicySwitch;
     try {
       before.checkExpectedRevision(expectedRevision);
+      if (download != null) {
+        // From here on its files are this change's to keep or to sweep.
+        download.files = false;
+        if (_stale(download.generation) ||
+            download.replaced.isCompleted ||
+            _ProxyAutomation._refreshMark(before, download.kind, download.id) !=
+                download.mark)
+          throw desktopError('cancelled');
+      }
       generation = await _interruptManualProbes();
       _checkGeneration(generation);
       final result = await edit(candidate);
@@ -836,56 +916,24 @@ extension _ProxyCatalog on DesktopProxy {
       final selectedMissingGeo = wasConnected || forceRestart
           ? _ProxyRuntime._missingGeofiles(candidate)
           : null;
-      PlatformException? selectedGeoFailure;
-      for (final route in refreshAssets ? candidate.routes : <CatalogMap>[]) {
-        final old = before.routes
-            .where((old) => old['id'] == route['id'])
-            .firstOrNull;
-        if (old?['assetRevision'] != route['assetRevision']) continue;
-        final profile = catalogMap(route['profile']);
-        final oldProfile = catalogMap(old?['profile'] ?? {});
-        final changedURLs = [
-          'Geoipurl',
-          'Geositeurl',
-        ].any((key) => profile[key] != oldProfile[key]);
-        final hasGeofileLinks = DesktopAutomation.geofileLinks(
-          route,
-        ).any((link) => link is String && link.isNotEmpty);
-        // Skipped codes depend on the rules with complete files too.
-        final assetInputsChanged =
-            old != null &&
-            !changedURLs &&
-            (profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
-                (hasGeofileLinks &&
-                    jsonEncode(_assetSelectors(candidate, route)) !=
-                        jsonEncode(_assetSelectors(before, old))));
-        final needsSelectedAssets = route['id'] == selectedMissingGeo;
-        final pendingURLMismatch =
-            old != null &&
-            jsonEncode(profile) != jsonEncode(oldProfile) &&
-            _geofileURLMismatches(route).isNotEmpty;
-        if (old != null &&
-            !changedURLs &&
-            !assetInputsChanged &&
-            !needsSelectedAssets &&
-            !pendingURLMismatch)
-          continue;
-        try {
-          await _refreshGeofiles(
-            candidate,
-            route['id']! as String,
-            refresh: changedURLs,
-          );
-        } on PlatformException catch (error) {
-          _checkGeneration(generation);
-          candidate.geofilesFailed(route['id']! as String, error);
-          if (needsSelectedAssets) selectedGeoFailure = error;
-        }
-      }
+      final selectedGeoFailure = !refreshAssets
+          ? null
+          : await _refreshChangedGeofiles(
+              before,
+              candidate,
+              needed: selectedMissingGeo,
+              generation: generation,
+              fetch: download == null
+                  ? null
+                  : (method, payload) => download.answers(method, payload)
+                        ? download.reply(method, payload)
+                        : _native(method, payload),
+            );
       candidate.validate();
       _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
       final candidateSemantics = await _semantics(candidate);
+      final revised = <String, CatalogMap>{};
       for (final MapEntry(key: id, value: node) in candidateSemantics.entries) {
         final old = beforeSemantics[id];
         if (old != null &&
@@ -895,9 +943,10 @@ extension _ProxyCatalog on DesktopProxy {
                 old.key != node.key &&
                     DesktopCatalog.identity(old.config) !=
                         DesktopCatalog.identity(node.config))) {
-          candidate.updateNode(id, {'configurationRevision': desktopID()});
+          revised[id] = {'configurationRevision': desktopID()};
         }
       }
+      candidate.updateNodes(revised);
       _checkGeneration(generation);
       if (!subscriptionRefresh) {
         final newlyChained = candidate.perAppTargetsChainedSince(before);
@@ -1085,8 +1134,9 @@ extension _ProxyCatalog on DesktopProxy {
           }
         }
       }
-      // A change of routing rules alone, as per-app routing makes, goes to the
-      // running tunnel, which keeps its connections; a restart cuts them all.
+      // A change of routing rules alone goes to the running tunnel, whose core
+      // ends the connections it moves and keeps the others; a restart cuts
+      // them all.
       if (restart &&
           !forceRestart &&
           !coreLeft &&
@@ -1201,6 +1251,9 @@ extension _ProxyCatalog on DesktopProxy {
       await _save({'version': 1, 'committed': candidate.data});
       _checkGeneration(generation);
       _catalog = candidate;
+      // A server that left may come back under another route or DNS, with the
+      // revision it had: a test must not dial what it dialed before.
+      _probeTargets.removeWhere((id, _) => !candidateSemantics.containsKey(id));
       // Invalidate any in-flight F3 repair lookup/preparation from before this
       // mutation so a stale manifest copy (including one captured before a live
       // manual selection) can never overwrite or reverse the committed choice.
@@ -1339,12 +1392,15 @@ extension _ProxyCatalog on DesktopProxy {
       if (error is PlatformException) rethrow;
       throw desktopError('operation_failed');
     } finally {
-      if (jsonEncode(
-            candidate.routes.map((route) => route['assetRevision']).toList(),
-          ) !=
+      if (_sweepOwed ||
           jsonEncode(
-            before.routes.map((route) => route['assetRevision']).toList(),
-          ))
+                candidate.routes
+                    .map((route) => route['assetRevision'])
+                    .toList(),
+              ) !=
+              jsonEncode(
+                before.routes.map((route) => route['assetRevision']).toList(),
+              ))
         await _retireAssets();
       _operation = null;
       done.complete();

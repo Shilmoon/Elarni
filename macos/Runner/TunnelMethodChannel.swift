@@ -227,6 +227,9 @@ final class TunnelMethodChannel {
   private var versionCheckedInstance: String?
   // The provider session (instance, generation, plan digest) for which a per-app unresolved-target notice was emitted.
   var perAppUnresolvedNotified: (instanceID: String, generation: UInt64, configurationDigest: String)?
+  // Whether the user was told that the Strict kill switch cuts off another VPN; cleared once a check finds none cut off.
+  private var otherVPNNotified = false
+  var otherVPNRuns: () -> Bool? = TunnelMethodChannel.anotherVPNRuns
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   var automationSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
   var automationJitter: () -> Double = { Double.random(in: -1...1) }
@@ -396,17 +399,17 @@ final class TunnelMethodChannel {
           let allowsTeardown = Self.explicitTeardownMethods.contains(call.method)
           if explicitStop { self.explicitStopGeneration += 1 }
           let stopGeneration = self.explicitStopGeneration
-          // Refused under Strict before authorizing teardown or downloading lists; `admit` refuses again in turn before intent and recovery change.
-          if call.method == "connect" { try self.requireProtectionAllowsSelected() }
+          // Refused before authorizing teardown or downloading lists; `admit` refuses again in turn before intent and recovery change.
+          if call.method == "connect" { try self.requireSelectedCanConnect() }
           try await self.reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: allowsTeardown,
                                                       change: Self.changeMethods.contains(call.method),
-                                                      admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil)
+                                                      admit: call.method == "connect" ? self.requireSelectedCanConnect : nil)
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
           // The wait above may have been for a tunnel that is connected again.
           if call.method == "restoreCatalogBackup", !(try await self.backupRestorable()) { throw RunnerTunnelError.busy }
-          if call.method == "connect" { try self.requireProtectionAllowsSelected() }
+          if call.method == "connect" { try self.requireSelectedCanConnect() }
           else { self.automationCommandReceived(call.method) }
           if call.method == "setNodeIPPreference" {
             let arguments = try Self.arguments(call)
@@ -521,14 +524,14 @@ final class TunnelMethodChannel {
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
-          if call.method == "connect" { try self.requireProtectionAllowsSelected(); self.commands.invalidateAutomatic() }
+          if call.method == "connect" { try self.requireSelectedCanConnect(); self.commands.invalidateAutomatic() }
           let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"]
             .contains(call.method) ? .disconnected : (call.method == "connect" ? .connected : nil)
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly,
                                           change: Self.changeMethods.contains(call.method),
-                                          admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil) {
+                                          admit: call.method == "connect" ? self.requireSelectedCanConnect : nil) {
             if !["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(call.method) {
               try await self.reconcileDisconnectedIntent()
             }
@@ -1369,6 +1372,9 @@ final class TunnelMethodChannel {
       catch RunnerTunnelError.unsupportedProtection {
         failure = failure ?? String(localized: "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server.")
       }
+      catch RoutingStoreError.policy(let refusal) where refusal.code == "policy_runtime_unsupported" {
+        failure = failure ?? String(localized: "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one.")
+      }
       catch { failure = failure ?? "One or more client links could not be handled. Check the link and connection status." }
     }
     channel.invokeMethod("subscriptionsChanged", arguments: (failure ?? notice).map { ["error": $0] })
@@ -1391,24 +1397,24 @@ final class TunnelMethodChannel {
     }
     if stopping { explicitStopGeneration += 1 }
     let stopGeneration = explicitStopGeneration
-    // As the window's Connect: refused under Strict before authorizing teardown or downloading lists, and in turn before intent and recovery change.
-    if method == "connect" { try requireProtectionAllowsSelected() }
+    // As the window's Connect: refused before authorizing teardown or downloading lists, and in turn before intent and recovery change.
+    if method == "connect" { try requireSelectedCanConnect() }
     try await reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: method != "status",
-                                           admit: method == "connect" ? requireProtectionAllowsSelected : nil)
+                                           admit: method == "connect" ? requireSelectedCanConnect : nil)
     if !stopping && method != "status" && explicitStopGeneration != stopGeneration { throw CancellationError() }
     // The native control checks run no application, so NSApp is nil there.
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
     if method == "status" { return }
-    if !stopping { try requireProtectionAllowsSelected() }
+    if !stopping { try requireSelectedCanConnect() }
     invalidateManagerCache()
     if stopping { automationCommandReceived(method) }
     defer { scheduleAutomation(); scheduleMaintenance() }
     if !stopping { try await downloadMissingLists() }
     if !stopping && explicitStopGeneration != stopGeneration { throw CancellationError() }
-    if !stopping { try requireProtectionAllowsSelected(); commands.invalidateAutomatic() }
+    if !stopping { try requireSelectedCanConnect(); commands.invalidateAutomatic() }
     try await commands.perform(intent: stopping ? .disconnected : .connected,
-                               admit: stopping ? nil : requireProtectionAllowsSelected) {
+                               admit: stopping ? nil : requireSelectedCanConnect) {
       if stopping {
         try await self.disconnect()
       } else {
@@ -1753,6 +1759,12 @@ final class TunnelMethodChannel {
       } else {
         perAppUnresolvedNotified = nil
       }
+      if let cutOff = selected.protocolConfiguration?.includeAllNetworks == true ? otherVPNRuns() : false {
+        if cutOff, !otherVPNNotified {
+          channel.invokeMethod("subscriptionsChanged", arguments: ["error": "other_vpn_strict"])
+        }
+        otherVPNNotified = cutOff
+      }
     }
     if object["state"] as? String == "connected", commands.intent == .connected,
        let instance = object["instanceID"] as? String, let generation = object["generation"] as? UInt64,
@@ -2076,13 +2088,19 @@ final class TunnelMethodChannel {
       let settings = self.settingsStore.current
       return "\(settings.socksPort) \(settings.inboundAuthEnabled) \(settings.inboundCredentialRef ?? "")"
     }
-    store.compilePreview = { [weak self, weak store] in
+    store.previewRequest = { [weak self, weak store] in
       guard let self, let store else { throw CancellationError() }
       let settings = self.settingsStore.current, credentials = store.rememberedInboundCredentials()
       return { outbound, routes, preference in
         let prepared = try Self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference,
           settings: settings, credentials: credentials)
-        let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+        return CompileRequest(operation: prepared.operation, payload: prepared.payload)
+      }
+    }
+    store.compilePreview = { [weak store] in
+      guard let prepare = try store?.previewRequest?() else { throw CancellationError() }
+      return { outbound, routes, preference in
+        let request = try prepare(outbound, routes, preference)
         return {
           let text = try Self.compiledConfig(request.operation, request.payload)
           guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
@@ -3209,12 +3227,14 @@ final class TunnelMethodChannel {
       self.maintenanceTimer = nil
       self.maintenanceWork = Task { @MainActor in
         defer { self.maintenanceWork = nil; self.scheduleMaintenance() }
-        // Snapshot once: wake/startup never replays missed periodic intervals.
+        // Snapshot once: wake/startup never replays missed periodic intervals. What the user refreshed or changed since is
+        // due no more on its turn.
         let subscriptions = store.dueSubscriptions()
         let sources = store.routing.dueManagedSources()
         let geofiles = store.routing.dueGeofiles()
         for id in subscriptions {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.dueSubscriptions().contains(id) else { continue }
           _ = try? await store.refresh(id: id, interactive: false)
           // The window's reload shows the notice, as Windows and Linux show theirs.
           self.channel.invokeMethod("subscriptionsChanged",
@@ -3222,12 +3242,14 @@ final class TunnelMethodChannel {
         }
         for source in sources {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.routing.dueManagedSources().contains(where: { $0 == source }) else { continue }
           try? await Self.$automaticPublication.withValue(true) {
             try await store.routing.refreshManaged(id: source.profileID, sourceID: source.sourceID)
           }
         }
         for id in geofiles {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.routing.dueGeofiles().contains(id) else { continue }
           _ = try? await Self.$automaticPublication.withValue(true) {
             try await store.routing.refreshGeofiles(id: id)
           }

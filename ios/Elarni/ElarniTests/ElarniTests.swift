@@ -121,6 +121,19 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(shared.contains("tuic"))
   }
 
+  /// A start runs under the small target; a core that kept it collected without a pause from about 150 connections on.
+  func testRunningCoreGetsMoreMemoryThanItsStart() async throws {
+    let core = NativeXrayCore(), attempt = ProviderBoundaryEvidence.reset()
+    let config = try prettyJSON(["log": ["loglevel": "none"], "outbounds": [["protocol": "freedom"]]])
+    func limit() throws -> Int? { try NativeAPI.invoke("getRuntimeMetrics")["memoryLimitBytes"] as? Int }
+    for _ in 0..<2 {
+      try await core.start(PreparedXray(config: config, addresses: [],
+        memoryLimitBytes: TunnelRuntimeSettings.defaults.memoryLimitBytes), attempt: attempt)
+      XCTAssertEqual(try limit(), 40 * 1_024 * 1_024)
+      try await core.stop()
+    }
+  }
+
   // UI cannot prove provider-only validation or first-start/restart heap policy.
   func testIOSPlanRejectsDesktopOnlyRuntimeAndBoundsMemory() throws {
     var runtime = TunnelRuntimeSettings.defaults
@@ -2802,6 +2815,58 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(tunnel.isOnDemandEnabled, "busy saveSettings disarmed On Demand")
     XCTAssertEqual(model.vpn.savedPlan, savedBeforeBusy, "busy saveSettings erased savedPlan")
     XCTAssertEqual(model.settings, changed)
+  }
+
+  // The same transition with rules this build does not run: the tunnel that On Demand started stays as it is.
+  func testSaveSettingsKeepsATunnelOnDemandStartedWhenThePolicyDoesNotRun() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("save-policy-\(UUID().uuidString)")
+    let suite = "save-policy-\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+    defer { try? FileManager.default.removeItem(at: directory); defaults.removePersistentDomain(forName: suite) }
+    let model = IOSAppModel(storageDirectory: directory, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
+    await model.start()
+    let store = try XCTUnwrap(model.store)
+    publishDirectly(store)
+    let source = try await store.registerProfiles("socks://127.0.0.1:1080#A\nsocks://127.0.0.1:1081#B")
+    _ = try await store.refresh(id: source)
+    let nodes = savedNodeIDs(store, source)
+    try store.commitSelection(nodeID: nodes[0])
+    model.reload()
+    let server = try IOSAssetFixtureServer { _ in .data(fixtureGeosite(category: "TEST", count: 1)) }
+    defer { server.stop() }
+    store.routing.prepareRoutingAssets = { try await server.prepare($0) }
+    let profile = try store.routing.create(#"{"Name":"Rules","GlobalProxy":"true","RouteOrder":"block-proxy-direct","ProxySites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#)
+    _ = try store.routing.assign(subscriptionID: source, profileID: profile)
+    _ = try store.updateRoutingPolicy(profileID: profile, policy: RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r", domains: ["domain:a.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: source, nodeId: nodes[1]))),
+      .builtin(action: "proxy"), .builtin(action: "direct"),
+    ]), expectedRevision: store.coordinatedRevision)
+    var base = model.settings; base.onDemandEnabled = true; base.includeAllNetworks = false; base.connectOnUntrustedWiFi = false
+    if base != model.settings { try await model.saveSettings(base) }
+    let tunnel = FixtureTunnel(plan: Data("{}".utf8))
+    tunnel.session.fixtureStatus = .disconnected
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    model.vpn.manager = tunnel; model.vpn.allowSimulatorConnect = true
+    defer { model.vpn.allowSimulatorConnect = false; model.vpn.manager = nil }
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+    store.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupsEnabled: false, fixedTargetsEnabled: false) }
+    var suspended = false
+    store.routing.prepareRoutingAssets = { request in
+      let prepared = try await server.prepare(request)
+      await MainActor.run { suspended = true; tunnel.session.fixtureStatus = .connected }
+      try await model.vpn.refreshProvider()
+      return prepared
+    }
+    let savedPlan = model.vpn.savedPlan
+    var changed = base; changed.disconnectOnSleep.toggle()
+    do { try await model.saveSettings(changed); XCTFail("settings saved for a running tunnel with rules this build does not run") }
+    catch RoutingStoreError.policy(let refusal) { XCTAssertEqual(refusal.code, "policy_runtime_unsupported") }
+    XCTAssertTrue(suspended, "makePlan did not suspend")
+    XCTAssertEqual(tunnel.session.stops, 0); XCTAssertEqual(tunnel.session.starts, 0)
+    XCTAssertTrue(tunnel.isOnDemandEnabled)
+    XCTAssertEqual(model.settings, base)
+    XCTAssertEqual(model.vpn.savedPlan, savedPlan)
   }
 
   /// A Strict fixture tunnel with On Demand on one imported server, Recovery off and a fresh core-restart budget
@@ -8117,6 +8182,41 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
   }
 
+  /// TCP tests send no TLS name, so servers of one name are tested together; proxy tests of them stay 0.5 s apart.
+  func testTCPTestsOfOneNameStartTogether() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let previous = model.preferences
+    // Nothing listens there: every test ends at once, as refused.
+    let links = try (0..<6).map {
+      "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:\(try DarwinNetworkProbe.freePort())?security=tls&sni=one.example#Named%20\($0)"
+    }
+    let group = try await importLocal(model, links.joined(separator: "\n"))
+    addTeardownBlock { @MainActor in
+      try? model.savePreferences(previous)
+      for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
+    }
+    let name = "one-name"
+    // The simulator has one loopback address, so each server gets a key of its own in its place.
+    let servers = group.nodes.enumerated().map { index, node in
+      var raw = node.raw
+      raw["probeKeys"] = ["address-\(index)", name]
+      raw["probeAddressKeys"] = ["address-\(index)"]
+      return ServerNode(raw: raw, subscriptionID: node.subscriptionID)
+    }
+    XCTAssertEqual(servers.count, 6)
+    var preferences = previous
+    preferences.probeMode = "tcp"
+    try model.savePreferences(preferences)
+    let started = ProcessInfo.processInfo.systemUptime
+    model.testServers(servers)
+    while model.probes.count < 6, ProcessInfo.processInfo.systemUptime - started < 10 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(model.probes.count, 6)
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 2, "six tests of one name, 0.5 s apart, take 2.5 s")
+    XCTAssertEqual(model.probeStarts.earliestStart([name]), -.infinity, "a TCP test held the name")
+  }
+
   func testIOSProbeModeSpacingLegacyKeysAndDeadline() async throws {
     // 1. prepareProbe forwards "mode" so libXray budgets doubleModeGap (500 ms) on op.ctx.
     let prepare = IOSAppModel.prepareProbePayload(["timeout": 5, "mode": "double"], operationID: "op-1")
@@ -8180,6 +8280,13 @@ final class ElarniTests: XCTestCase {
       XCTFail("expected deadline failure after oversleeping")
     } catch AutomationFailure.deadline {}
     XCTAssertEqual(model.probeStarts.earliestStart(keys), earliestBefore, accuracy: 1e-6)
+
+    // A test without a handshake (TCP, ICMP) waits for the address alone; a record saved before it was told apart keeps all.
+    XCTAssertEqual(model.pacingKeys(for: node, handshake: false), [probeFingerprint("192.0.2.1")])
+    XCTAssertEqual(keys, [probeFingerprint("192.0.2.1"), probeFingerprint("example.com")])
+    var older = node.raw
+    older.removeValue(forKey: "probeAddressKeys")
+    XCTAssertEqual(model.pacingKeys(for: ServerNode(raw: older, subscriptionID: node.subscriptionID), handshake: false), keys)
 
     // 4. Legacy profile without persisted probeKeys resolves full address + SNI pacing keys.
     let fixture = try CatalogFixture()
@@ -8471,6 +8578,176 @@ final class ElarniTests: XCTestCase {
 
     // The store's limits here are the iPhone's; SubscriptionChecks holds a restore to them.
     XCTAssertEqual(SubscriptionStore.hostDeviceClass, "ios")
+  }
+
+  /// The app's own refresh holds no command back while it downloads, and gives way to the user's.
+  @MainActor
+  func testScheduledRefreshHoldsNoCommand() async throws {
+    let lock = NSLock()
+    nonisolated(unsafe) var held = false, asked = 0
+    let server = try IOSAssetFixtureServer { _ in
+      lock.withLock { asked += 1 }
+      if lock.withLock({ held }) { return .hang(onStarted: {}) }
+      return .data(Data("socks://127.0.0.1:1080#Beside%20One\nsocks://127.0.0.1:1081#Beside%20Two\n".utf8))
+    }
+    defer { server.stop() }
+    func requests() -> Int { lock.withLock { asked } }
+    func hold(_ on: Bool) { lock.withLock { held = on } }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let source = try await importFeed(model, port: server.port, path: "/beside")
+    addTeardownBlock { @MainActor in try? await model.delete(source) }
+    let store = try XCTUnwrap(model.store)
+    try await model.select(try XCTUnwrap(source.nodes.first))
+
+    func scheduled() async throws -> Task<Void, Never> {
+      let before = requests()
+      let pass = Task { @MainActor in await model.refreshScheduled { _ = try await store.refresh(id: source.id, interactive: false) } }
+      for _ in 0..<500 where requests() == before { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertGreaterThan(requests(), before, "the scheduled refresh asked nothing")
+      return pass
+    }
+    func stored() -> ServerSubscription? { model.subscriptions.first { $0.id == source.id } }
+    hold(true)
+    let pass = try await scheduled()
+    XCTAssertFalse(model.busy, "a scheduled download shows as a command")
+    var took = await ContinuousClock().measure { await command(model) { try await model.select(try XCTUnwrap(source.nodes.last)) } }
+    XCTAssertLessThan(took, .seconds(3), "a selection waited \(took) for the app’s own download")
+    // The user's refresh asks once and ends the app's, which records no failure.
+    hold(false)
+    let before = requests()
+    took = await ContinuousClock().measure { await command(model) { try await model.refresh(source.id) } }
+    XCTAssertLessThan(took, .seconds(5), "the user’s refresh waited \(took) for the app’s own download")
+    await pass.value
+    XCTAssertEqual(requests(), before + 1)
+    XCTAssertEqual(model.selectedID, source.nodes.last?.id)
+    XCTAssertEqual(store.dueSubscriptions(), [])
+
+    // One that waits for its turn to publish ends for a command that holds the turn and wants its own refresh.
+    var second: Task<Void, Never>?
+    await command(model) {
+      let asked = requests()
+      second = Task { @MainActor in await model.refreshScheduled { _ = try await store.refresh(id: source.id, interactive: false) } }
+      for _ in 0..<500 where requests() == asked { try await Task.sleep(for: .milliseconds(10)) }
+      try await Task.sleep(for: .milliseconds(300))
+      try await model.refresh(source.id)
+    }
+    await second?.value
+    XCTAssertEqual(stored()?.nodes.count, 2)
+  }
+
+  /// What stopped being due while another item downloaded is not asked when its turn comes.
+  @MainActor
+  func testAScheduledPassLooksAgainWhatIsDue() async throws {
+    let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var held = false, asked: [String: Int] = [:]
+    let server = try IOSAssetFixtureServer { path in
+      let hold = lock.withLock { asked[path, default: 0] += 1; return held }
+      if hold, path == "/due-a" { gate.wait() }
+      if hold, path == "/due-b" { return .data(Data()) }
+      return .data(Data("socks://127.0.0.1:1080#Due\n".utf8))
+    }
+    defer { gate.signal(); server.stop() }
+    func requests(_ path: String) -> Int { lock.withLock { asked[path, default: 0] } }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let store = try XCTUnwrap(model.store)
+    let a = try await importFeed(model, port: server.port, path: "/due-a"), b = try await importFeed(model, port: server.port, path: "/due-b")
+    addTeardownBlock { @MainActor in try? await model.delete(a); try? await model.delete(b) }
+    let clock = store.now, foreground = model.foreground
+    defer { store.now = clock; model.foreground = foreground }
+    store.now = { clock().addingTimeInterval(8 * 24 * 3600) }
+    model.foreground = true
+    XCTAssertTrue(Set(store.dueSubscriptions()).isSuperset(of: [a.id, b.id]))
+
+    lock.withLock { held = true }
+    let before = requests("/due-a")
+    let pass = Task { @MainActor in await model.refreshDue(store) }
+    for _ in 0..<500 where requests("/due-a") == before { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(requests("/due-a"), before + 1, "the pass asked nothing")
+    // The user's own refresh of the next one fails.
+    let failed = await model.perform(reportError: false) { try await model.refresh(b.id) }
+    XCTAssertFalse(failed)
+    XCTAssertFalse(store.dueSubscriptions().contains(b.id))
+    let tries = requests("/due-b")
+    gate.signal()
+    let finished = await pass.value
+    XCTAssertTrue(finished)
+    XCTAssertEqual(requests("/due-b"), tries, "a provider was asked again before its retry time")
+  }
+
+  /// The same for a routing profile switched off while another one's list or geofiles downloaded.
+  @MainActor
+  func testAScheduledPassAsksNothingForAProfileSwitchedOffMeanwhile() async throws {
+    let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var held = false, lists: [String] = []
+    let server = try IOSAssetFixtureServer { path in
+      if lock.withLock({ lists.append(path); return held }) { gate.wait() }
+      return .data(Data("due.test\n".utf8))
+    }
+    defer { lock.withLock { held = false }; gate.signal(); server.stop() }
+    func asked() -> [String] { lock.withLock { lists } }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let store = try XCTUnwrap(model.store), routing = store.routing
+    var profiles: [String] = []
+    for name in ["Due one", "Due two"] {
+      let list = "http://127.0.0.1:\(server.port)/\(name.suffix(3))"
+      try await model.importInput("happ://routing/add/" + JSONSerialization.data(withJSONObject: [
+        "Name": name, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8",
+        "Geositeurl": "https://127.0.0.1:1/geosite.dat", "BlockSites": ["geosite:test"],
+        "ManagedSources": [["id": "list", "url": list, "destination": "block", "matchMode": "subdomains"]],
+      ] as [String: Any]).base64EncodedString())
+      model.reload()
+      let id = try XCTUnwrap(model.routingProfiles.first { $0.name == name }).id
+      addTeardownBlock { @MainActor in try? await model.editRouting { _ = try $0.delete(id: id) } }
+      do { try await routing.refreshManaged(id: id, sourceID: "list"); XCTFail("the list needed no approval") }
+      catch let need as RoutingApprovalRequirement { try routing.approveResource(id: id, url: list, chain: need.need.candidateChain) }
+      profiles.append(id)
+    }
+    let clock = store.now, routingClock = routing.now, prepare = routing.prepareRoutingAssets, foreground = model.foreground
+    defer { store.now = clock; routing.now = routingClock; routing.prepareRoutingAssets = prepare; model.foreground = foreground }
+    var later = 8 * 24 * 3600.0, geofiles = 0
+    var release: CheckedContinuation<Void, Never>?
+    routing.now = { routingClock().addingTimeInterval(later) }
+    routing.prepareRoutingAssets = { _ in
+      geofiles += 1
+      await withCheckedContinuation { release = $0 }
+      throw URLError(.timedOut)
+    }
+    model.foreground = true
+    func off(_ off: Bool) async { await command(model) { try await model.editRouting { _ = try $0.setEnabled(id: profiles[1], enabled: !off) } } }
+
+    XCTAssertEqual(routing.dueManagedSources().map(\.profileID), profiles)
+    lock.withLock { held = true }
+    let listed = asked().count
+    var pass = Task { @MainActor in await model.refreshDue(store) }
+    for _ in 0..<500 where asked().count == listed { try await Task.sleep(for: .milliseconds(10)) }
+    await off(true)
+    lock.withLock { held = false }; gate.signal()
+    for _ in 0..<500 where release == nil { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(Array(asked()[listed...]), ["/one"], "a list of a profile switched off meanwhile was asked for")
+    release?.resume(); release = nil
+    _ = await pass.value
+
+    await off(false)
+    later += 8 * 24 * 3600; geofiles = 0
+    XCTAssertEqual(routing.dueGeofiles(), profiles)
+    pass = Task { @MainActor in await model.refreshDue(store) }
+    for _ in 0..<500 where release == nil { try await Task.sleep(for: .milliseconds(10)) }
+    await off(true)
+    release?.resume(); release = nil
+    // One asked for wrongly would wait here for its own answer.
+    let second = Task { @MainActor in
+      for _ in 0..<100 where release == nil { try await Task.sleep(for: .milliseconds(10)) }
+      release?.resume(); release = nil
+    }
+    _ = await pass.value
+    second.cancel()
+    XCTAssertEqual(geofiles, 1, "geofiles of a profile switched off meanwhile were asked for")
   }
 
   @MainActor
@@ -9129,6 +9406,15 @@ final class ElarniTests: XCTestCase {
         var op2 = try await store.refresh(id: backupSub)
         for _ in 0..<6 { guard let c = op2.warning?.challenge else { break }; op2 = try await store.refresh(id: backupSub, challenge: c) }
         XCTFail("SubscriptionStore.refresh preview accepted iOS process rule (\(variant.label))")
+      } catch IOSAppError.unsupportedProcessRouting {}
+      // Nor is it accepted among servers that are compiled together.
+      let mixedFeed = try IOSAssetFixtureServer { _ in .data(Data("[\(policyStr),\(primaryStr),\(backupStr)]".utf8)) }
+      defer { mixedFeed.stop() }
+      let mixedSub = try store.register(urlText: "http://127.0.0.1:\(mixedFeed.port)/mixed")
+      do {
+        var op3 = try await store.refresh(id: mixedSub)
+        for _ in 0..<6 { guard let c = op3.warning?.challenge else { break }; op3 = try await store.refresh(id: mixedSub, challenge: c) }
+        XCTFail("SubscriptionStore.refresh accepted a process rule among other servers (\(variant.label))")
       } catch IOSAppError.unsupportedProcessRouting {}
       // 2b-ii. Even if a legacy backup with process rules is already persisted in the catalog without a routing
       // revision (bypassing compilePreview), IOSAppModel.makePlan MUST still reject it on iOS.
@@ -10211,6 +10497,25 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(refusal.code, "policy_budget_exceeded")
     }
     let planData = try await model.makePlan(nodeID: nodeA)
+    // A build that does not run the rules names them at Connect; the extension's core would only say that it did not start.
+    XCTAssertNoThrow(try PolicyPlan.requireRuns(planData, store: store))
+    let running = store.policyCapabilitiesProvider
+    for (fixed, reason) in [(false, "fixedTargetsDisabled"), (true, "policyGroupsDisabled")] {
+      store.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupsEnabled: false, fixedTargetsEnabled: fixed) }
+      XCTAssertThrowsError(try PolicyPlan.requireRuns(planData, store: store)) { error in
+        guard case RoutingStoreError.policy(let refusal) = error else { return XCTFail("\(error)") }
+        XCTAssertEqual(refusal.code, "policy_runtime_unsupported")
+        XCTAssertEqual(refusal.reason, reason)
+      }
+    }
+    let idle = FixtureTunnel(plan: planData)
+    idle.session.fixtureStatus = .disconnected
+    model.vpn.manager = idle
+    await model.connect()
+    XCTAssertEqual(model.errorMessage, IOSAppModel.describePolicyError(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled")))
+    XCTAssertEqual(idle.session.starts, 0)
+    model.vpn.manager = nil
+    store.policyCapabilitiesProvider = running
     let installedRev = store.coordinatedRevision
     let tunnel = FixtureTunnel(plan: planData)
     model.vpn.manager = tunnel

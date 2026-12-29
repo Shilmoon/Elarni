@@ -31,6 +31,7 @@ mod rule_sets;
 mod server_location;
 mod server_use;
 mod settings;
+mod shared_routes;
 mod shown_host;
 mod strict_json;
 mod subscription;
@@ -104,6 +105,9 @@ mod per_app_tests;
 
 #[cfg(test)]
 mod settings_tests;
+
+#[cfg(test)]
+mod shared_routes_tests;
 
 #[cfg(test)]
 mod link_action_tests;

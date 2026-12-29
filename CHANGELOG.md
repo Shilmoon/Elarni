@@ -9,6 +9,45 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - A provider can suggest per-app routing with Happ's `per-app-proxy` headers or `#` lines, on Windows, macOS, Linux and Android. Home
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
+- macOS: Elarni says when another VPN is connected and the Strict kill switch blocks it. Standard and Off leave the other VPN working.
+
+### Changed
+
+- Direct TCP and ICMP tests of servers that share a TLS name no longer wait for each other: such a test does not send the name. 300
+  servers with one name are tested in seconds instead of two and a half minutes, also at launch. Tests of one address, and all
+  proxy tests, stay 0.5 s apart. iPhone and Mac: a server saved before needs one refresh of its subscription first.
+- Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
+  copy of all the others.
+- A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is
+  the first change after a start: Elarni compiles the shared rules once, not once for each server.
+- Windows and Linux: a change of routing rules while connected no longer rebuilds the VPN. Connections whose route stays the same go
+  on, and only those that the new rules send elsewhere or block are closed. Android closes those too now.
+- Windows, macOS and Linux: Elarni stays quick with hundreds or thousands of servers. Changes no longer take longer on a long
+  Subscriptions page, a far jump in Home's long server list holds the window for much less time, and server groups that did not
+  change no longer redraw the window every five seconds.
+- Android: with thousands of servers, choosing a server and every other small change take a fraction of the time and memory they took, and
+  a change that does not fit the memory is refused instead of ending the app and its connection.
+- iPhone: with 150 to 225 open connections the VPN no longer keeps the processor busy freeing memory. On an iPhone 17 Pro Max with 200
+  open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
+
+### Fixed
+
+- Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
+  other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
+- Windows, Linux, Android, iPhone, iPad: Connect, choosing a server and every other change no longer wait while the app updates a
+  subscription, a routing list or geofiles by itself. With a provider that did not answer, that took up to 30 seconds. On iPhone, iPad
+  and Mac, your own refresh or edit of a subscription no longer waits for that update or fails because of it: it replaces the update.
+- Mac: Reset device ID while the app updated that subscription by itself kept the provider's answer to the old ID, so the new ID was not
+  sent at once. And a subscription, list or geofile you had just refreshed or switched off could be asked for once more in the same
+  update pass.
+- Pages open again within about 5 seconds when the connection to the server silently stops working while the server itself is fine,
+  for example after a provider froze it or the server restarted. Hysteria2 and TUIC waited 30 seconds, XHTTP 16 and gRPC up to 16
+  minutes. Downloads on the old connection are not cut.
+- macOS and iPhone: connecting with a routing profile that has rules for a chosen server or server group, in a version of Elarni that
+  does not support them, ended with a general start error. Elarni now names the cause and the way out, as on the other platforms, and
+  the message is clearer on all of them.
+- Android: Connect on untrusted Wi-Fi, launch at boot and the reconnect after an update leave another app's active VPN alone. They
+  used to end it, because Android runs one VPN at a time. Local Proxy mode starts as before.
 
 ## 0.8.1 - 2026-12-26
 

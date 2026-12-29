@@ -288,6 +288,7 @@ String _listenerNoticeLine(String value) {
     }
   }
   return switch (value) {
+    'other_vpn_strict' => l10n.otherVpnStrict,
     'links_failed' => l10n.clientLinksNotHandled,
     'link_failed' => l10n.clientLinkNotImported,
     'no_selected_subscription' => l10n.selectServerFirstRoutingLink,

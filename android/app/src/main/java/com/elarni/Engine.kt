@@ -513,6 +513,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
          * Atomically reloads routing rules, outbounds, and matching manifest under [runtimeLock].
          * Legacy non-policy sessions remain valid with config-only `ReloadRouting`; policy sessions
          * require a matching manifest + capabilities and roll back with zero state mutation on failure.
+         * [taken] is called as soon as the core took the reload: what fails after that leaves the new rules in it.
          */
         fun reloadRouting(
             configUtf8: String,
@@ -522,10 +523,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             activeMemberKeys: Set<String>,
             now: Double,
             online: Boolean,
+            taken: () -> Unit = {},
         ): JSONObject? = synchronized(runtimeLock) {
             if (!policyManaged) {
                 if (policyManifest != null) throw AppFailure("restart_needed")
                 bridge.reloadRouting(configUtf8)
+                taken()
                 return@synchronized null
             }
             if (policyManifest == null) throw AppFailure("restart_needed")
@@ -534,6 +537,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val session = activeSessionId.ifEmpty { throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED) }
             val expectedRev = activeRevision
             val rawSnap = bridge.reloadRoutingWithPolicy(configUtf8, policyManifest, session, expectedRev)
+            taken()
             val nextRev = rawSnap.optLong("revision", policyManifest.optLong("revision", expectedRev))
             activeRevision = nextRev
             slotMap?.let { revisionSlotMaps[nextRev] = it.copy(revision = nextRev) }
@@ -1210,7 +1214,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 core.nodes.values.associateWith { id -> catalog.node(id).string("configurationRevision", id) }) }
             activePrimaryOutboundTag = prepared.config.objects("outbounds").firstOrNull()?.string("tag")?.takeIf(String::isNotEmpty)
             recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, auth?.copy(), backups)
-        } catch (error: Exception) { stop(releaseTunnel = !keepTunnel); throw error }
+        } catch (error: Throwable) { stop(releaseTunnel = !keepTunnel); throw error }
     }
     /** Looks up the names of the running core's [missing] servers again, as its start did, and hands the core the outbounds of
      *  those that have an address now, pinned as at a start: the core takes them without a restart and the tunnel stays on
@@ -1230,13 +1234,16 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             coreStart = applyRestoredOutbounds(start, prepared.endpoints, endpoints, outbounds)
         }
     }
-    /** Atomically reloads routing rules/policy manifest under [Native.runtimeLock] without recreating VPN TUN interface. */
-    fun reloadRouting(catalog: Catalog, valid: () -> Unit = {}): JSONObject? = synchronized(Native.runtimeLock) {
+    /** Atomically reloads routing rules/policy manifest under [Native.runtimeLock] without recreating VPN TUN interface.
+     *  [taken]: as for the controller's. */
+    fun reloadRouting(catalog: Catalog, taken: () -> Unit = {}, valid: () -> Unit = {}): JSONObject? = synchronized(Native.runtimeLock) {
         if (!running) throw AppFailure("restart_needed")
         val nextRev = if (policy.policyManaged) maxOf(catalog.revision, policy.activeRevision + 1L) else null
         val backups = catalog.coreBackups()
         val prepared = prepareTunnel(catalog, catalog.selected, sessionAuth, emptyMap(), backups, revisionOverride = nextRev,
             link = physical()?.let { runCatching { link(it) }.getOrNull() })
+        // Before the core takes the reload: a copy that does not fit the memory changes nothing.
+        val recovery = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups)
         valid()
         val snap = policy.reloadRouting(
             configUtf8 = prepared.configUtf8,
@@ -1246,9 +1253,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             activeMemberKeys = prepared.activeMemberKeys,
             now = Automation.clock(),
             online = physical() != null,
+            taken = taken,
         )
         takeReload(prepared)
-        recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups)
+        recoveryContext = recovery
         snap
     }
     /** The engine's state after the core took [prepared] by a live reload. */

@@ -681,6 +681,39 @@ class AndroidVpnE2E {
         }
     }
 
+    // The app is outside its own VPN, so a list asked for before the tunnel came up would go around it. The user's Connect
+    // cancels every download; always-on's start does not.
+    @Test fun aScheduledRefreshAsksNothingAroundATunnelThatCameUp() {
+        SocksFixture().use { upstream -> HTTPFixture().use { first -> HTTPFixture().use { second ->
+            useServer("socks://127.0.0.1:${upstream.port}#Lists%20fixture")
+            first.body = "one.test\n"; second.body = "two.test\n"
+            fun list(id: String, feed: HTTPFixture) = obj("id" to id, "url" to feed.url, "destination" to "block", "matchMode" to "exact")
+            call("saveRouting", obj("text" to obj("Name" to "Lists", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+                "ManagedSources" to JSONArray(listOf(list("first", first), list("second", second)))).toString()))
+            val route = snapshot().routes.single { it.string("name") == "Lists" }.getString("id")
+            try {
+                connect() // The VPN consent.
+                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+                var reply = call("refreshManaged", obj("id" to route))
+                while (reply.has("warning")) reply = call("approveResource", obj("token" to reply.getJSONObject("warning").getString("token")))
+                val due = snapshot().route(route).getDouble("nextManagedRefreshAt")
+                val asked = first.requests.get() to second.requests.get()
+                first.stall = 8_000
+                val pass = Executors.newSingleThreadExecutor().submit { runBlocking { repo.maintenance(due + 1, wait = true) } }
+                ui.waitUntil(10_000) { first.requests.get() > asked.first }
+                ui.activity.startForegroundService(android.content.Intent(ui.activity, ElarniVpnService::class.java).setAction(VpnService.SERVICE_INTERFACE))
+                ui.waitUntil(7_000) { repo.state.value.connection == "connected" }
+                pass.get(30, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals("The second list was asked for around the tunnel", asked.second, second.requests.get())
+                assertEquals("The start is no failure of the list", 0, snapshot().route(route).optInt("managedFailures"))
+                assertEquals(due, snapshot().route(route).getDouble("nextManagedRefreshAt"), 0.0)
+                first.stall = 0
+                runBlocking { repo.maintenance(due + 1, wait = true) }
+                assertEquals(asked.second + 1, second.requests.get())
+            } finally { call("deleteRouting", obj("id" to route)) }
+        } } }
+    }
+
     @Test fun vpnLifecycleRecoveryAndRapidRequests() {
         SocksFixture().use { upstream ->
             useServer("socks://127.0.0.1:${upstream.port}#Lifecycle%20fixture")
@@ -1098,10 +1131,77 @@ class AndroidVpnE2E {
                 Thread.sleep(3000)
                 assertTrue("A restart took the VPN from another app", otherVpn())
                 assertNotEquals("connected", repo.state.value.connection)
+                // The start at boot and the one after an update.
+                runBlocking { repo.requestConnect(false) }
+                Thread.sleep(1000)
+                assertTrue("A start nobody asked for took the VPN from another app", otherVpn())
+                assertEquals("disconnected", repo.state.value.connection)
+                assertFalse(snapshot().data.optBoolean("connectionIntent"))
+                // Connect on untrusted Wi-Fi, which counts the network already joined as a new join.
+                joinedWiFi()
+                val seen = ui.activity.getSharedPreferences("wifi-rule", android.content.Context.MODE_PRIVATE)
+                seen.edit().clear().commit()
+                call("settings", obj("settings" to obj("connectOnUntrustedWiFi" to true, "trustedWiFiNetworks" to JSONArray())))
+                ui.waitUntil(15_000) { seen.getString("join", null) != null }
+                Thread.sleep(3000)
+                assertTrue("The Wi-Fi rule took the VPN from another app", otherVpn())
+                assertEquals("disconnected", repo.state.value.connection)
             } finally {
+                call("settings", obj("settings" to obj("connectOnUntrustedWiFi" to false)))
                 shell("am force-stop $other")
                 shell("appops set $other ACTIVATE_VPN default")
             }
+        }
+    }
+    // A start at boot tries again while the server's name has no answer; a VPN another app starts meanwhile stays, also
+    // when it comes during the lookup that then lets the start go on, or before a try of automatic recovery that works.
+    @Test fun waitingBootStartLeavesAVpnAnotherAppStarted() {
+        val other = "com.elarni.traffic.b"
+        shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
+        shell("appops set $other ACTIVATE_VPN allow")
+        val repository = repo
+        val originalLookup = repository.engine.lookupHost
+        try {
+            useServer("socks://nowhere.invalid:1080#Boot%20fixture")
+            runBlocking { repo.requestConnect(false, boot = true) }
+            // The first try failed and the next one waits: the service stays, connecting.
+            Thread.sleep(1500)
+            assertEquals("connecting", repo.state.value.connection)
+            assertNotNull(repo.engine.service)
+            shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn")
+            ui.waitUntil(10_000) { otherVpn() }
+            ui.waitUntil(45_000) { repo.state.value.connection != "connecting" }
+            assertEquals("disconnected", repo.state.value.connection)
+            assertEquals("vpn_revoked", repo.state.value.error)
+            assertTrue("A waiting start took the VPN from another app", otherVpn())
+            for (recovery in listOf(false, true)) {
+                shell("am force-stop $other")
+                ui.waitUntil(10_000) { !otherVpn() && !ElarniVpnService.foreignVpn(ui.activity) }
+                call("settings", obj("settings" to obj("onDemandEnabled" to recovery)))
+                val asked = java.util.concurrent.CountDownLatch(1); val answer = java.util.concurrent.CountDownLatch(1)
+                repository.engine.lookupHost = { _, host ->
+                    asked.countDown()
+                    if (recovery && answer.count > 0) throw UnknownHostException(host)
+                    answer.await(4, java.util.concurrent.TimeUnit.SECONDS)
+                    listOf(InetAddress.getByName("127.0.0.1"))
+                }
+                runBlocking { repo.requestConnect(false) }
+                assertTrue("The start did not look the server up: ${repo.state.value.connection} ${repo.state.value.error}, recovery $recovery", asked.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                if (recovery) ui.waitUntil(10_000) { repo.state.value.connection == "failed" }
+                shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn")
+                ui.waitUntil(10_000) { otherVpn() }
+                answer.countDown()
+                ui.waitUntil(45_000) { repo.state.value.connection == "disconnected" }
+                assertTrue("A start took the VPN from another app, recovery $recovery", otherVpn())
+                assertEquals("vpn_revoked", repo.state.value.error)
+                assertFalse(snapshot().data.optBoolean("connectionIntent"))
+            }
+        } finally {
+            repository.engine.lookupHost = originalLookup
+            repo.requestStop()
+            call("settings", obj("settings" to obj("onDemandEnabled" to false)))
+            shell("am force-stop $other")
+            shell("appops set $other ACTIVATE_VPN default")
         }
     }
     // Android starts an always-on VPN before establish(), while isAlwaysOn() still reads false; that start overrides an earlier Disconnect.

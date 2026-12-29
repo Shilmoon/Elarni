@@ -359,6 +359,15 @@ void main() {
     expect(tester.getRect(actions).right, lessThanOrEqualTo(380 - 16));
     expect(tester.getRect(picker).left, 16);
     for (final id in ['nl', 'de', 'fi', 'at']) {
+      // The last row is under the window's edge, and built when near it.
+      await tester.scrollUntilVisible(
+        row(id),
+        100,
+        scrollable: find.descendant(
+          of: find.byKey(const ValueKey('subscriptions-list')),
+          matching: find.byType(Scrollable),
+        ).first,
+      );
       final name = find.descendant(
         of: row(id),
         matching: find.byWidgetPredicate(

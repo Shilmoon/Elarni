@@ -11391,12 +11391,12 @@
         }
       }
     },
-    "This routing policy feature is not supported by this version of Elarni." : {
+    "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Эта функция политики маршрутизации не поддерживается данной версией Elarni."
+            "value" : "Эта версия Elarni не поддерживает правила для выбранного сервера или группы серверов. Чтобы подключиться, сбросьте профиль маршрутизации или выберите другой."
           }
         }
       }

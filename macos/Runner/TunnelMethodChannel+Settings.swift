@@ -49,7 +49,7 @@ extension TunnelMethodChannel {
       if let selectedID = store.selectedNodeID(),
          let secretRef = try? store.outboundRef(nodeID: selectedID) {
         let revision = try? store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: selectedID))
-        _ = try makePlan(secretRef: secretRef, routingRevision: revision, settings: settings)
+        try PolicyPlan.requireRuns(makePlan(secretRef: secretRef, routingRevision: revision, settings: settings), store: store)
       }
       var occupied: Set<Int> = [previous.socksPort]
       if previous.httpInboundEnabled { occupied.insert(previous.httpPort) }

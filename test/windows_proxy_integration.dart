@@ -2113,7 +2113,7 @@ $passOnLast
   // A change of per-app routing used to stop the tunnel and start it again,
   // which cut every connection for about two seconds.
   test(
-    'a per-app change reaches the running tunnel without a restart',
+    'a change of per-app or routing rules reaches the running tunnel without a restart',
     () async {
       await prepare();
       final settings = (await backend.control.tunnelSettings()).copyWith(
@@ -2124,10 +2124,14 @@ $passOnLast
       await backend.control.updateTunnelSettings(settings);
       final events = File.fromUri(temporary.uri.resolve('vpn-reload-events'));
       final refuse = File.fromUri(temporary.uri.resolve('vpn-reload-refuse'));
+      // The configuration the tunnel runs.
+      final runs = File.fromUri(temporary.uri.resolve('vpn-reload-runs'));
       await useStub('''
 import json, os, socket, subprocess, sys
 listeners = []
 running = None
+def runs(payload):
+    with open(${jsonEncode(runs.path)}, 'w') as file: file.write(payload['configJSON'])
 def note(entry):
     with open(${jsonEncode(events.path)}, 'a') as events: print(entry, file=events)
 # What a reload may not change: the request but its configuration, and the
@@ -2144,16 +2148,20 @@ for line in sys.stdin:
     if method == 'runVPN':
         note(method)
         running = frame(request['payload'])
+        runs(request['payload'])
         config = json.loads(request['payload']['configJSON'])
 $bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
         note('reloadVPN ' + ('same' if asked[0] == running[0] else 'other') + ' rules %+d outbounds %+d' % (asked[1] - running[1], asked[2] - running[2]))
-        if os.path.exists(${jsonEncode(refuse.path)}):
-            print(json.dumps({'success': False, 'error': 'vpn_reload_restart'}), flush=True)
+        code = open(${jsonEncode(refuse.path)}).read() if os.path.exists(${jsonEncode(refuse.path)}) else ''
+        if not code and asked[0] != running[0]: code = 'vpn_reload_restart'
+        if code:
+            print(json.dumps({'success': False, 'error': code}), flush=True)
         else:
             running = asked
+            runs(request['payload'])
             print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         note('stopVPN hold' if request['payload'].get('hold') else method)
@@ -2209,7 +2217,7 @@ $passOnLast
       ]);
 
       // A tunnel that cannot take the change is restarted, as before.
-      await refuse.writeAsString('the core needs a restart');
+      await refuse.writeAsString('vpn_reload_restart');
       await backend.control.updateTunnelSettings(bypass);
       expect(await backend.control.state(), 'connected');
       expect((await backend.control.tunnelSettings()).perAppMode, 'bypass');
@@ -2243,26 +2251,85 @@ $passOnLast
         'stopVPN hold',
         'runVPN',
       ]);
-      // Nor is a change of the routing profile: its rules are meant for the
-      // connections that are open too, so the tunnel restarts with them.
+      // A routing profile with another DNS is offered to the tunnel, which
+      // refuses it, and restarts.
       final source = (await backend.control.subscriptions()).subscriptions
           .singleWhere((source) => source.nodes.any((node) => node.id == named))
           .id;
+      String rules(List<String> sites, List<String> addresses) => jsonEncode({
+        'Name': 'Direct site',
+        ...plainDNS,
+        'DirectSites': sites,
+        'DirectIp': addresses,
+      });
       final route = (await backend.control.importRouting(
-        jsonEncode({
-          'Name': 'Direct site',
-          'RemoteDNSType': 'DoU',
-          'RemoteDNSIP': '1.1.1.1',
-          'DomesticDNSType': 'DoU',
-          'DomesticDNSIP': '8.8.8.8',
-          'DirectSites': ['full:direct.example'],
-        }),
+        rules(['full:direct.example'], ['203.0.113.1/32']),
       )).profiles.single.id;
       await backend.control.assignRoutingProfile(source, route);
       expect(await backend.control.state(), 'connected');
       final routed = (await events.readAsLines()).skip(16).toList();
-      expect(routed, isNot(contains(startsWith('reloadVPN'))));
-      expect(routed.last, 'runVPN');
+      expect(routed.first, startsWith('reloadVPN other'));
+      expect(routed.skip(1), ['lookupHost server.invalid', 'stopVPN hold', 'runVPN']);
+
+      // What the tunnel is told by an edit of the profile, which is saved.
+      Future<List<String>> edited(String content) async {
+        final before = (await events.readAsLines()).length;
+        await backend.control.updateRoutingProfile(route, content);
+        expect(await backend.control.state(), 'connected');
+        final saved = catalogList(
+          catalogMap(storedCatalog!['committed'])['profiles'],
+        ).singleWhere((profile) => profile['id'] == route);
+        final expected = catalogMap(jsonDecode(content));
+        for (final key in ['DirectSites', 'DirectIp']) {
+          expect(catalogMap(saved['profile'])[key], expected[key]);
+          expect(await runs.readAsString(), contains(jsonEncode(expected[key])));
+        }
+        return (await events.readAsLines()).skip(before).toList();
+      }
+
+      // Its rules by address or name go into the running tunnel, whose core
+      // ends the open connections they move. The kill switch is on.
+      for (final (site, address) in [
+        ('full:direct.example', '203.0.113.2/32'),
+        ('full:other.example', '203.0.113.2/32'),
+      ]) {
+        expect(
+          await edited(rules([site], [address])),
+          [startsWith('reloadVPN same')],
+        );
+      }
+      // An edit while another one runs is refused, and is not saved.
+      Future<Object?> edit(String address) => backend.control
+          .updateRoutingProfile(route, rules(['full:direct.example'], [address]))
+          .then<Object?>((_) => null, onError: (Object e) => (e as PlatformException).code);
+      final both = [edit('203.0.113.3/32'), edit('203.0.113.4/32')];
+      expect(await Future.wait(both), [null, 'busy']);
+      expect(jsonEncode(storedCatalog), contains('203.0.113.3/32'));
+      expect(jsonEncode(storedCatalog), isNot(contains('203.0.113.4/32')));
+
+      // A reload that failed restarts the tunnel with the new rules.
+      await refuse.writeAsString('vpn_reload_failed');
+      expect(await edited(rules(['full:other.example'], ['203.0.113.5/32'])), [
+        startsWith('reloadVPN same'),
+        'lookupHost server.invalid',
+        'stopVPN hold',
+        'runVPN',
+      ]);
+      await refuse.delete();
+      // Rules that could not be saved leave the tunnel again.
+      final kept = (await events.readAsLines()).length;
+      rejectNextCommit = true;
+      expect(await edit('203.0.113.6/32'), 'storage_unavailable');
+      expect((await events.readAsLines()).skip(kept), [
+        startsWith('reloadVPN same'),
+        'stopVPN hold',
+        'runVPN',
+      ]);
+      expect(await backend.control.state(), 'connected');
+      for (final document in [await runs.readAsString(), jsonEncode(storedCatalog)]) {
+        expect(document, contains('203.0.113.5/32'));
+        expect(document, isNot(contains('203.0.113.6/32')));
+      }
       await backend.control.disconnect();
       expect((await events.readAsLines()).last, 'stopVPN');
     },
@@ -7213,7 +7280,7 @@ $bindInbounds
         say({'success': True, 'data': {}})
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
-        note({'method': method, 'same': asked[0] == running[0], 'sets': asked[1], 'assets': request['payload'].get('assetRevision')})
+        note({'method': method, 'same': asked[0] == running[0], 'sets': asked[1], 'assets': request['payload'].get('assetRevision'), 'changed': 'changed.example' in request['payload']['configJSON']})
         running = asked
         say({'success': True, 'data': {}})
     elif method == 'stopVPN':
@@ -7357,16 +7424,29 @@ $passOnLocked
 
         // The user gives the first profile other rules. The selected server
         // is not under it, but the core holds one that is, with the rules as
-        // they were: the tunnel starts again, from the selected server, with
-        // the first one behind it under a rule set.
+        // they were: it gets the new ones as it runs.
         await backend.control.updateRoutingProfile(
           first,
           jsonEncode(profileOf('first', 'changed.example')),
         );
         expect(await backend.control.state(), 'connected');
         asked = await told();
-        expect(asked.length, greaterThan(3));
-        expect(asked.skip(3).map((entry) => entry['method']), ['runVPN']);
+        expect(asked, hasLength(4));
+        expect(asked.last['method'], 'reloadVPN');
+        expect(asked.last['same'], true);
+        expect(asked.last['changed'], true);
+        expect(asked.last['assets'], files(first));
+
+        // A change of the tunnel itself starts it again, from the selected
+        // server, with the first one behind it under a rule set.
+        await backend.control.updateTunnelSettings(
+          (await backend.control.tunnelSettings()).copyWith(
+            excludedRoutes: ['203.0.113.0/24'],
+          ),
+        );
+        expect(await backend.control.state(), 'connected');
+        asked = await told();
+        expect(asked.skip(4).map((entry) => entry['method']), ['runVPN']);
         expect(asked.last['servers'], 3);
         expect(asked.last['assets'], files(second));
         expect((sets(asked.last).single! as List)[0], 1);
@@ -7376,6 +7456,104 @@ $passOnLocked
     },
     timeout: const Timeout(Duration(seconds: 120)),
   );
+
+  // An edit of the rules gives each server of a provider's reserve group another
+  // revision; the core has the same servers, and stays on the one it moved to.
+  test('a change of rules reaches a running tunnel with a provider reserve', () async {
+    await backend.control.updateTunnelSettings(
+      (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true, blockWithoutVPN: true, enforceRoutes: false),
+    );
+    String server(int number, {int? user}) => Uri.parse(profile.replaceFirst(
+      userID, '00000000-0000-4000-8000-00000000010${user ?? number}',
+    )).replace(fragment: 'S$number').toString();
+    final group = (await backend.control.importClientProfiles(
+      content: [server(1), server(2), server(3)].join('\n'),
+    )).snapshot.subscriptions.single;
+    final ids = [for (final node in group.nodes) node.id];
+    await backend.control.selectNode(ids.first);
+    CatalogMap rules(String site) =>
+        {'Name': 'Rules', ...plainDNS, 'DirectSites': ['full:$site']};
+    final route = (await backend.control.importRouting(
+      jsonEncode(rules('one.example')),
+    )).profiles.single.id;
+    await backend.control.assignRoutingProfile(group.id, route);
+    // A feed names its reserve over HTTPS only.
+    final committed = catalogMap(storedCatalog!['committed']);
+    storedCatalog = {...storedCatalog!, 'committed': {...committed, 'subscriptions': [
+      {
+        ...catalogList(committed['subscriptions']).single,
+        'reserve': {'primary': ids.sublist(0, 2), 'reserve': [ids.last]},
+      },
+    ]}};
+    await backend.dispose();
+    backend = createBackend(
+      coreFailover: true,
+      livenessTargets: [fixtureTarget().toMap()],
+      // The stand-in's listeners pass no traffic, and it never exits.
+      livenessInterval: const Duration(hours: 1),
+      helperExitGrace: const Duration(milliseconds: 500),
+    );
+    final events = File.fromUri(temporary.uri.resolve('reserve-events'));
+    final move = File.fromUri(temporary.uri.resolve('reserve-move'));
+    await useStub('''
+import json, os, socket, subprocess, sys, threading, time
+listeners = []
+members = []
+output = threading.Lock()
+def say(value):
+    with output: print(json.dumps(value), flush=True)
+${watchMoves(move)}
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        members = request['payload']['failover']['members']
+        config = json.loads(request['payload']['configJSON'])
+$bindInbounds
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+    if method in ('runVPN', 'reloadVPN', 'stopVPN'):
+        with open(${jsonEncode(events.path)}, 'a') as log: print(method, file=log)
+        say({'success': True, 'data': {}})
+    else:
+$passOnLocked
+''');
+    Future<Object?> active() async => catalogMap(
+      (await backend.control.automationStatus())['core'] ?? const {},
+    )['activeNodeID'];
+    // What the tunnel is told by [change].
+    Future<List<String>> told(Future<Object?> Function() change) async {
+      if (await events.exists()) await events.delete();
+      await change();
+      expect(await backend.control.state(), 'connected');
+      return await events.exists() ? events.readAsLines() : const [];
+    }
+
+    expect(await told(backend.control.connect), ['runVPN']);
+    await move.writeAsString('1');
+    for (var i = 0; i < 200 && await active() != ids[1]; i++)
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    final perApp = (await backend.control.tunnelSettings()).copyWith(
+      perAppMode: 'bypass', perAppProcesses: ['fixture.exe']);
+    for (final change in [
+      () => backend.control.updateTunnelSettings(perApp),
+      () => backend.control.updateRoutingProfile(route, jsonEncode(rules('two.example'))),
+    ]) {
+      expect(await told(change), ['reloadVPN']);
+      expect(await active(), ids[1]);
+    }
+    // Another server behind the same name, or another address of it, is not in
+    // the running core.
+    for (final change in [
+      () => backend.control.updateNodeConfig(ids.last, server(3, user: 4)),
+      () => backend.control.setNodeIPPreference(ids.last, 'ipv6'),
+    ]) {
+      expect(await told(change), ['stopVPN', 'runVPN']);
+    }
+    await backend.control.disconnect();
+  });
 
   // The core of a server reads the geofiles of that server's profile for the
   // rules of the backups it holds too, so a profile's files keep the codes of

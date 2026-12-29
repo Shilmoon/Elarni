@@ -849,6 +849,7 @@ struct NativeControlChecks {
     await record("livePolicyControlAndConnectionsCheck") { try await livePolicyControlAndConnectionsCheck(defaults: defaults) }
     await record("livePolicyRecoveryAdoptionAndDirectSourcesCheck") { try await livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: defaults) }
     await record("protectedPolicyRepairPublicationCheck") { try await protectedPolicyRepairPublicationCheck(defaults: defaults) }
+    await record("unsupportedPolicyCheck") { try await unsupportedPolicyCheck(defaults: defaults) }
     await record("lostXrayTunSwitchReplyCheck") { try await lostXrayTunSwitchReplyCheck(defaults: defaults) }
     await record("headlessPolicyChannelParityCheck") { try await headlessPolicyChannelParityCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
@@ -3168,7 +3169,58 @@ struct NativeControlChecks {
     guard sleepDelays.contains(where: { $0 == 0 }), clockMessenger.subscriptionsChangedCount > beforeClockChanged else {
       throw Failure(message: "clock correction did not replace future timer with immediate refresh (delays=\(sleepDelays))")
     }
-    print("PASS idle maintenance guard, loadManager negative cache, clock/catalog recovery, and stable nextRefreshAt snapshots")
+
+    // 7. A subscription that is due no more when its turn comes in the pass is not asked.
+    let turnDir = dir.appendingPathComponent("turn")
+    try FileManager.default.createDirectory(at: turnDir, withIntermediateDirectories: true)
+    var turnClock = Date(timeIntervalSince1970: 1_800_000_000)
+    try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1,
+      "subscriptions": ["first", "second"].map { id in [
+        "id": id,
+        "providerName": id,
+        "sourceRef": "turn-ref",
+        "nodes": [],
+        "status": "ready",
+        "isLocal": false,
+        "lastSuccessfulFetch": turnClock.addingTimeInterval(-4 * 3600).timeIntervalSinceReferenceDate,
+        "refreshInterval": 4 * 3600,
+        "refreshSchedule": ["nextRefreshAt": turnClock.addingTimeInterval(60).timeIntervalSinceReferenceDate, "retryIndex": 0, "paused": false],
+      ] as [String: Any] },
+    ]).write(to: turnDir.appendingPathComponent("subscriptions-v1.json"))
+    let turnKeychain = FixtureKeychain()
+    turnKeychain.values["turn-ref"] = Data("https://127.0.0.1:1/feed".utf8)
+    let turnStore = try keychainStore(turnDir, group: "TEST.com.elarni.turn-checks", keychain: turnKeychain).store
+    turnStore.now = { turnClock }
+    let turnMessenger = ControlMessenger()
+    let turnController = TunnelMethodChannel(messenger: turnMessenger, defaults: defaults,
+      observesSystem: true, makeSubscriptions: { turnStore }, loadPreferences: { [] })
+    defer { withExtendedLifetime(turnController) {} }
+    turnController.maintenanceNow = { turnClock }
+    var turnWaits = 0
+    turnController.automationSleep = { delay in
+      guard delay > 1 else { return }
+      turnWaits += 1
+      try await Task.sleep(for: .seconds(60))
+    }
+    for _ in 0..<200 where turnWaits == 0 { try await Task.sleep(for: .milliseconds(5)) }
+    // A path report would end the pass.
+    turnController.pathMonitors.forEach { $0.cancel() }
+    try await Task.sleep(for: .milliseconds(25))
+    turnClock.addTimeInterval(120)
+    guard turnWaits > 0, turnStore.dueSubscriptions() == ["first", "second"] else {
+      throw Failure(message: "turn fixture: \(turnStore.dueSubscriptions()) are due after \(turnWaits) waits")
+    }
+    // Between the two, the second one's time moves ahead of the clock again.
+    var turnRefreshes = 0
+    turnMessenger.onSubscriptionsChanged = { turnRefreshes += 1; turnClock.addTimeInterval(-120) }
+    turnWaits = 0
+    turnController.handleSystemClockChange()
+    for _ in 0..<1000 where turnWaits == 0 { try await Task.sleep(for: .milliseconds(5)) }
+    guard turnWaits > 0, turnRefreshes == 1 else {
+      throw Failure(message: "a maintenance pass asked for a subscription that was due no more (\(turnRefreshes) refreshes)")
+    }
+    print("PASS idle maintenance guard, loadManager negative cache, clock/catalog recovery, stable nextRefreshAt snapshots, and a due check at each turn")
   }
 
   // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
@@ -3396,6 +3448,7 @@ struct NativeControlChecks {
     await record("restoringSwitchCheck") { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("restoringSwitchEdgeCasesCheck") { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("otherVPNUnderStrictCheck") { try await otherVPNUnderStrictCheck(store: store, defaults: defaults, plan: candidate) }
     await record("perAppTargetUnresolvedCheck") { try await perAppTargetUnresolvedCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stateDuringAutomaticWorkCheck") { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
     await record("waitingChangeCheck") { try await waitingChangeCheck(store: store, defaults: defaults, plan: candidate) }
@@ -4747,6 +4800,40 @@ struct NativeControlChecks {
     print("PASS per_app_target_unresolved is emitted once per (instanceID, generation, configurationDigest) and resets on disconnect or recovery")
   }
 
+  /// Under the Strict kill switch another VPN carries nothing: the user is told once while that lasts, and not under the
+  /// levels that let it work.
+  static func otherVPNUnderStrictCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
+    func interface(_ name: String, _ address: String) -> [String: [String: Any]] {
+      ["State:/Network/Interface/\(name)/\(address.contains(":") ? "IPv6" : "IPv4")": ["Addresses": [address]]]
+    }
+    let own = interface("utun4", "192.0.2.2").merging(interface("utun4", "2001:db8::2")) { $1 }
+      .merging(interface("en0", "198.51.100.7")) { $1 }.merging(interface("en0", "2001:db8:1::7")) { $1 }
+    guard !TunnelMethodChannel.anotherVPN(in: own),
+          !["169.254.7.7", "fe80::1", "fd00::1"].contains(where: { TunnelMethodChannel.anotherVPN(in: interface("utun6", $0)) }),
+          TunnelMethodChannel.anotherVPN(in: interface("utun5", "2001:db8:2::9")),
+          ["utun5", "ppp0", "ipsec0"].allSatisfy({ name in
+            TunnelMethodChannel.anotherVPN(in: own.merging(interface(name, "198.51.100.9")) { $1 })
+          }) else { throw Failure(message: "another VPN's interface was not told from Elarni's and the system's") }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: plan)
+    manager.fixtureSession.providerState = "connected"
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    var runs: Bool? = true
+    controller.otherVPNRuns = { runs }
+    _ = try await messenger.call("state")
+    guard messenger.notices.isEmpty else { throw Failure(message: "told of another VPN without Strict: \(messenger.notices)") }
+    manager.protocolConfiguration?.includeAllNetworks = true
+    for step in [true, true, nil, true, false, true] {
+      runs = step
+      _ = try await messenger.call("state")
+    }
+    guard messenger.notices == ["other_vpn_strict", "other_vpn_strict"] else {
+      throw Failure(message: "another VPN under Strict is told once while it lasts: \(messenger.notices)")
+    }
+    print("PASS another VPN that the Strict kill switch cuts off is told once while it lasts")
+  }
+
   // Settings hide the test URL for TCP and ICMP, so the app sends it empty.
   static func pingChecks(store: SubscriptionStore, defaults: UserDefaults) async throws {
     // A listening socket completes the TCP handshake without accept().
@@ -4768,11 +4855,16 @@ struct NativeControlChecks {
     let subscriptions = store.snapshot()["subscriptions"] as! [[String: Any]]
     guard let nodes = subscriptions.first(where: { $0["id"] as? String == id })?["nodes"] as? [[String: Any]],
           let node = nodes.first(where: { $0["name"] as? String == "Ping" })?["id"] as? String else { throw Failure(message: "ping fixture import") }
+    _ = try await store.registerProfiles(
+      "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:\(UInt16(bigEndian: address.sin_port))?security=tls&sni=one.example#Named")
+    _ = try await store.refresh(id: id)
+    guard let named = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap({ $0["nodes"] as? [[String: Any]] ?? [] })
+      .first(where: { $0["name"] as? String == "Named" })?["id"] as? String else { throw Failure(message: "ping fixture with a name") }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
-    func ping(_ pingProtocol: String) async throws -> [String: Any] {
-      try await messenger.call("pingNode", arguments: ["nodeId": node, "protocol": pingProtocol,
+    func ping(_ pingProtocol: String, _ server: String? = nil) async throws -> [String: Any] {
+      try await messenger.call("pingNode", arguments: ["nodeId": server ?? node, "protocol": pingProtocol,
         "method": "GET", "mode": "default", "timeout": 5, "url": ""])
     }
     var pingClock = 100.0
@@ -4786,6 +4878,20 @@ struct NativeControlChecks {
     guard pingClock >= 100.5 - 1e-6 else {
       throw Failure(message: "manual pingNode did not space consecutive probes via shared probeStarts: \(pingClock)")
     }
+    // A TCP test sends no name: it waits only for the address, as Dart starts it, and holds only that.
+    let name: Set<String> = [probeFingerprint("one.example")]
+    pingClock = 200
+    controller.probeStarts.started(name, at: pingClock)
+    _ = try await ping("tcp", named)
+    guard pingClock == 200 else { throw Failure(message: "a TCP test waited for a name it does not send: \(pingClock)") }
+    pingClock = 300
+    _ = try await ping("tcp", named)
+    guard pingClock == 300, controller.probeStarts.earliestStart(name) <= 300 else {
+      throw Failure(message: "a TCP test held a name it does not send")
+    }
+    // A proxy test of the same server right after it still waits for the address.
+    try await controller.spaceProbe(named)
+    guard abs(pingClock - 300.5) < 1e-6 else { throw Failure(message: "a proxy test did not wait after a TCP test: \(pingClock)") }
     do { _ = try await ping("proxy"); throw Failure(message: "proxy ping accepted an empty test URL") }
     catch let failure as Failure where failure.message == "pingNode: operation_failed" {}
     print("PASS TCP ping needs no test URL; proxy ping still requires one")
@@ -9609,6 +9715,113 @@ struct NativeControlChecks {
     print("PASS protected policy repair publication keeps live tunnel and secrets intact across consecutive refreshes")
   }
 
+  /// Rules for a server or a group, saved by a build that runs them: a build that does not names them at Connect, starts
+  /// nothing, and still saves settings; without the rules the same profile connects.
+  static func unsupportedPolicyCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-unsupported-policy-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let restore = defaultsRestorer(defaults)
+    defer { restore() }
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]), forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let group = "TEST.com.elarni.unsupported-policy"
+    let (seed, keychain) = try keychainStore(directory, group: group, releaseCheckpoint: .groups)
+    let subscription = try await seed.registerProfiles("socks://127.0.0.1:1080#A\nsocks://127.0.0.1:1081#B")
+    _ = try await seed.refresh(id: subscription)
+    let nodes = nodeIDs(seed, subscription)
+    try seed.commitSelection(nodeID: nodes[0])
+    let server = PolicyServerRef(subscriptionId: subscription, nodeId: nodes[1])
+    _ = try seed.savePolicyGroup(PolicyGroup(id: "g", name: "G", strategy: .select, members: [PolicyGroupMember(id: "m", server: server)],
+                                             selectedMemberId: "m"), expectedRevision: seed.coordinatedRevision)
+    let profile = try seed.routing.create(#"{"Name":"Rules","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try seed.routing.assign(subscriptionID: subscription, profileID: profile)
+    func save(_ target: PolicyTarget) throws {
+      _ = try seed.updateRoutingPolicy(profileID: profile, policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"), .custom(id: "r", domains: ["domain:a.example.invalid"], ips: [], target: target),
+        .builtin(action: "proxy"), .builtin(action: "direct"),
+      ]), expectedRevision: seed.coordinatedRevision)
+    }
+    func plan(_ stage: ApplePolicyReleaseCheckpoint) throws -> String {
+      let (store, _) = try keychainStore(directory, group: group, keychain: keychain, releaseCheckpoint: stage)
+      let (_, controller) = channel(defaults, store)
+      defer { withExtendedLifetime(controller) {} }
+      let plan = try controller.makePlan(secretRef: store.outboundRef(nodeID: nodes[0]))
+      do { try PolicyPlan.requireRuns(plan, store: store); return "runs" }
+      catch RoutingStoreError.policy(let refusal) { return "\(refusal.code) \(refusal.reason ?? "")" }
+    }
+    try save(.server(server))
+    var got = [try plan(.legacy), try plan(.fixed), try plan(.groups)]
+    try save(.group("g"))
+    got += [try plan(.legacy), try plan(.fixed), try plan(.groups)]
+    let refused = "policy_runtime_unsupported fixedTargetsDisabled"
+    guard got == [refused, "runs", "runs", refused, "policy_runtime_unsupported policyGroupsDisabled", "runs"] else {
+      throw Failure(message: "plans of a build without the rules: \(got)")
+    }
+    let (store, _) = try keychainStore(directory, group: group, keychain: keychain, releaseCheckpoint: .legacy)
+    let manager = SwitchManager(plan: Data(#"{"outboundFormat":"xrayProfile"}"#.utf8))
+    manager.fixtureSession.startable = true
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    func refusedConnect(_ status: NEVPNStatus, _ provider: String?) async throws {
+      manager.fixtureSession.fixtureStatus = status
+      manager.fixtureSession.providerState = provider
+      do { _ = try await messenger.call("connect"); throw Failure(message: "a build without the rules connected") }
+      catch let failure as Failure where failure.message == "connect: policy_runtime_unsupported" {}
+      let session = manager.fixtureSession
+      guard session.starts == 0, session.stops == 0, session.switches == 0 else {
+        throw Failure(message: "a refused policy touched the tunnel: \(session.starts) starts, \(session.stops) stops, \(session.switches) switches")
+      }
+    }
+    // A provider whose core stopped is restarted by Connect, which is refused as well.
+    try await refusedConnect(.reasserting, "protectedFailure")
+    try await refusedConnect(.disconnected, nil)
+    // From the window, a link or Shortcuts, also after an interrupted switch, which a Connect would settle by a stop:
+    // the reason is named, and the running tunnel, its On Demand rule and the intent stay.
+    let reason = "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one."
+    defer { TunnelMethodChannel.shared = nil }
+    for pending in [false, true] {
+      for entry in ["window", "link", "Shortcuts"] {
+        let running = SwitchManager(plan: Data(#"{"outboundFormat":"xrayProfile"}"#.utf8)), session = running.fixtureSession
+        session.fixtureStatus = .connected; session.startable = true
+        running.isOnDemandEnabled = true; running.onDemandRules = [NEOnDemandRuleConnect()]
+        try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+        if pending && !store.runtimeReconciliationRequired {
+          try store.beginSelectionPublication(); try store.rollbackPublication(recoveringAfterInterruption: true)
+        }
+        let (window, connected) = channel(defaults, store, running)
+        connected.confirmLinkAction = { _, _ in true }; TunnelMethodChannel.shared = connected
+        let said: String
+        switch entry {
+        case "window":
+          do { _ = try await window.call("connect"); said = "nothing" }
+          catch let failure as Failure { said = failure.message == "connect: policy_runtime_unsupported" ? reason : failure.message }
+        case "link": await connected.processDeepLinks(["elarni://connect"]); said = window.notices.last ?? "nothing"
+        default:
+          do { try await ConnectionIntents.perform("connect"); said = "nothing" }
+          catch ConnectionIntentError.unsupportedPolicy { said = ConnectionIntentError.unsupportedPolicy.localizedStringResource.key }
+          catch { said = "\(error)" }
+        }
+        guard said == reason, session.starts == 0, session.stops == 0, session.switches == 0, session.fixtureStatus == .connected,
+              running.isOnDemandEnabled, connected.commands.intent == .connected, store.runtimeReconciliationRequired == pending else {
+          throw Failure(message: "\(entry) Connect, pending \(pending), said \(said): \(session.starts) starts, \(session.stops) stops, "
+            + "On Demand \(running.isOnDemandEnabled), intent \(connected.commands.intent?.rawValue ?? "none"), pending \(store.runtimeReconciliationRequired)")
+        }
+      }
+    }
+    try store.finishRuntimeReconciliation()
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let saved = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true])
+    // On Demand may start the plan there is, so it carries the new settings.
+    let kept = try JSONSerialization.jsonObject(with: manager.savedPlan ?? Data()) as? [String: Any]
+    guard saved["muxEnabled"] as? Bool == true, (kept?["settings"] as? [String: Any])?["muxEnabled"] as? Bool == true else {
+      throw Failure(message: "settings beside rules this build does not run: \(saved), plan \(kept ?? [:])")
+    }
+    _ = try store.updateRoutingPolicy(profileID: profile, policy: nil, expectedRevision: store.coordinatedRevision)
+    _ = try controller.makePlan(secretRef: store.outboundRef(nodeID: nodes[0]))
+    print("PASS rules for a server or a group are refused by name in a build that does not run them")
+  }
+
   /// Finding 5 pinning: lost Xray TUN atomic switch replies MUST NOT be treated as harmless refusals
   /// (`protectedRestartForbidden` with `planMutated == false`). Reconcile against provider state when
   /// reachable; fail closed as ambiguous mutation (`nodeSwitchRestoreFailed` + `onMutated`) when unconfirmed.
@@ -10738,6 +10951,8 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
   /// Errors the handler showed through subscriptionsChanged.
   var notices: [String] = []
   var subscriptionsChangedCount = 0
+  /// Runs as a reload is asked for, between two refreshes of one maintenance pass.
+  var onSubscriptionsChanged: (() -> Void)?
   /// What the handler said about changes that wait for their turn.
   var waits: [Bool] = []
   /// The last call's error, whose details the thrown failure leaves out.
@@ -10753,6 +10968,7 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
       if let error = (call.arguments as? [String: Any])?["error"] as? String {
         notices.append(error)
       }
+      onSubscriptionsChanged?()
     }
   }
   func setMessageHandlerOnChannel(_ channel: String, binaryMessageHandler handler: FlutterBinaryMessageHandler?) -> FlutterBinaryMessengerConnection {

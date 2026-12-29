@@ -29,13 +29,20 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
 		return nil
 	}
 
+	inSession, _ := ctx.Context.(*routing_session.Context)
 	if domain := ctx.GetTargetDomain(); len(domain) != 0 {
+		if inSession != nil {
+			if ips, opened := inSession.AsOpened(); opened {
+				ctx.cacheIPs, ctx.hasError = ips, len(ips) == 0
+				return ips
+			}
+		}
 		// Elarni: the connection only ends the lookup. Its own context names the DNS of the outbound it once took
 		// (dns.Client), and the rules look names up in the DNS of the rule set.
 		queryCtx, cancel := context.WithCancel(ctx.ctx)
 		defer cancel()
-		if rc, ok := ctx.Context.(*routing_session.Context); ok && rc.Ctx != nil {
-			defer context.AfterFunc(rc.Ctx, cancel)()
+		if inSession != nil && inSession.Ctx != nil {
+			defer context.AfterFunc(inSession.Ctx, cancel)()
 		}
 		ips, _, err := ctx.dnsClient.LookupIP(queryCtx, domain, dns.IPOption{
 			IPv4Enable: true,
@@ -44,6 +51,9 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
 		})
 		if err == nil {
 			ctx.cacheIPs = ips
+			if inSession != nil {
+				inSession.NoteResolved(ips)
+			}
 			return ips
 		}
 		errors.LogInfoInner(queryCtx, err, "resolve ip for ", domain)

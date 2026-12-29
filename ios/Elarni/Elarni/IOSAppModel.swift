@@ -11,6 +11,11 @@ enum AutomaticPublication {
   @TaskLocal static var active = false
 }
 
+/// Set in a refresh the app began itself, whose download holds no command back (`refreshScheduled`).
+enum ScheduledRefresh {
+  @TaskLocal static var active = false
+}
+
 @MainActor @Observable
 final class IOSAppModel {
   /// The app's model; Shortcuts and Control Center reach it too. Unit tests swap in their own.
@@ -500,23 +505,29 @@ final class IOSAppModel {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(self.settings).base64EncodedString()) ?? "unavailable"
       }
-      catalog.compilePreview = { [weak self, weak catalog] in
+      catalog.previewRequest = { [weak self, weak catalog] in
         guard let self, let catalog else { throw IOSAppError.busy }
         let settings = self.settings, credentials = catalog.rememberedInboundCredentials()
         return { config, routes, preference in
           let prepared = try self.compilePayload(config, routes: routes, preference: preference, port: settings.socksPort,
             settings: settings, credentials: credentials)
-          let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+          return CompileRequest(operation: prepared.operation, payload: prepared.payload)
+        }
+      }
+      catalog.compilePreview = { [weak catalog] in
+        guard let prepare = try catalog?.previewRequest?() else { throw IOSAppError.busy }
+        return { config, routes, preference in
+          let request = try prepare(config, routes, preference)
           return { try Self.compiled(request) }
         }
       }
       catalog.publishRefresh = { [weak self] candidate in
         guard let self else { throw IOSAppError.busy }
-        try await self.publish(candidate)
+        try await self.publishing { try await self.publish(candidate) }
       }
       routing.publishManaged = { [weak self] candidate in
         guard let self else { throw IOSAppError.busy }
-        try await self.commitRouting { routing in try routing.publish(candidate) }
+        try await self.publishing { try await self.commitRouting { routing in try routing.publish(candidate) } }
       }
       try await vpn.load()
       if catalog.runtimeReconciliationRequired {
@@ -685,28 +696,7 @@ final class IOSAppModel {
     await restartStoppedCoreIfNeeded()
     await applyRecoveryPlan()
     await followCore()
-    for id in store.dueSubscriptions() {
-      guard foreground, !Task.isCancelled else { return }
-      _ = await perform(automatic: true, reportError: false) {
-        _ = try await store.refresh(id: id, interactive: false)
-      }
-    }
-    for item in store.routing.dueManagedSources() {
-      guard foreground, !Task.isCancelled else { return }
-      _ = await perform(automatic: true, reportError: false) {
-        try await AutomaticPublication.$active.withValue(true) {
-          try await store.routing.refreshManaged(id: item.profileID, sourceID: item.sourceID)
-        }
-      }
-    }
-    for id in store.routing.dueGeofiles() {
-      guard foreground, !Task.isCancelled else { return }
-      _ = await perform(automatic: true, reportError: false) {
-        _ = try await AutomaticPublication.$active.withValue(true) {
-          try await store.routing.refreshGeofiles(id: id)
-        }
-      }
-    }
+    guard await refreshDue(store) else { return }
     // On its own: a notification service that does not answer must not hold recovery.
     if remindersTask == nil {
       remindersTask = Task { [weak self] in
@@ -715,6 +705,84 @@ final class IOSAppModel {
       }
     }
     await recoverIfNeeded()
+  }
+
+  /// Refreshes what is due, one after another. A command may refresh or change the later ones while one downloads, so
+  /// each is looked at again on its turn. False when a command or the end of the pass came first.
+  func refreshDue(_ store: SubscriptionStore) async -> Bool {
+    for id in store.dueSubscriptions() {
+      guard foreground, !busy, !Task.isCancelled else { return false }
+      await refreshScheduled {
+        guard store.dueSubscriptions().contains(id) else { return }
+        _ = try await store.refresh(id: id, interactive: false)
+      }
+    }
+    for item in store.routing.dueManagedSources() {
+      guard foreground, !busy, !Task.isCancelled else { return false }
+      await refreshScheduled {
+        guard store.routing.dueManagedSources().contains(where: { $0 == item }) else { return }
+        try await AutomaticPublication.$active.withValue(true) {
+          try await store.routing.refreshManaged(id: item.profileID, sourceID: item.sourceID)
+        }
+      }
+    }
+    for id in store.routing.dueGeofiles() {
+      guard foreground, !busy, !Task.isCancelled else { return false }
+      await refreshScheduled {
+        guard store.routing.dueGeofiles().contains(id) else { return }
+        _ = try await AutomaticPublication.$active.withValue(true) {
+          try await store.routing.refreshGeofiles(id: id)
+        }
+      }
+    }
+    return true
+  }
+
+  @ObservationIgnored private var scheduledRefresh: Task<Void, Never>?
+
+  /// Runs a refresh the app began itself beside the commands, so none of the user waits for its download; only its
+  /// publication takes a turn (`publishing`).
+  func refreshScheduled(_ refresh: @escaping @MainActor () async throws -> Void) async {
+    let change = recoveryPlanChange
+    let work = Task { @MainActor in
+      _ = try? await ScheduledRefresh.$active.withValue(true) { try await refresh() }
+    }
+    scheduledRefresh = work
+    await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    scheduledRefresh = nil
+    reload(); reconcileRecovery()
+    if recoveryPlanChange != change, !applyingRecoveryPlan, !Task.isCancelled { await applyRecoveryPlan(automatic: true) }
+  }
+
+  /// Runs `publication`, for a scheduled refresh as a command of its own. Cancelled before its turn, that ends at once: the
+  /// command it waits for may wait for its end (`endScheduledRefresh`).
+  private func publishing(_ publication: @escaping @MainActor () async throws -> Void) async throws {
+    guard ScheduledRefresh.active else { return try await publication() }
+    let (ended, end) = AsyncStream<Void>.makeStream()
+    var began = false
+    let turn = Task { @MainActor in
+      defer { end.finish() }
+      try await self.commands.perform(automatic: true) {
+        began = true
+        self.busyCount += 1; defer { self.busyCount -= 1 }
+        try await publication()
+        self.reclaimRoutingFiles()
+      }
+    }
+    // Ends with the command, or with this task's cancellation.
+    for await _ in ended {}
+    if Task.isCancelled {
+      turn.cancel()
+      if !began { throw CancellationError() }
+    }
+    try await turn.value
+  }
+
+  /// Ends a scheduled refresh for the user's own, which would download the same or wait for it. It counts as no failure.
+  private func endScheduledRefresh() async {
+    guard !ScheduledRefresh.active, let running = scheduledRefresh else { return }
+    running.cancel()
+    await running.value
   }
 
   @discardableResult
@@ -807,6 +875,8 @@ final class IOSAppModel {
   /// disconnect and reconnect would leave the VPN off. Only an explicit Stop cancels it.
   private func changingTunnel(_ change: @escaping @MainActor () async throws -> Void) async throws {
     try Task.checkCancellation()
+    // The change would break its download, which is no failure of the provider.
+    if !ScheduledRefresh.active { scheduledRefresh?.cancel() }
     let id = UUID()
     let task = Task { @MainActor in try await change() }
     tunnelChanges[id] = task
@@ -1142,6 +1212,7 @@ final class IOSAppModel {
           let plan = try await makePlan(nodeID: node.id,
                                         automation: manual ? preferences.automation.afterManualChoice(nodeID: node.id, subscriptionID: node.subscriptionID) : nil,
                                         edited: manual)
+          if !waiting { try PolicyPlan.requireRuns(plan, store: store) }
           attemptedPlan = plan
           livePolicy.bump()
           if !waiting { try await vpn.replacePlan(plan, settings: settings, onMutated: { mutated = true }) }
@@ -1219,6 +1290,7 @@ final class IOSAppModel {
         }
         // The plan holds no rules of a routing list that was never downloaded. The store bounds this download,
         // whose failure fails no connection; Stop cancels it.
+        await endScheduledRefresh()
         await store.routing.downloadMissingManaged(subscriptionID: try? store.subscriptionID(nodeID: id))
         try Task.checkCancellation()
         try requireProtectionAllows(nodeID: id, store: store)
@@ -1234,6 +1306,7 @@ final class IOSAppModel {
             try store.applyPreparedSelectionPublication(nodeID: id)
           }
           let plan = try await makePlan(nodeID: id)
+          try PolicyPlan.requireRuns(plan, store: store)
           attemptedPlan = plan
           if recoveringFailed {
             // A core that stopped by itself leaves the provider reasserting behind its routes;
@@ -1486,6 +1559,7 @@ final class IOSAppModel {
     if vpn.connected, let node = store.selectedNodeID() {
       let plan = try await makePlan(nodeID: node)
       if !TunnelPlan.sameEffectivePlan(vpn.savedPlan, plan) {
+        try PolicyPlan.requireRuns(plan, store: store)
         onPlanAttempted(plan)
         try await vpn.replacePlan(plan, settings: settings, automatic: automatic, allowBridgeRestart: {
           !automatic || (self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart())
@@ -1723,16 +1797,19 @@ final class IOSAppModel {
   }
 
   func refreshAssets(_ profile: RoutingProfile, file: String? = nil) async throws {
+    await endScheduledRefresh()
     _ = try await catalog().routing.refreshGeofiles(id: profile.id, force: true, file: file)
     try await changingTunnel { [self] in try await synchronize() }
   }
 
   func refreshManaged(profileID: String, sourceID: String) async throws {
+    await endScheduledRefresh()
     try await catalog().routing.refreshManaged(id: profileID, sourceID: sourceID)
   }
 
   /// Refreshes a profile's geofiles and all of its downloaded domain lists.
   func refreshRoutingData(_ profile: RoutingProfile) async throws {
+    await endScheduledRefresh()
     let routing = try catalog().routing
     let sourceIDs = try routing.managedSourceIDs(profileID: profile.id)
     var refreshedAny = false
@@ -2113,6 +2190,7 @@ final class IOSAppModel {
       if nextPlan != nil { vpn.updateStatus() }
       guard vpn.connected || !vpn.active else { throw IOSAppError.busy }
       let isConnected = vpn.connected
+      if isConnected, let nextPlan { try PolicyPlan.requireRuns(nextPlan, store: catalog()) }
       let isWaiting = onDemandWaiting
       let currentPlan = vpn.savedPlan ?? previousPlan
       var attemptedPlan: Data?
@@ -3346,7 +3424,9 @@ final class IOSAppModel {
         }
         try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
           let pacingStore = try? self.catalog()
-          var lanes = ProbeLanes(eligible, starts: self.probeStarts) { self.pacingKeys(for: $0, in: pacingStore) }
+          var lanes = ProbeLanes(eligible, starts: self.probeStarts) {
+            self.pacingKeys(for: $0, in: pacingStore, handshake: !["tcp", "icmp"].contains(mode))
+          }
           var keys: [String: Set<String>] = [:]
           var running = 0
           var waiting = false
@@ -3682,7 +3762,11 @@ final class IOSAppModel {
   /// An inconclusive check leaves it: the server is as unverified as before, so a retry does not reconnect it.
   @ObservationIgnored private var healthFailureUnverified: Set<String> = []
 
-  func pacingKeys(for node: ServerNode, outbound: [String: Any]? = nil, in store: SubscriptionStore? = nil) -> Set<String> {
+  /// A test without a `handshake` (TCP, ICMP) sends no name, so only the server's hosts and addresses pace it. A record
+  /// saved before they were stored keeps every lane.
+  func pacingKeys(for node: ServerNode, outbound: [String: Any]? = nil, in store: SubscriptionStore? = nil,
+                  handshake: Bool = true) -> Set<String> {
+    if !handshake, let addresses = node.probeAddressKeys { return addresses }
     guard let store = store ?? (try? catalog()) else { return node.probeKeys }
     if let persisted = store.persistedPacingKeys(nodeID: node.id) { return node.probeKeys.isEmpty ? persisted : node.probeKeys }
     if let outbound { return store.pacingKeys(nodeID: node.id, outbound: outbound) }
@@ -3875,6 +3959,7 @@ final class IOSAppModel {
       do {
         try store.applyPreparedSelectionPublication(nodeID: node.id)
         let plan = try await makePlan(nodeID: node.id)
+        try PolicyPlan.requireRuns(plan, store: store)
         attemptedPlan = plan
         try await vpn.replacePlan(plan, settings: settings, automatic: true, allowBridgeRestart: {
           self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart()
@@ -3968,6 +4053,7 @@ final class IOSAppModel {
             let nodeID = store.selectedNodeID() else { return }
       try await self.changingTunnel { [self] in
         let plan = try await makePlan(nodeID: nodeID)
+        try PolicyPlan.requireRuns(plan, store: store)
         guard takeAutoBridgeRestart() else { return }
         var restartError: Error?
         var restarted = false
@@ -4237,6 +4323,7 @@ final class IOSAppModel {
           try await self.changingTunnel { [self] in
             // Build the replacement plan before any switch or teardown.
             let plan = try await makePlan(nodeID: node.id)
+            try PolicyPlan.requireRuns(plan, store: catalog())
             try Task.checkCancellation()
             if !vpn.allowsAutomaticProviderRestart(settings: settings) {
               // Never drop a kill-switch-protected tunnel automatically: recover via live in-provider switch.
@@ -4497,7 +4584,7 @@ final class IOSAppModel {
     case "policy_runtime_unsupported":
       return err.reason == "policyGroupsDisabled"
         ? String(localized: "Server groups are not enabled in this build.")
-        : String(localized: "This routing policy feature is not supported by this version of Elarni.")
+        : String(localized: "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one.")
     case "policy_session_changed":
       return String(localized: "The active tunnel session changed. Refresh and try again.")
     case "routing_export_not_representable":

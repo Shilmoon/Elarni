@@ -21,6 +21,7 @@ type interConn struct {
 	remote net.Addr
 
 	client  bool
+	sent    func() // tells the connection's doubt of a write; nil at the server
 	lock    chan struct{}
 	mu      sync.Mutex
 	release func() // a client stream's hold on its connection, ended by Close
@@ -38,6 +39,9 @@ func (c *interConn) Write(b []byte) (int, error) {
 	c.lock <- struct{}{}
 	defer c.unlock()
 
+	if c.sent != nil {
+		c.sent()
+	}
 	if c.client {
 		c.client = false
 		if _, err := c.stream.Write(append(quicvarint.Append(nil, FrameTypeTCPRequest), b...)); err != nil {
@@ -168,6 +172,7 @@ type udpSessionManager struct {
 	m      map[uint32]*InterConn
 	next   uint32
 	closed bool
+	sent   func() // tells the client connection's doubt of a datagram; nil at the server
 
 	addConn        internet.ConnHandler
 	udpIdleTimeout time.Duration
@@ -247,6 +252,12 @@ func (m *udpSessionManager) udp() (*InterConn, error) {
 		ch: make(chan []byte, udpMessageChanSize),
 	}
 	udpConn.write = m.conn.SendDatagram
+	if m.sent != nil {
+		udpConn.write = func(p []byte) error {
+			m.sent()
+			return m.conn.SendDatagram(p)
+		}
+	}
 	udpConn.close = func() {
 		m.Lock()
 		m.close(udpConn)

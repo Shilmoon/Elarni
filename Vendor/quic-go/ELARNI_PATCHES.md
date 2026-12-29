@@ -28,6 +28,13 @@ build for and for Go versions older than `go.mod` asks for.
   `Conn.PingSent` also tells when the PING was written. One the socket refused is queued again after
   50 ms (`pingRetryDelay`): at once, the refused packets filled the congestion window, and nothing
   new went out when the network was back. Tests: `ping_sent_test.go`, `ping_tracking_test.go`.
+- `framer.go` (`resettablePayload`): the packet of a `PingSent` PING is filled with PINGs to 43 bytes
+  or more. A server that has forgotten the connection answers smaller packets with nothing instead of
+  a stateless reset. Test: `ping_reset_test.go`.
+- `connection.go` (`triggerSending`), `framer.go` (`HasTrackedPing`): a `PingSent` PING leaves although
+  the congestion window is full, as the packet of a probe timeout does (RFC 9002, 7.5). Behind
+  unanswered data it waited for that timeout, whose distance doubles, so a check of a silent path asked
+  nothing, and old flows went on seconds after the path was back. Test: `ping_probe_test.go`.
 - `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_nobufs_{unix,windows}.go`,
   `sys_conn_netchange_{unix,windows}.go`: a send that fails with ENOBUFS (a full socket or
   interface queue, common on macOS and iOS) drops that packet instead of closing the connection.

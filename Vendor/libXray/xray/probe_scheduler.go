@@ -56,6 +56,10 @@ const (
 	maxProbeKeyBytes                   = 253
 	maxProbeReservePayloadBytes        = 16 * 1024
 	maxProbePermitIDBytes              = 128
+
+	// hostlessKeyPrefix and the tag are the key of an outbound that names no host. No host, name or
+	// address is one: NormalizeProbeKey refuses the colon.
+	hostlessKeyPrefix = "outbound:"
 )
 
 var (
@@ -932,9 +936,16 @@ func (s *ProbeScheduler) reserve(
 	if err := parent.Err(); err != nil {
 		return ProbeReserveResponse{}, cancelledBy(err)
 	}
+	if len(extraKeys) != 0 {
+		// The caller names what its probe dials, so the stand-in key of an outbound without a host
+		// would only make every probe reserved on that outbound wait for each other.
+		targetKeys = slices.DeleteFunc(slices.Clone(targetKeys), func(key string) bool {
+			return strings.HasPrefix(key, hostlessKeyPrefix)
+		})
+	}
 	keys := slices.Concat(targetKeys, extraKeys)
 	if len(keys) == 0 {
-		keys = []string{"outbound:" + tag}
+		keys = []string{hostlessKeyPrefix + tag}
 	}
 	keys = normalizeInternalProbeKeys(keys)
 	if len(keys) == 0 {
@@ -1460,7 +1471,7 @@ func normalizeInternalProbeKeys(raw []string) []string {
 		norm, ok := NormalizeProbeKey(k)
 		if !ok {
 			norm = strings.ToLower(strings.TrimSpace(k))
-			tag, internal := strings.CutPrefix(norm, "outbound:")
+			tag, internal := strings.CutPrefix(norm, hostlessKeyPrefix)
 			if !internal || !isPlainText(tag) || len(norm) > maxProbeKeyBytes {
 				continue
 			}
@@ -1829,7 +1840,7 @@ func buildOutboundProbeDescriptor(
 	}
 	slices.Sort(keys)
 	if len(keys) == 0 {
-		keys = []string{"outbound:" + cmp.Or(strings.ToLower(tag), "__default__")}
+		keys = []string{hostlessKeyPrefix + cmp.Or(strings.ToLower(tag), "__default__")}
 	}
 
 	return OutboundProbeDescriptor{

@@ -11,6 +11,33 @@ internal fun obj(vararg pairs: Pair<String, Any?>) = JSONObject().apply {
     pairs.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) }
 }
 internal fun JSONObject.copy() = JSONObject(toString())
+/** A copy of a whole catalog as [copy] makes one, without its text, except that the servers keep their `config` objects: those
+ *  are most of a catalog, and each copy of them took as much memory again. So nobody changes a stored server's `config`, or
+ *  anything in it, in place: a changed one is a new object ([Catalog.selectGroup]). */
+internal fun JSONObject.copySharingConfigs(): JSONObject = copyWith { key, value ->
+    if (key == "subscriptions" && value is JSONArray) value.copyWith { source ->
+        if (source is JSONObject) source.copyWith { list, nodes ->
+            if ((list == "nodes" || list == "hiddenNodes") && nodes is JSONArray) nodes.copyWith { node ->
+                if (node is JSONObject) node.copyWith { field, item -> if (field == "config" && item is JSONObject) item else copied(item) } else copied(node)
+            } else copied(nodes)
+        } else copied(source)
+    } else copied(value)
+}
+private inline fun JSONObject.copyWith(copy: (String, Any?) -> Any): JSONObject =
+    JSONObject().also { next -> keys().forEach { key -> next.put(key, copy(key, opt(key))) } }
+private inline fun JSONArray.copyWith(copy: (Any?) -> Any): JSONArray =
+    JSONArray().also { next -> for (index in 0 until length()) next.put(copy(opt(index))) }
+private fun copied(value: Any?): Any = when (value) {
+    is JSONObject -> value.copyWith { _, item -> copied(item) }
+    is JSONArray -> value.copyWith(::copied)
+    is String, is Boolean, is Int -> value
+    null, JSONObject.NULL -> JSONObject.NULL
+    // Text gives a number its smallest type, 60.0 becoming 60, and whatever else a caller stored its JSON.
+    else -> JSONArray(JSONArray().put(value).toString()).get(0)
+}
+/** [work], or `input_too_large` where the catalog does not fit the memory: an OutOfMemoryError is no Exception, so nothing that
+ *  undoes a change that failed would see it, and it would end the app and the tunnel with it. */
+internal inline fun <T> withinMemory(work: () -> T): T = try { work() } catch (error: OutOfMemoryError) { throw AppFailure("input_too_large", error) }
 internal fun JSONObject.objects(key: String): List<JSONObject> = optJSONArray(key)?.objects() ?: emptyList()
 internal fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
 internal fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }
@@ -174,13 +201,15 @@ object Native {
             "expectedRevision" to expectedRevision,
         ))
 
-    fun cancellable(method: String, payload: JSONObject): JSONObject {
+    /** [begin] looks once more whether [method] is still wanted, and throws when it is not: once the operation can be cancelled,
+     *  and before it runs. */
+    fun cancellable(method: String, payload: JSONObject, id: String = UUID.randomUUID().toString(), begin: () -> Unit = {},
+        call: (String, JSONObject) -> JSONObject = { name, request -> Native.call(name, request) }): JSONObject {
         val kind = kind(method)
-        val id = UUID.randomUUID().toString()
         val request = payload.copy().put("operationId", id)
         call("prepare$kind", request)
         operations[id] = method
-        try { return call(method, request) }
+        try { begin(); return call(method, request) }
         finally {
             operations.remove(id)
             runCatching { call("release$kind", obj("operationId" to id)) }
@@ -188,6 +217,9 @@ object Native {
     }
 
     private fun kind(method: String) = if (method == "ping") "Probe" else "Fetch"
+
+    /** Ends the operation [cancellable] runs as [id]. */
+    fun cancelOperation(id: String) { operations[id]?.let { method -> runCatching { call("cancel${kind(method)}", obj("operationId" to id)) } } }
 
     /** Ends the running operations: all of them, those of one [kind], or the calls of one [method]. */
     fun cancelOperations(kind: String? = null, method: String? = null) {

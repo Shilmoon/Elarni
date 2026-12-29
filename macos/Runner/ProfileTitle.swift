@@ -15,22 +15,25 @@ func probeKeys(outbound data: Data) -> Set<String> {
 }
 
 /// What a stored server keeps of one profileEndpoints reply, asked at import, refresh and edit so a snapshot asks the
-/// domain nothing: its probe lanes (`probeKeys`), and `xdns`: the outbound its transport summary describes (the
+/// domain nothing: its probe lanes (`probeKeys`), those of them that are hosts and addresses (`addressKeys`, all a test
+/// without a handshake shares with another), and `xdns`: the outbound its transport summary describes (the
 /// first) reaches its server through XDNS resolvers (role "xdnsResolver"), so its transport line says "DNS tunnel".
 /// Another outbound's resolvers (a hop's, a backup's) and an ordinary mKCP stream do not count. Empty lanes and no
 /// XDNS for a profile the domain rejects.
-func storedEndpointFacts(outbound data: Data) -> (probeKeys: Set<String>, xdns: Bool) {
-  guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ([], false) }
+func storedEndpointFacts(outbound data: Data) -> (probeKeys: Set<String>, addressKeys: Set<String>, xdns: Bool) {
+  guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ([], [], false) }
   return storedEndpointFacts(reply: endpointManifest(outbound: root))
 }
 
-private func storedEndpointFacts(reply: [String: Any]?) -> (probeKeys: Set<String>, xdns: Bool) {
-  let lanes = reply?["probeLanes"] as? [String] ?? []
+private func storedEndpointFacts(reply: [String: Any]?) -> (probeKeys: Set<String>, addressKeys: Set<String>, xdns: Bool) {
+  func hashed(_ field: String) -> Set<String> {
+    Set((reply?[field] as? [String] ?? []).filter { !$0.isEmpty }.map(probeFingerprint))
+  }
   let endpoints = reply?["endpoints"] as? [[String: Any]] ?? []
   let xdns = endpoints.contains {
     $0["role"] as? String == "xdnsResolver" && ($0["addressPath"] as? String)?.hasPrefix("/outbounds/0/") == true
   }
-  return (Set(lanes.filter { !$0.isEmpty }.map(probeFingerprint)), xdns)
+  return (hashed("probeLanes"), hashed("probeAddressLanes"), xdns)
 }
 
 private func endpointManifest(outbound root: [String: Any]) -> [String: Any]? {

@@ -173,7 +173,8 @@ object WiFiRule {
     }
 
     private suspend fun joined(app: ElarniApplication, network: Network) {
-        val trusted = Catalog(app.repository.state.value.catalog).settings.strings("trustedWiFiNetworks")
+        val settings = Catalog(app.repository.state.value.catalog).settings
+        val trusted = settings.strings("trustedWiFiNetworks")
         // Network handles repeat after a restart; the boot count tells the joins apart.
         val join = "${android.provider.Settings.Global.getInt(app.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 0)}:${network.networkHandle}"
         val seen = app.getSharedPreferences("wifi-rule", Context.MODE_PRIVATE)
@@ -187,7 +188,10 @@ object WiFiRule {
             is Ssid.Named -> read.name
         }
         seen.edit().putString("join", join).apply()
-        if (connects(name, trusted)) app.control(ACTION_CONNECT)
+        // Android runs one VPN at a time, and a start by this rule would end another app's. The join counts as seen: like
+        // a Disconnect, that choice holds on this network, also when the other VPN restarts.
+        val taken = Repository.vpnTaken(ElarniVpnService.foreignVpn(app), settings)
+        if (connects(name, trusted) && !taken) app.control(ACTION_CONNECT, asked = false)
     }
 
     /** A Wi-Fi name as Android gives it: the name, the network gone while reading, or a name it keeps hidden. */

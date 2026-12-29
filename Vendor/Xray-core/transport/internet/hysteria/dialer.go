@@ -42,6 +42,8 @@ type client struct {
 	moves   int           // socket path changes so far
 	backoff internet.RedialBackoff
 	refused bool // the server refused the dial that the latest step follows
+
+	replacement internet.CarrierReplacement // of a current connection that stopped passing packets
 }
 
 // connection is one QUIC connection of a client.
@@ -54,6 +56,7 @@ type connection struct {
 	idleAfter time.Time                  // once retired, when it may close for having nothing open
 	route     func() internet.RouteState // whether its server can be reached now; nil: unknown
 	watch     internet.CarrierWatch      // its check after network changes
+	doubt     *internet.CarrierDoubt     // whether it still passes packets while it takes new flows
 }
 
 // dialing is the dial that callers without a connection share. After a failed dial the next one
@@ -87,6 +90,7 @@ func (c *connection) idle() bool {
 // deadline and waits for it, and the packet conn of a dialerProxy ignores deadlines, so closing the
 // transport first would wait until the tunnel under it ended on its own. Callers must not hold c.lock.
 func (c *connection) close() {
+	c.doubt.Stop()
 	c.CloseWithError(closeErrCodeOK, "")
 	c.pktConn.Close()
 	c.tr.Close()
@@ -115,6 +119,7 @@ func (c *connection) carrier() internet.CarrierProbe {
 		Done:       c.Context().Done(),
 		Fail:       c.close,
 		StallFails: true,
+		Quic:       true,
 	}
 }
 
@@ -285,7 +290,16 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	// Elarni: in a gap without any network, failed sends past quic-go's grace no longer close the
 	// connection; its idle timeout still does if no network comes.
 	conn.SetNetworkGapHold(func() bool { return route() == internet.RouteMissing })
-	return &connection{Conn: conn, tr: tr, pktConn: pktConn, udpSM: udpSM, route: route}, nil
+	return (&connection{Conn: conn, tr: tr, pktConn: pktConn, udpSM: udpSM, route: route}).doubted(), nil
+}
+
+// doubted starts the watch for a connection that stops passing packets.
+func (c *connection) doubted() *connection {
+	c.doubt = internet.NewCarrierDoubt(c.carrier(), func() time.Duration { return c.ConnectionStats().SmoothedRTT })
+	if c.udpSM != nil {
+		c.udpSM.sent = c.doubt.Sent
+	}
+	return c
 }
 
 func (c *client) unlock() {
@@ -296,6 +310,7 @@ func (c *client) unlock() {
 // which neither caller's cancellation ends. After a failed dial the next one waits for its step
 // (see waitForStep); a caller that gave up starts no dial.
 func (c *client) open(ctx context.Context, open func(*connection, context.Context) (stat.Connection, error)) (stat.Connection, error) {
+	c.replaceFrozen(ctx)
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -331,6 +346,44 @@ func (c *client) open(ctx context.Context, open func(*connection, context.Contex
 	}
 	c.unlock()
 	return c.await(ctx, d, open)
+}
+
+// replaceFrozen has the current connection replaced if it stopped passing packets, and waits for that no longer
+// than it makes sense (see internet.CarrierReplacement).
+func (c *client) replaceFrozen(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case c.lock <- struct{}{}:
+	}
+	conn := c.current
+	c.unlock()
+	if conn != nil && conn.active() && conn.doubt.Frozen() {
+		c.replacement.Do(ctx, conn.doubt, func() error { return c.replace(ctx, conn) })
+	}
+}
+
+// replace dials the connection that takes over from frozen, which stopped passing packets. It is a dial like
+// any other, so that flows which find frozen closed meanwhile share it.
+func (c *client) replace(ctx context.Context, frozen *connection) error {
+	c.lock <- struct{}{}
+	if c.current != frozen || c.forced {
+		c.unlock()
+		return nil
+	}
+	d := c.dialing
+	if d == nil {
+		if _, running := c.backoff.Step(); running {
+			c.unlock()
+			return errors.New("too early after a failed dial")
+		}
+		d = &dialing{done: make(chan struct{}), moves: c.moves}
+		c.dialing = d
+		c.start(ctx, d)
+	}
+	c.unlock()
+	<-d.done
+	return d.err
 }
 
 // waitForStep waits, with c locked, for d, the dial after the step that runs. Meanwhile the
@@ -514,6 +567,11 @@ func (c *client) complete(ctx context.Context, d *dialing, budget time.Duration)
 	case c.moves != d.moves:
 		c.retire(conn) // its socket may be on the old path: its callers use it, new streams dial again
 	default:
+		if frozen := c.current; frozen != nil { // it keeps its flows, unchecked: they go on if it is heard again
+			frozen.doubt.Stop()
+			frozen.idleAfter = time.Now().Add(probeBound)
+			c.retired = append(c.retired, frozen)
+		}
 		c.current = conn
 	}
 	if c.dialing == d {
@@ -543,6 +601,7 @@ func (conn *connection) openTCP(ctx context.Context) (stat.Connection, error) {
 		remote: conn.RemoteAddr(),
 
 		client:  true,
+		sent:    conn.doubt.Sent,
 		lock:    make(chan struct{}, 1),
 		release: func() { conn.streams.Add(-1) },
 	}, nil
@@ -592,6 +651,7 @@ func (c *client) moved() {
 // retire keeps conn for its open streams, and closes it if its path is there and the server stops
 // answering; without a route it waits for a network (see internet.CarrierWatch).
 func (c *client) retire(conn *connection) {
+	conn.doubt.Stop()
 	conn.idleAfter = time.Now().Add(probeBound)
 	c.retired = append(c.retired, conn)
 	conn.check()

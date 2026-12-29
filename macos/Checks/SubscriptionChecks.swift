@@ -361,8 +361,9 @@ struct SubscriptionChecks {
         try expect(facts.xdns == expected, "\(name) was \(expected ? "not " : "")stored as a DNS tunnel")
         // The same reply gives the probe lanes a stored server always had.
         try expect(facts.probeKeys == probeKeys(outbound: root), "\(name) changed its probe lanes")
+        try expect(facts.addressKeys.isSubset(of: facts.probeKeys), "\(name) stored an address that is no probe lane")
       }
-      try expect(storedEndpointFacts(outbound: Data("not json".utf8)) == ([], false), "unreadable bytes were a DNS tunnel")
+      try expect(storedEndpointFacts(outbound: Data("not json".utf8)) == ([], [], false), "unreadable bytes were a DNS tunnel")
     }
 
     try check("a snapshot names a stored DNS tunnel server and leaves every other server's map as it was") {
@@ -1077,6 +1078,7 @@ struct SubscriptionChecks {
     passed += try await batchChecks(directory: directory.appendingPathComponent("batch"))
     passed += try await deletionChecks(directory: directory.appendingPathComponent("deletion"), profile: vless)
     passed += try await revisionChecks(directory: directory.appendingPathComponent("revision"), profile: vless)
+    passed += try await compileTogetherChecks(directory: directory.appendingPathComponent("together"), profile: vless)
     passed += try reclamationChecks(directory: directory.appendingPathComponent("reclamation"))
     let localSecrets = MemorySecrets()
     let localDirectory = directory.appendingPathComponent("local")
@@ -2749,6 +2751,11 @@ struct SubscriptionChecks {
     // A persisted record uses its stored lanes without recomputing from the outbound.
     try expect(store.pacingKeys(nodeID: nodeID, outbound: [:]) == snapshotKeys,
       "persisted record did not reuse its stored probeKeys")
+    // A test without a handshake waits for the address alone, from the record as well.
+    let address: Set<String> = [probeFingerprint("192.0.2.1")]
+    try expect(Set(node(store)["probeAddressKeys"] as? [String] ?? []) == address && store.persistedAddressKeys(nodeID: nodeID) == address,
+      "the stored address lanes are not the server's address")
+    try expect(secrets.reads == 1, "the stored address lanes read the Keychain")
     // A legacy record saved before `probeKeys` existed keeps zero Keychain reads during snapshots,
     // yet derives full address+SNI lanes from the already-loaded outbound without an extra read.
     let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
@@ -2756,6 +2763,18 @@ struct SubscriptionChecks {
     var legacyJSON = try JSONSerialization.jsonObject(with: originalCatalogData) as! [String: Any]
     var legacySubs = legacyJSON["subscriptions"] as! [[String: Any]]
     var legacyNodes = legacySubs[0]["nodes"] as! [[String: Any]]
+    // Saved between the two: every lane, and none of them told to be an address.
+    legacyNodes[0].removeValue(forKey: "probeAddressKeys")
+    legacySubs[0]["nodes"] = legacyNodes
+    legacyJSON["subscriptions"] = legacySubs
+    try JSONSerialization.data(withJSONObject: legacyJSON).write(to: catalogFile)
+    let olderStore = try openStore()
+    _ = node(olderStore)
+    secrets.reads = 0
+    try expect(node(olderStore)["probeAddressKeys"] == nil && olderStore.persistedAddressKeys(nodeID: nodeID) == nil,
+      "a record without address lanes named some")
+    try expect(olderStore.persistedPacingKeys(nodeID: nodeID) == snapshotKeys && secrets.reads == 0,
+      "a record without address lanes lost its lanes or read the Keychain")
     legacyNodes[0].removeValue(forKey: "probeKeys")
     legacyNodes[0]["probeKey"] = "example.com"
     legacySubs[0]["nodes"] = legacyNodes
@@ -3523,6 +3542,70 @@ struct SubscriptionChecks {
       "a refresh queried a secret more than once: \((old + [inbound]).map { secrets.queries[$0] ?? 0 })")
     print("PASS a refresh reads each server's secret and the inbound credentials with one Keychain query")
     return 4
+  }
+
+  /// Servers under one set of rules are compiled in one request, and refused as each alone is.
+  static func compileTogetherChecks(directory: URL, profile: String) async throws -> Int {
+    let secrets = MemorySecrets(), alone = CompileLog(), requests = CompileLog()
+    let store = publishing(try memoryStore(directory, secrets))
+    var port = 1080
+    store.compileContext = { "port \(port)" }
+    let request: () -> SubscriptionStore.ServerRequest = {
+      let port = port
+      return { config, routes, _ in
+        requests.add(port)
+        var payload: [String: Any] = ["profile": config, "socksPort": port]
+        if let routes { payload["routes"] = routes }
+        return CompileRequest(operation: "compileProfile", payload: payload)
+      }
+    }
+    store.previewRequest = request
+    store.compilePreview = {
+      let prepare = request()
+      return { config, routes, preference in
+        let request = try prepare(config, routes, preference)
+        return { alone.add(0); return try RoutingDomainDecoder.request(request.operation, payload: request.payload) }
+      }
+    }
+    let links = (0..<300).map { profile.replacingOccurrences(of: "@", with: "@s\($0).") }
+    let id = try await store.registerProfiles(links.joined(separator: "\n"))
+    _ = try await store.refresh(id: id)
+    func refs() throws -> [String] {
+      try ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]).map { try store.outboundRef(nodeID: $0["id"] as! String) }
+    }
+    let route = #"{"Name":"Together","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
+    try store.routing.importProviderOn(route, subscriptionID: id)
+    /// The compiles of single servers and the error of a validation after a change of every config.
+    func validate() async throws -> (alone: Int, requests: Int, error: Error?) {
+      port += 1
+      let before = (alone.count, requests.count)
+      var failure: Error?
+      do { try await store.validate(store.uncheckedServers()) } catch { failure = error }
+      return (alone.count - before.0, requests.count - before.1, failure)
+    }
+    let all = try await validate()
+    try expect(try refs().count == 300 && all.error == nil && all.alone == 0 && all.requests == 2,
+      "300 servers took \(all.alone) compiles of one server and \(all.requests) requests: \(String(describing: all.error))")
+    try expect(try store.uncheckedServers().isEmpty, "a server compiled with others does not count as checked")
+    print("PASS validation compiles the servers of a subscription together")
+
+    // A server whose secret stayed on another device is passed over; one the compiler refuses fails with its own error.
+    let stored = try refs(), lost = "true:\(stored[3])", broken = "true:\(stored[270])"
+    let kept = (secrets.values[lost]!, secrets.values[broken]!)
+    secrets.values[lost] = nil
+    let missing = try await validate()
+    try expect(missing.error == nil && missing.alone == 0, "a lost secret refused the others: \(String(describing: missing.error))")
+    secrets.values[broken] = Data(#"{"outbounds":[{"protocol":"nope"}]}"#.utf8)
+    let refused = try await validate()
+    store.previewRequest = nil
+    let single = try await validate()
+    guard case RoutingStoreError.invalidImport? = refused.error, case RoutingStoreError.invalidImport? = single.error else {
+      throw Failure(message: "a refused server fails with \(String(describing: refused.error)), alone with \(String(describing: single.error))")
+    }
+    try expect(refused.alone == 1 && single.alone == 270, "\(refused.alone) and \(single.alone) servers were compiled alone")
+    (secrets.values[lost], secrets.values[broken]) = (kept.0, kept.1)
+    print("PASS a server refused among others fails the validation as it does alone")
+    return 2
   }
 
   static func reclamationChecks(directory: URL) throws -> Int {
@@ -5504,7 +5587,22 @@ struct SubscriptionChecks {
     _ = try await store.refresh(id: id, interactive: false)
     try expect(status() == "ready", "the refresh after a device ID reset failed")
     print("PASS a device reply is asked again an interval later, and at once after Reset device ID")
-    return 2
+
+    // A reset while the old ID's request is on its way: neither answer to it counts, and the refresh stays due.
+    for answer in ["baseline", "device_limit"] {
+      try await mode("held")
+      let old = Task { try await store.refresh(id: id, interactive: false) }
+      _ = try await URLSession.shared.data(from: fixture.appendingPathComponent("arrived"))
+      _ = try store.resetDeviceID(subscriptionID: id)
+      try await mode(answer)
+      do { _ = try await old.value; throw Failure(message: "the old device ID's answer (\(answer)) was stored for the new one") }
+      catch is CancellationError { }
+      try expect(status() == "ready" && store.dueSubscriptions() == [id], "the old device ID's answer (\(answer)) took the place of the new one's refresh")
+    }
+    try await mode("baseline")
+    _ = try await store.refresh(id: id, interactive: false)
+    print("PASS Reset device ID drops the scheduled refresh the old ID began")
+    return 3
   }
 
   static func refreshConcurrencyChecks(fixture: URL) async throws -> Int {
@@ -5547,7 +5645,7 @@ struct SubscriptionChecks {
     }
 
     blockNext = true
-    let owner = Task { try await store.refresh(id: id, interactive: false) }
+    let owner = Task { try await store.refresh(id: id) }
     _ = await enteredIterator.next()
     let cancelledWaiter = enqueue(format: "json")
     _ = await enqueuedIterator.next()
@@ -5564,15 +5662,19 @@ struct SubscriptionChecks {
     _ = await enteredIterator.next()
     let foreground = enqueue(format: "json")
     _ = await enqueuedIterator.next()
-    release!.resume()
-    let backgroundResult = try await automatic.value
+    // The user's refresh waits for neither the app's own nor its end.
     let foregroundResult = try await foreground.value
-    try expect(backgroundResult.warning == nil && foregroundResult.warning != nil,
-      "foreground format or interactive approval was replaced by the background result")
-    print("PASS queued foreground refresh retains its format and interactive approval")
+    try expect(foregroundResult.warning != nil, "a scheduled refresh replaced the user's format or approval")
+    let published = store.snapshot()["subscriptions"] as! [[String: Any]]
+    release!.resume()
+    do { _ = try await automatic.value; throw Failure(message: "a replaced scheduled refresh published") }
+    catch is CancellationError { }
+    try expect(NSArray(array: published).isEqual(to: store.snapshot()["subscriptions"] as! [[String: Any]]),
+      "a replaced scheduled refresh changed the catalog")
+    print("PASS the user's refresh replaces a scheduled one and keeps its format and approval")
 
     blockNext = true
-    let beforeApproval = Task { try await store.refresh(id: id, interactive: false) }
+    let beforeApproval = Task { try await store.refresh(id: id) }
     _ = await enteredIterator.next()
     let approved = enqueue(format: "json", challenge: foregroundResult.warning!.challenge)
     _ = await enqueuedIterator.next()
