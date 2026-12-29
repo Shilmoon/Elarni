@@ -3,9 +3,29 @@ import Darwin
 import Foundation
 import Network
 import NetworkExtension
+import SystemConfiguration
 
 // Server latency probes: TCP, ICMP and the libXray HTTP probe.
 extension TunnelMethodChannel {
+  /// Whether a tunnel other than Elarni's is up on this Mac. Its name stays out of reach: macOS tells a sandboxed app
+  /// neither which VPN configuration is connected nor whose the interface is. Nil when the system does not answer.
+  nonisolated static func anotherVPNRuns() -> Bool? {
+    let interfaces = SCDynamicStoreCopyMultiple(nil, nil, ["State:/Network/Interface/[^/]+/IPv[46]"] as CFArray) as? [String: [String: Any]]
+    return interfaces.map(anotherVPN)
+  }
+  /// The system keeps tunnels of its own (iCloud, a phone in development), which have only local IPv6 addresses.
+  nonisolated static func anotherVPN(in interfaces: [String: [String: Any]]) -> Bool {
+    interfaces.contains { key, value in
+      let name = key.split(separator: "/").dropLast().last ?? ""
+      guard ["utun", "ppp", "ipsec", "tun", "tap"].contains(where: name.hasPrefix) else { return false }
+      return (value["Addresses"] as? [String] ?? []).contains { address in
+        // Elarni's own tunnel (TunnelSettingsFactory).
+        guard !["192.0.2.2", "2001:db8::2"].contains(address) else { return false }
+        return address.contains(":") ? address.hasPrefix("2") || address.hasPrefix("3") : !address.hasPrefix("169.254.")
+      }
+    }
+  }
+
   func pingNode(arguments: [String: Any]) async throws -> [String: Any] {
     guard let nodeID = arguments["nodeId"] as? String,
           let pingProtocol = arguments["protocol"] as? String,

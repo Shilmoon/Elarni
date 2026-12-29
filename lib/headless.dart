@@ -987,6 +987,7 @@ const _payloadBearingHeadlessNoticeCodes = {
 
 const _knownHeadlessNoticeCodes = {
   ...supportIssueCodes,
+  'other_vpn_strict',
   'system_proxy_not_set',
   'other_vpn_blocked',
   'other_vpn_full_tunnel',
