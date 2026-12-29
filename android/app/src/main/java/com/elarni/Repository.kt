@@ -276,6 +276,8 @@ class Repository(private val app: ElarniApplication) {
             !lockdown && (splitDropped || keepDiscovery) -> false
             else -> null
         }
+        /** What the state says after another app took the VPN or kept it. */
+        private const val VPN_TAKEN = "vpn_revoked"
         /** Whether a foreign VPN observed during a non-explicit service start counts as `vpn_revoked` for the loaded
          *  [settings]: Local-Proxy mode (`xrayTunEnabled == false`) never claims Android's VPN slot and survives beside
          *  another VPN. */
@@ -1621,15 +1623,18 @@ class Repository(private val app: ElarniApplication) {
             catch (_: Exception) { state("failed"); throw AppFailure("foreground_start_denied") }
         }
     }
+    /** Whether the user did not ask for the connection being started: until it has its tunnel, each try leaves a VPN that
+     *  another app started meanwhile alone ([start]), which building the tunnel would end. */
+    private var yields = false
     /** Another app holds the VPN and nobody asked this one to take it: as after a revoke, under the lock. */
     private fun leaveToOtherVpn() {
         wakeResuming = false
         runCatching { automation.stop() }
         catalog.data.put("connectionIntent", false)
-        runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked")); state("disconnected")
+        runCatching { persist(catalog) }; revision++; report(AppFailure(VPN_TAKEN)); state("disconnected")
     }
     /** [untilOnline]: a start by boot or always-on, which waits for the network when its server cannot be looked up yet. */
-    suspend fun serviceStart(owner: ElarniVpnService, restart: Boolean, requestedGeneration: Long?, startId: Int, taken: Boolean, alwaysOn: Boolean, untilOnline: Boolean = false) {
+    suspend fun serviceStart(owner: ElarniVpnService, restart: Boolean, requestedGeneration: Long?, startId: Int, taken: Boolean, alwaysOn: Boolean, asked: Boolean, untilOnline: Boolean = false) {
         ready.await(); mutex.withLock {
             // Enabling always-on is a newer system request than an earlier in-app Stop or revoke.
             if (requestedGeneration == null && alwaysOn) stopRequested.set(false)
@@ -1649,6 +1654,7 @@ class Repository(private val app: ElarniApplication) {
                 if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
                 if (alwaysOn) { automation.intent = true; catalog.data.put("connectionIntent", true); edits++ }
                 if (!automation.intent) { owner.finish(startId); return }
+                yields = !asked && !alwaysOn
                 // A process the system killed while paused for sleep stays paused until the screen turns on.
                 if (restart && catalog.settings.optBoolean("disconnectOnSleep") && !app.getSystemService(android.os.PowerManager::class.java).isInteractive) {
                     automation.sleepChanged(true, Automation.clock()); wakeResuming = false; state("paused"); return
@@ -1688,6 +1694,7 @@ class Repository(private val app: ElarniApplication) {
             if (!wantsRecovery()) owner.finish(startId)
             return
         }
+        if (code(error) == VPN_TAKEN) { waiting = null; startRetry.reset(); leaveToOtherVpn(); owner.finish(startId); return }
         if (startWaits(untilOnline, catalog.providerGroup() != null, wantsRecovery(), StartRetry.retryable(error, offline = engine.physical() == null)) &&
             startRetry.failed(Automation.clock())) {
             waiting = WaitingStart(owner, startId); state("connecting"); return
@@ -1769,7 +1776,12 @@ class Repository(private val app: ElarniApplication) {
             if (route.string("assetRevision").isEmpty() || value.assetsStale(route.getString("id"))) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
-        engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }, networkGeneration = watch.generation) { check(generation) }
+        engine.start(value, keepTunnel, answers, decided = {
+            decision?.check()
+            if (yields && engine.service?.tunnelOpen != true && vpnTaken(ElarniVpnService.foreignVpn(app), value.settings)) throw AppFailure(VPN_TAKEN)
+            beforeStop()
+        }, networkGeneration = watch.generation) { check(generation) }
+        yields = false
         captureRevisionLabels(value, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L, exactInstall = true)
         resetSleepClock(running = true)
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
@@ -3226,7 +3238,8 @@ class Repository(private val app: ElarniApplication) {
                             currentCoroutineContext().ensureActive()
                             if (!dropped(error)) {
                                 check(generation)
-                                if (keptAfter(error)) {
+                                if (code(error) == VPN_TAKEN) { leaveToOtherVpn(); engine.service?.finish() }
+                                else if (keptAfter(error)) {
                                     wakeResuming = false
                                     state("connected")
                                     report(error)
