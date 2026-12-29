@@ -393,9 +393,7 @@ class ElarniVpnService : VpnService() {
         // the one after the system killed this process, must leave a VPN another app started meanwhile.
         // Repository.serviceStart re-evaluates xrayTunEnabled after the saved catalog finishes loading so
         // Local-Proxy mode survives a cold START_STICKY restart beside another VPN.
-        val foreignVpn = intent?.action != CONNECT && !alwaysOn && connectivity.allNetworks.any { network ->
-            connectivity.getNetworkCapabilities(network)?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && it.ownerUid != android.os.Process.myUid() } == true
-        }
+        val foreignVpn = intent?.action != CONNECT && !alwaysOn && foreignVpn(connectivity)
         try { foreground(vpn && !foreignVpn && prepare(this) == null) }
         catch (_: Exception) { app.repository.report(AppFailure("foreground_start_denied")); stopSelf(); return START_NOT_STICKY }
         val generation = intent?.takeIf { it.hasExtra(GENERATION) }?.getLongExtra(GENERATION, -1)
@@ -581,6 +579,10 @@ class ElarniVpnService : VpnService() {
         const val PENDING_CONNECT = "com.elarni.PENDING_CONNECT"
         const val EXTRA_PENDING_WORK = "pending_work"; const val EXTRA_PENDING_ACTION = "pending_action"
         const val GENERATION = "generation"; const val BOOT = "boot"
+        /** Whether another app's VPN is up. */
+        fun foreignVpn(connectivity: ConnectivityManager): Boolean = connectivity.allNetworks.any { network ->
+            connectivity.getNetworkCapabilities(network)?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && it.ownerUid != android.os.Process.myUid() } == true
+        }
         /** Starts this foreground service directly while a broadcast FGS exemption is still active (for Local Proxy connects). */
         internal fun startPendingConnect(context: Context, workKind: String, action: String = ACTION_CONNECT): Boolean =
             runCatching {

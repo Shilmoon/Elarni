@@ -1098,7 +1098,23 @@ class AndroidVpnE2E {
                 Thread.sleep(3000)
                 assertTrue("A restart took the VPN from another app", otherVpn())
                 assertNotEquals("connected", repo.state.value.connection)
+                // The start at boot and the one after an update.
+                runBlocking { repo.requestConnect(false) }
+                Thread.sleep(1000)
+                assertTrue("A start nobody asked for took the VPN from another app", otherVpn())
+                assertEquals("disconnected", repo.state.value.connection)
+                assertFalse(snapshot().data.optBoolean("connectionIntent"))
+                // Connect on untrusted Wi-Fi, which counts the network already joined as a new join.
+                joinedWiFi()
+                val seen = ui.activity.getSharedPreferences("wifi-rule", android.content.Context.MODE_PRIVATE)
+                seen.edit().clear().commit()
+                call("settings", obj("settings" to obj("connectOnUntrustedWiFi" to true, "trustedWiFiNetworks" to JSONArray())))
+                ui.waitUntil(15_000) { seen.getString("join", null) != null }
+                Thread.sleep(3000)
+                assertTrue("The Wi-Fi rule took the VPN from another app", otherVpn())
+                assertEquals("disconnected", repo.state.value.connection)
             } finally {
+                call("settings", obj("settings" to obj("connectOnUntrustedWiFi" to false)))
                 shell("am force-stop $other")
                 shell("appops set $other ACTIVATE_VPN default")
             }

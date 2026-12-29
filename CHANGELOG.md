@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 
+### Fixed
+
+- Android: Connect on untrusted Wi-Fi, launch at boot and the reconnect after an update leave another app's active VPN alone. They
+  used to end it, because Android runs one VPN at a time. Local Proxy mode starts as before.
+
 ## 0.8.1 - 2026-12-26
 
 ### Changed

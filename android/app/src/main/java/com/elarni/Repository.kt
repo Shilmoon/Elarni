@@ -1602,6 +1602,8 @@ class Repository(private val app: ElarniApplication) {
             check(generation)
             storageFailure?.let { throw AppFailure(it) }
             if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
+            // A start at boot or after an update leaves another app's VPN alone; prepare() below would already end it.
+            if (!manual && vpnTaken(ElarniVpnService.foreignVpn(app.getSystemService(android.net.ConnectivityManager::class.java)), catalog.settings)) { leaveToOtherVpn(); return@withLock }
             if (catalog.settings.optBoolean("xrayTunEnabled") && VpnService.prepare(app) != null) throw AppFailure("vpn_consent_required")
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
@@ -1617,6 +1619,13 @@ class Repository(private val app: ElarniApplication) {
                 .apply { if (boot) putExtra(ElarniVpnService.BOOT, true) }) }
             catch (_: Exception) { state("failed"); throw AppFailure("foreground_start_denied") }
         }
+    }
+    /** Another app holds the VPN and nobody asked this one to take it: as after a revoke, under the lock. */
+    private fun leaveToOtherVpn() {
+        wakeResuming = false
+        runCatching { automation.stop() }
+        catalog.data.put("connectionIntent", false)
+        runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked")); state("disconnected")
     }
     /** [untilOnline]: a start by boot or always-on, which waits for the network when its server cannot be looked up yet. */
     suspend fun serviceStart(owner: ElarniVpnService, restart: Boolean, requestedGeneration: Long?, startId: Int, taken: Boolean, alwaysOn: Boolean, untilOnline: Boolean = false) {
@@ -1635,12 +1644,7 @@ class Repository(private val app: ElarniApplication) {
                 if (restart && !automation.intent && !alwaysOn) { owner.finish(startId); return }
                 // Another app took the VPN while this process was gone: as after a revoke, this app no longer wants it.
                 // Re-evaluated after ready.await() so Local-Proxy mode survives beside another VPN on cold START_STICKY restarts.
-                if (vpnTaken(taken, catalog.settings)) {
-                    wakeResuming = false
-                    runCatching { automation.stop() }
-                    catalog.data.put("connectionIntent", false)
-                    runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked")); state("disconnected"); owner.finish(startId); return
-                }
+                if (vpnTaken(taken, catalog.settings)) { leaveToOtherVpn(); owner.finish(startId); return }
                 if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
                 if (alwaysOn) { automation.intent = true; catalog.data.put("connectionIntent", true); edits++ }
                 if (!automation.intent) { owner.finish(startId); return }
