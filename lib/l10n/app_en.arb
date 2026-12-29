@@ -928,6 +928,7 @@
       }
     }
   },
+  "otherVpnStrict": "Another VPN is connected, and the Strict kill switch blocks it. To use both, set the kill switch to Standard or Off.",
   "otherVpnFullTunnel": "{name} takes all traffic, and so does Elarni. Two VPNs cannot both do that: sites or the network of {name} may stop opening. Set {name} to carry only its own network, or disconnect one of the two.",
   "@otherVpnFullTunnel": {
     "placeholders": {

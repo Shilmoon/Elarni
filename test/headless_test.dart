@@ -2718,6 +2718,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
                 'PrivateSub',
                 'other_vpn_blocked:FixtureVPN',
                 'other_vpn_full_tunnel:OtherClient',
+                'other_vpn_strict',
                 'per_app_target_chained_kept:["FixtureApp"]',
                 'per_app_target_chained:["SecretApp"]',
                 'system_proxy_not_set:10891',
@@ -2728,6 +2729,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             expect(lines, [
               'notice: other_vpn_blocked',
               'notice: other_vpn_full_tunnel',
+              'notice: other_vpn_strict',
               'notice: per_app_target_chained_kept',
               'notice: per_app_target_chained',
               'notice: system_proxy_not_set',

@@ -76,14 +76,22 @@ even in a `groups` release build.
 | iOS unit tests | `sh scripts/check-ios --unit <simulator-udid>` | `legacy`/`fixed`/`groups` checkpoints, old core/helper F7 closure, live selection, `StorageFailure.unsupportedVersion`, v1/v2 catalog rollback |
 | Android JVM + AndroidTest compile | `android/gradlew -p android :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin --no-daemon` | `PolicyQualificationTest` (`LEGACY`/`FIXED`/`GROUPS`, old-library closure, live controller gating, v1/v2 rollback) and `AndroidVpnE2E` compilation |
 
+### Measured on devices (December 2026, `groups` build of 6760d1de1)
+
+- **iPhone 17 Pro Max, iOS 27.3.1:** the extension's memory with the largest allowed policy set and full rule files stayed at
+  43-45 MB with 200 connections, against 47-48 MB without a policy, and iOS never ended it. Group switches, edits, dead servers,
+  Wi-Fi off and on, and 5 minutes locked passed. Another VPN app takes the tunnel over completely, and Elarni takes it back.
+- **OnePlus 12:** rules and groups passed; another VPN app takes the tunnel over completely.
+- **macOS 27.3 beside a WireGuard split tunnel:** rules and groups passed in both start orders, on both backends, with the kill
+  switch at Standard. Strict blocks the other VPN ([OTHER_VPNS.md](OTHER_VPNS.md)).
+
 ### Unmeasured external-host combinations
 
 The following hardware- or privilege-gated checks require dedicated hosts and are **not** certified
 by deterministic CI or simulator runs alone:
 
-- **Physical iOS device memory gate (Plan §5.4):** peak and steady-state `phys_footprint <= 40 MiB`
-  (plus Go heap, sockets, FDs, goroutines, Wi-Fi ↔ cellular handoff, and background/wake cleanup)
-  must be measured on signed real iOS hardware before promoting a `groups` release.
+- **Physical iOS device memory gate (Plan §5.4):** the measured footprint above is over the plan's `phys_footprint <= 40 MiB`
+  above about 175 held connections, with and without a policy, so the bound needs a decision. Wi-Fi ↔ cellular handoff is still unmeasured.
 - **Disposable macOS system extension suite:** `python3 scripts/check-extension --disposable-machine --fixture <file> --case policy-routing`
   on an Apple Silicon test Mac with signed PacketTunnel (`nativeTun2Proxy` and `xrayTun`).
 - **Elevated Windows VPN suite:** `python scripts/check-windows-vpn --case policy-fixed --case policy-ipc`
@@ -93,8 +101,7 @@ by deterministic CI or simulator runs alone:
 - **Android emulator / physical device VPN E2E:** `scripts/check-android --case vpn` runs
   `com.elarni.AndroidVpnE2E`, with the group switch, the socket protection and the backup rollback.
   Doze, network handoff, lockdown and UID overlap under policy routing need a device.
-- **Split-VPN coexistence under policy routing:** running beside another VPN (Tailscale, WireGuard,
-  OpenVPN) on macOS, iOS, and Android; see [OTHER_VPNS.md](OTHER_VPNS.md).
+- **Split-VPN coexistence under policy routing on macOS:** Tailscale and OpenVPN; see [OTHER_VPNS.md](OTHER_VPNS.md).
 
 ## Forward migration and safe binary rollback
 

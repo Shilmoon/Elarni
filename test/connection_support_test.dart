@@ -59,6 +59,8 @@ void main() {
         'Another program keeps changing the system proxy, so Elarni left it. Apps that follow the system proxy may not use the VPN. Use VPN mode, or stop the other program.',
     'other_vpn_blocked:Tailscale':
         'The kill switch blocks Tailscale: nothing gets through it while Elarni is connected. To use both, turn the kill switch off.',
+    'other_vpn_strict':
+        'Another VPN is connected, and the Strict kill switch blocks it. To use both, set the kill switch to Standard or Off.',
     'other_vpn_full_tunnel:office':
         'office takes all traffic, and so does Elarni. Two VPNs cannot both do that: sites or the network of office may stop opening. Set office to carry only its own network, or disconnect one of the two.',
     'storage_unavailable':

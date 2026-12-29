@@ -3396,6 +3396,7 @@ struct NativeControlChecks {
     await record("restoringSwitchCheck") { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("restoringSwitchEdgeCasesCheck") { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("otherVPNUnderStrictCheck") { try await otherVPNUnderStrictCheck(store: store, defaults: defaults, plan: candidate) }
     await record("perAppTargetUnresolvedCheck") { try await perAppTargetUnresolvedCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stateDuringAutomaticWorkCheck") { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
     await record("waitingChangeCheck") { try await waitingChangeCheck(store: store, defaults: defaults, plan: candidate) }
@@ -4745,6 +4746,37 @@ struct NativeControlChecks {
       throw Failure(message: "resolution recovery did not reset perAppTargetUnresolved notice tracking: \(messenger.notices)")
     }
     print("PASS per_app_target_unresolved is emitted once per (instanceID, generation, configurationDigest) and resets on disconnect or recovery")
+  }
+
+  /// Under the Strict kill switch another VPN carries nothing: the user is told once while that lasts, and not under the
+  /// levels that let it work.
+  static func otherVPNUnderStrictCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
+    func interface(_ name: String, _ address: String) -> [String: [String: Any]] {
+      ["State:/Network/Interface/\(name)/IPv4": ["Addresses": [address]]]
+    }
+    let own = interface("utun4", "192.0.2.2").merging(interface("en0", "198.51.100.7")) { $1 }
+    guard !TunnelMethodChannel.anotherVPN(in: own), !TunnelMethodChannel.anotherVPN(in: interface("utun6", "169.254.7.7")),
+          ["utun5", "ppp0", "ipsec0"].allSatisfy({ name in
+            TunnelMethodChannel.anotherVPN(in: own.merging(interface(name, "198.51.100.9")) { $1 })
+          }) else { throw Failure(message: "another VPN's interface was not told from Elarni's and the system's") }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: plan)
+    manager.fixtureSession.providerState = "connected"
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    var runs = true
+    controller.otherVPNRuns = { runs }
+    _ = try await messenger.call("state")
+    guard messenger.notices.isEmpty else { throw Failure(message: "told of another VPN without Strict: \(messenger.notices)") }
+    manager.protocolConfiguration?.includeAllNetworks = true
+    for step in [true, true, false, true] {
+      runs = step
+      _ = try await messenger.call("state")
+    }
+    guard messenger.notices == ["other_vpn_strict", "other_vpn_strict"] else {
+      throw Failure(message: "another VPN under Strict is told once while it lasts: \(messenger.notices)")
+    }
+    print("PASS another VPN that the Strict kill switch cuts off is told once while it lasts")
   }
 
   // Settings hide the test URL for TCP and ICMP, so the app sends it empty.

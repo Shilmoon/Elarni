@@ -9,6 +9,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - A provider can suggest per-app routing with Happ's `per-app-proxy` headers or `#` lines, on Windows, macOS, Linux and Android. Home
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
+- macOS: Elarni says when another VPN is connected and the Strict kill switch blocks it. Standard and Off leave the other VPN working.
 
 ## 0.8.1 - 2026-12-26
 
