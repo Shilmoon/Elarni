@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type XmuxConn interface {
@@ -39,6 +41,12 @@ type XmuxClient struct {
 
 	closeOnce sync.Once
 	onClose   func()
+}
+
+// frozen reports whether the connection stopped passing packets, where the transport can tell.
+func (c *XmuxClient) frozen() bool {
+	f, ok := c.XmuxConn.(interface{ frozen() bool })
+	return ok && f.frozen()
 }
 
 // warm reports whether the connection is up, or dialed ahead and waiting, where the
@@ -127,6 +135,9 @@ type XmuxManager struct {
 	// preDial starts a connection's handshake without a request, or returns nil
 	// where the transport cannot.
 	preDial func(context.Context, XmuxConn) *done.Instance
+
+	// Elarni: replacement spaces the connections that take over from frozen ones.
+	replacement internet.CarrierReplacement
 }
 
 func NewXmuxManager(xmuxConfig *XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
@@ -251,10 +262,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 				", leftUsage = ", xmuxClient.leftUsage,
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
-			m.trackRetired(xmuxClient) // Elarni: before NotUsed, which lets the last session close and untrack it
-			xmuxClient.NotUsed.Store(true)
-			removed = append(removed, xmuxClient)
-			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
+			removed = append(removed, m.remove(xmuxClient))
 		} else {
 			i++
 		}
@@ -289,6 +297,32 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 		return m.newXmuxClient(realtime), removed
 	}
 
+	// Elarni: new sessions keep off connections that stopped passing packets. Those keep their places in the pool,
+	// for they may be heard again, until another one is up and, if their leaving makes room for a dial, that may start.
+	add := m.newXmuxClient
+	passing := slices.DeleteFunc(slices.Clone(pool), (*XmuxClient).frozen)
+	if len(passing) < len(pool) {
+		add = m.newReplacement
+	}
+	if len(passing) == 0 {
+		if create && m.replacement.Allow() {
+			errors.LogDebug(ctx, "XMUX: creating xmuxClient because no connection passes packets, xmuxClients = ", len(pool), ", realtime = ", realtime)
+			return add(realtime), removed
+		}
+	} else if len(passing) < len(pool) {
+		room := len(passing) < int(connections)
+		if create && slices.ContainsFunc(passing, (*XmuxClient).warm) && (!room || m.replacement.Allow()) {
+			for _, xmuxClient := range slices.Clone(pool) { // pool may be m.xmuxClients, which remove changes
+				if !slices.Contains(passing, xmuxClient) {
+					removed = append(removed, m.remove(xmuxClient))
+				}
+			}
+		} else {
+			connections = min(connections, int32(len(passing)))
+		}
+		pool = passing
+	}
+
 	limit := m.concurrency
 	if m.sessionLimit > 0 && (limit <= 0 || limit > m.sessionLimit) {
 		limit = m.sessionLimit
@@ -312,7 +346,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 
 	if create && connections > 0 && len(pool) < int(connections) {
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConnections was not hit, xmuxClients = ", len(pool), ", realtime = ", realtime)
-		fresh := m.newXmuxClient(realtime)
+		fresh := add(realtime)
 		// The flow takes a warm connection, if one is free, while the new one does its handshake.
 		if len(candidates) > 0 && quiet(candidates[0]) && candidates[0].warm() && m.preDial != nil && m.preDial(ctx, fresh.XmuxConn) != nil {
 			return pick(candidates), removed
@@ -325,9 +359,26 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 			return nil, removed
 		}
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = ", len(pool), ", realtime = ", realtime)
-		return m.newXmuxClient(realtime), removed
+		return add(realtime), removed
 	}
 	return pick(candidates), removed
+}
+
+// newReplacement is newXmuxClient beside a connection that stopped passing packets.
+func (m *XmuxManager) newReplacement(realtime bool) *XmuxClient {
+	xmuxClient := m.newXmuxClient(realtime)
+	if p, ok := xmuxClient.XmuxConn.(interface{ persist() }); ok {
+		p.persist()
+	}
+	return xmuxClient
+}
+
+// remove takes xmuxClient out of use for new sessions.
+func (m *XmuxManager) remove(xmuxClient *XmuxClient) *XmuxClient {
+	m.trackRetired(xmuxClient) // Elarni: before NotUsed, which lets the last session close and untrack it
+	xmuxClient.NotUsed.Store(true)
+	m.xmuxClients = slices.DeleteFunc(m.xmuxClients, func(c *XmuxClient) bool { return c == xmuxClient })
+	return xmuxClient
 }
 
 // preferred returns the clients that pass keep, or all of them if none does.

@@ -391,6 +391,15 @@ final class DesktopProxy {
         })
       >{};
   final _refreshBackoff = <String, ({DateTime until, int failures})>{};
+  // The refresh that is due and downloads now; it holds nothing (_refreshDue).
+  _Download? _download;
+  // The sweep of unused geofiles that runs, and whether one is still owed:
+  // none may start while a download puts files there no profile names yet.
+  Future<void>? _sweeping;
+  bool _sweepOwed = false;
+  // How often a tunnel began to start, came up, failed or stopped: a download
+  // that broke across such a change says nothing about its provider.
+  int _tunnelChanges = 0;
   // Subscriptions whose scheduled refresh met a risky answer since their last
   // update; each is announced once.
   final _reviewNoticed = <String>{};
@@ -512,6 +521,7 @@ final class DesktopProxy {
   set _state(String value) {
     if (_currentState == value) return;
     _currentState = value;
+    if (value != 'disconnected' && value != 'prepared') _tunnelChanges++;
     _lastReportedLiveness = value == 'connected' ? _reportedLiveness : null;
     if (value == 'disconnected' || value == 'prepared') _otherVPNs.rest();
     if (!_disposed) {
@@ -942,16 +952,20 @@ final class DesktopProxy {
     if (!(Platform.isWindows || Platform.isLinux) ||
         _storageLost ||
         _disposed ||
-        _catalog == null)
+        _catalog == null ||
+        _download?.files == true)
       return null;
+    _sweepOwed = false;
     try {
-      final result = await _native('retireRoutingAssets', {
+      final sweep = _native('retireRoutingAssets', {
         'keep': _catalog!.routes
             .map((route) => route['assetRevision'])
             .whereType<String>()
             .toSet()
             .toList(),
       });
+      _sweeping = sweep.then((_) {}, onError: (Object _) {});
+      final result = await sweep;
       return switch (result['root']) {
         final String root when root.isNotEmpty => root,
         _ => null,
@@ -986,16 +1000,10 @@ final class DesktopProxy {
   // whether the compiler refuses a server (N-7): hidden servers too, and
   // where a per-app server is gone or the policy cannot be resolved, the
   // context without it, which still refuses a server's own config.
-  static Iterable<
-    ({
-      CatalogMap node,
-      Object? assetRevision,
-      CatalogMap? context,
-      String? error,
-      String dependencyKey,
-    })
-  >
-  _compileInputs(DesktopCatalog catalog, {bool checking = false}) sync* {
+  static Iterable<_CompileInput> _compileInputs(
+    DesktopCatalog catalog, {
+    bool checking = false,
+  }) sync* {
     final settings = catalog.settings, assignments = catalog.assignments;
     final routes = {for (final route in catalog.routes) route['id']: route};
     final contexts = <String, ({CatalogMap? context, String? error})>{};
@@ -1085,8 +1093,8 @@ final class DesktopProxy {
     () => _withDomain(path, (request) => request(operation, payload)),
   );
 
-  // Display names are left out, as in a server's identity, so a provider
-  // renaming a server does not make it another one.
+  // The servers among [nodeIds] with a digest of what each compiles to. The
+  // first one that is refused, in the catalog's order, fails them all.
   static Future<Map<String, String>> _digestsOff(
     String path,
     CompileSource source,
@@ -1095,21 +1103,12 @@ final class DesktopProxy {
     () => _withDomain(
       path,
       (request) => {
-        for (final input in _compileInputs(
-          _workerCatalog(source, request),
-        ))
-          if (nodeIds.contains(input.node['id']))
-            input.node['id']! as String: sha256
-                .convert(
-                  utf8.encode(
-                    DesktopCatalog.identity(
-                      jsonDecode(
-                        _compileIn(request, input.context!, input.node),
-                      ),
-                    ),
-                  ),
-                )
-                .toString(),
+        for (final MapEntry(:key, :value) in _compileAll(
+          request,
+          _compileInputs(_workerCatalog(source, request)),
+          nodeIds,
+        ).entries)
+          key: value is String ? value : throw value,
       },
     ),
   );
@@ -1124,22 +1123,106 @@ final class DesktopProxy {
   ) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String, String>{};
-      for (final input in _compileInputs(
-        _workerCatalog(source, request),
-        checking: true,
-      )) {
-        if (input.context == null || !nodeIds.contains(input.node['id']))
-          continue;
-        try {
-          _compileIn(request, input.context!, input.node);
-        } on PlatformException catch (error) {
-          if (!compilerRefused(error)) rethrow;
-          refused[input.node['id']! as String] = error.code;
-        }
+      for (final MapEntry(:key, :value) in _compileAll(
+        request,
+        _compileInputs(_workerCatalog(source, request), checking: true),
+        nodeIds,
+      ).entries) {
+        if (value is! PlatformException) continue;
+        if (!compilerRefused(value)) throw value;
+        refused[key] = value.code;
       }
       return refused;
     }),
   );
+
+  // How many servers one request compiles.
+  static const _compileBatch = 256;
+
+  // What the compiler makes of each server of [inputs] among [nodeIds], in
+  // their order: a digest of its config, or the PlatformException that refuses
+  // it. Servers with one context are compiled together.
+  static Map<String, Object> _compileAll(
+    DomainRequest request,
+    Iterable<_CompileInput> inputs,
+    Set<String> nodeIds,
+  ) {
+    final results = <String, Object>{};
+    final groups = Map<CatalogMap, List<CatalogMap>>.identity();
+    for (final (:node, assetRevision: _, :context, error: _, dependencyKey: _)
+        in inputs) {
+      final id = node['id']! as String;
+      if (context == null || !nodeIds.contains(id)) continue;
+      results[id] = ''; // Its place in the order.
+      (groups[context] ??= []).add(node);
+    }
+    for (final MapEntry(key: context, value: nodes) in groups.entries) {
+      for (var at = 0; at < nodes.length; at += _compileBatch) {
+        final batch = nodes.skip(at).take(_compileBatch).toList();
+        for (final (index, result)
+            in _compileTogether(request, context, batch).indexed) {
+          results[batch[index]['id']! as String] = result;
+        }
+      }
+    }
+    return results;
+  }
+
+  static List<Object> _compileTogether(
+    DomainRequest request,
+    CatalogMap context,
+    List<CatalogMap> nodes,
+  ) {
+    // The rules of a policy name servers, so nothing is shared.
+    if (context['policyVersion'] == null) {
+      try {
+        final reply = request('compileDigests', {
+          'shared': context,
+          'profiles': [for (final node in nodes) node['config']],
+        });
+        return [
+          for (final server in catalogList(reply['servers']))
+            server['digest'] ??
+                _named(
+                  request,
+                  context,
+                  _domainError(
+                    'compileProfile',
+                    ElarniDomainFfi.failure(
+                      server['status']! as int,
+                      catalogMap(server['error'] ?? const {}),
+                    ),
+                  ),
+                ),
+        ];
+      } on PlatformException {
+        // One server can fail the whole request, such as one nested too deep
+        // to read: the others are compiled without it.
+        if (nodes.length > 1) {
+          final half = nodes.length ~/ 2;
+          return [
+            ..._compileTogether(request, context, nodes.sublist(0, half)),
+            ..._compileTogether(request, context, nodes.sublist(half)),
+          ];
+        }
+      }
+    }
+    return [
+      for (final node in nodes)
+        () {
+          try {
+            // Display names are left out, as in a server's identity, so a
+            // provider renaming a server does not make it another one.
+            final config = DesktopCatalog.identity(
+              jsonDecode(_compileIn(request, context, node)),
+            );
+            return sha256.convert(utf8.encode(config)).toString();
+          } on PlatformException catch (error) {
+            return error;
+          }
+        }(),
+    ];
+  }
 
   // The config of a tunnel whose core may move to [backups] by itself, and
   // under "failover" what the compiler made of them (corePlan reads it), plus
@@ -1160,6 +1243,31 @@ final class DesktopProxy {
       );
     }),
   );
+
+  // What profileEndpoints says of the config [nodeId] compiles to. One worker
+  // does both: a config can hold a route of megabytes, which nobody else reads.
+  static Future<CatalogMap> _compiledEndpointsOff(
+    String path,
+    CompileSource source,
+    String nodeId,
+  ) => Isolate.run(
+    () => _withDomain(path, (request) {
+      final catalog = _workerCatalog(source, request);
+      final compiled = _compileWith(request, catalog, catalog.node(nodeId));
+      return request(
+        'profileEndpoints',
+        _endpointsOf(
+          compiled['configUtf8']! as String,
+          compiled['policyManifest'],
+        ),
+      );
+    }),
+  );
+
+  static CatalogMap _endpointsOf(String config, Object? policyManifest) =>
+      policyManifest is Map
+      ? {'configUtf8': config, 'policyManifest': policyManifest}
+      : {'config': jsonDecode(config)};
 
   static DesktopCatalog _workerCatalog(
     CompileSource source,
@@ -1201,12 +1309,17 @@ final class DesktopProxy {
         'operation': operation,
         'payload': payload,
       });
-    } on PerAppTargetChained {
-      throw desktopError('per_app_target_chained');
     } on Object catch (error) {
-      throw desktopError(domainFailureCode(operation, error));
+      throw _domainError(operation, error);
     }
   }
+
+  static PlatformException _domainError(String operation, Object error) =>
+      desktopError(
+        error is PerAppTargetChained
+            ? 'per_app_target_chained'
+            : domainFailureCode(operation, error),
+      );
 
   static TunnelSettings _nodeSettings(
     DesktopCatalog catalog,
@@ -1268,8 +1381,7 @@ final class DesktopProxy {
     CatalogMap node,
   ) => _compileReply(request, context, node)['configUtf8']! as String;
 
-  // The compiler turns on the counters the tunnel reads. It refuses a chained
-  // per-app server without naming its rules, so they are named here.
+  // The compiler turns on the counters the tunnel reads.
   static CatalogMap _compileReply(
     DomainRequest request,
     CatalogMap context,
@@ -1286,15 +1398,25 @@ final class DesktopProxy {
       return reply;
     } on PlatformException catch (error) {
       if (error.code != 'per_app_target_chained') rethrow;
-      throw desktopError(
-        'per_app_target_chained',
-        missing: DesktopCatalog.chainedPerAppTargets(
-          catalogList(catalogMap(context['runtime'])['perAppTargets']),
-          domain: request,
-        ),
-      );
+      throw _named(request, context, error);
     }
   }
+
+  // The compiler refuses a chained per-app server without naming its rules, so
+  // they are named here.
+  static PlatformException _named(
+    DomainRequest request,
+    CatalogMap context,
+    PlatformException refusal,
+  ) => refusal.code != 'per_app_target_chained'
+      ? refusal
+      : desktopError(
+          'per_app_target_chained',
+          missing: DesktopCatalog.chainedPerAppTargets(
+            catalogList(catalogMap(context['runtime'])['perAppTargets']),
+            domain: request,
+          ),
+        );
 
   // Pure-Dart tests that pass a placeholder [domainPath] without [domainSync]
   // ask recoveryDomainOverride, which is always null in production.
@@ -1858,6 +1980,15 @@ String domainFailureCode(String operation, Object error) {
   };
 }
 
+// A server and what it compiles from (DesktopProxy._compileInputs).
+typedef _CompileInput = ({
+  CatalogMap node,
+  Object? assetRevision,
+  CatalogMap? context,
+  String? error,
+  String dependencyKey,
+});
+
 // Host-private mapping for one installed policy group: maps catalog logical
 // group/member IDs to slot numbers without exposing raw Xray tags or balancers.
 typedef _PolicyGroupSlotInfo = ({
@@ -1932,6 +2063,66 @@ final class _PolicyRepairState {
     failures++;
     nextRetryAt =
         now + min(max(seconds, 300.0), seconds * (1 << min(failures, 4)));
+  }
+}
+
+/// A refresh the app began itself, whose downloads hold nothing. It keeps what
+/// the core answered, and the change that applies it asks here instead: one
+/// that asks for anything else, since the address, the options, the approvals
+/// or the rules changed meanwhile, is not this download's.
+final class _Download {
+  _Download(this.kind, this.id, this.mark, this.generation, this.tunnel);
+
+  /// What it refreshes: 'source', 'managed' (a profile's lists) or 'geo'.
+  final String kind, id;
+
+  /// What the refresh before it left (_refreshMark), and the controller's
+  /// generation and tunnel it began in.
+  final String? mark;
+  final int generation, tunnel;
+
+  /// Completed by what ends this one: the user's own refresh, or [tunnelUp].
+  final replaced = Completer<void>();
+  final _replies = <String, ({CatalogMap? data, PlatformException? error})>{};
+
+  /// It puts geofiles in the folder that no profile names yet.
+  bool files = false;
+
+  /// A list or a geofile is on its way, through [proxy], the running tunnel's.
+  bool routed = false;
+  String? proxy;
+
+  /// A tunnel came up with [current] for its own: what is still to come would
+  /// go around it, so this ends, and is made again through it.
+  void tunnelUp(String current) {
+    if (routed && proxy != current && !replaced.isCompleted) replaced.complete();
+  }
+
+  String get key => '$kind:$id';
+  bool get failed => _replies.values.any((reply) => reply.error != null);
+
+  // The way a request goes does not matter to who applies its answer.
+  static String _request(String method, CatalogMap payload) => jsonEncode([
+    method,
+    {...payload}..remove('proxy'),
+  ]);
+
+  void keep(
+    String method,
+    CatalogMap payload, {
+    CatalogMap? data,
+    PlatformException? error,
+  }) => _replies[_request(method, payload)] = (data: data, error: error);
+
+  bool answers(String method, CatalogMap payload) =>
+      _replies.containsKey(_request(method, payload));
+
+  Future<CatalogMap> reply(String method, CatalogMap payload) async {
+    // The window has its turn here, as it had while the network answered.
+    await Future<void>.delayed(Duration.zero);
+    final reply = _replies[_request(method, payload)];
+    if (reply == null) throw desktopError('cancelled');
+    return reply.data ?? (throw reply.error!);
   }
 }
 

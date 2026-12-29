@@ -528,6 +528,30 @@ class EngineTest {
         assertEquals(2L, controller.activeRevision)
     }
 
+    // A change that fails after the core took it, for want of memory, is taken back only when its caller knows that it was taken.
+    @Test fun aReloadSaysThatTheCoreTookItBeforeAnythingElseCanFail() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        val (cfg1, m1) = sampleCompiledManifest(1L); val (cfg2, m2) = sampleCompiledManifest(2L)
+        controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+        var taken = 0
+        bridge.failReloadWith = "policy_invalid"
+        expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) {
+            controller.reloadRouting(cfg2, m2, sampleSlotMap(2L), emptyList(), emptySet(), 10.0, online = true) { taken++ }
+        }
+        assertEquals("Refused by the core", 0, taken)
+        bridge.failReloadWith = null
+        assertThrows(OutOfMemoryError::class.java) {
+            controller.reloadRouting(cfg2, m2, sampleSlotMap(2L), emptyList(), emptySet(), 10.0, online = true) { taken++; throw OutOfMemoryError("test") }
+        }
+        assertEquals(1, taken); assertEquals(1, bridge.policyReloadCount)
+        assertEquals("Told before the controller's own state changed", 1L, controller.activeRevision)
+        controller.onStopped()
+        controller.startCore("""{"outbounds":[{"tag":"proxy"}]}""", null, null, null, emptyList(), emptyList(), emptyList(), 1L, 30.0, online = true, doze = false)
+        controller.reloadRouting("""{"outbounds":[{"tag":"proxy"}],"routing":{}}""", null, null, emptyList(), emptySet(), 35.0, online = true) { taken++ }
+        assertEquals(2, taken)
+    }
+
     @Test fun atomicReloadRoutingPreservesLiveChoicesRollsBackOnFailureAndKeepsLegacyValid() {
         val bridge = FakePolicyBridge()
         val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)

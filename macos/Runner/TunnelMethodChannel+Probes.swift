@@ -216,7 +216,7 @@ extension TunnelMethodChannel {
         throw RunnerTunnelError.disconnectToTest
       }
       let endpoint = try Self.outboundEndpoint(outbound, requireTCP: true)
-      try await spaceProbe(nodeID, outbound: outbound)
+      try await spaceProbe(nodeID, outbound: outbound, handshake: false)
       do {
         // Direct means outside the VPN, as on Windows and Linux: a tunnel's interface type is .other. The routes of a VPN
         // leave such a connection none to most servers, so it then names the network's own interface.
@@ -230,7 +230,7 @@ extension TunnelMethodChannel {
     default:
       guard !trace else { throw RunnerTunnelError.pingFailure }
       let endpoint = try Self.outboundEndpoint(outbound)
-      try await spaceProbe(nodeID, outbound: outbound)
+      try await spaceProbe(nodeID, outbound: outbound, handshake: false)
       delay = try await measureICMP(
         host: endpoint.host,
         timeout: timeout,

@@ -30,6 +30,8 @@ type CarrierProbe struct {
 	// backoff prevented its PING from leaving while its route is available; otherwise such a carrier
 	// is kept as unprobed, for its idle timeout to decide.
 	StallFails bool
+	// Quic tells that Probe sends a QUIC PING, so that a run of them has a server resume (see CarrierDoubt.resume).
+	Quic bool
 }
 
 // CarrierState is where a carrier's check stands.

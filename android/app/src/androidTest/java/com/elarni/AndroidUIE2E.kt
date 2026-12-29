@@ -23,6 +23,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.*
@@ -2247,29 +2248,29 @@ class AndroidUIE2E {
             assertEquals(before + 2, requests())
         } }
     }
-    // A tap during the app's own work, a recovery round or a scheduled refresh, changed nothing on the screen until that work
-    // ended. The strip now says that the change waits; the work alone shows none, and a wait has nothing to cancel.
+    // A tap during the app's own work, such as a recovery round, changed nothing on the screen until that work ended. The strip
+    // now says that the change waits; the work alone shows none, and a wait has nothing to cancel. The test holds the lock itself:
+    // a scheduled refresh gives it back while it downloads (AndroidE2E.e_scheduledDownloadsHoldNoChangeBack).
     @Test fun aChangeThatWaitsForItsTurnShowsInTheStrip() {
-        HTTPFixture().use { feed ->
-            feed.body = "socks://127.0.0.1:18100#Germany%20Demo"
-            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
-            val node = snapshot().nodes.single().string("id")
-            val strip = hasTestTag("busy-strip"); val words = hasText("Waiting…") and hasAnyAncestor(strip)
-            val requests = feed.requests.get()
-            feed.stall = 6000
-            val refresh = repo.scope.launch { repo.maintenance(snapshot().sources.single().getDouble("nextRefreshAt"), wait = true) }
-            ui.waitUntil(5000) { feed.requests.get() == requests + 1 }
+        call("import", obj("text" to "socks://127.0.0.1:18100#Germany%20Demo"))
+        val node = snapshot().nodes.single().string("id")
+        val strip = hasTestTag("busy-strip"); val words = hasText("Waiting…") and hasAnyAncestor(strip)
+        val lock = Repository::class.java.getDeclaredField("mutex").apply { isAccessible = true }.get(repo) as Mutex
+        runBlocking { lock.lock() }
+        val change = try {
             Thread.sleep(1500)
             ui.onNode(strip).assertDoesNotExist()
             val change = repo.scope.launch { repo.execute("favorite", obj("id" to node, "value" to true)) }
             ui.waitUntil(3000) { ui.onAllNodes(words).fetchSemanticsNodes().isNotEmpty() }
             assertTrue(repo.state.value.waiting && !repo.state.value.busy)
+            assertFalse(Catalog(repo.state.value.catalog).nodes.single().optBoolean("favorite"))
             ui.onNode(hasText("Cancel") and hasAnyAncestor(strip)).assertDoesNotExist()
             capture("waiting-strip")
-            runBlocking { change.join(); refresh.join() }
-            assertTrue(snapshot().nodes.single().getBoolean("favorite"))
-            ui.waitUntil(3000) { ui.onAllNodes(strip).fetchSemanticsNodes().isEmpty() }
-        }
+            change
+        } finally { lock.unlock() }
+        runBlocking { change.join() }
+        assertTrue(snapshot().nodes.single().getBoolean("favorite"))
+        ui.waitUntil(3000) { ui.onAllNodes(strip).fetchSemanticsNodes().isEmpty() }
     }
     @Test fun subscriptionsAndRoutingUseIPhoneSections() {
         HTTPFixture().use { feed ->

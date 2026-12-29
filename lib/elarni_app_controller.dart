@@ -956,10 +956,12 @@ extension _HomeController on _ElarniHomeState {
       _pingPending.addAll(nodeIds);
     });
     final settled = <String>{};
-    // Cap concurrent probes and space starts that share a name or address.
-    final queues = {
-      for (final id in nodeIds) id: _findNode(id)?.probeKeys ?? const {},
-    };
+    // Cap concurrent probes and space starts that share an address or a name
+    // their handshakes send. The stored test type can load during the batch,
+    // so a server's keys are those of the type its own test has.
+    final queues = {for (final id in nodeIds) id: _findNode(id)};
+    Set<String> keysOf(SubscriptionNode? node) =>
+        node?.keysOfProbe(_pingProtocol) ?? const {};
     final busy = <String, int>{};
     var needsDisconnect = false;
     Completer<void>? freed;
@@ -973,7 +975,7 @@ extension _HomeController on _ElarniHomeState {
       while (mounted && run == _pingRun && queues.isNotEmpty) {
         final next = queues.entries
             .where(
-              (candidate) => candidate.value.every(
+              (candidate) => keysOf(candidate.value).every(
                 (key) =>
                     (busy[key] ?? 0) < 2 && !_probeStartHolds.containsKey(key),
               ),
@@ -984,7 +986,7 @@ extension _HomeController on _ElarniHomeState {
           continue;
         }
         final nodeId = next.key;
-        final lanes = queues.remove(nodeId)!;
+        final lanes = keysOf(queues.remove(nodeId));
         for (final key in lanes) {
           busy[key] = (busy[key] ?? 0) + 1;
           _probeStartHolds[key]?.cancel();
@@ -1057,11 +1059,10 @@ extension _HomeController on _ElarniHomeState {
 
     _probeHoldWaiters.add(wakeWorkers);
     try {
-      // While the Linux VPN runs, its root probe service starts 8 probe cores at
-      // a time; probes queued behind them would run out their 7 s bound.
+      // While connected, the core of Windows and Linux lets 8 tests run at a
+      // time; tests queued behind them would run out their 7 s bound.
       final width =
-          widget.linux &&
-              _settings.xrayTunEnabled &&
+          (widget.windows || widget.linux) &&
               !{TunnelState.disconnected, TunnelState.prepared}.contains(_state)
           ? 8
           : 32;
@@ -2648,22 +2649,24 @@ extension _HomeController on _ElarniHomeState {
       if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
         return;
       }
-      var accepted = false;
-      _set(() {
-        accepted = _acceptLivePolicySnapshot(
-          snap,
-          epoch: epoch,
-          requestSeq: requestSeq,
-        );
-      });
-      if (!accepted) return;
+      final shown = _livePolicyGroups;
+      if (!_acceptLivePolicySnapshot(
+        snap,
+        epoch: epoch,
+        requestSeq: requestSeq,
+      )) {
+        return;
+      }
+      // Asked every few seconds: the same answer draws nothing.
+      if (!snap.showsSameAs(shown) || _agesMoved()) _set(() {});
       if (snap.isFresh) {
         try {
           final repair = await control.policyRepairState();
           if (mounted &&
               epoch == _livePolicyEpoch &&
               _state == TunnelState.connected &&
-              requestSeq >= _livePolicyAppliedSeq) {
+              requestSeq >= _livePolicyAppliedSeq &&
+              !_sameJson(repair, _policyRepair)) {
             _set(() => _policyRepair = repair);
           }
         } on Object {
@@ -2681,13 +2684,31 @@ extension _HomeController on _ElarniHomeState {
         return;
       }
       if (requestSeq < _livePolicyAppliedSeq) return;
-      _set(() {
-        _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
-        _livePolicyGroups = _livePolicyGroups.isFresh
-            ? _livePolicyGroups.markStale()
-            : const LivePolicyGroupsSnapshot.unknown('status_unavailable');
-      });
+      final shown = _livePolicyGroups;
+      _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
+      _livePolicyGroups = shown.isFresh
+          ? shown.markStale()
+          : const LivePolicyGroupsSnapshot.unknown('status_unavailable');
+      if (!_livePolicyGroups.showsSameAs(shown) || _agesMoved()) _set(() {});
     }
+  }
+
+  /// Whether the clock alone changed what the window shows since it was drawn:
+  /// a server test or the connection check went stale, or a minute passed, in
+  /// which the other ages are told.
+  bool _agesMoved() {
+    final now = DateTime.now();
+    if (now.difference(_drawnAt).inSeconds.abs() >= 60) return true;
+    bool moved(bool Function(DateTime at) fresh) =>
+        fresh(now) != fresh(_drawnAt);
+    final checked = _healthAt;
+    return checked != null &&
+            moved((at) => at.difference(checked).inSeconds < 90) ||
+        _pingResults.values.any(
+          (result) => moved(
+            (at) => probeFresh(result, result.configurationRevision, at),
+          ),
+        );
   }
 
   Future<void> _selectPolicyMemberLive(

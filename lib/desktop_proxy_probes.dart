@@ -206,6 +206,7 @@ extension _ProxyProbes on DesktopProxy {
       releasePermit = await _acquireExternalProbePermit(
         catalog,
         id,
+        handshake: probeSendsHandshake(protocol),
         automatic: automatic,
         generation: generation,
         manualProbe: manualProbe,
@@ -464,9 +465,13 @@ extension _ProxyProbes on DesktopProxy {
 
   List<String> _normalizedExternalProbeKeys(
     DesktopCatalog catalog,
-    String nodeId,
-  ) {
-    final raw = catalog.probeLanes(catalog.node(nodeId));
+    String nodeId, {
+    required bool handshake,
+  }) {
+    final raw = catalog.probeLanes(
+      catalog.node(nodeId),
+      handshake: handshake,
+    );
     final out = <String>[];
     final seen = <String>{};
     for (final item in raw) {
@@ -517,6 +522,7 @@ extension _ProxyProbes on DesktopProxy {
   Future<Future<void> Function()?> _acquireExternalProbePermit(
     DesktopCatalog catalog,
     String nodeId, {
+    required bool handshake,
     required bool automatic,
     required int generation,
     int? manualProbe,
@@ -526,7 +532,11 @@ extension _ProxyProbes on DesktopProxy {
   }) async {
     final session = _coreSessionId;
     if (_state != 'connected' || session == null) return null;
-    final keys = _normalizedExternalProbeKeys(catalog, nodeId);
+    final keys = _normalizedExternalProbeKeys(
+      catalog,
+      nodeId,
+      handshake: handshake,
+    );
     final target = _externalProbeTarget(catalog, nodeId, keys);
     if (target == null) throw desktopError('probe_scheduler_closed');
     final queue = Stopwatch()..start();
@@ -646,7 +656,7 @@ extension _ProxyProbes on DesktopProxy {
     final node = catalog.node(id);
     if (catalog.roleFree(node)) return true;
     if (catalog.resolverRoles(node)) return false;
-    final compiled = await _compile(catalog, node);
+    final compiled = await _compile(catalog.only(id, const {}), node);
     try {
       final reply = await _domainOffCall('profileEndpoints', {
         'config': jsonDecode(compiled),
@@ -674,7 +684,9 @@ extension _ProxyProbes on DesktopProxy {
   // What a direct probe dials: the server's first physical endpoint, and the
   // profile's own address for its host. Both follow from the compiled config,
   // which the configuration revision stands for, so a probe compiles the
-  // server once, not on each run.
+  // server once, not on each run. The compile gets that server and what it
+  // depends on: the whole catalog, sent for each server of a large one, took
+  // most of a test of all.
   Future<({CatalogMap endpoint, Future<Map?> mapping})> _probeTarget(
     DesktopCatalog catalog,
     String id, {
@@ -689,15 +701,21 @@ extension _ProxyProbes on DesktopProxy {
     }
 
     final target = () async {
-      final compiled = await _compileTunnel(catalog, node);
-      final config = compiled.raw;
-      final reply = await _domainOffCall('profileEndpoints', {
-        if (compiled.policyManifest != null) ...{
-          'configUtf8': config,
-          'policyManifest': compiled.policyManifest,
-        } else
-          'config': jsonDecode(config),
-      });
+      final server = catalog.only(id, const {});
+      final CatalogMap reply;
+      if (_domainIO case final io?) {
+        final compiled = await _compileTunnel(server, node);
+        reply = await io(
+          'profileEndpoints',
+          DesktopProxy._endpointsOf(compiled.raw, compiled.policyManifest),
+        );
+      } else {
+        reply = await DesktopProxy._compiledEndpointsOff(
+          domainPath,
+          server.compileSource,
+          id,
+        );
+      }
       final endpoint = _ProxyCatalog._physicalEndpoints(reply).firstOrNull;
       if (endpoint == null ||
           endpoint['host'] is! String ||
@@ -707,7 +725,7 @@ extension _ProxyProbes on DesktopProxy {
         reply,
         endpoint['dnsSection'],
         [endpoint],
-        assets: DesktopProxy._runtimeAssets(catalog, nodeId: id),
+        assets: DesktopProxy._runtimeAssets(server, nodeId: id),
         manualProbe: manualProbe,
       ).then((mappings) => mappings[endpoint['host']] as Map?);
       // Whoever awaits it gets the failure; the next probe tries again.
@@ -715,8 +733,6 @@ extension _ProxyProbes on DesktopProxy {
       return (endpoint: endpoint, mapping: mapping);
     }();
     target.then((_) {}, onError: forget);
-    // Servers that were deleted since leave their entries behind.
-    if (_probeTargets.length >= 2048) _probeTargets.clear();
     _probeTargets[id] = (revision: revision, target: target);
     return target;
   }

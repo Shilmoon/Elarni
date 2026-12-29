@@ -536,7 +536,7 @@ void main() {
     },
   );
 
-  test('restoring a backup waits for a scheduled refresh', () async {
+  test('restoring a backup does not wait for a scheduled download', () async {
     var due = true;
     final fetching = Completer<void>(), fetched = Completer<void>();
     final fixture = await connectedProxy(
@@ -564,25 +564,29 @@ void main() {
       fixture.proxy.request('restoreCatalogBackup', {'headless': true, 'content': 'backup', 'password': 'password'}),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_backup')),
     );
-    await pumpEventQueue();
-    expect(waits, [true]);
-    fetched.complete();
     await restored;
-    expect(waits, [true, false]);
+    expect(waits, isEmpty);
+    fetched.complete();
   });
 
-  // [scheduled]: the app began the download itself, so a confirmed link waits for it; else the user did, and nothing waits.
+  // [scheduled]: the app began the refresh itself, so a confirmed link waits, though only while its result is saved; else
+  // the user did, and nothing waits.
   for (final (name, scheduled, quits) in [
-    ('a scheduled download makes a confirmed link wait', true, false),
+    ('a scheduled refresh makes a confirmed link wait while it is applied', true, false),
     ('a quit ends the wait of a confirmed link', true, true),
     ('a download the user asked for is no wait', false, false),
   ])
     test(name, () async {
       var due = scheduled;
-      final fetching = Completer<void>(), fetched = Completer<void>();
+      final fetching = Completer<void>(), fetched = Completer<void>(), saving = Completer<void>(), saved = Completer<void>();
       final fixture = await connectedProxy(
         livenessTargets: const [], livenessInterval: const Duration(hours: 1), transferTargets: const [],
         sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+        onSave: () async {
+          if (!fetched.isCompleted || !scheduled) return;
+          if (!saving.isCompleted) saving.complete();
+          await saved.future;
+        },
         confirmImport: (_) async => true,
         domainSync: (operation, payload) => switch (operation) {
           'subscriptionSchedule' when payload['op'] == 'due' => {'due': due},
@@ -608,13 +612,15 @@ void main() {
       await fetching.future;
       expect(waits, isEmpty);
       if (scheduled) {
+        fetched.complete();
+        await saving.future;
         final link = fixture.proxy.handleLinks(['vless://127.0.0.1:443#Fixture']);
         await pumpEventQueue();
         expect(waits, [true]);
-        // The download is held still when the window hears that the wait is over.
+        // The save is held still when the window hears that the wait is over.
         final quit = quits ? fixture.proxy.dispose() : null;
         expect(waits, [true, if (quits) false]);
-        fetched.complete();
+        saved.complete();
         await link;
         await quit;
         expect(waits, [true, false]);
@@ -630,9 +636,15 @@ void main() {
   test('recovery settings refused after a refresh removed their server leave a health check due', () async {
     var due = false, checks = 0;
     final fetching = Completer<void>(), fetched = Completer<void>(), again = Completer<void>();
+    final saving = Completer<void>(), saved = Completer<void>();
     final fixture = await connectedProxy(
       livenessTargets: const [], transferTargets: const [],
       sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+      onSave: () async {
+        if (!fetched.isCompleted || saving.isCompleted) return;
+        saving.complete();
+        await saved.future;
+      },
       domainSync: (operation, payload) => switch (operation) {
         'profileEndpoints' => {'endpoints': const <Object?>[], 'probeLanes': const <Object?>[]},
         'subscriptionSchedule' when payload['op'] == 'due' => {'due': due},
@@ -668,9 +680,12 @@ void main() {
     expect(checks, 1);
     due = true;
     await fetching.future;
+    fetched.complete();
+    // The settings wait while the result is saved, and then meet a catalog without their server.
+    await saving.future;
     final refused = expectLater(configureHealthCheck(proxy, 'orderedFallback', ['node-a', 'node-b']), failsWith('invalid_automation'));
     await pumpEventQueue();
-    fetched.complete();
+    saved.complete();
     await refused;
     expect(catalogList(catalogList(fixture.stored()['subscriptions']).single['nodes']).map((node) => node['id']), ['node-a']);
     expect(catalogMap(fixture.stored()['automation'])['nodeIDs'], ['node-a']);

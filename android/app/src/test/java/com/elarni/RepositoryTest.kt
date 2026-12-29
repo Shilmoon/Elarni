@@ -1073,6 +1073,47 @@ class RepositoryTest {
         assertEquals(11L, loadCommitted()!!.getJSONObject("committed").getLong("revision"))
     }
 
+    // An OutOfMemoryError is no Exception: it went past the rollback, and past everything else up to the process.
+    @Test fun aChangeThatRunsOutOfMemoryIsRefusedAndRolledBack() {
+        fun outOfMemory(): Nothing = throw OutOfMemoryError("test")
+        for ((failing, undone) in listOf("stage" to emptyList(), "runtime" to listOf("runtime", "pending"), "commit" to listOf("runtime", "pending"))) {
+            val undo = mutableListOf<String>()
+            assertEquals(failing, "input_too_large", assertThrows(AppFailure::class.java) {
+                Repository.commitStagedTransaction(
+                    stageJournal = true, runtimeChanged = true,
+                    stage = { if (failing == "stage") outOfMemory() },
+                    applyRuntime = { if (failing == "runtime") outOfMemory() },
+                    commit = { if (failing == "commit") outOfMemory() },
+                    rollbackRuntime = { undo += "runtime" }, clearPending = { undo += "pending" },
+                )
+            }.code)
+            assertEquals(failing, undone, undo)
+        }
+        val full = Catalog(object : JSONObject("""{"version":2,"policyGroups":[{"id":"g","strategy":"select","selectedMemberId":"a"}]}""") {
+            override fun keys(): MutableIterator<String> = outOfMemory()
+        })
+        assertEquals("input_too_large", assertThrows(AppFailure::class.java) { full.copy() }.code)
+        assertEquals("The core keeps its server", "input_too_large", assertThrows(AppFailure::class.java) {
+            Repository.applyLivePolicySelection(full, "g", "b", "request", "session", 1L, 1L, null,
+                selectLive = { _, _, _, _, _, _ -> error("switched the core before the copy") }, persistCatalog = { error("saved") })
+        }.code)
+        val catalog = Catalog(JSONObject("""{"version":2,"revision":1,"policyGroups":[{"id":"g","strategy":"select","selectedMemberId":"a"}]}"""))
+        assertThrows(OutOfMemoryError::class.java) {
+            Repository.applyLivePolicySelection(catalog, "g", "b", "request", "session", 1L, 1L, null,
+                selectLive = { _, _, _, _, _, _ -> error("switched the core before the check") }, persistCatalog = { error("saved") }, validateCatalog = { outOfMemory() })
+        }
+        // The core's answer does not fit once more: the core takes the choice back, and nothing is saved.
+        val chosen = mutableListOf<String>()
+        val answer = object : JSONObject("""{"session":"session","revision":1,"groups":[{"groupId":"g","generation":2}]}""") {
+            override fun toString(): String = outOfMemory()
+        }
+        assertEquals("input_too_large", assertThrows(AppFailure::class.java) {
+            Repository.applyLivePolicySelection(catalog, "g", "b", "request", "session", 1L, 1L, null,
+                selectLive = { _, member, _, _, _, _ -> chosen += member; answer }, persistCatalog = { error("saved") }, validateCatalog = {})
+        }.code)
+        assertEquals(listOf("b", "a"), chosen)
+    }
+
     @Test fun failedStateWhileProviderReserveCoreRetriesPreservesLivePolicyStateAndClearsOnTrueDisconnect() {
         val snap = obj("session" to "sess-1", "revision" to 7L, "groups" to JSONArray())
         val connected = AppState(

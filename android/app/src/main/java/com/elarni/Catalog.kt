@@ -61,7 +61,8 @@ class CatalogBackup(private val domain: (String, JSONObject) -> JSONObject = Nat
     }
 }
 
-/** Value catalog: every editor works on a copy; only Repository publishes it.
+/** Value catalog: every editor works on a copy; only Repository publishes it. The copies share the servers' `config` objects,
+ *  which nobody changes in place ([copySharingConfigs]).
  *  A [snapshot] is a published copy that nothing edits, such as the one the screens read many times in a frame:
  *  it reads its lists and settings once. */
 class Catalog(
@@ -122,7 +123,7 @@ class Catalog(
         val moved = Catalog.routeInstead(value, ids)
         if (moved !== value) data.put("settings", moved)
     }
-    fun copy() = Catalog(data.copy(), domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
+    fun copy() = Catalog(withinMemory { data.copySharingConfigs() }, domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
     fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
     fun node(id: String) = nodeOrNull(id) ?: throw AppFailure("not_found")
@@ -552,6 +553,17 @@ class Catalog(
         return Native.call("subscriptionDeviceID", obj("url" to feedURL(source, source.string("format", "source")), "installationId" to data.getString("installationID"),
             "httpHost" to source.mapObject("fetchOptions").string("httpHost"), "deviceSalt" to source.string("deviceSalt"))).getString("deviceId")
     }
+    /** What a refresh of [id] in [format] asks the core for. */
+    fun feedRequest(id: String, format: String = source(id).string("format", "source"), approval: JSONArray? = null): JSONObject {
+        val source = source(id)
+        return fetchRequest(source, feedURL(source, format),
+            approval ?: if (format == source.string("format")) source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
+            .put("fallbackHosts", source.optJSONArray("fallbackHosts") ?: JSONArray())
+            // A 3x-ui account page leads the core to the feed it names (D-4).
+            .put("followAccountPage", true)
+            // The provider's backup URL stands in for its main URL, not for other formats.
+            .apply { if (format == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) }
+    }
     /** Fetches [id]'s feed in [format] (its current one by default) and applies it. Returns the approval warning when the answer
      *  needs the user's approval; the source then waits for it ([awaitApproval]). [explicitImport]: the user's import, which
      *  selects a server when none is selected (D-6). */
@@ -572,13 +584,7 @@ class Catalog(
         val targetFormat = format ?: source.string("format", "source")
         if (targetFormat !in listOf("source", "raw", "json", "clash")) throw AppFailure("invalid_input")
         val url = feedURL(source, targetFormat)
-        val request = fetchRequest(source, url,
-            approval ?: if (targetFormat == source.string("format")) source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
-            .put("fallbackHosts", source.optJSONArray("fallbackHosts") ?: JSONArray())
-            // A 3x-ui account page leads the core to the feed it names (D-4).
-            .put("followAccountPage", true)
-            // The provider's backup URL stands in for its main URL, not for other formats.
-            .apply { if (targetFormat == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) }
+        val request = feedRequest(id, targetFormat, approval)
         val feed = if (fetchFeed != null) fetchFeed(request) else Native.cancellable("fetchSubscription", request)
         feed.optJSONObject("warning")?.let {
             awaitApproval(id, it.optJSONArray("riskCodes"))
@@ -862,11 +868,13 @@ class Catalog(
         previous.isNotEmpty() && selected.isNotEmpty() && selected != previous && nodeOrNull(previous) == null
     fun selectGroup(nodeId: String, groupName: String, choice: String) {
         val node = node(nodeId)
-        val group = node.mapObject("config").objects("elarniGroups").firstOrNull { it.string("name") == groupName } ?: throw AppFailure("invalid_input")
+        // Its own copy: the running and the saved catalog hold the stored one too.
+        val config = node.mapObject("config").copy()
+        val group = config.objects("elarniGroups").firstOrNull { it.string("name") == groupName } ?: throw AppFailure("invalid_input")
         if (group.string("type", "select") != "select") throw AppFailure(PolicyRouting.ERR_STRATEGY_UNSUPPORTED)
         if (choice !in group.strings("options")) throw AppFailure("invalid_input")
         group.put("selected", choice)
-        node.put("groupOverrides", node.mapObject("groupOverrides").put(groupName, choice)).put("configurationRevision", newId())
+        node.put("config", config).put("groupOverrides", node.mapObject("groupOverrides").put(groupName, choice)).put("configurationRevision", newId())
     }
     /** Once the user assigns a subscription's routing, the provider's directives no longer change it; refreshes still update the provider's own profile. */
     fun assignRouting(sourceId: String, routeId: String?, byUser: Boolean = true) {
@@ -970,7 +978,8 @@ class Catalog(
     // A full refresh updates each list on its own: a failed one keeps its last download,
     // and the route records the first error and retries on the subscription schedule.
     fun refreshManaged(id: String, sourceId: String = "", onlyMissing: Boolean = false, time: Double = now(),
-        fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains").getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
+        ask: (String, JSONObject) -> JSONObject = { method, request -> Native.cancellable(method, request) },
+        fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains", ask = ask).getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
         parse: (String, String) -> JSONArray = { t, m -> Native.domain("parseManagedDomains", obj("text" to t, "matchMode" to m)).getJSONArray("domains") },
         merge: (JSONObject, JSONObject) -> JSONObject = { p, l -> Native.domain("mergeManagedRouting", obj("profile" to p, "lists" to l)).getJSONObject("routeModel") },
         domain: (String, JSONObject) -> JSONObject = Native::domain) {
@@ -1041,13 +1050,17 @@ class Catalog(
             .put("managedFailures", outcome.getInt("failures"))
             .put("nextManagedRefreshAt", outcome.getDouble("nextRefreshAt"))
     }
-    /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.
-     *  A geofile goes to [destination] as it arrives, and the reply has its size instead of a body. */
-    fun resource(routeID: String, url: String, kind: String, validators: JSONObject = JSONObject(), destination: java.io.File? = null): JSONObject {
-        val feed = Native.cancellable("fetchResource", obj("url" to url, "resourceKind" to kind,
+    /** What [resource] asks the core for. */
+    fun resourceRequest(routeID: String, url: String, kind: String, validators: JSONObject = JSONObject(), destination: java.io.File? = null): JSONObject =
+        obj("url" to url, "resourceKind" to kind,
             "approvedChain" to (route(routeID).mapObject("approvedResources").optJSONArray(url) ?: JSONArray()),
             "etag" to validators.string("etag"), "lastModified" to validators.string("lastModified"))
-            .put("proxy", Engine.fetchProxy ?: JSONObject.NULL).put("destination", destination?.absolutePath))
+            .put("proxy", Engine.fetchProxy ?: JSONObject.NULL).put("destination", destination?.absolutePath)
+    /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.
+     *  A geofile goes to [destination] as it arrives, and the reply has its size instead of a body. */
+    fun resource(routeID: String, url: String, kind: String, validators: JSONObject = JSONObject(), destination: java.io.File? = null,
+        ask: (String, JSONObject) -> JSONObject = { method, request -> Native.cancellable(method, request) }): JSONObject {
+        val feed = ask("fetchResource", resourceRequest(routeID, url, kind, validators, destination))
         feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it, kind) }
         return feed
     }
@@ -1289,13 +1302,14 @@ class Catalog(
         if (chained.isNotEmpty()) throw AppFailure("per_app_target_chained", apps = chained)
         return rules
     }
-    /** Compiles each server in turn, which validates it: 4,096 compiled trees at once outgrew the API 30 heap.
+    /** Compiles the servers, which validates them, never all in one call: 4,096 compiled trees at once outgrew the API 30 heap.
      *  A request that compiled before is not compiled again, so an edit costs the servers it changes.
      *  With [refused], only the subscription [only] is compiled, or of it only the servers [ids], and a server the compiler refuses is collected, not thrown.
      *  [hidden]: its hidden servers too, as a refresh pairs them. */
-    fun validateNodes(only: String? = null, ids: Set<String>? = null, refused: MutableList<JSONObject>? = null, hidden: Boolean = false, valid: () -> Unit = {}) {
+    fun validateNodes(only: String? = null, ids: Set<String>? = null, refused: MutableList<JSONObject>? = null, hidden: Boolean = false,
+                      settingsOverride: JSONObject? = null, domain: (String, JSONObject) -> JSONObject = this.domain, valid: () -> Unit = {}) {
         // Resolve settings and each source's route once; per-node lookups were quadratic.
-        val setting = settings
+        val setting = settingsOverride ?: settings
         val vpn = setting.getBoolean("xrayTunEnabled")
         val assigned = assignments
         val allRoutes = routes
@@ -1306,23 +1320,54 @@ class Catalog(
             valid()
             val routeId = assigned.string(source.string("id"))
             val route = allRoutes.firstOrNull { it.string("id") == routeId && it.optBoolean("enabled", true) }
-            (source.objects("nodes") + if (hidden) source.objects("hiddenNodes") else emptyList()).forEach { node ->
-                if (node.getString("format") != "xrayProfile" || ids != null && node.string("id") !in ids) return@forEach
+            val nodes = (source.objects("nodes") + if (hidden) source.objects("hiddenNodes") else emptyList())
+                .filter { it.getString("format") == "xrayProfile" && (ids == null || it.string("id") in ids) }
+            var ahead = 0
+            nodes.forEachIndexed { index, node ->
                 val (request, policyActive, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
                     val (req, active, _) = buildCompileRequest(node, route, setting, null, vpn, null, emptyList(), requireManagedLists = false)
                     Triple(req, active, sha256(req.toString()))
                 }
                 val profile = node.getJSONObject("config")
+                if (synchronized(validated) { checked[profile] } == context) return@forEachIndexed
                 val key = sha256(context + profile.toString())
-                if (synchronized(validated) { validated[key] } != null) return@forEach
-                try { compiled(request.put("profile", profile), policyActive) }
+                // Also recognised by its text, and remembered by its object from then on.
+                fun known() = synchronized(validated) { validated[key]?.also { checked[profile] = context } } != null
+                if (known()) return@forEachIndexed
+                if (index >= ahead && !policyActive) {
+                    valid()
+                    ahead = index + validateTogether(request, context, nodes.subList(index, nodes.size), domain)
+                    if (known()) return@forEachIndexed
+                }
+                try { compiled(request.put("profile", profile), policyActive, domain) }
                 catch (error: AppFailure) {
                     if (refused == null || error.code != "unsupported_profile" && !error.code.startsWith("policy_")) throw error
-                    refused.add(node); return@forEach
+                    refused.add(node); return@forEachIndexed
                 }
-                synchronized(validated) { validated[key] = true }
+                synchronized(validated) { validated[key] = true; checked[profile] = context }
             }
         }
+    }
+    /** Compiles the first of [nodes] in one call, those with the first one's IP preference, as the rules they share cost
+     *  more than the servers. Those that compile count as validated; [validateNodes] compiles the others alone, which
+     *  tells why one is refused. Returns how many it went through. */
+    private fun validateTogether(request: JSONObject, context: String, nodes: List<JSONObject>, domain: (String, JSONObject) -> JSONObject): Int {
+        val keys = ArrayList<String>(); val profiles = JSONArray()
+        var size = 0; var count = 0
+        for (node in nodes) {
+            if (count == 256 || size >= 1 shl 20 || node.string("ipPreference") != nodes[0].string("ipPreference")) break
+            count++
+            val profile = node.optJSONObject("config") ?: continue
+            val text = profile.toString(); val key = sha256(context + text)
+            if (synchronized(validated) { validated[key] } != null) continue
+            keys.add(key); profiles.put(profile); size += text.length
+        }
+        if (keys.size < 2) return count
+        request.remove("profile")
+        val servers = try { domain("compileDigests", obj("shared" to request, "profiles" to profiles)).objects("servers") }
+            catch (_: AppFailure) { return count }
+        synchronized(validated) { keys.zip(servers) { key, server -> if (server.string("digest").isNotEmpty()) validated[key] = true } }
+        return count
     }
     fun share(
         id: String,
@@ -1912,6 +1957,9 @@ class Catalog(
         private val validated = object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>) = size > 8192
         }
+        // What each `config` object in use last passed under, so that the next change need not read its text: an object never
+        // changes, and JSONObject has no equality but identity. Under [validated]'s lock.
+        private val checked = java.util.WeakHashMap<JSONObject, String>()
         private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         /** The index of the outbound a server's transport summary describes ([protocolParts]): the first of its [profile]'s
@@ -1959,10 +2007,10 @@ class Catalog(
          * The lanes a probe of [node] uses: the hosts the device dials (the physical endpoints profileEndpoints names: a
          * chain's first hop, each WireGuard peer, any static dns.hosts IP, never an interface address) and the SNI each
          * endpoint's stream sends. TSPU counts handshakes per SNI and per server, so tests that share a lane start at
-         * least 500 ms apart, two at a time.
+         * least 500 ms apart, two at a time. A test without a [handshake] (TCP, ICMP) sends no SNI: only the hosts pace it.
          */
-        fun probeKeys(node: JSONObject, lanes: (JSONObject) -> List<String> = { config ->
-            Native.domain("profileEndpoints", obj("config" to config)).strings("probeLanes")
+        fun probeKeys(node: JSONObject, handshake: Boolean = true, lanes: (JSONObject) -> List<String> = { config ->
+            Native.domain("profileEndpoints", obj("config" to config)).strings(if (handshake) "probeLanes" else "probeAddressLanes")
         }): Set<String> {
             val config = node.optJSONObject("config") ?: return emptySet()
             // A profile the domain rejects is not probed either.

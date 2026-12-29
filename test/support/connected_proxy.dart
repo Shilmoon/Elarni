@@ -38,14 +38,19 @@ connectedProxy({
   bool xrayTunEnabled = false,
   Map<String, Object?>? dns,
   Duration replyTimeout = const Duration(seconds: 2),
+  // Changes the stored catalog before the controller loads it.
+  void Function(DesktopCatalog catalog)? stored,
   TunnelSettings Function(TunnelSettings)? settings,
   DomainRequest? domainSync,
   // Replaces parts of the config a node compiles to.
   CatalogMap Function(String? nodeId)? compiled,
+  // Sees each request to compile a server.
+  void Function(CatalogMap payload)? onCompile,
   // What prepareConfig answers; the config as it came by default.
   CatalogMap Function(CatalogMap payload)? prepare,
   String? sourceURL,
   Duration? refreshInterval,
+  DateTime Function()? clock,
   // The core is given backups behind node-a and moves among them by itself.
   void Function(String method)? onRuntimeCommand,
   bool coreFailover = false,
@@ -80,6 +85,7 @@ connectedProxy({
       .copyWith(xrayTunEnabled: xrayTunEnabled, socksPort: socksPort, httpPort: httpPort ?? catalog.settings.httpPort, httpInboundEnabled: httpPort != null, systemProxyEnabled: httpPort != null)
       .toMap();
   if (settings != null) catalog.data['settings'] = settings(catalog.settings).toMap();
+  stored?.call(catalog);
   var committed = copyCatalog(catalog.data), revision = 1;
   final proxy = DesktopProxy(
     corePath: 'unused-core', domainPath: 'unused-domain',
@@ -87,7 +93,7 @@ connectedProxy({
     coreFailover: coreFailover, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
     transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
     automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
-    systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? liveDomain, refreshInterval: refreshInterval,
+    systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? liveDomain, refreshInterval: refreshInterval, clock: clock,
     catalogIO: (method, payload) async {
       if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
       if (method == 'saveCatalog') {
@@ -98,49 +104,52 @@ connectedProxy({
       return {'revision': '$revision'};
     },
     platformIO: (_, _) async => {},
-    domainIO: (op, payload) async => switch (op) {
-      'compileTunnel' when (payload['backups'] as List).isNotEmpty => {
-        'configUtf8': jsonEncode({
-          'elarniTestNode': payload['nodeId'],
-          'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
-          'outbounds': [
-            {'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}},
-            for (final (i, _) in (payload['backups'] as List).indexed)
-              {'tag': 'elarni-failover-$i', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1081 + i}]}},
-          ],
-          'routing': {'balancers': [{'tag': 'elarni-failover', 'selector': ['elarni-exact:proxy']}]},
-        }),
-        'failover': {
-          'balancer': 'elarni-failover',
-          'members': [
-            {'tag': 'proxy'},
-            for (final (i, _) in (payload['backups'] as List).indexed)
-              {'tag': 'elarni-failover-$i', 'candidate': i},
-          ],
+    domainIO: (op, payload) async {
+      if (const {'compileTunnel', 'compileProfile'}.contains(op)) onCompile?.call(payload);
+      return switch (op) {
+        'compileTunnel' when (payload['backups'] as List).isNotEmpty => {
+          'configUtf8': jsonEncode({
+            'elarniTestNode': payload['nodeId'],
+            'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
+            'outbounds': [
+              {'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}},
+              for (final (i, _) in (payload['backups'] as List).indexed)
+                {'tag': 'elarni-failover-$i', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1081 + i}]}},
+            ],
+            'routing': {'balancers': [{'tag': 'elarni-failover', 'selector': ['elarni-exact:proxy']}]},
+          }),
+          'failover': {
+            'balancer': 'elarni-failover',
+            'members': [
+              {'tag': 'proxy'},
+              for (final (i, _) in (payload['backups'] as List).indexed)
+                {'tag': 'elarni-failover-$i', 'candidate': i},
+            ],
+          },
         },
-      },
-      'compileTunnel' || 'compileProfile' => {
-        'configUtf8': jsonEncode({
-          'elarniTestNode': payload['nodeId'],
-          if (dns != null) 'dns': dns,
-          'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
-          'outbounds': [{'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}}],
-          ...?compiled?.call(payload['nodeId'] as String?),
-        }),
-      },
-      'profileEndpoints' => {
-        // As the domain engine does, each endpoint names the DNS it is found under.
-        'endpoints': [
-          for (final endpoint in endpointsFor != null
-              ? endpointsFor((payload['config'] as Map?)?['elarniTestNode'] as String?)
-              : endpoints)
-            {if (dns != null) 'dnsSection': 0, ...endpoint},
-        ],
-        'dnsSections': [if (dns != null) jsonEncode({'dns': dns})],
-      },
-      'digests' => {for (final id in (payload['nodeIds'] as List).cast<String>()) id: '$id-off'},
-      'prepareConfig' => prepare?.call(payload) ?? {'config': payload['config']},
-      _ => {},
+        'compileTunnel' || 'compileProfile' => {
+          'configUtf8': jsonEncode({
+            'elarniTestNode': payload['nodeId'],
+            if (dns != null) 'dns': dns,
+            'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
+            'outbounds': [{'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}}],
+            ...?compiled?.call(payload['nodeId'] as String?),
+          }),
+        },
+        'profileEndpoints' => {
+          // As the domain engine does, each endpoint names the DNS it is found under.
+          'endpoints': [
+            for (final endpoint in endpointsFor != null
+                ? endpointsFor((payload['config'] as Map?)?['elarniTestNode'] as String?)
+                : endpoints)
+              {if (dns != null) 'dnsSection': 0, ...endpoint},
+          ],
+          'dnsSections': [if (dns != null) jsonEncode({'dns': dns})],
+        },
+        'digests' => {for (final id in (payload['nodeIds'] as List).cast<String>()) id: '$id-off'},
+        'prepareConfig' => prepare?.call(payload) ?? {'config': payload['config']},
+        _ => {},
+      };
     },
     startProcess: (_) async {
       late final FakeSessionProcess proc;

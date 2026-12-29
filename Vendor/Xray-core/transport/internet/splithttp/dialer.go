@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	gotls "crypto/tls"
+	goerrors "errors"
 	"fmt"
 	"io"
 	"maps"
@@ -265,6 +266,17 @@ func (p *pathConns) register(conn any, probe internet.CarrierProbe, generation u
 	}
 }
 
+// doubt starts the watch for conn, a registered connection, that stops passing packets; nil if it closed already.
+func (p *pathConns) doubt(conn any, rtt func() time.Duration) *internet.CarrierDoubt {
+	p.mu.Lock()
+	path := p.all[conn]
+	p.mu.Unlock()
+	if path == nil {
+		return nil
+	}
+	return internet.NewCarrierDoubt(path.probe, rtt)
+}
+
 func (p *pathConns) remove(conn any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -362,6 +374,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 
 	dialCtx, endDials := context.WithCancel(releaseCtx) // Close ends the dials, not the connections
 
+	var roundTrip atomic.Int64 // how long the latest TCP dial took
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
 		// Elarni: pooled XHTTP sockets outlive the session that opened them; do not pin that
 		// session's path-loss callback (and its conn) to the shared socket for the pool's life.
@@ -379,7 +392,9 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		}
 		defer finished()
 		probe.Emit(ctxInner, "proxy_socket_start", nil, 0)
+		started := time.Now()
 		conn, err := streamSettings.FinalMask.DialTCP(ctxInner, dest)
+		roundTrip.Store(int64(time.Since(started)))
 		probe.Emit(ctxInner, "proxy_socket_done", err, 0)
 		if err != nil {
 			return nil, err
@@ -539,6 +554,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				Done:       conn.Context().Done(),
 				Fail:       func() { conn.CloseWithError(0, "") },
 				StallFails: true,
+				Quic:       true,
 			}, generation)
 			stopRelease := context.AfterFunc(releaseCtx, func() { conn.CloseWithError(0, "") })
 			context.AfterFunc(conn.Context(), func() { stopRelease(); open.Add(-1); livePaths.remove(conn); pktConn.Close(); tr.Close() })
@@ -576,22 +592,39 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				if err != nil {
 					return nil, errors.New("failed to dial to dest").Base(err)
 				}
-				// A 0-RTT dial returns before the server answered: its address is remembered once the
-				// handshake completes.
-				return internet.DialUDPCandidates(ctx, dest, candidates, budget, func(ctx context.Context, dest net.Destination) (*quic.Conn, error) {
-					return dialAddress(ctx, dest, tlsCfg, cfg)
-				}, func(conn *quic.Conn) {
-					conn.CloseWithError(0, "")
-				}, func(conn *quic.Conn) (<-chan struct{}, <-chan struct{}) {
-					return conn.HandshakeComplete(), conn.Context().Done()
-				})
+				for {
+					// A 0-RTT dial returns before the server answered: its address is remembered once the
+					// handshake completes.
+					conn, err := internet.DialUDPCandidates(ctx, dest, candidates, budget, func(ctx context.Context, dest net.Destination) (*quic.Conn, error) {
+						return dialAddress(ctx, dest, tlsCfg, cfg)
+					}, func(conn *quic.Conn) {
+						conn.CloseWithError(0, "")
+					}, func(conn *quic.Conn) (<-chan struct{}, <-chan struct{}) {
+						return conn.HandshakeComplete(), conn.Context().Done()
+					})
+					if err == nil && client.persistent.Load() {
+						select {
+						case <-conn.HandshakeComplete():
+						case <-conn.Context().Done():
+							err = context.Cause(conn.Context())
+						}
+					}
+					if err == nil {
+						go client.watchQUIC(conn)
+						return conn, nil
+					}
+					var timeout *quic.IdleTimeoutError // after 5 s without an answer
+					if !client.persistent.Load() || !goerrors.As(err, &timeout) || ctx.Err() != nil {
+						return nil, err
+					}
+				}
 			},
 		}
 	case "2", "auto":
 		client.preconnect = &preconnect{dial: func(ctxInner context.Context) (net.Conn, error) {
 			return hedgedDial(ctxInner, dialContext)
 		}}
-		httpConfig.Dial = h2Dial(client.preconnect.transportDial, open, httpVersion == "auto")
+		httpConfig.Dial = client.watchH2(h2Dial(client.preconnect.transportDial, open, httpVersion == "auto"), &roundTrip)
 		if httpVersion == "2" {
 			transport = httpConfig.NewHTTP2Transport()
 			break
@@ -611,6 +644,32 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return client
+}
+
+// watchQUIC starts the doubt of a connection that a request dialed, once its server answered: until then (0-RTT) the
+// bound of the setup holds.
+func (c *DefaultDialerClient) watchQUIC(conn *quic.Conn) {
+	select {
+	case <-conn.HandshakeComplete():
+	case <-conn.Context().Done():
+		return
+	}
+	if doubt := livePaths.doubt(conn, func() time.Duration { return conn.ConnectionStats().SmoothedRTT }); doubt != nil {
+		c.doubt.Store(doubt)
+		c.sent()
+	}
+}
+
+// watchH2 is dial, and starts the doubt of each HTTP/2 connection, which a request waits for.
+func (c *DefaultDialerClient) watchH2(dial http2.DialFunc, roundTrip *atomic.Int64) http2.DialFunc {
+	return func(ctx context.Context) (net.Conn, error) {
+		conn, err := dial(ctx)
+		if doubt := livePaths.doubt(conn, func() time.Duration { return time.Duration(roundTrip.Load()) }); err == nil && doubt != nil {
+			c.doubt.Store(doubt)
+			c.sent()
+		}
+		return conn, err
+	}
 }
 
 // pingSent sends a PING on conn and reports whether it went out. Elarni: the check's answer window starts

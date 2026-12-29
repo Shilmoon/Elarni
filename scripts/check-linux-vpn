@@ -302,6 +302,17 @@ def peer_main(core, protocol='vless'):
         upstream.close()
 
 
+def finish_request(connection):
+    """The answer to a request whose first line was sent before; nothing when the connection was ended."""
+    answer = b''
+    with connection:
+        try:
+            connection.sendall(b'\r\n')
+            while chunk := connection.recv(65536): answer += chunk
+        except ConnectionError: pass
+    return answer
+
+
 def check_http(address, expected='proxy', interface=None, allowed=True, expected_body=None):
     want_body = BODY if expected_body is None else expected_body
     connection = http.client.HTTPConnection(address, 18081, timeout=3)
@@ -726,9 +737,14 @@ def isolated_main(core, selected, protocol='vless'):
                     assert (route.get('dev') == ready['adapter']) == captured, \
                         case + ': discovery to ' + address + ' takes ' + str(route)
             if case == 'per-app-reload':
-                # A per-app change goes to the running tunnel: the interface stays, and so does a
-                # connection that is open, on the route it has.
-                held = socket.create_connection((TARGET4, 18081), timeout=5)
+                # A change of the rules goes to the running tunnel: the interface stays. An open connection that
+                # the new rules send elsewhere is ended, and one whose route they leave as it is goes on.
+                def started(address, path):
+                    connection = socket.create_connection((address, 18081), timeout=5)
+                    connection.sendall(b'GET /fixture HTTP/1.0\r\n')
+                    check_http(address, path) # one after it was answered, so the core has routed it
+                    return connection
+                moved = started(TARGET4, 'proxy')
                 listed = copy.deepcopy(current)
                 listed['routing'] = {'rules': [{'type':'field','process':[str(Path(sys.executable).resolve())],'outboundTag':'direct'}]}
                 changed = dict(options, configJSON=json.dumps(listed))
@@ -736,11 +752,14 @@ def isolated_main(core, selected, protocol='vless'):
                 assert reloaded.get('adapter', ready['adapter']) == ready['adapter'] and resource_state()['links'] == [ready['adapter']], 'The reload replaced the tunnel'
                 for address in (TARGET4, TARGET6):
                     check_http(address, 'direct'); check_udp(address, 'direct')
-                held.sendall(b'GET /fixture HTTP/1.0\r\n\r\n')
-                answer = b''
-                while chunk := held.recv(65536): answer += chunk
-                held.close()
-                assert b'X-Elarni-Path: proxy' in answer and answer.endswith(BODY), 'The reload cut or moved an open connection: '+repr(answer)
+                answer = finish_request(moved)
+                assert answer == b'', 'A connection went on where the new rules no longer send it: '+repr(answer)
+                kept = started(TARGET4, 'direct')
+                listed['routing']['rules'].append({'type':'field','ip':['192.0.2.77/32'],'outboundTag':'proxy'})
+                changed = dict(options, configJSON=json.dumps(listed))
+                owner.request('reloadVPN', changed)
+                answer = finish_request(kept)
+                assert b'X-Elarni-Path: direct' in answer and answer.endswith(BODY), 'The reload cut or moved a connection that its rules leave alone: '+repr(answer)
                 # More than rules and their outbounds: refused, and the tunnel routes as before.
                 owner.request('reloadVPN', dict(changed, routePolicy=dict(routes, excludedRoutes=['192.0.2.0/24'])),
                     success=False, expected_error='vpn_reload_restart')

@@ -211,10 +211,10 @@ func routingDiff(running, next string) (routingChange, error) {
 	return change, nil
 }
 
-// perAppRules returns the per-app rules of a configuration in their order, each as canonical
-// JSON, the tunnel's own and then those of each rule set under its place among them; ok is false
-// when its rules cannot be read.
-func perAppRules(configJSON string) (rules []string, ok bool) {
+// routingRules returns the per-app rules of a configuration and its ordinary ones, each list in its
+// order and each rule as canonical JSON, the tunnel's own and then those of each rule set under its
+// place among them; ok is false when its rules cannot be read.
+func routingRules(configJSON string) (perApp, ordinary []string, ok bool) {
 	type routing struct {
 		Rules []json.RawMessage `json:"rules"`
 	}
@@ -225,9 +225,9 @@ func perAppRules(configJSON string) (rules []string, ok bool) {
 		} `json:"elarniRuleSets"`
 	}
 	if json.Unmarshal([]byte(configJSON), &config) != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	perApp := func(of routing, set string) bool {
+	read := func(of routing, set string) bool {
 		for _, raw := range of.Rules {
 			var rule struct {
 				RuleTag string `json:"ruleTag"`
@@ -236,24 +236,26 @@ func perAppRules(configJSON string) (rules []string, ok bool) {
 				return false
 			}
 			if strings.HasPrefix(rule.RuleTag, "elarni-per-app-") {
-				rules = append(rules, set+canonical(raw))
+				perApp = append(perApp, set+canonical(raw))
+			} else {
+				ordinary = append(ordinary, set+canonical(raw))
 			}
 		}
 		return true
 	}
-	if !perApp(config.Routing, "") {
-		return nil, false
+	if !read(config.Routing, "") {
+		return nil, nil, false
 	}
 	for i, raw := range config.Sets.Sets {
 		var set struct {
 			Routing routing `json:"routing"`
 		}
 		// What is no rule set has no rules.
-		if json.Unmarshal(raw, &set) == nil && !perApp(set.Routing, fmt.Sprintf("rule set %d: ", i)) {
-			return nil, false
+		if json.Unmarshal(raw, &set) == nil && !read(set.Routing, fmt.Sprintf("rule set %d: ", i)) {
+			return nil, nil, false
 		}
 	}
-	return rules, true
+	return perApp, ordinary, true
 }
 
 // ruleSetRules builds the routing rules a configuration has for each rule set the running core
@@ -287,13 +289,20 @@ func ruleSetRules(configJSON string, held *ruleSets) (map[string]*router.Config,
 	return sets, nil
 }
 
-// perAppRulesChanged reports whether next has other per-app rules than running, or either one's
-// rules cannot be read. Only such a change asks the open connections where they go now: that
-// asks the rules once for each of them, and may look up the program that owns each one.
+// rulesChanged reports whether next has other per-app rules than running, and other ordinary ones;
+// both when either one's rules cannot be read. Only such a change asks the open connections where
+// they go now: that asks the rules once for each of them, and may look up the program that owns each
+// one.
+func rulesChanged(running, next string) (perApp, ordinary bool) {
+	perAppBefore, ordinaryBefore, okBefore := routingRules(running)
+	perAppAfter, ordinaryAfter, okAfter := routingRules(next)
+	unread := !okBefore || !okAfter
+	return unread || !slices.Equal(perAppBefore, perAppAfter), unread || !slices.Equal(ordinaryBefore, ordinaryAfter)
+}
+
 func perAppRulesChanged(running, next string) bool {
-	before, okBefore := perAppRules(running)
-	after, okAfter := perAppRules(next)
-	return !okBefore || !okAfter || !slices.Equal(before, after)
+	perApp, _ := rulesChanged(running, next)
+	return perApp
 }
 
 func loadReloadConfigAndSets(configJSON string, held *ruleSets) (*core.Config, *router.Config, map[string]*router.Config, error) {
@@ -367,11 +376,10 @@ func buildReopenedFromRaw(reopenedMap map[string]json.RawMessage) ([]restoring, 
 // ReloadRouting gives the running core the routing rules of configJSON, the tunnel's own and
 // those of every rule set it holds in one step, with the outbounds they newly name, and takes
 // away the outbounds it no longer has. The server in use stays in use. New connections follow
-// the new rules. When the per-app rules change, an open connection is ended when the new rules
-// of the rule set it was routed by give it another route and a per-app rule gave it the old one
-// or gives it the new one, so its app reconnects by the new rule; other open connections keep
-// the route they were given, unless it led through an outbound that is taken away and kept them
-// in a session of its own.
+// the new rules, and an open connection is ended when the new rules of the rule set it was routed by
+// give it another route, or do not tell it, so its app reconnects by the new rule: nothing goes on
+// where the user no longer sends it. When only the per-app rules change, only connections that a
+// per-app rule gave the old route or gives the new one are asked. The others stay open.
 // ErrRestartNeeded says the configuration differs in more than that, and nothing was changed; a
 // reload that fails ends no connection.
 func ReloadRouting(configJSON string) error {
@@ -412,6 +420,9 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	if err != nil {
 		return err
 	}
+	// Once the core's lock, which an outbound may take as it ends, is free again.
+	movedGone := func() {}
+	defer func() { movedGone() }()
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer == nil || !coreServer.IsHealthy() {
@@ -496,13 +507,15 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	routingCommitMu.Unlock()
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
-	// The rules and outbounds are in place: an app whose per-app route changed reconnects by the
-	// new one, and the other apps' connections stay.
-	if !perAppRulesChanged(running, configJSON) {
-		return nil
-	}
+	// The rules and outbounds are in place: a connection whose route changed is ended, and its app
+	// reconnects by the new one. The others stay.
+	perApp, ordinary := rulesChanged(running, configJSON)
 	if open, ok := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher); ok {
-		open.CloseMovedPerAppConnections()
+		if ordinary {
+			_, movedGone = open.CloseMovedConnections()
+		} else if perApp {
+			open.CloseMovedPerAppConnections()
+		}
 	}
 	return nil
 }

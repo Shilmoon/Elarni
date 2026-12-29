@@ -183,6 +183,7 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 // the rules it routes nothing: no rule's webhook is told, and the process rules see the program
 // the first decision looked up.
 func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing.FlowRoute, original, target net.Destination) bool {
+	checks := d.generation.Load()
 	first, ended, settledOwner, ok := flow.WaitOwnership()
 	if !ok {
 		return false
@@ -201,10 +202,14 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing.Fl
 		}
 	}
 	candidate, ok := d.EvaluateFlowDecision(ctx, link, original, target)
-	if !ok || candidate.SelectedTag != ended {
+	if !ok || candidate.SelectedTag != ended || !candidate.SameOwner(settledOwner) {
 		return false
 	}
-	return candidate.SameOwner(settledOwner)
+	flow.Share()
+	// A change of the rules may have checked the connection before it was shared, and this answer is by the
+	// rules before that change, read above or pinned to ctx: the peer then gets a flow of its own.
+	pinned := routing.PolicyPinnedFromContext(ctx)
+	return d.generation.Load() == checks && (pinned == nil || pinned.RouteGeneration() >= d.rulesRouteGeneration.Load())
 }
 
 // routeHandlerOf is the route and outbound routedDispatch gives a decision from link's pinned

@@ -89,6 +89,10 @@ func (f *framer) QueueControlFrame(frame wire.Frame) {
 	f.controlFrames = append(f.controlFrames, frame)
 }
 
+// resettablePayload (Elarni) is the least payload of a packet with a tracked PING. A server that has forgotten the
+// connection answers it with a stateless reset then, but not a smaller packet: a lone PING got no answer at all.
+const resettablePayload = protocol.MinStatelessResetSize - 16 /* AEAD tag */
+
 // QueueTrackedPing (Elarni) asks for a PING and runs packed, on the packing goroutine, once a PING was
 // packed into a packet: one PING serves every waiter queued before it. A waiter the queue refuses
 // (QueuedTooManyControlFrames) is never run.
@@ -100,6 +104,13 @@ func (f *framer) QueueTrackedPing(packed func()) {
 		return
 	}
 	f.trackedPings = append(f.trackedPings, packed)
+}
+
+// HasTrackedPing (Elarni) reports whether a tracked PING waits for a packet.
+func (f *framer) HasTrackedPing() bool {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+	return len(f.trackedPings) > 0
 }
 
 // AppendStreamFrames appends STREAM frames.
@@ -226,12 +237,15 @@ func (f *framer) AppendControlFrames(
 		f.controlFrames = f.controlFrames[:len(f.controlFrames)-1]
 	}
 
-	// Elarni: one PING for every tracked PING waiter, which is told it was packed.
+	// Elarni: one PING for every tracked PING waiter, which is told it was packed. More of them fill the packet up.
 	if len(f.trackedPings) > 0 {
 		ping := &wire.PingFrame{}
 		if frameLen := ping.Length(v); length+frameLen <= maxLen {
 			frames = append(frames, ackhandler.Frame{Frame: ping})
 			length += frameLen
+			for ; length < resettablePayload && length+frameLen <= maxLen; length += frameLen {
+				frames = append(frames, ackhandler.Frame{Frame: ping, Handler: emptyHandler{}})
+			}
 			for _, packed := range f.trackedPings {
 				packed()
 			}

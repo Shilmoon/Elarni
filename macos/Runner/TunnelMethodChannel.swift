@@ -2076,13 +2076,19 @@ final class TunnelMethodChannel {
       let settings = self.settingsStore.current
       return "\(settings.socksPort) \(settings.inboundAuthEnabled) \(settings.inboundCredentialRef ?? "")"
     }
-    store.compilePreview = { [weak self, weak store] in
+    store.previewRequest = { [weak self, weak store] in
       guard let self, let store else { throw CancellationError() }
       let settings = self.settingsStore.current, credentials = store.rememberedInboundCredentials()
       return { outbound, routes, preference in
         let prepared = try Self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference,
           settings: settings, credentials: credentials)
-        let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+        return CompileRequest(operation: prepared.operation, payload: prepared.payload)
+      }
+    }
+    store.compilePreview = { [weak store] in
+      guard let prepare = try store?.previewRequest?() else { throw CancellationError() }
+      return { outbound, routes, preference in
+        let request = try prepare(outbound, routes, preference)
         return {
           let text = try Self.compiledConfig(request.operation, request.payload)
           guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
@@ -3209,12 +3215,14 @@ final class TunnelMethodChannel {
       self.maintenanceTimer = nil
       self.maintenanceWork = Task { @MainActor in
         defer { self.maintenanceWork = nil; self.scheduleMaintenance() }
-        // Snapshot once: wake/startup never replays missed periodic intervals.
+        // Snapshot once: wake/startup never replays missed periodic intervals. What the user refreshed or changed since is
+        // due no more on its turn.
         let subscriptions = store.dueSubscriptions()
         let sources = store.routing.dueManagedSources()
         let geofiles = store.routing.dueGeofiles()
         for id in subscriptions {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.dueSubscriptions().contains(id) else { continue }
           _ = try? await store.refresh(id: id, interactive: false)
           // The window's reload shows the notice, as Windows and Linux show theirs.
           self.channel.invokeMethod("subscriptionsChanged",
@@ -3222,12 +3230,14 @@ final class TunnelMethodChannel {
         }
         for source in sources {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.routing.dueManagedSources().contains(where: { $0 == source }) else { continue }
           try? await Self.$automaticPublication.withValue(true) {
             try await store.routing.refreshManaged(id: source.profileID, sourceID: source.sourceID)
           }
         }
         for id in geofiles {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
+          guard store.routing.dueGeofiles().contains(id) else { continue }
           _ = try? await Self.$automaticPublication.withValue(true) {
             try await store.routing.refreshGeofiles(id: id)
           }
