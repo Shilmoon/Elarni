@@ -2182,9 +2182,7 @@ final class IOSAppModel {
       // so a failing plan build leaves the active tunnel, Kill Switch, and On Demand untouched.
       let nextPlan: Data?
       if wasConnected || waiting || nextOnDemandWaiting, let id = selectedID {
-        let plan = try await makePlan(nodeID: id, settings: next)
-        if wasConnected { try PolicyPlan.requireRuns(plan, store: catalog()) }
-        nextPlan = plan
+        nextPlan = try await makePlan(nodeID: id, settings: next)
       } else {
         nextPlan = nil
       }
@@ -2192,6 +2190,7 @@ final class IOSAppModel {
       if nextPlan != nil { vpn.updateStatus() }
       guard vpn.connected || !vpn.active else { throw IOSAppError.busy }
       let isConnected = vpn.connected
+      if isConnected, let nextPlan { try PolicyPlan.requireRuns(nextPlan, store: catalog()) }
       let isWaiting = onDemandWaiting
       let currentPlan = vpn.savedPlan ?? previousPlan
       var attemptedPlan: Data?
@@ -4585,7 +4584,7 @@ final class IOSAppModel {
     case "policy_runtime_unsupported":
       return err.reason == "policyGroupsDisabled"
         ? String(localized: "Server groups are not enabled in this build.")
-        : String(localized: "This version of Elarni does not support rules for a chosen server or server group. Reset the routing profile or choose another one.")
+        : String(localized: "This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one.")
     case "policy_session_changed":
       return String(localized: "The active tunnel session changed. Refresh and try again.")
     case "routing_export_not_representable":

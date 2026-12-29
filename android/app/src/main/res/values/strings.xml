@@ -1330,7 +1330,7 @@
     <string name="policy_error_budget_exceeded">This routing configuration exceeds Android\'s active policy limit. Remove extra servers, groups, or rules and try again.</string>
     <string name="policy_error_assets_missing">Required routing lists or geodata are not downloaded yet.</string>
     <string name="policy_error_dns_conflict">A target server\'s transport is incompatible with the configured UDP-only DNS resolver. Configure a DoH or compatible TCP resolver first.</string>
-    <string name="policy_error_runtime_unsupported">This version of Elarni does not support rules for a chosen server or server group. Reset the routing profile or choose another one.</string>
+    <string name="policy_error_runtime_unsupported">This version of Elarni does not support rules for a chosen server or server group. To connect, reset the routing profile or choose another one.</string>
     <string name="policy_error_revision_conflict">The catalog changed while you were editing. Review the latest state and try again.</string>
     <string name="policy_error_session_changed">The active connection restarted while applying your selection.</string>
     <string name="policy_error_export_not_representable">This profile cannot be safely exported as a portable Happ profile.</string>

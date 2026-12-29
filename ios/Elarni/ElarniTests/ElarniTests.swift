@@ -2817,6 +2817,58 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.settings, changed)
   }
 
+  // The same transition with rules this build does not run: the tunnel that On Demand started stays as it is.
+  func testSaveSettingsKeepsATunnelOnDemandStartedWhenThePolicyDoesNotRun() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("save-policy-\(UUID().uuidString)")
+    let suite = "save-policy-\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+    defer { try? FileManager.default.removeItem(at: directory); defaults.removePersistentDomain(forName: suite) }
+    let model = IOSAppModel(storageDirectory: directory, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
+    await model.start()
+    let store = try XCTUnwrap(model.store)
+    publishDirectly(store)
+    let source = try await store.registerProfiles("socks://127.0.0.1:1080#A\nsocks://127.0.0.1:1081#B")
+    _ = try await store.refresh(id: source)
+    let nodes = savedNodeIDs(store, source)
+    try store.commitSelection(nodeID: nodes[0])
+    model.reload()
+    let server = try IOSAssetFixtureServer { _ in .data(fixtureGeosite(category: "TEST", count: 1)) }
+    defer { server.stop() }
+    store.routing.prepareRoutingAssets = { try await server.prepare($0) }
+    let profile = try store.routing.create(#"{"Name":"Rules","GlobalProxy":"true","RouteOrder":"block-proxy-direct","ProxySites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#)
+    _ = try store.routing.assign(subscriptionID: source, profileID: profile)
+    _ = try store.updateRoutingPolicy(profileID: profile, policy: RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r", domains: ["domain:a.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: source, nodeId: nodes[1]))),
+      .builtin(action: "proxy"), .builtin(action: "direct"),
+    ]), expectedRevision: store.coordinatedRevision)
+    var base = model.settings; base.onDemandEnabled = true; base.includeAllNetworks = false; base.connectOnUntrustedWiFi = false
+    if base != model.settings { try await model.saveSettings(base) }
+    let tunnel = FixtureTunnel(plan: Data("{}".utf8))
+    tunnel.session.fixtureStatus = .disconnected
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    model.vpn.manager = tunnel; model.vpn.allowSimulatorConnect = true
+    defer { model.vpn.allowSimulatorConnect = false; model.vpn.manager = nil }
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+    store.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupsEnabled: false, fixedTargetsEnabled: false) }
+    var suspended = false
+    store.routing.prepareRoutingAssets = { request in
+      let prepared = try await server.prepare(request)
+      await MainActor.run { suspended = true; tunnel.session.fixtureStatus = .connected }
+      try await model.vpn.refreshProvider()
+      return prepared
+    }
+    let savedPlan = model.vpn.savedPlan
+    var changed = base; changed.disconnectOnSleep.toggle()
+    do { try await model.saveSettings(changed); XCTFail("settings saved for a running tunnel with rules this build does not run") }
+    catch RoutingStoreError.policy(let refusal) { XCTAssertEqual(refusal.code, "policy_runtime_unsupported") }
+    XCTAssertTrue(suspended, "makePlan did not suspend")
+    XCTAssertEqual(tunnel.session.stops, 0); XCTAssertEqual(tunnel.session.starts, 0)
+    XCTAssertTrue(tunnel.isOnDemandEnabled)
+    XCTAssertEqual(model.settings, base)
+    XCTAssertEqual(model.vpn.savedPlan, savedPlan)
+  }
+
   /// A Strict fixture tunnel with On Demand on one imported server, Recovery off and a fresh core-restart budget
   /// timed by `now`; returns a step that crashes its core (reasserting, protectedFailure, bridge intact).
   private func crashedCoreFixture(_ model: IOSAppModel, _ name: String, now: @escaping () -> Double) async throws
