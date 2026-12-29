@@ -79,8 +79,7 @@ extension TunnelMethodChannel {
       // The selected server's plan carries its own IP preference and backend; rewriting it with global settings breaks both.
       var synchronized = false
       if !policyOnly, let store = try? subscriptionStore(), store.selectedNodeID() != nil {
-        try await synchronizeSelectedPlan(store)
-        synchronized = true
+        synchronized = try await synchronizeSelectedPlan(store)
       }
       try await applyOnDemand(settings.onDemandEnabled, updatePlan: !policyOnly && !synchronized)
       if reconnect {
@@ -96,7 +95,7 @@ extension TunnelMethodChannel {
       writeLogLevel(previous.logLevel)
       var restored = false
       if !policyOnly, let store = try? subscriptionStore(), store.selectedNodeID() != nil {
-        restored = (try? await synchronizeSelectedPlan(store)) != nil
+        restored = (try? await synchronizeSelectedPlan(store)) == true
       }
       try? await applyOnDemand(previous.onDemandEnabled, updatePlan: !policyOnly && !restored)
       if reconnect {

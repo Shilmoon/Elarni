@@ -497,16 +497,19 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.invalidState
     }
   }
-  /// Rules this build does not run fail a Connect alone (`connecting`): other changes are saved without a new plan.
-  func synchronizeSelectedPlan(_ store: SubscriptionStore, connecting: Bool = false) async throws {
+  /// Whether it saved a plan. Rules this build does not run fail a Connect alone (`connecting`): other changes keep the
+  /// plan there is.
+  @discardableResult
+  func synchronizeSelectedPlan(_ store: SubscriptionStore, connecting: Bool = false) async throws -> Bool {
     try Task.checkCancellation()
-    guard let nodeID = store.selectedNodeID() else { return }
+    guard let nodeID = store.selectedNodeID() else { return false }
     do {
       try await installPlan(
         secretRef: store.outboundRef(nodeID: nodeID),
         routingSubscriptionID: try store.subscriptionID(nodeID: nodeID)
       )
-    } catch RoutingStoreError.policy(let refusal) where !connecting && refusal.code == "policy_runtime_unsupported" {}
+      return true
+    } catch RoutingStoreError.policy(let refusal) where !connecting && refusal.code == "policy_runtime_unsupported" { return false }
   }
   private func installPlan(
     secretRef: String,

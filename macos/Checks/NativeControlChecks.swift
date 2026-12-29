@@ -9661,7 +9661,11 @@ struct NativeControlChecks {
     catch let failure as Failure where failure.message == "connect: policy_runtime_unsupported" {}
     guard manager.fixtureSession.starts == 0 else { throw Failure(message: "a refused policy started the tunnel") }
     let saved = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true])
-    guard saved["muxEnabled"] as? Bool == true else { throw Failure(message: "settings beside rules this build does not run: \(saved)") }
+    // On Demand may start the plan there is, so it carries the new settings.
+    let kept = try JSONSerialization.jsonObject(with: manager.savedPlan ?? Data()) as? [String: Any]
+    guard saved["muxEnabled"] as? Bool == true, (kept?["settings"] as? [String: Any])?["muxEnabled"] as? Bool == true else {
+      throw Failure(message: "settings beside rules this build does not run: \(saved), plan \(kept ?? [:])")
+    }
     _ = try store.updateRoutingPolicy(profileID: profile, policy: nil, expectedRevision: store.coordinatedRevision)
     _ = try controller.makePlan(secretRef: store.outboundRef(nodeID: nodes[0]))
     print("PASS rules for a server or a group are refused by name in a build that does not run them")
