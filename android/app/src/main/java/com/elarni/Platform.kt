@@ -399,7 +399,7 @@ class ElarniVpnService : VpnService() {
         catch (_: Exception) { app.repository.report(AppFailure("foreground_start_denied")); stopSelf(); return START_NOT_STICKY }
         val generation = intent?.takeIf { it.hasExtra(GENERATION) }?.getLongExtra(GENERATION, -1)
         val untilOnline = waitsForNetwork(intent?.action, restarted = intent == null, boot = intent?.getBooleanExtra(BOOT, false) == true, isAlwaysOn = isAlwaysOn)
-        app.repository.scope.launch { app.repository.serviceStart(this@ElarniVpnService, intent?.action != CONNECT, generation, startId, foreignVpn, alwaysOn, untilOnline) }
+        app.repository.scope.launch { app.repository.serviceStart(this@ElarniVpnService, intent?.action != CONNECT, generation, startId, foreignVpn, alwaysOn, asked, untilOnline) }
         // Every 2 s while anything is in progress, up to 30 s while nothing is ([Repository.tickWait]).
         if (monitor == null) monitor = app.repository.scope.launch {
             var maintained = SystemClock.elapsedRealtime()

@@ -1153,11 +1153,14 @@ class AndroidVpnE2E {
             }
         }
     }
-    // A start at boot tries again while the server's name has no answer; a VPN another app starts meanwhile stays.
+    // A start at boot tries again while the server's name has no answer; a VPN another app starts meanwhile stays, also
+    // when it comes during the lookup that then lets the start go on, or before a try of automatic recovery that works.
     @Test fun waitingBootStartLeavesAVpnAnotherAppStarted() {
         val other = "com.elarni.traffic.b"
         shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
         shell("appops set $other ACTIVATE_VPN allow")
+        val repository = repo
+        val originalLookup = repository.engine.lookupHost
         try {
             useServer("socks://nowhere.invalid:1080#Boot%20fixture")
             runBlocking { repo.requestConnect(false, boot = true) }
@@ -1171,8 +1174,32 @@ class AndroidVpnE2E {
             assertEquals("disconnected", repo.state.value.connection)
             assertEquals("vpn_revoked", repo.state.value.error)
             assertTrue("A waiting start took the VPN from another app", otherVpn())
+            for (recovery in listOf(false, true)) {
+                shell("am force-stop $other")
+                ui.waitUntil(10_000) { !otherVpn() && !ElarniVpnService.foreignVpn(ui.activity) }
+                call("settings", obj("settings" to obj("onDemandEnabled" to recovery)))
+                val asked = java.util.concurrent.CountDownLatch(1); val answer = java.util.concurrent.CountDownLatch(1)
+                repository.engine.lookupHost = { _, host ->
+                    asked.countDown()
+                    if (recovery && answer.count > 0) throw UnknownHostException(host)
+                    answer.await(4, java.util.concurrent.TimeUnit.SECONDS)
+                    listOf(InetAddress.getByName("127.0.0.1"))
+                }
+                runBlocking { repo.requestConnect(false) }
+                assertTrue("The start did not look the server up: ${repo.state.value.connection} ${repo.state.value.error}, recovery $recovery", asked.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                if (recovery) ui.waitUntil(10_000) { repo.state.value.connection == "failed" }
+                shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn")
+                ui.waitUntil(10_000) { otherVpn() }
+                answer.countDown()
+                ui.waitUntil(45_000) { repo.state.value.connection == "disconnected" }
+                assertTrue("A start took the VPN from another app, recovery $recovery", otherVpn())
+                assertEquals("vpn_revoked", repo.state.value.error)
+                assertFalse(snapshot().data.optBoolean("connectionIntent"))
+            }
         } finally {
+            repository.engine.lookupHost = originalLookup
             repo.requestStop()
+            call("settings", obj("settings" to obj("onDemandEnabled" to false)))
             shell("am force-stop $other")
             shell("appops set $other ACTIVATE_VPN default")
         }
