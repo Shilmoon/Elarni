@@ -1120,6 +1120,30 @@ class AndroidVpnE2E {
             }
         }
     }
+    // A start at boot tries again while the server's name has no answer; a VPN another app starts meanwhile stays.
+    @Test fun waitingBootStartLeavesAVpnAnotherAppStarted() {
+        val other = "com.elarni.traffic.b"
+        shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
+        shell("appops set $other ACTIVATE_VPN allow")
+        try {
+            useServer("socks://nowhere.invalid:1080#Boot%20fixture")
+            runBlocking { repo.requestConnect(false, boot = true) }
+            // The first try failed and the next one waits: the service stays, connecting.
+            Thread.sleep(1500)
+            assertEquals("connecting", repo.state.value.connection)
+            assertNotNull(repo.engine.service)
+            shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn")
+            ui.waitUntil(10_000) { otherVpn() }
+            ui.waitUntil(45_000) { repo.state.value.connection != "connecting" }
+            assertEquals("disconnected", repo.state.value.connection)
+            assertEquals("vpn_revoked", repo.state.value.error)
+            assertTrue("A waiting start took the VPN from another app", otherVpn())
+        } finally {
+            repo.requestStop()
+            shell("am force-stop $other")
+            shell("appops set $other ACTIVATE_VPN default")
+        }
+    }
     // Android starts an always-on VPN before establish(), while isAlwaysOn() still reads false; that start overrides an earlier Disconnect.
     @Test fun alwaysOnStartAfterDisconnectConnects() {
         SocksFixture().use { upstream ->

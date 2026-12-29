@@ -191,7 +191,7 @@ object WiFiRule {
         // Android runs one VPN at a time, and a start by this rule would end another app's. The join counts as seen: like
         // a Disconnect, that choice holds on this network, also when the other VPN restarts.
         val taken = Repository.vpnTaken(ElarniVpnService.foreignVpn(app), settings)
-        if (connects(name, trusted) && !taken) app.control(ACTION_CONNECT)
+        if (connects(name, trusted) && !taken) app.control(ACTION_CONNECT, asked = false)
     }
 
     /** A Wi-Fi name as Android gives it: the name, the network gone while reading, or a name it keeps hidden. */

@@ -1596,14 +1596,15 @@ class Repository(private val app: ElarniApplication) {
             }
         }
     }
-    /** [boot]: the start after the device started, which may come before its network can look the server up. */
-    suspend fun requestConnect(manual: Boolean = true, generation: Long = beginConnectionRequest(), boot: Boolean = false) = withContext(Dispatchers.IO) {
+    /** [boot]: the start after the device started, which may come before its network can look the server up. [asked]: by the
+     *  user; any other start leaves another app's VPN alone, also one that comes before this start is done. */
+    suspend fun requestConnect(manual: Boolean = true, generation: Long = beginConnectionRequest(), boot: Boolean = false, asked: Boolean = manual) = withContext(Dispatchers.IO) {
         ready.await(); mutex.withLock {
             check(generation)
             storageFailure?.let { throw AppFailure(it) }
             if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
-            // A start at boot or after an update leaves another app's VPN alone; prepare() below would already end it.
-            if (!manual && vpnTaken(ElarniVpnService.foreignVpn(app), catalog.settings)) { leaveToOtherVpn(); return@withLock }
+            // prepare() below would already end it.
+            if (!asked && vpnTaken(ElarniVpnService.foreignVpn(app), catalog.settings)) { leaveToOtherVpn(); return@withLock }
             if (catalog.settings.optBoolean("xrayTunEnabled") && VpnService.prepare(app) != null) throw AppFailure("vpn_consent_required")
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
@@ -1616,7 +1617,7 @@ class Repository(private val app: ElarniApplication) {
             // Connect works without the save, as Stop does.
             runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }; revision++; state("connecting")
             try { app.startForegroundService(Intent(app, ElarniVpnService::class.java).setAction(ElarniVpnService.CONNECT).putExtra(ElarniVpnService.GENERATION, generation)
-                .apply { if (boot) putExtra(ElarniVpnService.BOOT, true) }) }
+                .putExtra(ElarniVpnService.ASKED, asked).apply { if (boot) putExtra(ElarniVpnService.BOOT, true) }) }
             catch (_: Exception) { state("failed"); throw AppFailure("foreground_start_denied") }
         }
     }
@@ -1714,6 +1715,10 @@ class Repository(private val app: ElarniApplication) {
                 if (waiting !== pending || storageFailure != null || stopRequested.get()) return@withLock
                 if (engine.running || engine.service !== pending.owner || wantsRecovery()) { waiting = null; startRetry.reset(); return@withLock }
                 if (automation.sleeping) { waiting = null; startRetry.reset(); state("paused"); return@withLock }
+                // Another app's VPN came while this start waited.
+                if (vpnTaken(ElarniVpnService.foreignVpn(app), catalog.settings)) {
+                    waiting = null; startRetry.reset(); leaveToOtherVpn(); pending.owner.finish(pending.startId); return@withLock
+                }
                 try {
                     start(catalog, generation, requireListedApp = true, answers = answers)
                     waiting = null; startRetry.reset()
