@@ -55,13 +55,14 @@ final class _Bench {
   Future<void> start({
     String? sourceURL = _url,
     void Function(DesktopCatalog)? catalog,
+    Duration refreshInterval = const Duration(milliseconds: 10),
   }) async {
     final fixture = await connectedProxy(
       livenessTargets: const [],
       livenessInterval: const Duration(hours: 1),
       transferTargets: const [],
       sourceURL: sourceURL,
-      refreshInterval: const Duration(milliseconds: 10),
+      refreshInterval: refreshInterval,
       stored: catalog,
       onSave: () async => onSave?.call(),
       clock: () => DateTime.now().add(ahead),
@@ -182,9 +183,14 @@ void main() {
   Future<_Bench> bench({
     String? sourceURL = _url,
     void Function(DesktopCatalog)? catalog,
+    Duration refreshInterval = const Duration(milliseconds: 10),
   }) async {
     final bench = _Bench();
-    await bench.start(sourceURL: sourceURL, catalog: catalog);
+    await bench.start(
+      sourceURL: sourceURL,
+      catalog: catalog,
+      refreshInterval: refreshInterval,
+    );
     return bench;
   }
 
@@ -277,6 +283,129 @@ void main() {
     await rename;
     expect(b.waits, [true, false]);
     expect(b.servers, containsAll(['New', 'node-c']));
+  });
+
+  group('several items are due', () {
+    // The next look is far away: what one pass leaves waits for it.
+    const tick = Duration(milliseconds: 700);
+    String url(int i) => '$_url/$i';
+    void Function(DesktopCatalog) sources(int n, {int? failing}) => (catalog) {
+      for (var i = 1; i < n; i++)
+        catalog.putSource({
+          'id': 'source-$i',
+          'name': 'Provider $i',
+          'format': 'source',
+          'status': 'ready',
+          'url': url(i),
+          'nodes': <Object?>[],
+          if (i == failing) ...{
+            'failures': 1,
+            'refreshError': 'fetch_failed',
+            'nextRefreshAt': 1,
+          },
+        });
+    };
+    int fresh(_Bench b) => catalogList(b.stored()['subscriptions'])
+        .where((source) => source['lastSuccessfulFetch'] != null)
+        .length;
+
+    test('one pass refreshes them all, one after another', () async {
+      final b = await bench(catalog: sources(4), refreshInterval: tick);
+      final started = await b.download(0).then((first) {
+        first.complete(_feed());
+        return DateTime.now();
+      });
+      for (var n = 1; n < 4; n++) {
+        final fetched = await b.download(n);
+        // The one before it is applied, and no other one is on its way.
+        expect(fresh(b), n);
+        expect(b.downloads, hasLength(n + 1));
+        fetched.complete(_feed());
+      }
+      await waitUntil(() => fresh(b) == 4);
+      expect(
+        DateTime.now().difference(started),
+        lessThan(tick * 3),
+        reason: 'each waited for a look of its own',
+      );
+      expect(
+        {for (final one in b.downloads) one.payload['url']},
+        {_url, url(1), url(2), url(3)},
+      );
+      await Future<void>.delayed(tick * 2);
+      expect(b.downloads, hasLength(4));
+    });
+
+    test('a provider that fails holds no other back, and is asked once', () async {
+      final b = await bench(catalog: sources(4), refreshInterval: tick);
+      (await b.download(0)).complete(_failed('fetch_failed'));
+      for (var n = 1; n < 4; n++) (await b.download(n)).complete(_feed());
+      await waitUntil(() => fresh(b) == 3);
+      expect(b.source['failures'], 1);
+      expect(b.downloads, hasLength(4));
+      // The retry is a minute away, as before.
+      await Future<void>.delayed(tick * 2);
+      expect(b.downloads, hasLength(4));
+      expect(b.notices, ['scheduled_refresh_failed']);
+    });
+
+    test('one that failed last time is asked after the others', () async {
+      final b = await bench(
+        catalog: sources(4, failing: 1),
+        refreshInterval: tick,
+      );
+      for (var n = 0; n < 4; n++) (await b.download(n)).complete(_feed());
+      expect(
+        [for (final one in b.downloads) one.payload['url']],
+        [_url, url(2), url(3), url(1)],
+      );
+    });
+
+    test('a pass that waits for a slow provider starts no second one', () async {
+      final b = await bench(catalog: sources(3));
+      final slow = await b.download(0);
+      await b.looks();
+      expect(b.downloads, hasLength(1));
+      slow.complete(_feed());
+      (await b.download(1)).complete(_feed());
+      final last = await b.download(2);
+      await b.looks();
+      expect(b.downloads, hasLength(3));
+      last.complete(_feed());
+      await waitUntil(() => fresh(b) == 3);
+    });
+
+    test('a quit between two of them starts no other', () async {
+      final b = await bench(catalog: sources(3), refreshInterval: tick);
+      (await b.download(0)).complete(_feed());
+      await waitUntil(() => fresh(b) == 1);
+      await b.proxy.dispose();
+      await Future<void>.delayed(tick);
+      expect(b.downloads, hasLength(1));
+    });
+
+    test('a subscription, a list and a geofile take one pass', () async {
+      final b = await bench(
+        refreshInterval: tick,
+        catalog: (catalog) {
+          _managed(catalog);
+          final list = catalog.route('route');
+          _geofiles(catalog);
+          catalog.putRoute({...list, 'id': 'list'});
+        },
+      );
+      (await b.download(0)).complete(_feed());
+      final list = await b.download(1);
+      expect(b.downloads.last.payload['url'], _routing);
+      list.complete(_ok({'body': 'one.example'}));
+      final file = await b.download(2);
+      expect(b.downloads.last.method, 'prepareRoutingAssets');
+      file.complete(_assets('b'));
+      await waitUntil(() => '${b.stored()['profiles']}'.contains('b' * 64));
+      expect('${b.stored()['profiles']}', contains('one.example'));
+      await Future<void>.delayed(tick * 2);
+      expect(b.downloads, hasLength(3));
+    });
   });
 
   test('a failed scheduled download is recorded once', () async {

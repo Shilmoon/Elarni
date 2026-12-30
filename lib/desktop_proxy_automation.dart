@@ -44,49 +44,64 @@ extension _ProxyAutomation on DesktopProxy {
     if (_waitingChanges == (waits ? 1 : 0)) _waitingListener?.call(waits);
   }
 
+  // Everything that is due, one item after another, each at most once a pass,
+  // with a pause for the window between them. A change of the user goes first.
   Future<void> _refreshDue() async {
+    if (_refreshPass) return;
+    _refreshPass = true;
+    try {
+      final asked = <String>{};
+      while (await _refreshNext(asked)) {
+        await Future<void>.delayed(
+          _refreshInterval < DesktopProxy._refreshPause
+              ? _refreshInterval
+              : DesktopProxy._refreshPause,
+        );
+        while (!_disposed && _operation != null) await _operation!.future;
+      }
+    } finally {
+      _refreshPass = false;
+    }
+  }
+
+  // Refreshes the first item that is due and not among [asked], those whose
+  // last refresh failed after the others. Returns whether the pass goes on.
+  Future<bool> _refreshNext(Set<String> asked) async {
     if (_disposed ||
         _automationBusy ||
         _download != null ||
         _operation != null ||
         _catalog == null ||
         _storageLost)
-      return;
+      return false;
     final catalog = _catalog!, now = _refreshClock();
     bool ready(String key) =>
+        !asked.contains(key) &&
         !(_refreshBackoff[key]?.until.isAfter(now) ?? false);
-    final due = catalog.sources
-        .where(
-          (source) =>
-              catalog.subscriptionRefreshDue(source) &&
-              ready('source:${source['id']}'),
-        )
-        .firstOrNull;
-    final route = due != null
-        ? null
-        : catalog.routes
-              .where(
-                (route) =>
-                    catalog.refreshDue(route['nextManagedRefreshAt'], 86400) &&
-                    ready('managed:${route['id']}'),
-              )
-              .firstOrNull;
-    final geo = due != null || route != null
-        ? null
-        : catalog.routes
-              .where(
-                (route) =>
-                    catalog.refreshDue(route['nextGeoRefreshAt'], 604800) &&
-                    ready('geo:${route['id']}'),
-              )
-              .firstOrNull;
-    final kind = due != null
-        ? 'source'
-        : route != null
-        ? 'managed'
-        : 'geo';
-    final id = (due ?? route ?? geo)?['id'] as String?;
-    if (id == null) return;
+    // Lazy: whether an item is due is asked of the library.
+    Iterable<({String kind, String id, bool failed})> due() sync* {
+      for (final source in catalog.sources) {
+        final id = source['id']! as String;
+        if (ready('source:$id') && catalog.subscriptionRefreshDue(source))
+          yield (kind: 'source', id: id, failed: (source['failures'] ?? 0) != 0);
+      }
+      for (final (kind, at, longest, failures) in const [
+        ('managed', 'nextManagedRefreshAt', 86400, 'managedFailures'),
+        ('geo', 'nextGeoRefreshAt', 604800, 'geoFailures'),
+      ])
+        for (final route in catalog.routes) {
+          final id = route['id']! as String;
+          if (ready('$kind:$id') && catalog.refreshDue(route[at], longest))
+            yield (kind: kind, id: id, failed: (route[failures] ?? 0) != 0);
+        }
+    }
+
+    final next =
+        due().where((item) => !item.failed).firstOrNull ?? due().firstOrNull;
+    if (next == null) return false;
+    final (:kind, :id, failed: _) = next;
+    asked.add('$kind:$id');
+    var failed = false;
     final download = _download = _Download(
       kind,
       id,
@@ -103,10 +118,11 @@ extension _ProxyAutomation on DesktopProxy {
       } on PlatformException catch (error) {
         // A user action ended it; the next tick decides again. Any other
         // failure is met again, and recorded, where the result is applied.
-        if (error.code == 'cancelled') return;
+        if (error.code == 'cancelled') return true;
       }
       download.routed = false;
-      if (download.failed && download.tunnel != _tunnelChanges) return;
+      if (download.failed && download.tunnel != _tunnelChanges) return true;
+      failed = download.failed;
       while (await _turnToApply(download)) {
         // The user's edits wait for this instead of failing busy, as they do
         // behind automation.
@@ -124,34 +140,34 @@ extension _ProxyAutomation on DesktopProxy {
     } on Object catch (error) {
       // A result that no longer fits, or that a user action cancelled, is no
       // refresh failure, and the next tick retries.
-      if (error is PlatformException && error.code == 'cancelled') return;
+      if (error is PlatformException && error.code == 'cancelled') return true;
       // A subscription's failure is recorded on it, also one whose
       // publication rolled back, and follows its schedule (D-9f). Only one
       // whose record could not be saved waits here, on the same retry steps;
       // without that this item would starve the rest.
       final kept = _catalog;
       final source = kept?.sources
-          .where((source) => source['id'] == due?['id'])
+          .where((source) => kind == 'source' && source['id'] == id)
           .firstOrNull;
-      if (due != null &&
-          source != null &&
-          !kept!.subscriptionRefreshDue(source)) {
+      if (source != null && !kept!.subscriptionRefreshDue(source)) {
         _refreshBackoff.remove(key);
         _listener?.call('scheduled_refresh_failed');
-        return;
+      } else {
+        final failures = (_refreshBackoff[key]?.failures ?? 0) + 1;
+        _refreshBackoff[key] = (
+          until: now.add(
+            Duration(seconds: (kept ?? catalog).managedRetryDelay(failures)),
+          ),
+          failures: failures,
+        );
+        _listener?.call('scheduled_refresh_failed');
       }
-      final failures = (_refreshBackoff[key]?.failures ?? 0) + 1;
-      _refreshBackoff[key] = (
-        until: now.add(
-          Duration(seconds: (kept ?? catalog).managedRetryDelay(failures)),
-        ),
-        failures: failures,
-      );
-      _listener?.call('scheduled_refresh_failed');
     } finally {
       _download = null;
       _scheduleAutomation();
     }
+    // Without a network, as right after a wake, the others would only fail too.
+    return !failed || (await _physicalPath()).isNotEmpty;
   }
 
   // Makes every request of [download] on a draft of [catalog], which is then

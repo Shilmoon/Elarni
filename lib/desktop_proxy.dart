@@ -393,6 +393,9 @@ final class DesktopProxy {
   final _refreshBackoff = <String, ({DateTime until, int failures})>{};
   // The refresh that is due and downloads now; it holds nothing (_refreshDue).
   _Download? _download;
+  // Whether a pass over what is due runs, which also waits between two items.
+  static const _refreshPause = Duration(milliseconds: 250);
+  bool _refreshPass = false;
   // The sweep of unused geofiles that runs, and whether one is still owed:
   // none may start while a download puts files there no profile names yet.
   Future<void>? _sweeping;
