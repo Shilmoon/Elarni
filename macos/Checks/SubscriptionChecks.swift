@@ -3207,6 +3207,34 @@ struct SubscriptionChecks {
     try expect(join.turns > 0 && refresh.turns > 0, "the main actor waited for the core during a join or refresh")
     print("PASS joining and refreshing 120 servers start one helper per step, and the main actor runs meanwhile")
 
+    // A refresh asks the Keychain for one server at a time and does the rest off the main actor. A server edited meanwhile
+    // keeps its edit; a refresh cancelled meanwhile leaves nothing behind.
+    func meanwhile(_ edit: @escaping @MainActor () throws -> Void) async throws -> Int {
+      let refresh = Task { try await store.refresh(id: id) }
+      let start = secrets.reads
+      var seen = start, most = 0, edited = false
+      for _ in 0..<2_000_000 where secrets.reads < start + 120 {
+        await Task.yield()
+        most = max(most, secrets.reads - seen)
+        seen = secrets.reads
+        if !edited, seen > start + 60 { edited = true; try edit() }
+      }
+      _ = try await refresh.value
+      return most
+    }
+    let renamed = nodes(id)[7]["id"] as! String
+    let most = try await meanwhile { _ = try store.renameNode(id: renamed, name: "Meanwhile") }
+    try expect(most <= 4, "a refresh read \(most) servers while others waited for the main actor")
+    try expect(names(id)[7] == "Meanwhile", "a refresh lost the name a server got meanwhile")
+    _ = try store.renameNode(id: renamed, name: "")
+    let kept = state()
+    do {
+      _ = try await meanwhile { store.cancelRefreshes() }
+      throw Failure(message: "a cancelled refresh was published")
+    } catch is CancellationError {}
+    try expect(state() == kept && names(id) == expected(20000..<20120), "a cancelled refresh left something behind")
+    print("PASS a refresh leaves the main actor between two servers and keeps what was edited meanwhile")
+
     let ids = nodes(id).map { $0["id"] as! String }
     let share = try await measured("share 120") { try await store.shareLinks(subscriptionID: id, nodeIDs: ids) }
     let shared = share.value.components(separatedBy: "\n")

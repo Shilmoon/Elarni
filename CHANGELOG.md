@@ -33,6 +33,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
 - iPhone: "Test visible servers" with TCP tests no longer waits for servers that do not answer: the others are tested meanwhile, and
   each server still gets its full time.
+- iPhone and Mac: updating a subscription with hundreds of servers no longer stops the window for a moment.
 
 ### Fixed
 
