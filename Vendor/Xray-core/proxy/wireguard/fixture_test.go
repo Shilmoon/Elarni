@@ -63,7 +63,7 @@ func newTunnelFixture(tb testing.TB, o fixtureOptions) *tunnelFixture {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	handler := &Handler{ctx: context.Background(), conf: &DeviceConfig{SecretKey: hex.EncodeToString(clientKey.Bytes()), Amnezia: o.amnezia, AmneziaSettings: o.settings,
+	handler := &Handler{ctx: context.Background(), parent: new(proxyman.Handler), conf: &DeviceConfig{SecretKey: hex.EncodeToString(clientKey.Bytes()), Amnezia: o.amnezia, AmneziaSettings: o.settings,
 		Peers: []*PeerConfig{{PublicKey: hex.EncodeToString(serverKey.PublicKey().Bytes()), Endpoint: serverSocket.LocalAddr().String(), AllowedIps: []string{"0.0.0.0/0", "::/0"}}}},
 		dns: o.dns, tun: clientTun, tnet: clientNet, streamSettings: &internet.MemoryStreamConfig{}}
 	tb.Cleanup(func() { handler.Close() })
@@ -102,7 +102,7 @@ func newTunnelFixture(tb testing.TB, o fixtureOptions) *tunnelFixture {
 func (f *tunnelFixture) outbound(t *testing.T) *proxyman.Handler {
 	t.Helper()
 	return outboundtest.New(t, outboundtest.Outbound{}, func(ctx context.Context) (proxy.Outbound, error) {
-		f.handler.ctx = ctx
+		f.handler.ctx, f.handler.parent = ctx, proxyman.FromContext(ctx)
 		return f.handler, nil
 	})
 }

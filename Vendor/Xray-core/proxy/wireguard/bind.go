@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -78,6 +79,11 @@ func perPacketError(err error) bool {
 	return false
 }
 
+// frozenAfter is how long a peer may leave a tunnel's datagrams unanswered before its bind reports it. A peer that has
+// nothing to say to what it got says so after 10 s (KeepaliveTimeout), so a tunnel that works never waits this long;
+// tests set another.
+var frozenAfter = 12500 * time.Millisecond
+
 type bind struct {
 	resolveFunc func(host string) (net.IP, error)
 	// listenFunc opens the bind's socket. Elarni: tracked reports that the platform moves the socket after a
@@ -97,6 +103,13 @@ type bind struct {
 	// pathChanges, set before the device starts, counts the network changes a client's handler took
 	// (Elarni); nil for a server's bind.
 	pathChanges *atomic.Uint64
+	// unanswered, set before the device starts, is called by a client's bind as it sends to a peer that answered
+	// nothing for frozenAfter (Elarni). It must not block: the engine holds its network lock. keepalive is the size of
+	// the datagram that the peer does not answer; owed is when the first other one since the last that came in was sent, by
+	// the monotonic clock, 0 for none.
+	unanswered func()
+	keepalive  int
+	owed       atomic.Int64
 
 	net.PacketConn
 	batch      *ipv4.PacketConn
@@ -156,6 +169,7 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 	b.generation++
 	generation := b.generation
 	b.openedChanges, b.tracked = changes, tracked
+	b.owed.Store(0)
 	batch, counter := batchConn(c)
 	var messages []ipv4.Message
 	if batch != nil {
@@ -208,6 +222,9 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 						return 0, net.ErrClosed
 					}
 					continue
+				}
+				if b.owed.Load() != 0 {
+					b.owed.Store(0)
 				}
 				for i := range n {
 					if batch != nil {
@@ -268,6 +285,12 @@ func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
 			bufs[i][3] = b.reserved[2]
 		}
 	}
+	b.asked(bufs) // before the answer can come
+	defer func() {
+		if err != nil {
+			b.owed.Store(0) // nothing went out: there is no network
+		}
+	}()
 	if batch != nil {
 		return b.sendBatch(batch, counter, bufs, addr)
 	}
@@ -279,6 +302,19 @@ func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
 		}
 	}
 	return err
+}
+
+// asked notes that bufs were sent.
+func (b *bind) asked(bufs [][]byte) {
+	if b.unanswered == nil || !slices.ContainsFunc(bufs, func(p []byte) bool { return len(p) != b.keepalive }) {
+		return
+	}
+	now := int64(time.Since(monotonicBase))
+	if owed := b.owed.Load(); owed == 0 {
+		b.owed.Store(now)
+	} else if now-owed >= int64(frozenAfter) {
+		b.unanswered()
+	}
 }
 
 func (b *bind) sendBatch(batch *ipv4.PacketConn, counter *PacketCounterConnection, bufs [][]byte, addr *net.UDPAddr) error {

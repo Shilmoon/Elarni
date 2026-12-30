@@ -7,6 +7,7 @@ import (
 	gonet "net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,12 +32,14 @@ import (
 	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
 type Handler struct {
 	ctx           context.Context // the outbound's: the device's sockets and lookups end with it
+	parent        *proxyman.Handler
 	conf          *DeviceConfig
 	policyManager *policy.Instance
 	dns           dns.Client
@@ -59,6 +62,8 @@ type Handler struct {
 	mu           sync.Mutex    // short bookkeeping lock; never held across BindUpdate/Up/Down
 	pathMu       sync.Mutex    // serializes pathChanged, socketClosed, init-up, and Close's dev.Close
 	diagnosticID uint64
+
+	replacement internet.CarrierReplacement // Elarni: spaces the sockets that unanswered opens
 }
 
 func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
@@ -122,6 +127,7 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 
 	return &Handler{
 		ctx:           ctx,
+		parent:        parent,
 		conf:          conf,
 		policyManager: instance.Policy,
 		dns:           instance.DNS,
@@ -166,7 +172,12 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) (processErr error
 
 	var addr netip.Addr
 	if ob.Target.Address.Family().IsDomain() {
-		ip, err := h.resolveRemote(diagnosticCtx, ob.Target.Address.String())
+		var ip net.IP
+		// The name is asked, and a TCP connection opened, through the tunnel.
+		err := h.parent.WatchDial(diagnosticCtx, false, func(ctx context.Context) (err error) {
+			ip, err = h.resolveRemote(ctx, ob.Target.Address.String())
+			return err
+		})
 		if err != nil {
 			return errors.New("failed to resolve domain").Base(err)
 		}
@@ -198,23 +209,32 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) (processErr error
 			started = time.Now()
 			h.diagnosticEvent(diagnosticCtx, "wg_tcp_dial_start", nil, map[string]int64{"family": diagnosticFamily(addr)})
 		}
-		if sessionPolicy.Timeouts.Handshake != 0 {
-			timeoutCtx, timeoutCancel := context.WithTimeout(ctx, sessionPolicy.Timeouts.Handshake)
-			conn, err = h.tnet.DialContextTCPAddrPort(timeoutCtx, addrPort)
-			timeoutCancel()
-		} else {
+		err = h.parent.WatchDial(ctx, false, func(ctx context.Context) (err error) {
+			if sessionPolicy.Timeouts.Handshake != 0 {
+				timeoutCtx, timeoutCancel := context.WithTimeout(ctx, sessionPolicy.Timeouts.Handshake)
+				defer timeoutCancel()
+				ctx = timeoutCtx
+			}
 			conn, err = h.tnet.DialContextTCPAddrPort(ctx, addrPort)
-		}
+			return err
+		})
 		if flightrecorder.Enabled() {
 			h.diagnosticEvent(diagnosticCtx, "wg_tcp_dial_done", err, map[string]int64{"family": diagnosticFamily(addr), "elapsed_ms": time.Since(started).Milliseconds()})
 		}
 		if err != nil {
+			if conn != nil {
+				conn.Close()
+			}
 			return errors.New("failed to create TCP connection").Base(err)
 		}
 		if flightrecorder.Enabled() {
 			conn = flightrecorder.TrackConn(conn, flightrecorder.Connection(diagnosticCtx), uint32(xctx.IDFromContext(diagnosticCtx)), "wg_tcp")
 		}
 		defer conn.Close()
+		// The bind has the traffic counters: here the account of the server counts alone.
+		heard, asked, closed := h.parent.WatchFlow(ctx, conn, nil, nil)
+		defer closed()
+		conn = &stat.CounterConnection{Connection: conn, ReadCounter: heard, WriteCounter: asked}
 		reader = buf.NewReader(conn)
 		writer = buf.NewWriter(conn)
 	case net.Network_UDP:
@@ -227,8 +247,10 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) (processErr error
 			packetConn = flightrecorder.TrackPacketConn(packetConn, flightrecorder.Connection(diagnosticCtx), uint32(xctx.IDFromContext(diagnosticCtx)), "wg_udp")
 		}
 		defer packetConn.Close()
+		heard, asked, closed := h.parent.WatchFlow(ctx, packetConn, nil, nil)
+		defer closed()
 		c := &udpConnClient{
-			PacketConn:  packetConn,
+			PacketConn:  &PacketCounterConnection{PacketConn: packetConn, ReadCounter: heard, WriteCounter: asked},
 			resolveFunc: func(host string) (net.IP, error) { return h.resolveRemote(diagnosticCtx, host) },
 			dest:        gonet.UDPAddrFromAddrPort(addrPort),
 		}
@@ -345,6 +367,10 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 		dev = wireguardDevice{device.NewDevice(h.tun, bind, logger)}
 	}
 	bind.downFunc = h.socketClosed
+	bind.unanswered, bind.keepalive = h.unanswered, device.MessageKeepaliveSize
+	if padding, err := strconv.Atoi(h.conf.AmneziaSettings["s4"]); err == nil && h.conf.Amnezia {
+		bind.keepalive += padding
+	}
 	h.bind = bind
 	// Elarni: after a sleep the server may have dropped the keys the engine still thinks fresh.
 	var peers [][32]byte
@@ -397,6 +423,32 @@ func (h *Handler) pathChanged() {
 	if b.socketMoves() {
 		return
 	}
+	h.rebind(dev)
+}
+
+// unanswered has the socket reopened, on another port, when the peer has answered nothing for frozenAfter. Elarni: a
+// censor that freezes a flow, or a NAT that lost it, drops the datagrams of that port only, and both engines send
+// every further handshake from it: the tunnel stayed dead until the network changed. The keys stay, so the next datagram
+// carries on, and its flows with it. A server that is gone sees the reopened sockets further and further apart.
+func (h *Handler) unanswered() {
+	if !h.replacement.Allow() {
+		return
+	}
+	go func() {
+		h.pathMu.Lock()
+		defer h.pathMu.Unlock()
+		h.mu.Lock()
+		dev, down := h.dev, h.pathDown
+		h.mu.Unlock()
+		if dev != nil && !down {
+			errors.LogInfo(context.Background(), "WireGuard: no answer from the server for ", frozenAfter, ", sending from another port")
+			h.rebind(dev)
+		}
+	}()
+}
+
+// rebind reopens the socket of dev, which is up. The caller holds pathMu.
+func (h *Handler) rebind(dev tunnelDevice) {
 	h.rebinding.Store(true)
 	err := dev.BindUpdate()
 	h.rebinding.Store(false)
@@ -690,9 +742,10 @@ func (c *PacketCounterConnection) ReadFrom(p []byte) (n int, addr net.Addr, err 
 }
 
 func (c *PacketCounterConnection) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	seq := stat.BeginWrite(c.WriteCounter)
 	n, err = c.PacketConn.WriteTo(p, addr)
-	if err == nil && c.WriteCounter != nil {
-		c.WriteCounter.Add(int64(n))
+	if err == nil {
+		stat.EndWrite(c.WriteCounter, seq, n)
 	}
 	return
 }

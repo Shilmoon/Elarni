@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,7 +81,7 @@ type watched struct {
 	health     *Health
 	owner      routing.FlowOwnerKey
 	ownerState *ownerHealth
-	connection stat.Connection
+	connection io.Closer
 	// Protects waiting and readSeq so a write completion that runs after the peer's reply has
 	// already been read cannot leave waiting stuck non-zero.
 	mu      sync.Mutex
@@ -313,15 +314,7 @@ func (h *Health) dialEnded(dial uint64, said, connected bool) bool {
 // it. The result is the type the raw copy of proxy.CopyRawConnIfExist looks through, with its
 // counters. ended, when set, is called once the connection is closed.
 func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, ended func()) stat.Connection {
-	owner, _ := routing.FlowOwnerFromContext(ctx)
-	h.mu.Lock()
-	state := &watched{health: h, owner: owner, ownerState: h.ownerStateLocked(owner), connection: connection}
-	state.heard.Store(healthNow())
-	if h.open == nil {
-		h.open = map[*watched]struct{}{}
-	}
-	h.open[state] = struct{}{}
-	h.mu.Unlock()
+	state := h.opened(ctx, connection)
 	return &stat.CounterConnection{
 		Connection:   connection,
 		ReadCounter:  heardCounter{optionalCounter{downlink}, state},
@@ -333,6 +326,20 @@ func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink
 			}
 		},
 	}
+}
+
+// opened takes a connection of ctx's logical owner into the account.
+func (h *Health) opened(ctx context.Context, connection io.Closer) *watched {
+	owner, _ := routing.FlowOwnerFromContext(ctx)
+	h.mu.Lock()
+	state := &watched{health: h, owner: owner, ownerState: h.ownerStateLocked(owner), connection: connection}
+	state.heard.Store(healthNow())
+	if h.open == nil {
+		h.open = map[*watched]struct{}{}
+	}
+	h.open[state] = struct{}{}
+	h.mu.Unlock()
+	return state
 }
 
 // closed takes the connection out of the account; a wait it still had was given up.

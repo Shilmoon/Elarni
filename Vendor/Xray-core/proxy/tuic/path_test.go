@@ -40,7 +40,7 @@ func startService(tb testing.TB, handler quic.ServiceHandler) net.Addr {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	service, err := quic.NewService[int](quic.ServiceOptions{Context: context.Background(), Logger: logger.NOP(), Handler: handler,
+	service, err := quic.NewService[int](quic.ServiceOptions{Context: context.Background(), Logger: logger.NOP(), Handler: handler, UDPTimeout: time.Minute,
 		TLSConfig: &serverTLS{tlsAdapter{config: &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{"h3"}}, timeout: 10 * time.Second}}})
 	if err != nil {
 		tb.Fatal(err)

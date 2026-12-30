@@ -534,8 +534,14 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	var closer io.Closer
 	var handshake func() error
 	if target.Network == xnet.Network_TCP {
-		conn, err := c.dialTCP(ctx, target)
-		if err != nil {
+		var conn net.Conn
+		if err := c.parent.WatchDial(ctx, true, func(ctx context.Context) (err error) {
+			conn, err = c.dialTCP(ctx, target)
+			return err
+		}); err != nil {
+			if conn != nil {
+				conn.Close()
+			}
 			return err
 		}
 		// sing-quic sends CONNECT with the first payload; a server that speaks
@@ -549,16 +555,25 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 				return err
 			}
 		}
-		conn = &stat.CounterConnection{Connection: conn, ReadCounter: c.down, WriteCounter: c.up}
+		down, up, closed := c.parent.WatchFlow(ctx, conn, c.down, c.up)
+		conn = &stat.CounterConnection{Connection: conn, ReadCounter: down, WriteCounter: up, Closed: closed}
 		closer, reader, writer = conn, buf.NewReader(conn), buf.NewWriter(conn)
 	} else if target.Network == xnet.Network_UDP {
-		conn, err := c.listenUDP(ctx)
-		if err != nil {
+		var conn net.PacketConn
+		if err := c.parent.WatchDial(ctx, true, func(ctx context.Context) (err error) {
+			conn, err = c.listenUDP(ctx)
+			return err
+		}); err != nil {
+			if conn != nil {
+				conn.Close()
+			}
 			return err
 		}
+		down, up, closed := c.parent.WatchFlow(ctx, conn, c.down, c.up)
+		defer closed()
 		closer = conn
-		reader = &packetReader{conn: conn, counter: c.down}
-		writer = &packetWriter{conn: conn, target: target, counter: c.up}
+		reader = &packetReader{conn: conn, counter: down}
+		writer = &packetWriter{conn: conn, target: target, counter: up}
 	} else {
 		return errors.New("TUIC supports TCP and UDP")
 	}
@@ -1052,10 +1067,9 @@ func (w *packetWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if target != w.lastTarget || w.lastAddr == nil {
 			w.lastTarget, w.lastAddr = target, M.ParseSocksaddr(target.NetAddr())
 		}
+		seq := stat.BeginWrite(w.counter)
 		n, err := w.conn.WriteTo(b.Bytes(), w.lastAddr)
-		if w.counter != nil {
-			w.counter.Add(int64(n))
-		}
+		stat.EndWrite(w.counter, seq, n)
 		if err != nil {
 			return err
 		}

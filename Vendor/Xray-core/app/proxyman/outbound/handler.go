@@ -215,9 +215,8 @@ func (h *Handler) PreferredIPStrategy() internet.DomainStrategy {
 
 // Dispatch implements outbound.Handler.
 func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
-	// Elarni: a connection given to the server is use of it, whatever its proxy dials with. TUIC,
-	// WireGuard, ShadowQUIC and Hysteria open their own carriers: the account sees no bytes of
-	// theirs, and would take a server that carries everything for one nobody uses.
+	// Elarni: a connection given to the server is use of it, also before the first bytes of it are
+	// counted.
 	if health := h.health.Load(); health != nil {
 		health.noteDispatch(ctx)
 	}
@@ -447,6 +446,38 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		return nil, err
 	}
 	return h.WrapStatConn(conn), nil
+}
+
+// WatchDial runs dial for a flow whose proxy does not dial with Dial: TUIC, ShadowQUIC and WireGuard open the
+// sockets to their servers themselves, and many flows share one. Elarni: the account has the dial in flight all
+// the same, and the failover ends one that waits in vain by dial's context, which must not end what dial opened
+// when it ends later. With speaks set a dial that fails is the server's failure; without, a site behind the
+// server may have refused it, and only the wait for it counts.
+func (h *Handler) WatchDial(ctx context.Context, speaks bool, dial func(context.Context) error) error {
+	health := h.health.Load()
+	if health == nil || session.IsProbe(ctx) {
+		return dial(ctx)
+	}
+	dialCtx, release := context.WithCancel(ctx)
+	defer release()
+	entry := health.dialBegan(ctx, release)
+	err := dial(dialCtx)
+	if !health.dialEnded(entry, err == nil || speaks && ctx.Err() == nil, err == nil) {
+		return retry.ErrGivenUp
+	}
+	return err
+}
+
+// WatchFlow takes a flow of such a proxy into the account, as Dial does with a connection. The proxy counts what
+// the flow gets and sends with the counters it returns, which add to downlink and uplink, and calls closed when
+// the flow ends. The failover ends one that waits in vain by closing flow.
+func (h *Handler) WatchFlow(ctx context.Context, flow io.Closer, downlink, uplink stats.Counter) (heard, asked stats.Counter, closed func()) {
+	health := h.health.Load()
+	if health == nil || session.IsProbe(ctx) {
+		return downlink, uplink, func() {}
+	}
+	state := health.opened(ctx, flow)
+	return heardCounter{optionalCounter{downlink}, state}, askedCounter{optionalCounter{uplink}, state}, state.closed
 }
 
 func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) {
