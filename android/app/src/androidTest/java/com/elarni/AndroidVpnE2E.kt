@@ -1204,6 +1204,31 @@ class AndroidVpnE2E {
             shell("appops set $other ACTIVATE_VPN default")
         }
     }
+    // Android lists the network of a VPN some time after its interface is up: a start at boot that comes in between leaves it.
+    @Test fun automaticStartLeavesAVpnThatAndroidDoesNotListYet() {
+        val other = "com.elarni.traffic.b"
+        shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
+        shell("appops set $other ACTIVATE_VPN allow")
+        try {
+            useServer("socks://127.0.0.1:1#Unlisted%20fixture")
+            repeat(4) { round ->
+                shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn")
+                val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+                while (!otherVpn() && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(1)
+                runBlocking { repo.requestConnect(false) }
+                Thread.sleep(1500)
+                assertTrue("A start took the VPN from another app, round $round", otherVpn())
+                assertEquals("disconnected", repo.state.value.connection)
+                assertEquals("vpn_revoked", repo.state.value.error)
+                shell("am force-stop $other")
+                ui.waitUntil(10_000) { !otherVpn() && !ElarniVpnService.foreignVpn(ui.activity) }
+            }
+        } finally {
+            repo.requestStop()
+            shell("am force-stop $other")
+            shell("appops set $other ACTIVATE_VPN default")
+        }
+    }
     // Many apps ask Android at their own start whether they still have the consent, which ends the preparation of this app's
     // waiting start; without a VPN of theirs that start connects.
     @Test fun waitingStartConnectsAfterAnotherAppOnlyAskedForItsConsent() {

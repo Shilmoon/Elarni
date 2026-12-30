@@ -463,7 +463,7 @@ class ElarniVpnService : VpnService() {
         descriptor = replacement.descriptor; selfOnly = replacement.selfOnly; keepDiscovery = replacement.keepDiscovery
         splitsApps = Catalog.keepsAppsOut(apps); splitDropped = Catalog.keepsAppsOut(lists) && apps == null
         tunnelInterface = java.net.NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull {
-            it.name !in interfaces && it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" }
+            it.name !in interfaces && it.inetAddresses.asSequence().any { address -> address.hostAddress == TUNNEL_ADDRESS }
         }?.name ?: throw AppFailure("vpn_network_unavailable")
         app.repository.syncTunnelState(tunnelOpen = true, keepDiscovery = keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && readLockdown())
         return descriptor!!.fd
@@ -471,7 +471,7 @@ class ElarniVpnService : VpnService() {
     /** The tunnel for [apps] ([Catalog.tunnelApps]), whether this app alone enters it ([selfOnly]), and whether it kept discovery ([keepDiscovery]). */
     private fun tunnel(settings: JSONObject, apps: Pair<Boolean, List<String>>?, yields: Boolean): BuiltTunnel {
         val builder = Builder().setSession("Elarni").setMtu(MTU).setMetered(false)
-            .addAddress("198.51.100.253", 30).addAddress("fdfe:dcba:9876::1", 126)
+            .addAddress(TUNNEL_ADDRESS, 30).addAddress("fdfe:dcba:9876::1", 126)
             // Not a public resolver: automatic Private DNS would upgrade it to DNS-over-TLS, which skips the port-53 DNS route.
             .addDnsServer("198.51.100.254").addDnsServer("fdfe:dcba:9876::2")
             .setConfigureIntent(app.openApp())
@@ -496,8 +496,8 @@ class ElarniVpnService : VpnService() {
         } else null
         return BuiltTunnel(descriptor ?: throw AppFailure("vpn_consent_required"), alone, discovery)
     }
-    /** Whether another app holds the VPN now or in a moment: Android lists its network only after its interface is up. An app
-     *  that merely asked whether it has the consent took the VPN from this one too, and nothing comes. */
+    /** Whether the app that took the VPN from this start brings one up now or in a moment. An app that merely asked whether it
+     *  has the consent took it too, and nothing comes. */
     private fun otherVpnComes(): Boolean {
         val deadline = android.os.SystemClock.elapsedRealtime() + 1000
         while (!foreignVpn(this)) { if (android.os.SystemClock.elapsedRealtime() >= deadline) return false; Thread.sleep(20) }
@@ -592,14 +592,25 @@ class ElarniVpnService : VpnService() {
         const val PENDING_CONNECT = "com.elarni.PENDING_CONNECT"
         const val EXTRA_PENDING_WORK = "pending_work"; const val EXTRA_PENDING_ACTION = "pending_action"
         const val GENERATION = "generation"; const val BOOT = "boot"; const val ASKED = "asked"
-        /** Whether another app holds the VPN of this Android user. */
+        /** Whether another app holds the VPN of this Android user. Android lists the network of a VPN a moment after its
+         *  interface is up, which this waits for; an interface that never gets one, such as a root tool's, is no VPN here. */
         fun foreignVpn(context: Context): Boolean {
             val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            val deadline = android.os.SystemClock.elapsedRealtime() + 500
+            while (unlistedTunnel(connectivity) && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(20)
             fun foreign(network: android.net.Network?) = connectivity.getNetworkCapabilities(network)
                 ?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && it.ownerUid != android.os.Process.myUid() } == true
             @Suppress("DEPRECATION") return holdsVpn(carriesThisApp = foreign(connectivity.activeNetwork), anyUp = connectivity.allNetworks.any(::foreign),
                 profiles = context.getSystemService(android.os.UserManager::class.java).userProfiles.size)
         }
+        private fun unlistedTunnel(connectivity: ConnectivityManager): Boolean = runCatching {
+            // The interfaces first: a network listed meanwhile is then found.
+            val tunnels = java.net.NetworkInterface.getNetworkInterfaces().asSequence().filter { tunnel -> TUNNEL_NAME.matches(tunnel.name) &&
+                tunnel.isUp && tunnel.inetAddresses.asSequence().none { it.hostAddress == TUNNEL_ADDRESS } }.map { it.name }.toSet()
+            @Suppress("DEPRECATION") tunnels.isNotEmpty() && !connectivity.allNetworks.mapNotNull { connectivity.getLinkProperties(it)?.interfaceName }.containsAll(tunnels)
+        }.getOrDefault(false)
+        private val TUNNEL_NAME = Regex("tun\\d+") // as Android names the interface of every VpnService
+        private const val TUNNEL_ADDRESS = "198.51.100.253"
         /** Each profile, such as a work profile, has a VPN of its own, and Android does not say whose a VPN is. With several
          *  [profiles] only one that [carriesThisApp] counts, so a work VPN never keeps this app from protecting its own profile;
          *  with one, a VPN for chosen apps counts too. */
