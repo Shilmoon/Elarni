@@ -505,7 +505,7 @@ func TestAChangeOfThePerAppRulesOfARuleSetReroutes(t *testing.T) {
 		{"something that is no rule set beside them", config(set("one", listed), `"none"`), config(set("one", listed), `"none"`), false},
 		{"rules of a rule set that cannot be read", config(set("one", listed)), config(set("one", "1")), true},
 	} {
-		if got := perAppRulesChanged(test.before, test.after); got != test.changed {
+		if got, _ := rulesChanged(test.before, test.after); got != test.changed {
 			t.Errorf("%s: changed %t, want %t", test.name, got, test.changed)
 		}
 	}

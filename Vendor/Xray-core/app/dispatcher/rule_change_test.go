@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -116,28 +117,54 @@ func TestAChangeOfTheOrdinaryRulesReachesAConnectionBeforeItIsListed(t *testing.
 	}
 }
 
-// An app's UDP socket is one flow for every peer that the rules send alike. Routing knows its first peer only, so a
-// flow that others ride is ended by any change of the rules; one that has its first peer alone is asked like a
-// connection. A peer whose answer is by rules that have changed since does not join the flow.
-func TestAChangeOfTheOrdinaryRulesEndsAUDPFlowOfSeveralPeers(t *testing.T) {
+// An app's UDP socket is one flow for every peer that the rules send alike. A change of the rules ends it when it moves
+// one of them, by its address or its name, and leaves it alone otherwise: the app keeps its port.
+func TestAChangeOfTheOrdinaryRulesEndsAUDPFlowWhenItMovesOneOfItsPeers(t *testing.T) {
 	second := net.UDPDestination(net.ParseAddress("192.0.2.2"), 3478)
-	before := []*router.RoutingRule{fromInbound("", "elarni-tun", "elarni-app-0")}
-	after := []*router.RoutingRule{toAddress("elarni-tun", second.Address.String()+"/32", "elarni-block"), before[0]}
-	f := newOpenFixture(t, before...)
-	alone, shared := f.openFlow(t, 50001), f.openFlow(t, 50002)
-	if !f.d.SharesOutbound(context.Background(), shared, second, second) {
-		t.Fatal("a peer that the rules send the same way does not share the flow")
+	fake, game := net.UDPDestination(net.ParseAddress("198.18.0.9"), 3478), net.UDPDestination(net.DomainAddress("game.test"), 3478)
+	for _, gate := range []bool{false, true} {
+		inbound := "elarni-tun"
+		var before []*router.RoutingRule
+		if gate {
+			inbound = "elarni-apps-0"
+			before = append(before, fromInbound("elarni-per-app-other", "elarni-tun", inbound))
+		}
+		rest := fromInbound("", inbound, "elarni-app-0")
+		for _, c := range []struct {
+			name string
+			rule *router.RoutingRule
+			want int
+		}{
+			{"an address it does not send to", toAddress(inbound, "203.0.113.0/24", "elarni-block"), 0},
+			{"a name it does not send to", forName(t, inbound, "other.test", "elarni-block"), 0},
+			{"a peer that goes the same way by a rule of its own", toAddress(inbound, "192.0.2.2/32", "elarni-app-0"), 0},
+			{"its first peer", toAddress(inbound, "192.0.2.1/32", "elarni-block"), 1},
+			{"a later peer", toAddress(inbound, "192.0.2.2/32", "elarni-direct"), 1},
+			{"a later peer by its name", forName(t, inbound, "game.test", "elarni-block"), 1},
+			{"a later peer to an outbound that is gone", toAddress(inbound, "192.0.2.2/32", "elarni-gone"), 1},
+		} {
+			f := newOpenFixture(t)
+			f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+			f.rules(t, append(slices.Clone(before), rest)...)
+			flow := f.openFlow(t, 50001)
+			if !f.d.SharesOutbound(context.Background(), flow, second, second) || !f.d.SharesOutbound(context.Background(), flow, fake, game) {
+				t.Fatal("peers that the rules send the same way do not share the flow")
+			}
+			f.rules(t, append(slices.Clone(before), c.rule, rest)...)
+			ended, wait := f.d.CloseMovedConnections()
+			if wait(); ended != c.want {
+				t.Errorf("a change of the route of %s ended %d flows, want %d (behind a loopback: %t)", c.name, ended, c.want, gate)
+			}
+		}
 	}
-	f.change(t, 1, after...)
-	if n := f.tracked(); n != 1 {
-		t.Fatalf("%d flows are open, want the one with a single peer", n)
-	}
-	if f.d.SharesOutbound(context.Background(), alone, second, second) {
-		t.Fatal("a blocked peer shares the flow")
-	}
+}
 
-	// The rules change while the answer is on its way.
-	f.rules(t, before...)
+// A peer whose answer is by rules that have changed since does not join the flow, and leaves nothing on it.
+func TestAChangeOfTheOrdinaryRulesKeepsALatePeerOffAUDPFlow(t *testing.T) {
+	second := net.UDPDestination(net.ParseAddress("192.0.2.2"), 3478)
+	rest := fromInbound("", "elarni-tun", "elarni-app-0")
+	after := []*router.RoutingRule{toAddress("elarni-tun", "192.0.2.2/32", "elarni-block"), rest}
+	f := newOpenFixture(t, rest)
 	late := f.openFlow(t, 50003)
 	f.handlers.afterDecision("elarni-app-0", func() {
 		f.rules(t, after...)
@@ -145,6 +172,127 @@ func TestAChangeOfTheOrdinaryRulesEndsAUDPFlowOfSeveralPeers(t *testing.T) {
 	})
 	if f.d.SharesOutbound(context.Background(), late, second, second) {
 		t.Fatal("a peer joined a flow by the rules from before the change")
+	}
+	f.change(t, 0, after...)
+	if f.d.SharesOutbound(context.Background(), late, second, second) {
+		t.Fatal("a blocked peer shares the flow")
+	}
+}
+
+// A later peer of a flow is asked again with what it was let in by: the addresses its name had then, and the name of
+// its QUIC connection, which is remembered again for its next packet when the change ends the flow. An address that
+// was not looked up then tells no route, and the flow is ended.
+func TestAChangeOfTheOrdinaryRulesAsksALaterPeerAsItWasLetIn(t *testing.T) {
+	site := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
+	fake, game := net.UDPDestination(net.ParseAddress("198.18.0.9"), 3478), net.UDPDestination(net.DomainAddress("game.test"), 3478)
+	rest := fromInbound("", "elarni-tun", "elarni-app-0")
+	rest.Fallback = true
+	named := forName(t, "elarni-tun", "game.test", "elarni-app-0")
+	other := toAddress("elarni-tun", "198.51.100.200/32", "elarni-block")
+	for _, c := range []struct {
+		name          string
+		before, after []*router.RoutingRule
+		want          int
+	}{
+		{"nothing it goes to", []*router.RoutingRule{other, rest}, []*router.RoutingRule{toAddress("elarni-tun", "192.0.2.99/32", "elarni-block"), other, rest}, 0},
+		{"the address the name has now", []*router.RoutingRule{other, rest}, []*router.RoutingRule{toAddress("elarni-tun", "192.0.2.9/32", "elarni-block"), other, rest}, 0},
+		{"the address the name had", []*router.RoutingRule{other, rest}, []*router.RoutingRule{toAddress("elarni-tun", "198.51.100.7/32", "elarni-block"), other, rest}, 1},
+		{"an address that was not looked up", []*router.RoutingRule{named, other, rest}, []*router.RoutingRule{other, rest}, 1},
+		{"the name of its QUIC connection", []*router.RoutingRule{other, rest}, []*router.RoutingRule{forName(t, "elarni-tun", "video.test", "elarni-block"), other, rest}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			resolver := &countingDNS{hosts: map[string]net.IP{"game.test": net.ParseIP("198.51.100.7")}}
+			f := newOpenFixture(t)
+			config := func(rules []*router.RoutingRule) *router.Config {
+				return &router.Config{DomainStrategy: router.Config_IpIfNonMatch, Rule: rules}
+			}
+			f.router = new(router.Router)
+			common.Must(f.router.Init(context.Background(), config(c.before), resolver, f.handlers, nil))
+			f.d.router, f.d.fdns = f.router, fakePool{}
+			flow := f.openFlow(t, 50001, &session.Content{SniffingRequest: session.SniffingRequest{Enabled: true, RouteOnly: true, MetadataOnly: true, OverrideDestinationForProtocol: []string{"quic"}}})
+			source := net.UDPDestination(net.LocalHostIP, 50001)
+			f.d.quic.remember(source, site, "video.test")
+			if !f.d.SharesOutbound(context.Background(), flow, site, site) || !f.d.SharesOutbound(context.Background(), flow, fake, game) {
+				t.Fatal("peers that the rules send the same way do not share the flow")
+			}
+			f.d.quic.reset()
+			lookups := resolver.lookups
+			resolver.hosts["game.test"] = net.ParseIP("192.0.2.9")
+			common.Must(f.router.ReloadRules(config(c.after), false))
+			ended, wait := f.d.CloseMovedConnections()
+			wait()
+			if ended != c.want || resolver.lookups != lookups {
+				t.Fatalf("the change ended %d flows with %d lookups, want %d with none", ended, resolver.lookups-lookups, c.want)
+			}
+			if name := f.d.quic.recall(source, site); c.want == 1 && name != "video.test" {
+				t.Fatalf("the ended flow's QUIC connection is remembered as %q", name)
+			}
+		})
+	}
+}
+
+// All peers of a socket are one program's. Rules that ask for it only now look it up once for the flow.
+func TestAChangeOfTheOrdinaryRulesLooksUpTheProgramOfAUDPFlowOnce(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("", "elarni-tun", "elarni-app-0"))
+	flow := f.openFlow(t, 50001)
+	for last := byte(2); last < 6; last++ {
+		peer := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, last}), 3478)
+		if !f.d.SharesOutbound(context.Background(), flow, peer, peer) {
+			t.Fatal("a peer that the rules send the same way does not share the flow")
+		}
+	}
+	open := f.d.open.list()[0]
+	if kept := f.d.keepsRoute(open); !kept {
+		t.Fatal("the rules did not change, and the flow does not keep its route")
+	}
+	open.link.LookupProcess(func() (int, string, string, error) { return 42, "game", "/opt/game", nil })
+	program := fromInbound("", "elarni-tun", "elarni-app-0")
+	program.Process = []string{"game"}
+	// Asked for each peer by itself the program would not be found: no socket of this process is at the port.
+	f.change(t, 0, program, fromInbound("", "elarni-tun", "elarni-block"))
+	program.TargetTag = &router.RoutingRule_Tag{Tag: "elarni-direct"}
+	f.change(t, 1, program, fromInbound("", "elarni-tun", "elarni-app-0"))
+}
+
+// A group's connection stays while the rules leave it to that group, also on the server the group has left since, and
+// ends when they give it to another owner, also when both use one server: a dead server or a choice of the new group
+// would not reach it.
+func TestAChangeOfTheOrdinaryRulesEndsWhatItGivesAnotherGroup(t *testing.T) {
+	f := newOpenFixture(t)
+	for _, tag := range []string{"client-a", "client-b"} {
+		f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+	}
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+	gate := fromPort("elarni-per-app-listed-0", 50004, "elarni-apps-0")
+	set := func(rules ...*router.RoutingRule) {
+		t.Helper()
+		common.Must(f.router.ReloadRules(&router.Config{Rule: append([]*router.RoutingRule{gate}, rules...), BalancingRule: []*router.BalancingRule{
+			{Tag: "g1", OutboundSelector: []string{"none"}}, {Tag: "g2", OutboundSelector: []string{"none"}}}}, false))
+	}
+	set(fromPortBalancer("1", 50001, "g1"), fromPortBalancer("2", 50002, "g1"), fromPortBalancer("3", 50003, "g1"), fromPortBalancer("4", 50004, "g1"), fromPort("5", 50005, "client-a"))
+	common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{Revision: 1, BlockTag: "elarni-block", Groups: []router.PolicyGroupConfig{
+		{Balancer: "g1", Member: "client-a", Members: []string{"client-a", "client-b"}}, {Balancer: "g2", Member: "client-a", Members: []string{"client-a"}}}}))
+	kept, toGroup, toServer, again, fixed := f.open(t, "elarni-tun", 50001), f.open(t, "elarni-tun", 50002), f.open(t, "elarni-tun", 50003), f.open(t, "elarni-tun", 50004), f.open(t, "elarni-tun", 50005)
+	flow := f.openFlow(t, 50001)
+	peer := net.UDPDestination(net.ParseAddress("192.0.2.2"), 3478)
+	if ctx, _ := f.d.InUseRoute(context.Background()); !f.d.SharesOutbound(ctx, flow, peer, peer) {
+		t.Fatal("a peer of the same group does not share the flow")
+	}
+	common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "client-b"}}))
+	if ended, _ := f.d.CloseMovedConnections(); ended != 0 {
+		t.Fatalf("a change that moves nothing ended %d connections", ended)
+	}
+	toPeer := fromPortBalancer("6", 50001, "g2")
+	toPeer.Ip = toAddress("", "192.0.2.2/32", "").Ip
+	set(toPeer, fromPortBalancer("1", 50001, "g1"), fromPortBalancer("2", 50002, "g2"), fromPort("3", 50003, "client-a"), fromPortBalancer("4", 50004, "g2"), fromPort("5", 50005, "client-a"))
+	if ended, _ := f.d.CloseMovedConnections(); ended != 4 {
+		t.Errorf("the change ended %d connections, want 4", ended)
+	}
+	for name, connection := range map[string]*heldOpen{"another group's": toGroup, "a server's": toServer, "another group's after a loopback": again} {
+		connection.endedAndGone(t, "the connection that is "+name+" now")
+	}
+	if kept.ended() || fixed.ended() {
+		t.Error("a connection whose owner is the same was ended")
 	}
 }
 

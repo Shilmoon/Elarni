@@ -265,7 +265,8 @@ and a path that ends with `/` for the whole folder.
   only routing rules and their outbounds changed; a restart cut every connection for about two
   seconds. A reload that changes the per-app rules ends the open connections whose decision changes,
   so their apps reconnect by the new rule, and one that leaves the rules as they were asks no open
-  connection again. One that changes ordinary rules ends every open connection whose route changes. `ReloadRouting` refuses a core whose TUN inbound stopped. Test:
+  connection again. One that changes ordinary rules ends every open connection whose route changes, with server groups
+  too (`endMoved`). `ReloadRouting` refuses a core whose TUN inbound stopped. Test:
   `xray/reload_test.go`, `xray/reload_moved_test.go`, `xray/reload_rules_test.go`.
 - `xray/{failover,reload}.go`: a restore or a reload first builds every outbound it adds or restores
   and then publishes them in one `ReplaceHandlers` step through `Router.ReloadPublishing`. A reserve

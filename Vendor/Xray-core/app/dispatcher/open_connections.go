@@ -61,10 +61,10 @@ type openConnection struct {
 	ended            bool // under DefaultDispatcher.rerouting
 }
 
-// routedAgain is a decision after the first, by what it saw and gave.
+// routedAgain is a decision after the first, by what it saw and gave: the outbound, and the group whose server that is.
 type routedAgain struct {
-	link     *routing_session.Context
-	outbound string
+	link            *routing_session.Context
+	outbound, group string
 }
 
 // ownerRevocation records one owner-scoped, tag-scoped, or shutdown reaping barrier so dispatches
@@ -126,7 +126,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 			}
 		}
 		d.open.Lock()
-		kept.again = append(kept.again, routedAgain{firstDecision(decision), handler.Tag()})
+		kept.again = append(kept.again, routedAgain{firstDecision(decision), handler.Tag(), ownership.PolicyGroup})
 		d.open.Unlock()
 		// As below: this decision is by the rules of the first one, and a change since then did not see it.
 		if d.generation.Load() != kept.pinnedGeneration && d.recheck(kept) {
@@ -590,79 +590,145 @@ func (d *DefaultDispatcher) moved(connection *openConnection, all bool) bool {
 	} else {
 		// These rules may look the name up again: the connection still goes to the address it was routed with.
 		opened := connection.link.Resolved()
-		tag, perApp, ok := d.routeOf(connection.link)
+		tag, _, perApp, ok := d.routeOf(connection.link)
 		connection.link.NoteResolved(opened)
 		if !connection.perApp && !perApp || ok && tag == connection.outbound {
 			return false
 		}
 	}
 	connection.ended = true
-	d.keepQUICName(connection.link)
+	d.keepQUICNames(connection)
 	connection.end()
 	return true
 }
 
-// keepQUICName remembers the name that a QUIC flow was routed by for its two sockets again, before a change of the
-// rules ends the flow: it may have been open for longer than the name is kept, and its next packet does not tell it.
-func (d *DefaultDispatcher) keepQUICName(link *routing_session.Context) {
-	if link.Inbound == nil || link.Outbound == nil || link.Content == nil || link.Content.Protocol != "quic" {
+// keepQUICNames remembers the names that the QUIC connections of a flow were routed by for their two sockets again,
+// before a change of the rules ends the flow: it may have been open for longer than a name is kept, and their next
+// packets do not tell it.
+func (d *DefaultDispatcher) keepQUICNames(connection *openConnection) {
+	link := connection.link
+	if link.Inbound == nil {
 		return
 	}
-	source, ob := link.Inbound.Source, link.Outbound
-	if d.quic.recall(source, ob.OriginalTarget) != "" {
-		return
+	keep := func(protocol string, original, target, routeTarget net.Destination) {
+		if protocol != "quic" || d.quic.recall(link.Inbound.Source, original) != "" {
+			return
+		}
+		if routeTarget.IsValid() {
+			target = routeTarget
+		}
+		d.quic.remember(link.Inbound.Source, original, target.Address.String())
 	}
-	routed := ob.Target
-	if ob.RouteTarget.IsValid() {
-		routed = ob.RouteTarget
+	if link.Outbound != nil && link.Content != nil {
+		keep(link.Content.Protocol, link.Outbound.OriginalTarget, link.Outbound.Target, link.Outbound.RouteTarget)
 	}
-	d.quic.remember(source, ob.OriginalTarget, routed.Address.String())
+	if connection.flow != nil {
+		for _, peer := range connection.flow.Peers() {
+			keep(peer.Protocol, peer.Original, peer.Target, peer.RouteTarget)
+		}
+	}
 }
 
-// keepsRoute reports whether the rules in use certainly send the connection where it goes: at its first
-// decision and at each one after a loopback outbound. Hold d.rerouting.
+// keepsRoute reports whether the rules in use certainly send all that the connection carries where it goes: at its
+// first decision, at each one after a loopback outbound, and for each other peer of an app socket's flow. A connection
+// of a group keeps the server it was given while the rules leave it to that group; another group that uses the same
+// server is another route, as its choices and failovers would not reach the connection. Hold d.rerouting.
 func (d *DefaultDispatcher) keepsRoute(connection *openConnection) bool {
-	// An app socket's flow is routed by its first peer, and the others rode it as the rules sent them alike.
-	if connection.flow != nil && connection.flow.Shared() {
-		return false
-	}
 	d.open.Lock()
-	decisions := append([]routedAgain{{connection.link, connection.outbound}}, connection.again...)
+	decisions := append([]routedAgain{{connection.link, connection.outbound, connection.owner.PolicyGroup}}, connection.again...)
 	d.open.Unlock()
 	for _, decision := range decisions {
-		link := decision.link
-		_, _, _, _, looked := link.LookedUpProcess()
-		link.AskAsOpened(true)
-		tag, _, ok := d.routeOf(link)
-		untold := link.Untold()
-		link.AskAsOpened(false)
-		if !looked {
-			// The rules ask for the program only now, and it cannot be found any more.
-			_, _, _, err, asked := link.LookedUpProcess()
-			untold = untold || asked && err != nil && err != net.ErrNotLocal
+		if tag, group, told := d.routeAsOpened(decision.link); !told || tag != decision.outbound || group != decision.group {
+			return false
 		}
-		if untold || !ok || tag != decision.outbound {
+	}
+	if connection.flow == nil {
+		return true
+	}
+	for _, peer := range connection.flow.Peers() {
+		if !d.peerKeepsRoute(connection, peer) {
 			return false
 		}
 	}
 	return true
 }
 
+// peerKeepsRoute is keepsRoute for a peer that joined the connection's flow: the rules sent it where the flow ended.
+func (d *DefaultDispatcher) peerKeepsRoute(connection *openConnection, peer routing.FlowPeer) bool {
+	settled, ok := connection.flow.Ownership()
+	first := connection.link
+	if !ok || first.Inbound == nil {
+		return false
+	}
+	inbound, content := *first.Inbound, session.Content{}
+	if first.Content != nil {
+		content = *first.Content
+	}
+	content.Protocol = peer.Protocol
+	for range maxReentries {
+		from := inbound
+		hop := &routing_session.Context{Inbound: &from, Content: &content, Pinned: peer.Pinned,
+			Outbound: &session.Outbound{OriginalTarget: peer.Original, Target: peer.Target, RouteTarget: peer.RouteTarget}}
+		hop.NoteResolved(peer.Resolved)
+		takeProcess(hop, first)
+		tag, group, told := d.routeAsOpened(hop)
+		// The socket's program is the same for all its peers, and looked up once.
+		takeProcess(first, hop)
+		if !told {
+			return false
+		}
+		if again, ok := d.ohm.GetHandler(tag).(reentering); ok {
+			if next, routed := again.NextInbound(); routed {
+				inbound.Tag = next
+				continue
+			}
+		}
+		return tag == settled.SelectedTag && group == settled.PolicyGroup
+	}
+	return false
+}
+
+// takeProcess gives to the program that was looked up for from, if one was.
+func takeProcess(to, from *routing_session.Context) {
+	if pid, name, path, err, ok := from.LookedUpProcess(); ok {
+		to.LookupProcess(func() (int, string, string, error) { return pid, name, path, err })
+	}
+}
+
+// routeAsOpened is routeOf for a decision about a connection that is open; told is false when nothing tells it for
+// certain, or the outbound does not exist.
+func (d *DefaultDispatcher) routeAsOpened(link *routing_session.Context) (tag, group string, told bool) {
+	_, _, _, _, looked := link.LookedUpProcess()
+	link.AskAsOpened(true)
+	tag, group, _, ok := d.routeOf(link)
+	untold := link.Untold()
+	link.AskAsOpened(false)
+	if !looked {
+		// The rules ask for the program only now, and it cannot be found any more.
+		_, _, _, err, asked := link.LookedUpProcess()
+		untold = untold || asked && err != nil && err != net.ErrNotLocal
+	}
+	return tag, group, ok && !untold
+}
+
 // routeOf is the outbound the router's rules give a decision, as routedDispatch takes it: the
-// default outbound when no rule takes it. perApp says a per-app rule took it; ok is false when
-// the outbound does not exist. It routes no connection: no rule's webhook is told.
-func (d *DefaultDispatcher) routeOf(link *routing_session.Context) (tag string, perApp, ok bool) {
+// default outbound when no rule takes it. group is the group whose server that is, if any, and perApp says a per-app
+// rule took it; ok is false when the outbound does not exist. It routes no connection: no rule's webhook is told.
+func (d *DefaultDispatcher) routeOf(link *routing_session.Context) (tag, group string, perApp, ok bool) {
 	if d.router == nil {
-		return "", false, false
+		return "", "", false, false
 	}
 	route, err := d.router.MatchRoute(link)
 	if err != nil {
 		if handler := d.ohm.GetDefaultHandler(); handler != nil {
-			return handler.Tag(), false, true
+			return handler.Tag(), "", false, true
 		}
-		return "", false, false
+		return "", "", false, false
 	}
 	tag = route.GetOutboundTag()
 	perApp = strings.HasPrefix(route.GetRuleTag(), perAppRulePrefix)
-	return tag, perApp, d.ohm.GetHandler(tag) != nil
+	if of, ok := route.(routing.PolicyRoute); ok {
+		group = of.PolicyGroup()
+	}
+	return tag, group, perApp, d.ohm.GetHandler(tag) != nil
 }

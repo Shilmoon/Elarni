@@ -443,8 +443,18 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 	var resolvedFakeErr error
 	var resolvedFakeDone bool
 	const maxChecks = maxSocketFlows * 2
+	// The flow the rules send the peer with, until it takes the peer: one that does not is not asked about it again.
+	var joined *udpConn
+	leave := func() {
+		if joined != nil {
+			joined.route.Leave(dst)
+			joined = nil
+		}
+	}
+	defer leave()
 
 	for len(checked) < maxChecks {
+		leave()
 		u.RLock()
 		if u.closed {
 			u.RUnlock()
@@ -474,7 +484,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 				continue
 			}
 			if u.alike(ctx, flow.route, dst) {
+				joined = flow
 				if (isNamed && flow.fakeNamesFull()) || (!isNamed && flow.peersFull()) {
+					leave()
 					continue
 				}
 				matched = flow
@@ -593,6 +605,7 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 				continue
 			}
 			held := u.takePendingLocked(own, src, entry)
+			joined = nil
 			if isNamed {
 				names.alike[peer] = true
 				if !sameFirstAddr && real != nil {

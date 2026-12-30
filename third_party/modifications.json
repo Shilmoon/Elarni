@@ -425,6 +425,7 @@
         "Vendor/Xray-core/proxy/tun/udp_owner.go",
         "Vendor/Xray-core/proxy/tun/udp_owner_test.go",
         "Vendor/Xray-core/proxy/tun/udp_refused_quic_test.go",
+        "Vendor/Xray-core/proxy/tun/udp_rule_change_test.go",
         "Vendor/Xray-core/proxy/vision_regression_test.go",
         "Vendor/Xray-core/proxy/vless/account.go",
         "Vendor/Xray-core/proxy/vless/encoding/addons.go",

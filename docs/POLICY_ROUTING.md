@@ -16,6 +16,9 @@ iOS, and Android using a single Rust domain compiler (`elarni-domain`) paired wi
 - **Ownership separation and DNS isolation:** fixed policy targets, group members, Per-App targets,
   and Recovery backups use disjoint outbound roles and isolated per-exit DNS contexts (`DNSContextKey`),
   preventing cross-owner flow reaping, silent default takeover, or resolver leaks.
+- **Open connections:** choosing another server in a group, or a failover, leaves healthy connections
+  on the server they have. An edit of the rules ends the connections that it gives to another server,
+  group, `Direct` or `Block`, also when the other group uses the same server; the others go on.
 - **Precedence:** Per-App routing (where supported) still runs before site rules; see
   [PER_APP_ROUTING.md](PER_APP_ROUTING.md). Apps set to **Follow routing rules** continue into the
   profile's ordered v2 policy sequence.

@@ -123,8 +123,14 @@ func (d *DefaultDispatcher) FakeDNSDomain(ctx context.Context, address net.Addre
 // pinned to would give (original, target) for a flow whose first decision was link, following
 // loopback re-entry without routing a new connection or firing rule webhooks.
 func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *routing_session.Context, original, target net.Destination) (routing.FlowOwnership, bool) {
+	_, ownership, ok := d.decidePeer(ctx, link, original, target)
+	return ownership, ok
+}
+
+// decidePeer is EvaluateFlowDecision, with what the rules were told of the peer.
+func (d *DefaultDispatcher) decidePeer(ctx context.Context, link *routing_session.Context, original, target net.Destination) (routing.FlowPeer, routing.FlowOwnership, bool) {
 	if link == nil {
-		return routing.FlowOwnership{}, false
+		return routing.FlowPeer{}, routing.FlowOwnership{}, false
 	}
 	if original == target {
 		if domain, _ := d.fakeDNSDomain(link.Content, target.Address); domain != "" {
@@ -147,8 +153,9 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 	// outbound refused it, as Vision does, or it was idle), goes where a flow of its own would: by its name and
 	// protocol, which its address does not tell.
 	d.resumedQUIC(ctx, inbound.Source, ob, &content, target)
+	peer := routing.FlowPeer{Original: original, Target: ob.Target, RouteTarget: ob.RouteTarget, Protocol: content.Protocol, Pinned: routing.PinnedFromContext(ctx)}
 	// a loopback that leads back to itself is dropped by no rule, so the hops are counted
-	for range 8 {
+	for range maxReentries {
 		from := inbound
 		hop := &routing_session.Context{Inbound: &from, Outbound: ob, Content: &content, Pinned: routing.PinnedFromContext(ctx)}
 		if pid, name, path, err, looked := link.LookedUpProcess(); looked {
@@ -156,7 +163,10 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 		}
 		route, handler := d.routeHandlerOf(hop)
 		if handler == nil {
-			return routing.FlowOwnership{}, false
+			return peer, routing.FlowOwnership{}, false
+		}
+		if resolved := hop.Resolved(); len(resolved) != 0 {
+			peer.Resolved = resolved
 		}
 		if again, ok := handler.(reentering); ok {
 			if next, routed := again.NextInbound(); routed {
@@ -170,10 +180,13 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 			ruleTag = route.GetRuleTag()
 			isPickRoute = 2
 		}
-		return buildFlowOwnership(ctx, route, ruleTag, handler, isPickRoute), true
+		return peer, buildFlowOwnership(ctx, route, ruleTag, handler, isPickRoute), true
 	}
-	return routing.FlowOwnership{}, false
+	return peer, routing.FlowOwnership{}, false
 }
+
+// maxReentries bounds the hops of one decision through loopback outbounds.
+const maxReentries = 8
 
 // SharesOutbound reports whether the rules send target, the name of the address original that
 // the socket of the connection kept in flow also sends to (or that address itself), to the
@@ -181,7 +194,8 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 // (InUse/InUseRoute), which need not be the ones the connection was routed by. It waits until
 // that connection is routed, and is false when it ended before. Like a check after a change of
 // the rules it routes nothing: no rule's webhook is told, and the process rules see the program
-// the first decision looked up.
+// the first decision looked up. A target that they send there is noted in flow, for the next change of the rules: a
+// caller that keeps it off the connection all the same calls flow.Leave.
 func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing.FlowRoute, original, target net.Destination) bool {
 	checks := d.generation.Load()
 	first, ended, settledOwner, ok := flow.WaitOwnership()
@@ -201,15 +215,19 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing.Fl
 			return false
 		}
 	}
-	candidate, ok := d.EvaluateFlowDecision(ctx, link, original, target)
+	peer, candidate, ok := d.decidePeer(ctx, link, original, target)
 	if !ok || candidate.SelectedTag != ended || !candidate.SameOwner(settledOwner) {
 		return false
 	}
-	flow.Share()
-	// A change of the rules may have checked the connection before it was shared, and this answer is by the
+	flow.Join(peer)
+	// A change of the rules may have checked the connection before the peer joined, and this answer is by the
 	// rules before that change, read above or pinned to ctx: the peer then gets a flow of its own.
 	pinned := routing.PolicyPinnedFromContext(ctx)
-	return d.generation.Load() == checks && (pinned == nil || pinned.RouteGeneration() >= d.rulesRouteGeneration.Load())
+	if d.generation.Load() != checks || pinned != nil && pinned.RouteGeneration() < d.rulesRouteGeneration.Load() {
+		flow.Leave(original)
+		return false
+	}
+	return true
 }
 
 // routeHandlerOf is the route and outbound routedDispatch gives a decision from link's pinned
