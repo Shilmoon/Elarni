@@ -57,23 +57,72 @@ func TestPressure(t *testing.T) {
 	}
 }
 
-// A phone that stays just below the reserve must not collect garbage without a pause.
-func TestPressureCollectsOnceASecond(t *testing.T) {
+// A phone that stays short of memory must not collect garbage all the time: each collection reads the whole heap.
+func TestPressureCollectsRarely(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		room   int64
+		opened int // idle connections before each check
+	}{
+		{"most of the reserve is left", 7 << 20, 0},
+		{"little is left", 3 << 20, 0},
+		{"nothing is left", 0, 0},
+		{"ending the few new ones does not help", 3 << 20, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := phone{room: c.room}
+				pressure := p.pressure()
+				start, checks := time.Now(), 0
+				for ; time.Since(start) < time.Minute && checks < 1000; checks++ {
+					p.idle += c.opened
+					pressure.Relieve()
+				}
+				if checks > 70 {
+					t.Errorf("%d checks took %v, each with a collection", checks, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+// Many connections opened at once are ended as fast as they come: a pause let the footprint go past the limit.
+func TestPressureKeepsUpWithABurst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := phone{room: 7 << 20}
+		p := phone{room: 3 << 20}
 		pressure := p.pressure()
 		start := time.Now()
-		for range 5 {
+		for range 20 {
+			p.busy += 40
 			pressure.Relieve()
 		}
-		if took := time.Since(start); took != 4*time.Second {
-			t.Errorf("five checks took %v, want 4s", took)
+		if took := time.Since(start); p.busy != 0 || took > 3*time.Second {
+			t.Errorf("%d of 800 connections are left after %v", p.busy, took)
 		}
+	})
+}
+
+// While it pauses, new connections may take what is left.
+func TestPressureDoesNotPauseWhenMemoryFalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := phone{room: 3 << 20}
+		pressure := p.pressure()
+		for range 10 {
+			pressure.Relieve()
+		}
+		p.room = 1 << 20
+		start := time.Now()
+		pressure.Relieve()
+		if took := time.Since(start); took > 100*time.Millisecond {
+			t.Errorf("it waited %v though 2 MiB more were taken", took)
+		}
+		p.room = 5 << 20 // half of the reserve is back, so the next shortage is a new one
+		pressure.Relieve()
 		p.room = 3 << 20
 		start = time.Now()
 		pressure.Relieve()
-		if took := time.Since(start); took != 0 {
-			t.Errorf("a check with little room left waited %v", took)
+		if took := time.Since(start); took > 100*time.Millisecond {
+			t.Errorf("a new shortage waited %v", took)
 		}
 	})
 }

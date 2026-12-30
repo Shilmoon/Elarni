@@ -487,9 +487,10 @@ and a path that ends with `/` for the whole folder.
   takes more than 50 MiB, and all its connections with it. While less than 8 MiB are left, the core
   collects its garbage and then ends the connections of apps that had no traffic for the longest
   time, at least a minute. One with traffic in the last minute goes only when less than 4 MiB are
-  left and no other remains. It looks when a connection opens and when the idle check above runs, so
-  it wakes the phone for nothing else. Other platforms do not run it. Test:
-  `memory/pressure_test.go`, `xray/pressure_test.go`.
+  left and no other remains. While collections do not help, the pause between them grows to a
+  second. It looks when a connection opens and when the idle check above runs, so it wakes the phone
+  for nothing else. Other platforms do not run it. Test: `memory/pressure_test.go`,
+  `xray/pressure_test.go`.
 
 ## elarni-core, all platforms
 

@@ -30,6 +30,8 @@ type Pressure struct {
 	CloseIdlest func(n int, idleFor time.Duration) (ended int, wait func())
 
 	collected time.Time
+	pause     time.Duration // before the next collection: it grows while collections do not help
+	left      uint64        // after the last one
 }
 
 // Relieve ends the connections that were idle longest while less than the reserve is left. It ends one that had
@@ -43,7 +45,7 @@ func (p *Pressure) Relieve() {
 	for time.Since(p.collected) < collectGap && p.Available() >= reserve/2 {
 		time.Sleep(collectStep)
 	}
-	p.collect()
+	p.collect(0)
 	for {
 		room := p.Available()
 		if room >= reserve {
@@ -58,7 +60,7 @@ func (p *Pressure) Relieve() {
 		}
 		wait()
 		time.Sleep(collectStep) // their inbounds end a moment later, and hold as much until then
-		p.collect()
+		p.collect(ended)
 		if now := p.Available(); now >= reserve/2 && now < room+uint64(ended)*connectionBytes/4 {
 			return // Something else takes the memory. Ending more connections at once would not help.
 		}
@@ -68,7 +70,18 @@ func (p *Pressure) Relieve() {
 // missing is how many connections hold what is missing from room for want and the spare.
 func missing(want, room uint64) int { return int((want+spare-room)/connectionBytes) + 1 }
 
-func (p *Pressure) collect() {
+// collect returns garbage to iOS, and what the connections held that just ended. A phone that stays short of memory
+// must not do that all the time, as each time reads the whole heap: 20 new connections a second cost 0.6 cores.
+func (p *Pressure) collect(ended int) {
+	for time.Since(p.collected) < p.pause && p.Available()+spare > p.left {
+		time.Sleep(collectStep)
+	}
+	before := p.Available()
 	debug.FreeOSMemory()
-	p.collected = time.Now()
+	p.collected, p.left = time.Now(), p.Available()
+	if p.left >= reserve/2 || p.left >= before+spare || ended*connectionBytes >= spare {
+		p.pause = 0
+	} else {
+		p.pause = min(2*p.pause+collectStep, collectGap)
+	}
 }
