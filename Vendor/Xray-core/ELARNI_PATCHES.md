@@ -1406,9 +1406,10 @@ and a path that ends with `/` for the whole folder.
   at 52 MB and most of its connections wait. On Unix a TCP read takes its buffers only for the
   attempt and gives them back when nothing is there. A TLS or REALITY read waits for the socket
   before it takes a buffer, and the record buffer, 48 KB after a download, goes back to the pool for
-  the wait. Vision lets go of that buffer when it changes to a direct copy. Windows, whose reads
-  complete instead of reporting data, keeps its TCP read buffers. Test:
-  `common/buf/idle_reader_test.go`, `transport/internet/tls/idle_records_test.go`.
+  the wait. After an error it reads at once, as TLS remembers that. Vision lets go of that buffer
+  when it changes to a direct copy. Windows, whose reads complete instead of reporting data, keeps
+  its TCP read buffers. Test: `common/buf/idle_reader_test.go`,
+  `transport/internet/tls/idle_records_test.go`.
 
 ## Configuration
 

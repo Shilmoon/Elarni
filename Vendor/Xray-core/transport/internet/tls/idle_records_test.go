@@ -131,3 +131,65 @@ func TestWaitingTLSReadsHoldNoRecordBuffer(t *testing.T) {
 		})
 	}
 }
+
+// Elarni: a TLS connection remembers that it has ended. A read after that must not wait for the socket, which the
+// server may leave open for as long as it likes.
+func TestReadAfterTheEndOfTLSDoesNotWait(t *testing.T) {
+	_, _, serverCert, _ := generateTestCAAndLeaf(t, "loopback.test")
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{serverCert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	for _, test := range []struct {
+		name   string
+		client func(gonet.Conn, *tls.Config) gonet.Conn
+	}{
+		{"utls", func(c gonet.Conn, config *tls.Config) gonet.Conn { return UClient(c, config, &utls.HelloChrome_Auto) }},
+		{"go", Client},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, err := gonet.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			server, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			sent := make(chan error, 1)
+			go func() {
+				_, err := io.WriteString(server, "hello")
+				if err == nil {
+					err = server.(*tls.Conn).CloseWrite() // close_notify; TCP stays open
+				}
+				sent <- err
+			}()
+			reader := buf.NewReader(test.client(raw, &tls.Config{ServerName: "loopback.test", InsecureSkipVerify: true}))
+			raw.SetDeadline(time.Now().Add(10 * time.Second))
+			var got string
+			for err == nil {
+				var mb buf.MultiBuffer
+				if mb, err = reader.ReadMultiBuffer(); !mb.IsEmpty() {
+					got += mb.String()
+				}
+				buf.ReleaseMulti(mb)
+			}
+			if got != "hello" || err != io.EOF {
+				t.Fatalf("read %q and then %v", got, err)
+			}
+			if err := <-sent; err != nil {
+				t.Fatal(err)
+			}
+			raw.SetDeadline(time.Now().Add(2 * time.Second))
+			start := time.Now()
+			mb, err := reader.ReadMultiBuffer()
+			buf.ReleaseMulti(mb)
+			if took := time.Since(start); err != io.EOF || took > time.Second {
+				t.Errorf("the next read took %v and returned %v, want EOF at once", took, err)
+			}
+		})
+	}
+}

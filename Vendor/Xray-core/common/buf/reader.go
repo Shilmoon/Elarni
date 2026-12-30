@@ -177,6 +177,9 @@ func (r *SingleReader) ReadMultiBuffer() (MultiBuffer, error) {
 		r.idle.WaitReadable()
 	}
 	b, err := ReadBuffer(r.Reader)
+	if err != nil {
+		r.idle = nil // Elarni: TLS remembers its end, and tells it again without the socket.
+	}
 	return MultiBuffer{b}, err
 }
 
