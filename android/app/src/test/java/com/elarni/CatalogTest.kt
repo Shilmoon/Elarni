@@ -109,6 +109,36 @@ class CatalogTest {
         assertNull(published.nodeOrNull("b"))
     }
 
+    // A test of every server looks each of them up several times: at 3,000 servers a walk through the list for each took 0.4 s.
+    @Test fun aSnapshotFindsServersWithoutWalkingTheList() {
+        var walks = 0
+        class Source(id: String, vararg nodes: String) : JSONObject(obj("id" to id, "nodes" to JSONArray(nodes.map { obj("id" to it, "name" to "$id $it") })).toString()) {
+            override fun optJSONArray(name: String?) = super.optJSONArray(name).also { if (name == "nodes") walks++ }
+        }
+        // "b" is in two subscriptions, as no catalog should have it: both ways name the first one.
+        val data = obj("subscriptions" to JSONArray(listOf(Source("s", "a", "b"), Source("t", "b", "c"))), "settings" to tunnelSettings("socksPort" to 1),
+            "profiles" to JSONArray(listOf(obj("id" to "off", "enabled" to false), obj("id" to "on"))), "assignments" to obj("s" to "off", "t" to "on"))
+        val plain = Catalog(data); val snapshot = Catalog(data, snapshot = true)
+        val settings = tunnelSettings("socksPort" to 2); val test = snapshot.withSettings(settings)
+        for (id in listOf("a", "b", "c")) {
+            for (indexed in listOf(snapshot, test)) {
+                assertSame(id, plain.sourceFor(id), indexed.sourceFor(id))
+                assertSame(id, plain.routeFor(id), indexed.routeFor(id))
+            }
+            assertEquals(id, plain.node(id).getString("id"), test.node(id).getString("id"))
+        }
+        assertEquals("not_found", assertThrows(AppFailure::class.java) { test.sourceFor("d") }.code)
+        assertNull(test.nodeOrNull("d"))
+        assertSame(settings, test.data.get("settings")); assertEquals(1, data.getJSONObject("settings").getInt("socksPort"))
+        walks = 0
+        repeat(100) { snapshot.withSettings(settings).run { node("c"); sourceFor("c"); routeFor("c") }; snapshot.sourceFor("c") }
+        assertEquals(0, walks)
+        // An editor's copy keeps nothing it read.
+        val editor = Catalog(data).withSettings(settings)
+        editor.sources.first().getJSONArray("nodes").put(obj("id" to "d"))
+        assertEquals("s", editor.sourceFor("d").getString("id"))
+    }
+
     // The app says the server changed only when a refresh replaced the one that is gone.
     @Test fun aReplacedSelectionIsOneThatIsGone() {
         fun catalog(selected: String?, vararg ids: String) = Catalog(obj("selectedNodeId" to (selected ?: JSONObject.NULL),

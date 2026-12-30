@@ -46,6 +46,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   a change that does not fit the memory is refused instead of ending the app and its connection.
 - iPhone: "Test visible servers" is much faster with many servers in the proxy modes: Elarni no longer saves the whole server list after
   each answer. What was measured is still kept when you leave the app in the middle.
+- Android: the first change after the app starts no longer checks every server again. With 3,000 servers it took seconds. Such a list also
+  opens sooner, and testing all servers no longer waits for the ones that do not answer.
 - iPhone: with 150 to 225 open connections the VPN no longer keeps the processor busy freeing memory. On an iPhone 17 Pro Max with 200
   open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
 - Linux: with per-app routing on, new connections open sooner and use less CPU while many programs run. Elarni remembers more of the

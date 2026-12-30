@@ -39,6 +39,12 @@ class NativeTest {
         assertEquals("fetch_cancelled", failure("fetchResource", raw))
     }
 
+    @Test fun aTestTheCoreHasNoPlaceForKeepsItsCode() {
+        val raw = obj("success" to false, "data" to null, "error" to "probe_admission_failed").toString()
+        assertEquals("probe_admission_failed", failure("prepareProbe", raw))
+        assertEquals(errorMessageRes("probe_busy"), errorMessageRes("probe_admission_failed"))
+    }
+
     @Test fun missingGeodataFormatsMissingCodes() {
         val withCodes = obj("success" to false, "data" to obj("missing" to JSONArray(listOf("geoip:ru", "geosite:proxied"))), "error" to "missing_geodata").toString()
         assertEquals("missing_geodata:geoip:ru,geosite:proxied", failure("prepareRoutingAssets", withCodes))

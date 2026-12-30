@@ -130,7 +130,7 @@ object Native {
     private val passedThrough = setOf(
         "hwid_required", "hwid_limit", "invalid_target", "fetch_cancelled", "invalid_backup", "invalid_backup_password",
         "probe_cancelled", "probe_busy", "probe_queue_timeout", "probe_rate_limited", "probe_network_changed",
-        "probe_scheduler_closed",
+        "probe_scheduler_closed", "probe_admission_failed",
         "fetch_failed", "dns_failed", "provider_unreachable", "provider_error", "rate_limited", "subscription_denied",
         "subscription_unavailable", "recording_empty", "input_too_large", "unencrypted_server", "encrypted_feed",
         "invalid_assets", "assets_unavailable", "invalid_geodata", "missing_geodata",

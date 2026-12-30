@@ -125,10 +125,17 @@ class Catalog(
     }
     fun copy() = Catalog(withinMemory { data.copySharingConfigs() }, domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
-    fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
+    private val nodeIndex get() = once("nodeIndex") { nodes.associateBy { it.string("id") } }
+    private val sourceIndex get() = once("sourceIndex") { HashMap<String, JSONObject>().apply { sources.forEach { source -> source.objects("nodes").forEach { putIfAbsent(it.string("id"), source) } } } }
+    /** This catalog with [settings], to be read only: a test of one server needs its own port and nothing else changed. A
+     *  [snapshot]'s lists and indexes are read once for all of these. */
+    internal fun withSettings(settings: JSONObject) = Catalog(JSONObject().merge(data).put("settings", settings), snapshot, domain).also { next ->
+        if (next.read != null) next.read.putAll(mapOf("sources" to sources, "nodes" to nodes, "nodeIndex" to nodeIndex, "sourceIndex" to sourceIndex, "routes" to routes))
+    }
+    fun nodeOrNull(id: String): JSONObject? = if (read != null) nodeIndex[id] else nodes.firstOrNull { it.string("id") == id }
     fun node(id: String) = nodeOrNull(id) ?: throw AppFailure("not_found")
     fun route(id: String) = routes.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
-    fun sourceFor(id: String) = sources.firstOrNull { it.objects("nodes").any { node -> node.string("id") == id } } ?: throw AppFailure("not_found")
+    fun sourceFor(id: String) = (if (read != null) sourceIndex[id] else sources.firstOrNull { it.objects("nodes").any { node -> node.string("id") == id } }) ?: throw AppFailure("not_found")
     fun routeFor(id: String): JSONObject? {
         val routeId = assignments.string(sourceFor(id).string("id"))
         return routes.firstOrNull { it.string("id") == routeId && it.optBoolean("enabled", true) }
@@ -1328,13 +1335,13 @@ class Catalog(
             nodes.forEachIndexed { index, node ->
                 val (request, policyActive, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
                     val (req, active, _) = buildCompileRequest(node, route, setting, null, vpn, null, emptyList(), requireManagedLists = false)
-                    Triple(req, active, sha256(req.toString()))
+                    Triple(req, active, sha256(compiler + "\n" + req.toString()))
                 }
                 val profile = node.getJSONObject("config")
-                if (synchronized(validated) { checked[profile] } == context) return@forEachIndexed
+                if (synchronized(validated) { checked[profile] }?.context == context) return@forEachIndexed
                 val key = sha256(context + profile.toString())
                 // Also recognised by its text, and remembered by its object from then on.
-                fun known() = synchronized(validated) { validated[key]?.also { checked[profile] = context } } != null
+                fun known() = synchronized(validated) { validated[key]?.also { checked[profile] = Passed(context, key) } } != null
                 if (known()) return@forEachIndexed
                 if (index >= ahead && !policyActive) {
                     valid()
@@ -1346,7 +1353,7 @@ class Catalog(
                     if (refused == null || error.code != "unsupported_profile" && !error.code.startsWith("policy_")) throw error
                     refused.add(node); return@forEachIndexed
                 }
-                synchronized(validated) { validated[key] = true; checked[profile] = context }
+                synchronized(validated) { validated[key] = true; checked[profile] = Passed(context, key) }
             }
         }
     }
@@ -1961,9 +1968,26 @@ class Catalog(
         }
         // What each `config` object in use last passed under, so that the next change need not read its text: an object never
         // changes, and JSONObject has no equality but identity. Under [validated]'s lock.
-        private val checked = java.util.WeakHashMap<JSONObject, String>()
-        private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
-            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        private val checked = java.util.WeakHashMap<JSONObject, Passed>()
+        /** The [key] a server passed with, and the [context] it is of: the compiler, the rules and the settings. */
+        private class Passed(val context: String, val key: String)
+        /** Names the compiler ([Repository] sets it): what another one accepted is compiled again. */
+        @Volatile internal var compiler = ""
+        private const val KEY_LENGTH = 43
+        private fun sha256(text: String): String =
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
+        /** The keys the servers of [catalog] last passed with, for the next process ([recall]); null while one has not passed
+         *  in this one. */
+        internal fun passed(catalog: Catalog): String? = synchronized(validated) {
+            val text = StringBuilder()
+            for (node in catalog.nodes) if (node.string("format") == "xrayProfile") text.append((checked[node.optJSONObject("config")] ?: return null).key)
+            text.toString()
+        }
+        /** Takes the keys an earlier process saved in the encrypted file. Each is the digest of all that decides whether a server
+         *  compiles, so [validateNodes] still reads every server and compiles the ones whose key is not here. */
+        internal fun recall(keys: String) {
+            if (keys.length % KEY_LENGTH == 0) synchronized(validated) { keys.chunked(KEY_LENGTH) { validated[it.toString()] = true } }
+        }
         /** The index of the outbound a server's transport summary describes ([protocolParts]): the first of its [profile]'s
          *  outbounds that is no freedom, blackhole or dns one; null for none. */
         fun summaryOutbound(profile: JSONObject): Int? =

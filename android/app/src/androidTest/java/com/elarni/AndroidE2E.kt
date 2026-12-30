@@ -539,6 +539,62 @@ class AndroidE2E {
             }
         } finally { store.save(original) }
     }
+    /** The checks an earlier process saved spare the next one the same work, and never a server they were not made of. */
+    @Test fun e_savedChecksHoldOnlyForTheServersTheyWereMadeOf() {
+        val store = EncryptedStore(ui.activity); val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")
+        call("import", obj("text" to (0 until 3).joinToString("\n") { link("Checked $it", 18081 + it) }))
+        val id = snapshot().nodes.first().getString("id"); val broken = snapshot().nodes.last().getString("id")
+        val original = store.load()!!; val saved = file.readBytes(); val keys = original.getString(PolicyRouting.CHECKED).chunked(43)
+        assertEquals(3, keys.size)
+        fun kept(name: String) = Catalog::class.java.getDeclaredField(name).apply { isAccessible = true }.get(null) as MutableMap<*, *>
+        /** Opens [bytes] as a new process does; [check] gets the repository and the checks it took from the file. */
+        fun open(bytes: ByteArray, check: suspend (Repository, Set<Any?>) -> Unit) {
+            file.writeBytes(bytes)
+            kept("validated").clear(); kept("checked").clear()
+            val opened = Repository(ui.activity.application as ElarniApplication)
+            try { runBlocking { opened.awaitReady(); check(opened, kept("validated").keys.toSet()) } } finally { opened.scope.cancel() }
+        }
+        fun sealed(checked: String, change: (Catalog) -> Unit = {}): ByteArray {
+            store.save(PolicyRouting.journalEnvelope(JSONObject(original.getJSONObject("committed").toString()).also { change(Catalog(it)) }, checked))
+            return file.readBytes()
+        }
+        suspend fun Repository.change() = execute("favorite", obj("id" to id, "value" to true))
+        val other = "e2e-${System.nanoTime()}"; val foreign = EncryptedStore(ui.activity, other); val foreignFile = File(ui.activity.noBackupFilesDir, "$other.v1.enc")
+        try {
+            open(saved) { opened, known ->
+                assertNull(opened.state.value.error); assertEquals(keys.toSet(), known)
+                opened.change()
+                assertEquals(keys.toSet(), kept("validated").keys.toSet())
+                assertEquals(keys.joinToString(""), store.load()!!.getString(PolicyRouting.CHECKED))
+            }
+            // A server the core refuses is refused whatever the file says of the others, or of the one it replaced.
+            for (checked in listOf("", keys.joinToString(""), keys.reversed().joinToString(""), List(3) { keys[0] }.joinToString("")))
+                open(sealed(checked) { it.node(broken).getJSONObject("config").getJSONArray("outbounds").getJSONObject(0).put("protocol", "nope") }) { opened, _ ->
+                    assertEquals("unsupported_profile", try { opened.change(); "accepted" } catch (failure: AppFailure) { failure.code })
+                }
+            // The checks of another version of the app or the core are none: all are made again.
+            Catalog.compiler = "another"; kept("validated").clear(); kept("checked").clear()
+            val older = Catalog(JSONObject(original.getJSONObject("committed").toString())).let { it.validateNodes(); Catalog.passed(it)!! }
+            assertTrue(older.chunked(43).none(keys::contains))
+            open(sealed(older)) { opened, known ->
+                assertTrue(known.none(keys::contains))
+                opened.change()
+                assertEquals(keys.joinToString(""), store.load()!!.getString(PolicyRouting.CHECKED))
+            }
+            // A damaged file, and one of another store, open to nothing.
+            foreign.save(original)
+            for (bad in listOf(saved.clone().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }, foreignFile.readBytes()))
+                open(bad) { opened, known -> assertEquals("storage_corrupt", opened.state.value.error); assertEquals(emptySet<Any?>(), known) }
+            // A catalog that fits alone is saved without them; one that does not is refused as before.
+            fun large(size: Int) = PolicyRouting.journalEnvelope(obj("text" to "a".repeat(size)), keys[0].repeat(100))
+            foreign.save(large(EncryptedStore.MAX_BYTES - 1000))
+            assertFalse(foreign.load()!!.has(PolicyRouting.CHECKED))
+            assertEquals("input_too_large", expectFailure { foreign.save(large(EncryptedStore.MAX_BYTES)) })
+        } finally {
+            store.save(original); foreignFile.delete()
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("${ui.activity.packageName}.$other.v1")
+        }
+    }
     @Test fun e_resetKeepsTheDamagedCatalogBesideTheNewOne() {
         val store = EncryptedStore(ui.activity)
         val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")
@@ -1680,6 +1736,62 @@ class AndroidE2E {
             val times = synchronized(arrivals) { arrivals.sorted() }
             assertTrue("arrivals $times", times.size >= 6 && times.indices.drop(2).all { times[it] - times[it - 2] >= 50 })
         }
+    }
+    /** Connected without a tunnel, with a subscription of [count] servers that never answer, the last [shared] of which move to
+     *  one address when [move] refreshes it; each test of them takes a second. */
+    private fun whileConnected(count: Int, shared: Int, test: (feed: HTTPFixture, source: String, move: () -> Unit) -> Unit) {
+        HTTPFixture().use { feed -> ServerSocket(0, 128, InetAddress.getByName("0.0.0.0")).use { silent ->
+            fun servers(moved: Boolean) = (1..count).joinToString("\n") { link("Silent $it", silent.localPort).replace("@127.0.0.1:", if (moved && it > count - shared) "@127.2.0.1:" else "@127.1.0.$it:") }
+            feed.body = servers(moved = false)
+            val source = subscribe(feed)
+            call("settings", obj("settings" to obj("xrayTunEnabled" to false)))
+            call("select", obj("id" to snapshot().nodes.first().getString("id")))
+            runBlocking { repo.requestConnect() }
+            ui.waitUntil(15_000) { repo.state.value.connection in listOf("connected", "failed") }
+            assertEquals("Connection error: ${repo.state.value.error}", "connected", repo.state.value.connection)
+            test(feed, source) { feed.body = servers(moved = true); call("refresh", obj("id" to source)) }
+        } }
+    }
+    private fun testing(pool: java.util.concurrent.ExecutorService, source: String, ids: List<String>?) = pool.submit<JSONObject> {
+        runBlocking { repo.ping(obj("sourceId" to source, "protocol" to "proxy", "url" to "http://127.0.0.1:9/", "timeout" to 1, "expectedStatus" to 204, "expectedBody" to "").apply { ids?.let { put("ids", JSONArray(it)) } }) }
+    }
+    // A test holds the lock that failover needs, so while connected it lets go of it after each part.
+    @Test fun e_aTestWhileConnectedGoesInPartsOfTheServersAsTheyAreThen() {
+        val pool = Executors.newSingleThreadExecutor()
+        try { whileConnected(count = 80, shared = 16) { _, source, move ->
+            /** How many servers had their result each time another command got its turn. The first one moves the last 16. */
+            fun turns(ids: List<String>?): List<Int> {
+                val before = repo.state.value.pings
+                fun done() = repo.state.value.pings.count { (id, result) -> before[id] !== result }
+                val test = testing(pool, source, ids)
+                ui.waitUntil(10_000) { repo.state.value.busy }
+                move()
+                val turns = mutableListOf(done())
+                while (!test.isDone) { call("read"); turns += done() }
+                assertEquals(80, test.get().getJSONArray("results").length())
+                return turns.distinct()
+            }
+            val named = turns(snapshot().nodes.map { it.getString("id") })
+            val whole = turns(null)
+            // 64 with an address each, then no more than eight that share one: two of those run at a time.
+            assertEquals(mapOf("named" to listOf(64, 72, 80), "whole" to listOf(64, 72, 80)), mapOf("named" to named, "whole" to whole))
+        } } finally { pool.shutdownNow() }
+    }
+    @Test fun e_aCancelBetweenTwoPartsOfATestEndsIt() {
+        val pool = Executors.newFixedThreadPool(2)
+        try { whileConnected(count = 80, shared = 0) { feed, source, move ->
+            val test = testing(pool, source, snapshot().nodes.map { it.getString("id") })
+            ui.waitUntil(10_000) { repo.state.value.busy }
+            // The refresh waits for the first part, and its slow download keeps the second waiting while Cancel comes.
+            feed.stall = 1500; val requests = feed.requests.get()
+            val refresh = pool.submit { runCatching(move) }
+            ui.waitUntil(10_000) { feed.requests.get() > requests }
+            assertEquals(64, repo.state.value.pings.size)
+            repo.cancel()
+            refresh.get(15, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("cancelled", expectFailure { try { test.get(30, java.util.concurrent.TimeUnit.SECONDS) } catch (error: java.util.concurrent.ExecutionException) { throw error.cause!! } })
+            assertEquals("No server of the next part starts", 64, repo.state.value.pings.size)
+        } } finally { pool.shutdownNow() }
     }
     @Test fun e_testingEveryServerOfAFullCatalog() {
         // Four feeds of 1,024 servers reach the 4,096-server limit; every test worker copied all of them.
