@@ -1390,8 +1390,8 @@ struct SubscriptionChecks {
       try rejects { _ = try infoStore.sharingText(id: nodeID, subscription: false) }
       try rejects { _ = try infoStore.backupCatalog() }
     }
-    // A page that answers while a refresh runs: its links stay, and no secret stays without an owner. The refresh merges
-    // them in, or ends in silence when it waited to publish.
+    // A page that answers while a refresh runs leaves no secret without an owner. The refresh merges its links in; once it
+    // waits to publish, the page teaches none, and the refresh goes on.
     func infoOwned() throws -> [String] {
       try infoStore.reclaimRetiredSecrets()
       return infoSecrets.values.keys.filter { $0.contains("subscription.\(infoID).") }.map { $0.components(separatedBy: ".final.")[0] }.sorted()
@@ -1412,14 +1412,17 @@ struct SubscriptionChecks {
     _ = try await merging.value
     let mergedOwned = try infoOwned(), mergedKept = try keepsPage(3)
     let publishInfo = infoStore.publishRefresh
-    infoStore.publishRefresh = { try learnPage(4); try await publishInfo?($0) }
-    var silent = false
-    do { _ = try await infoStore.refresh(id: infoID) } catch is CancellationError { silent = true }
+    var taught = true, refused: Error?
+    infoStore.publishRefresh = { taught = try infoStore.learn(from: numbered(4)); try await publishInfo?($0) }
+    do { _ = try await infoStore.refresh(id: infoID) } catch { refused = error }
     infoStore.publishRefresh = publishInfo
-    let waitedOwned = try infoOwned(), waitedKept = try keepsPage(4)
+    let waitedOwned = try infoOwned()
+    try learnPage(4)
+    let waitedKept = try keepsPage(4)
     try check("an account page read during a refresh keeps its links and leaves no secret behind") {
       try expect(mergedKept && mergedOwned == owned, "during the merge: links kept \(mergedKept), secrets \(mergedOwned.count) of \(owned.count)")
-      try expect(waitedKept && waitedOwned == owned && silent, "before publication: links kept \(waitedKept), secrets \(waitedOwned.count) of \(owned.count), silent \(silent)")
+      try expect(refused == nil && !taught && waitedKept && waitedOwned == owned,
+        "before publication: refresh ended with \(refused.map { "\($0)" } ?? "success"), taught \(taught), kept later \(waitedKept), secrets \(waitedOwned.count) of \(owned.count)")
     }
     // Switching to json, then opening Details when the account page stops advertising json, must keep the
     // active json link so subsequent refreshes do not fail with invalidURL.

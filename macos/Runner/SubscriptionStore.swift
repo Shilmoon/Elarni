@@ -312,6 +312,8 @@ final class SubscriptionStore {
   private let catalogURL: URL
   private var refreshTasks: [String: [(id: UUID, scheduled: Bool, task: Task<SubscriptionOperationResult, Error>)]] = [:]
   private var refreshGenerations: [String: UUID] = [:]
+  // Refreshes that merged the stored links and wait to publish: an account page teaches these subscriptions no links.
+  private var mergedRefreshes: [String: UUID] = [:]
   private let transactionURL: URL
   private var transaction: RefreshTransaction?
   /// The last restore's shown server IDs, from the backup's to the new ones, and from each server of the
@@ -960,6 +962,8 @@ final class SubscriptionStore {
         merged = try await away { try self.merged(work) }
         _ = try requireRefresh(id, generation)
       } while editRevision(subscriptionID: id) != expectedRevision
+      mergedRefreshes[id] = generation
+      defer { if mergedRefreshes[id] == generation { mergedRefreshes.removeValue(forKey: id) } }
       for (ref, secret) in merged.secrets {
         try storeSecret(secret, ref: ref)
         newRefs.append(ref)
@@ -2029,7 +2033,8 @@ final class SubscriptionStore {
 
   /// Keeps what `page` taught its subscription (D-4, D-9b): the format links it names replace the stored ones (N-1),
   /// and a URL it hides stays hidden. Never the account's status, last visit or usage. Nothing when the subscription
-  /// moved to another source since, a publication is open, or nothing is new; true when the catalog changed.
+  /// moved to another source since, a publication is open, or nothing is new; true when the catalog changed. A refresh
+  /// about to publish keeps its own links: the page teaches them the next time.
   func learn(from page: SubscriptionAccountPage) throws -> Bool {
     guard let update = accountPageUpdate(page) else { return false }
     let previous = catalog
@@ -2051,7 +2056,7 @@ final class SubscriptionStore {
       if let newRef { deleteSecret(newRef) }
       throw error
     }
-    // A refresh in flight merges again, or is discarded: it would put the old links back.
+    // A refresh in flight merges again: it would put the old links back.
     if newRef != nil { subscriptionEditRevisions[page.subscriptionID, default: 0] &+= 1 }
     // No journal names the old links: a refresh in flight retires them again, which deletes nothing.
     if newRef != nil, let old = previous.subscriptions[update.index].finalURLRef { deleteSecret(old) }
@@ -2066,7 +2071,7 @@ final class SubscriptionStore {
     let record = catalog.subscriptions[index]
     let stored = providerLinks(record)
     var links = stored
-    if let formats = page.info["formatLinks"] as? [String: String], !formats.isEmpty {
+    if mergedRefreshes[page.subscriptionID] == nil, let formats = page.info["formatLinks"] as? [String: String], !formats.isEmpty {
       let activeFormat = record.preferredFormat ?? "source"
       for format in ["raw", "json", "clash"] {
         if let link = formats[format] { links.urls[format] = link }
