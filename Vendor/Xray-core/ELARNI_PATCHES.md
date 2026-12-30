@@ -1146,7 +1146,9 @@ and a path that ends with `/` for the whole folder.
   server has answered nothing for 12.5 s to datagrams it answers within 10 s (`KeepaliveTimeout`).
   Both engines send every further handshake from the same port, so a tunnel whose port a censor or a
   NAT froze stayed dead until the network changed. The keys stay. `CarrierReplacement` spaces the
-  sockets. Test: `proxy/wireguard/frozen_test.go`.
+  sockets. AmneziaWG's keepalives, which are owed no answer, are told by their largest size, with
+  S4 and `content_padding_addition`. With `random_trailers` they can have any size, and the socket
+  is not opened again for silence. Test: `proxy/wireguard/frozen_test.go`.
 - `proxy/wireguard/sleep.go`, `proxy/wireguard/{bind,client,amnezia}.go`: both engines expire a
   peer's send keys, so that its next packet starts a handshake, when the wall clock shows that the
   device slept 60 s or more since the peer's last handshake (or the last expiry) and the key is

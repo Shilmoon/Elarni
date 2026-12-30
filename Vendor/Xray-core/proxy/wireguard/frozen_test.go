@@ -43,6 +43,36 @@ func TestWireGuardLeavesAFrozenPort(t *testing.T) {
 	})
 }
 
+// AmneziaWG can pad a keepalive as it pads data. It is owed no answer all the same: an idle tunnel to a healthy
+// server keeps its port.
+func TestAmneziaWGKeepsThePortOfAnIdleTunnelWithPaddedKeepalives(t *testing.T) {
+	for name, settings := range map[string]map[string]string{
+		"plain":           {},
+		"S4":              {"s4": "19"},
+		"content padding": {"s4": "19", "content_padding_addition": "4-8"},
+		"random trailers": {"random_trailers": "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			shortenFrozen(t, 200*time.Millisecond)
+			s := newRestoreSceneWith(t, sceneOptions{amnezia: true, settings: settings})
+			time.Sleep(frozenAfter) // the server's own keepalive for the last echo is in
+			s.opens.Store(0)
+			peer := "public_key=" + s.handler.conf.Peers[0].PublicKey + "\nupdate_only=true\npersistent_keepalive_interval="
+			for range 5 { // the engine sends a keepalive at once when its interval is set
+				for _, interval := range []string{"0", "3600"} {
+					if err := s.handler.dev.IpcSet(peer + interval + "\n"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(frozenAfter + 20*time.Millisecond)
+			}
+			if n := s.opens.Load(); n != 0 {
+				t.Errorf("the idle tunnel opened %d sockets", n)
+			}
+		})
+	}
+}
+
 // A server that is silent as a whole costs a socket now and then, further and further apart.
 func TestWireGuardLeavesASilentServerSparingly(t *testing.T) {
 	shortenFrozen(t, 100*time.Millisecond)

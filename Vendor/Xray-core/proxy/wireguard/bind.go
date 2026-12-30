@@ -105,7 +105,7 @@ type bind struct {
 	pathChanges *atomic.Uint64
 	// unanswered, set before the device starts, is called by a client's bind as it sends to a peer that answered
 	// nothing for frozenAfter (Elarni). It must not block: the engine holds its network lock. keepalive is the size of
-	// the datagram that the peer does not answer; owed is when the first other one since the last that came in was sent, by
+	// the largest datagram that the peer does not answer; owed is when the first other one since the last that came in was sent, by
 	// the monotonic clock, 0 for none.
 	unanswered func()
 	keepalive  int
@@ -306,7 +306,7 @@ func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
 
 // asked notes that bufs were sent.
 func (b *bind) asked(bufs [][]byte) {
-	if b.unanswered == nil || !slices.ContainsFunc(bufs, func(p []byte) bool { return len(p) != b.keepalive }) {
+	if b.unanswered == nil || !slices.ContainsFunc(bufs, func(p []byte) bool { return len(p) > b.keepalive }) {
 		return
 	}
 	now := int64(time.Since(monotonicBase))

@@ -369,8 +369,8 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 	}
 	bind.downFunc = h.socketClosed
 	bind.unanswered, bind.keepalive = h.unanswered, device.MessageKeepaliveSize
-	if padding, err := strconv.Atoi(h.conf.AmneziaSettings["s4"]); err == nil && h.conf.Amnezia {
-		bind.keepalive += padding
+	if h.conf.Amnezia {
+		bind.keepalive = amneziaKeepaliveSize(h.conf.AmneziaSettings)
 	}
 	h.bind = bind
 	// Elarni: after a sleep the server may have dropped the keys the engine still thinks fresh.
@@ -387,6 +387,19 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 	stopPathWatch := internet.WatchSocketPath(rebindGap, h.pathChanged)
 	h.stopWatchers = func() { stopPathWatch(); watch.stop() }
 	return dev
+}
+
+// amneziaKeepaliveSize is the size of the largest keepalive the engine sends with settings: it pads a keepalive as it
+// pads data, by content_padding_addition or else, with random_trailers, up to the size of any datagram.
+func amneziaKeepaliveSize(settings map[string]string) int {
+	s4, _ := strconv.Atoi(settings["s4"])
+	var padding awg.UintRange
+	_ = padding.FromString(settings["content_padding_addition"])
+	trailers, _ := strconv.ParseBool(settings["random_trailers"])
+	if padding.IsZero() && trailers {
+		return awg.MaxMessageSize
+	}
+	return awg.MessageKeepaliveSize + s4 + int(min(padding.Hi(), awg.MaxMessageSize))
 }
 
 // pathChanged reopens dev's socket after a network change. Elarni: a device that a change or a
