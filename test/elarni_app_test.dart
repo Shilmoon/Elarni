@@ -5268,7 +5268,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(control.settings.perAppMode, 'proxyOnly');
     expect(bar, findsNothing);
-    expect(find.byKey(const Key('per-app-saved')), findsOneWidget);
+    // On the heading, which is scrolled away.
+    expect(
+      find.byKey(const Key('per-app-saved'), skipOffstage: false),
+      findsOneWidget,
+    );
   });
 
   testWidgets('long unsaved app names leave the save bar and the leave '

@@ -1328,7 +1328,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       };
     }
 
-    return ElarniShell(
+    final shell = ElarniShell(
       page: _page,
       onNavigate: (page) => unawaited(_navigate(page)),
       importBusy: _busy,
@@ -1443,37 +1443,43 @@ class _ElarniHomeState extends State<ElarniHome> {
                               child: networkRoutes(),
                             )
                           else if (_routingTab == 1)
-                            Padding(
+                            ElarniPageSliver(
                               // The back link above comes and goes; the key
                               // keeps the editor's state across that.
                               key: const ValueKey('per-app-editor-pane'),
-                              padding: EdgeInsets.fromLTRB(
-                                narrowPage ? 0 : 20,
-                                _perAppSubView ? 0 : 8,
-                                narrowPage ? 0 : 20,
-                                0,
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  // Defaults shown before a load name no mode.
-                                  if (!_perAppSubView &&
-                                      _settingsLoaded &&
-                                      !_settings.xrayTunEnabled) ...[
-                                    vpnModeNote(
-                                      // macOS has no connection mode, only the
-                                      // Xray TUN switch.
-                                      widget.desktopCore
-                                          ? l10n.perAppNeedsVpnMode(
-                                              l10n.systemWideVpn,
-                                            )
-                                          : l10n.perAppNeedsXrayTun,
-                                      const Key('per-app-needs-vpn-mode'),
-                                    ),
-                                    const SizedBox(height: 16),
+                              sliver: SliverPadding(
+                                padding: EdgeInsets.fromLTRB(
+                                  narrowPage ? 0 : 20,
+                                  _perAppSubView ? 0 : 8,
+                                  narrowPage ? 0 : 20,
+                                  0,
+                                ),
+                                sliver: SliverMainAxisGroup(
+                                  slivers: [
+                                    // Defaults shown before a load name no mode.
+                                    if (!_perAppSubView &&
+                                        _settingsLoaded &&
+                                        !_settings.xrayTunEnabled)
+                                      SliverPadding(
+                                        padding: const EdgeInsets.only(
+                                          bottom: 16,
+                                        ),
+                                        sliver: SliverToBoxAdapter(
+                                          child: vpnModeNote(
+                                            // macOS has no connection mode, only
+                                            // the Xray TUN switch.
+                                            widget.desktopCore
+                                                ? l10n.perAppNeedsVpnMode(
+                                                    l10n.systemWideVpn,
+                                                  )
+                                                : l10n.perAppNeedsXrayTun,
+                                            const Key('per-app-needs-vpn-mode'),
+                                          ),
+                                        ),
+                                      ),
+                                    ?perApp,
                                   ],
-                                  ?perApp,
-                                ],
+                                ),
                               ),
                             ),
                         ],
@@ -1584,5 +1590,6 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
       ),
     );
+    return ElarniBackIntoTable(child: shell);
   }
 }

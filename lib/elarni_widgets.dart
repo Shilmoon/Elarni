@@ -1390,7 +1390,7 @@ class ElarniPageList extends StatelessWidget {
       if (title != null) SizedBox(height: caption == null ? 20 : 16),
       ...children,
     ];
-    // A card of slivers stands between the lists of what is above and under it.
+    // An item of slivers stands between the lists of what is above and under it.
     final slivers = <Widget>[];
     var start = 0;
     void list(int end) {
@@ -1407,15 +1407,17 @@ class ElarniPageList extends StatelessWidget {
     }
 
     for (final (index, item) in items.indexed) {
-      if (item is! ElarniSliverCard) continue;
+      if (item is! ElarniSliverCard && item is! ElarniPageSliver) continue;
       list(index);
       slivers.add(
         _SliverIndex(
           index: index,
-          sliver: SliverPadding(
-            padding: const EdgeInsets.only(bottom: 8),
-            sliver: item,
-          ),
+          sliver: item is ElarniSliverCard
+              ? SliverPadding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  sliver: item,
+                )
+              : item,
         ),
       );
       start = index + 1;
@@ -1452,6 +1454,17 @@ class ElarniPageList extends StatelessWidget {
       ),
     );
   }
+}
+
+/// An item of an [ElarniPageList] that is a sliver, so that a long table in it
+/// makes only the rows on screen.
+class ElarniPageSliver extends StatelessWidget {
+  const ElarniPageSliver({required this.sliver, super.key});
+
+  final Widget sliver;
+
+  @override
+  Widget build(BuildContext context) => sliver;
 }
 
 /// A [Card] whose content is slivers, so that a long table in it makes only
@@ -1669,6 +1682,50 @@ class _MoveFromRow<T extends Intent> extends Action<T> {
   @override
   KeyEventResult toKeyEventResult(T intent, Object? invokeResult) =>
       move.toKeyEventResult(intent, invokeResult);
+}
+
+/// Lets Shift+Tab from a control beside a page with an [ElarniTableRow] table
+/// go to the end of that page: its last rows may not be built.
+class ElarniBackIntoTable extends StatelessWidget {
+  const ElarniBackIntoTable({required this.child, super.key});
+
+  final Widget child;
+  static final _moves = <Type, Action<Intent>>{
+    PreviousFocusIntent: _MoveBackIntoTable(),
+  };
+
+  @override
+  Widget build(BuildContext context) => Actions(actions: _moves, child: child);
+}
+
+class _MoveBackIntoTable extends PreviousFocusAction {
+  @override
+  bool invoke(PreviousFocusIntent intent) {
+    final from = primaryFocus!;
+    final moved = super.invoke(intent);
+    final row = from.nearestScope?.focusedChild?.context
+        ?.findAncestorStateOfType<_ElarniTableRowState>();
+    if (row == null) return moved;
+    final page = Scrollable.of(row.context);
+    if (Scrollable.maybeOf(from.context!) == page) return moved;
+    void toEnd() {
+      final position = page.position;
+      if (position.extentAfter == 0) {
+        super.invoke(intent);
+        return;
+      }
+      // Where the end is stays an estimate until the last row is laid out.
+      position.jumpTo(position.maxScrollExtent);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (page.mounted && from.context != null) toEnd();
+      });
+    }
+
+    if (page.position.extentAfter == 0) return moved;
+    from.requestFocus();
+    toEnd();
+    return true;
+  }
 }
 
 /// Gives a row of a long list its own [TickerMode], which follows the page's.
