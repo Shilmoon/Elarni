@@ -326,8 +326,9 @@ void main() {
     expect([for (final core in lab.cores) core.pool], [true, true, false, false]);
   });
 
-  testWidgets('a process that never gets ready leaves the window time to test again', (tester) async {
-    final lab = build(servers: 2, ready: false, compile: const Duration(seconds: 1), (_, _) async => passed);
+  // The second leaves less than the process may take: a slow name lookup alone may take 4 seconds.
+  for (final seconds in [1, 4]) testWidgets('a process that never gets ready leaves the window time to test again, after $seconds s of preparation', (tester) async {
+    final lab = build(servers: 2, ready: false, compile: Duration(seconds: seconds), (_, _) async => passed);
     await testAll(tester, lab.proxy);
     expect([for (final core in lab.cores) core.pool], [true, false, false]);
   });

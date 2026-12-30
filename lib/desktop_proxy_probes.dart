@@ -371,6 +371,7 @@ extension _ProxyProbes on DesktopProxy {
                 limit + const Duration(milliseconds: 250),
                 manualProbe,
                 bulk: args['bulk'] == true,
+                left: limit - clock.elapsed,
               )
             : await _native(
                 'ping',

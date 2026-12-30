@@ -33,19 +33,21 @@ extension _ProxyPingPool on DesktopProxy {
   // takes no verdict with it: each of its tests runs again in a process of its
   // own, where a server's config that ends the core ends only its own test.
   // One of a [bulk] run is cancelled for that, and the window starts it again
-  // with its whole time and at its server's turn.
+  // with its whole time and at its server's turn; so is one that the process
+  // has not taken when what is [left] of its time is over.
   Future<CatalogMap> _pooledPing(
     String node,
     CatalogMap payload,
     Duration timeout,
     int manualProbe, {
     required bool bulk,
+    required Duration left,
   }) async {
     final generation = _generation;
     if (bulk && _lostTests.remove(node))
       return _pingAlone(payload, timeout, generation, manualProbe);
     try {
-      return await _askPingPool(payload, timeout, manualProbe);
+      return await _askPingPool(payload, timeout, manualProbe, bulk ? left : null);
     } on _PingPoolLost catch (lost) {
       _checkGeneration(generation, manualProbe);
       if (bulk) {
@@ -98,6 +100,7 @@ extension _ProxyPingPool on DesktopProxy {
     CatalogMap payload,
     Duration timeout,
     int manualProbe,
+    Duration? left,
   ) async {
     final revision = payload['assetRevision'] as String? ?? '';
     final id = '${++_pingSeq}';
@@ -134,6 +137,11 @@ extension _ProxyPingPool on DesktopProxy {
 
     void cancel() => end(desktopError('cancelled'));
     _manualProbeCancels[cancel] = manualProbe;
+    final unsent = left == null
+        ? null
+        : Timer(left, () {
+            if (!sent) end(const _PingPoolLost());
+          });
     final bound = awakeTimeout(answer.future, timeout);
     unawaited(bound.then<void>((_) {}, onError: (Object _) {}));
     try {
@@ -160,6 +168,7 @@ extension _ProxyPingPool on DesktopProxy {
       end(desktopError('ping_failed'));
       throw desktopError('ping_failed');
     } finally {
+      unsent?.cancel();
       _manualProbeCancels.remove(cancel);
     }
   }
