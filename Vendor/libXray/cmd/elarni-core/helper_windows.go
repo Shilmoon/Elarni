@@ -235,6 +235,9 @@ func runningImageDigest() (string, error) {
 	return readerDigest(image)
 }
 
+// platformIdle has the digest of this program ready for the first connect (whileIdle).
+func platformIdle() { _, _ = ownImage.get(runningImageDigest) }
+
 // windowsHelper returns this build's protected copy, installing it first behind
 // its own consent prompt when the build is new to this machine.
 func windowsHelper() (string, error) {

@@ -554,6 +554,10 @@ or owns a tunnel through a privileged copy of itself.
   its first launch, about 4 s for the core, and this takes the scan before the first connect. Only
   administrators and SYSTEM may change its folder. A broker hashes its own program once; the helper
   hashes itself and the broker at the same time. Test: `cmd/elarni-core/helper_windows_test.go`.
+- `cmd/elarni-core/{main,helper_windows,platform_other,vpn_linux}.go`: a core that got no request for
+  0.3 s hashes its own program on Windows. The app keeps one such core for its first connect, which
+  then waits for neither the process nor the digest. The service and the helper still hash both
+  programs themselves. Test: `cmd/elarni-core/{main,helper_windows}_test.go`.
 - `cmd/elarni-core/{vpn_windows,helper_windows}.go`: `--uninstall-helper`, which the MSI runs on
   uninstall, stops running helper copies, clears a stale DNS guard and deletes the helper folder.
   Copies and apps started through a short 8.3 path are found by their long one.

@@ -36,6 +36,7 @@ func platformRunning() bool     { return false }
 func platformTunnelUp() bool    { return false }
 func platformStop() error       { return nil }
 func platformRelease()          {}
+func platformIdle()             {}
 func platformMetrics() (xray.RuntimeMetrics, error) {
 	return xray.RuntimeMetrics{}, errors.New("not_running")
 }

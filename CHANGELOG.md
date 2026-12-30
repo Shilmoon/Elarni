@@ -16,6 +16,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Direct TCP and ICMP tests of servers that share a TLS name no longer wait for each other: such a test does not send the name. 300
   servers with one name are tested in seconds instead of two and a half minutes, also at launch. Tests of one address, and all
   proxy tests, stay 0.5 s apart. iPhone and Mac: a server saved before needs one refresh of its subscription first.
+- Windows: the first VPN connection after the app starts is ready about a third sooner, also right after the computer started.
 - Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
   copy of all the others.
 - A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is

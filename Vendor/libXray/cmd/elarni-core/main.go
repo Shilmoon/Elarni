@@ -264,6 +264,13 @@ func nativeResponse(data any, err error) string {
 // the stop behind it still runs in the time the core has to end.
 var releaseWait = 2 * time.Second
 
+// whileIdle does what the first request may need, in a core that got none for idleWait: the app keeps
+// such a core for its first connect. It needs no rights and no elevated process relies on it.
+var (
+	idleWait  = 300 * time.Millisecond
+	whileIdle = platformIdle
+)
+
 // A quit does not wait for a start or a command to end: it asks for the stop and closes the input at once.
 // The reader notes that stop, whether or not a session still takes it, and it reaches the VPN helper before
 // the helper's input ends. The helper takes a second one as nothing.
@@ -350,11 +357,13 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 		}
 	}()
 	var raw string
+	idle := time.AfterFunc(idleWait, whileIdle)
 	select {
 	case raw = <-requests:
 	case <-closed:
 		return 0
 	}
+	idle.Stop()
 	// Elarni: the live proxy core hears network changes itself, from before its start until it stops
 	// (with the VPN, its helper does): a reserve policy's start waits in the request for a first
 	// verdict, which a change meanwhile must void (xray/failover.go).

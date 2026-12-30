@@ -68,6 +68,7 @@ final class DesktopProxy {
     Duration? wifiInterval,
     SystemProxySession? systemProxy,
     bool? coreFailover,
+    bool? spareCore,
     bool? linux,
     Future<ProcessResult> Function(String executable, List<String> arguments)?
     runRouteCommand,
@@ -116,6 +117,8 @@ final class DesktopProxy {
        _wifiInterval = wifiInterval ?? const Duration(seconds: 5),
        _systemProxy = systemProxy,
        _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
+       // A test that starts fake cores counts them; it asks for the spare one.
+       _spareCore = spareCore ?? (startProcess == null && Platform.isWindows),
        _linux = linux ?? Platform.isLinux,
        _runRouteCommand = runRouteCommand,
        _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel))),
@@ -171,7 +174,7 @@ final class DesktopProxy {
   // Whether the core is given the allowed backups and moves new connections
   // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
   // On Linux and Windows, which run this class; tests choose.
-  final bool _coreFailover, _linux;
+  final bool _coreFailover, _spareCore, _linux;
   final Future<ProcessResult> Function(
     String executable,
     List<String> arguments,
@@ -435,6 +438,8 @@ final class DesktopProxy {
   // Completed while a quit asks: no change waits for the app's own work then.
   var _quitAsked = Completer<void>();
   Future<Process>? _process, _lease;
+  // A core that waits for the first connect (_keepSpare).
+  Future<Process>? _spare;
   StreamIterator<List<int>>? _leaseOutput;
   Future<int>? _leaseExit;
   Future<void> _storageQueue = Future<void>.value();
@@ -885,6 +890,7 @@ final class DesktopProxy {
             (_) => unawaited(_refreshDue()),
           );
           _initialized = true;
+          if (_spareCore) _keepSpare();
           _scheduleAutomation();
           _wifiTimer = Timer.periodic(
             _wifiInterval,
@@ -1908,6 +1914,7 @@ final class DesktopProxy {
       } on Object {
         /* Preserve unreadable storage. */
       }
+      await _reap(_spare);
       await _reap(_lease);
       await _reap(_vpnSession);
       _vpnSession = null;
