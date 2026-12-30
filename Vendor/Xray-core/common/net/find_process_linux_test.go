@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,7 +248,7 @@ func pauseTables(t *testing.T) (opens *atomic.Int32, paused <-chan struct{}, rel
 	release = sync.OnceFunc(func() { close(released) })
 	// TCP lookups find their socket without the table where the kernel answers by address.
 	keyed := findTCPSocketInode
-	findTCPSocketInode = func(netip.AddrPort, netip.AddrPort) (uint32, error) { return 0, nil }
+	findTCPSocketInode = func(netip.AddrPort, netip.AddrPort) (uint32, uint32, error) { return 0, 0, nil }
 	t.Cleanup(func() { openTable, findTCPSocketInode = original, keyed })
 	t.Cleanup(release)
 	return opens, pausedSignal, release
@@ -514,5 +515,164 @@ func TestLinuxLookupReadsTheNewestDescriptorsFirst(t *testing.T) {
 	lookupOwnConn(t, newest)
 	if n := reads.Load(); n > 4 { // the accepted end, the client, and the exe link
 		t.Fatalf("the newest connection's lookup read %d links", n)
+	}
+}
+
+// passSocket opens a UDP socket and starts n programs that inherit it, then closes this process's
+// own copy. It returns the socket's port, its peer's and the programs' process ids.
+func passSocket(t *testing.T, n int) (srcPort, peerPort int, pids []string) {
+	t.Helper()
+	conn, err := net.Dial("udp", "127.0.0.1:9") // nothing is sent
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	file, err := conn.(*net.UDPConn).File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	for range n {
+		pids = append(pids, strconv.Itoa(startSleep(t, file)))
+	}
+	return port(conn.LocalAddr()), 9, pids
+}
+
+func startSleep(t *testing.T, files ...*os.File) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "60")
+	cmd.ExtraFiles = files
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	return cmd.Process.Pid
+}
+
+// countReads counts the descriptors that lookups read of each process.
+func countReads(t *testing.T) func(pid int) int {
+	var mutex sync.Mutex
+	reads := map[string]int{}
+	readLink = func(path string) (string, error) {
+		if pid, _, ok := strings.Cut(strings.TrimPrefix(path, "/proc/"), "/fd/"); ok {
+			mutex.Lock()
+			reads[pid]++
+			mutex.Unlock()
+		}
+		return os.Readlink(path)
+	}
+	t.Cleanup(func() { readLink = os.Readlink })
+	return func(pid int) int {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return reads[strconv.Itoa(pid)]
+	}
+}
+
+// noProcess returns the id of no process: it is above the kernel's largest.
+func noProcess(i int) string { return strconv.Itoa(1<<23 + i) }
+
+// A desktop's programs take turns. One that opened a connection before a hundred others did is
+// found without the full walk, and the list of remembered programs stays bounded.
+func TestLinuxManyProgramsTakingTurnsAreRemembered(t *testing.T) {
+	srcPort, peerPort, pids := passSocket(t, 1)
+	owner, _ := strconv.Atoi(pids[0])
+	setRecentOwners(t)
+	rememberOwner(pids[0])
+	for i := range 99 {
+		rememberOwner(noProcess(i))
+	}
+	reads := countReads(t)
+	awaitLookup(t, findAsync("udp", srcPort, peerPort), owner)
+	if n := reads(os.Getpid()); n != 0 {
+		t.Fatalf("read %d descriptors of a program that is not remembered", n)
+	}
+	for i := range 1000 {
+		rememberOwner(noProcess(i))
+	}
+	if n := len(recentOwners.pids); n != maxRecentOwners {
+		t.Fatalf("%d programs remembered, want %d", n, maxRecentOwners)
+	}
+}
+
+// The kernel says which user opened a socket. A program's first lookup reads that user's programs
+// and leaves the open files of the others alone, unless the socket was passed on to one of them.
+func TestLinuxFirstLookupReadsTheSocketsUserFirst(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, childTCP, childUDP := socketChild(t, executable, listener.Addr().String())
+	foreign := os.Getpid() // stands for a program of another user, with files of its own
+	processUser = func(pid string) (uint32, error) {
+		if uid, err := processUID(pid); pid != strconv.Itoa(foreign) {
+			return uid, err
+		}
+		return uint32(os.Getuid()) + 1, nil
+	}
+	t.Cleanup(func() { processUser = processUID })
+	for network, srcPort := range map[string]int{"tcp": childTCP, "udp": childUDP} {
+		setRecentOwners(t)
+		reads := countReads(t)
+		awaitLookup(t, findAsync(network, srcPort, port(listener.Addr())), child)
+		if n := reads(foreign); n != 0 {
+			t.Fatalf("%s: read %d descriptors of another user's program", network, n)
+		}
+	}
+	setRecentOwners(t)
+	srcPort, peerPort, pids := passSocket(t, 1)
+	foreign, _ = strconv.Atoi(pids[0])
+	awaitLookup(t, findAsync("udp", srcPort, peerPort), foreign)
+}
+
+// A remembered program only says where to look first: a socket it passed on belongs to the program
+// that holds it now, whoever else is remembered.
+func TestLinuxRememberedOwnerMustHoldTheSocket(t *testing.T) {
+	srcPort, peerPort, pids := passSocket(t, 1)
+	holder, _ := strconv.Atoi(pids[0])
+	setRecentOwners(t, strconv.Itoa(os.Getpid()), strconv.Itoa(startSleep(t)))
+	awaitLookup(t, findAsync("udp", srcPort, peerPort), holder)
+}
+
+// Two programs hold one socket when one starts the other without closing it. The older part of the
+// memory names the same one as the full walk, not the one that connected last.
+func TestLinuxSharedSocketKeepsItsOwner(t *testing.T) {
+	srcPort, peerPort, pids := passSocket(t, 2)
+	slices.Sort(pids) // the walk's order
+	want, _ := strconv.Atoi(pids[0])
+	setRecentOwners(t)
+	awaitLookup(t, findAsync("udp", srcPort, peerPort), want)
+
+	setRecentOwners(t)
+	rememberOwner(pids[0])
+	rememberOwner(pids[1])
+	for i := range newestOwners {
+		rememberOwner(noProcess(i))
+	}
+	awaitLookup(t, findAsync("udp", srcPort, peerPort), want)
+}
+
+// On one CPU a short lookup ends before the next of its burst runs. They still share their walks.
+func TestLinuxBurstSharesItsWalksOnOneCPU(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	conns := loopbackConns(t, 64)
+	setRecentOwners(t, strconv.Itoa(os.Getpid()))
+	newest := "/proc/" + strconv.Itoa(os.Getpid()) + "/fd/" + strconv.Itoa(newestDescriptor(t))
+	var walks atomic.Int32
+	readLink = func(path string) (string, error) {
+		if path == newest {
+			walks.Add(1) // every walk begins with the newest descriptor
+		}
+		return os.Readlink(path)
+	}
+	t.Cleanup(func() { readLink = os.Readlink })
+	lookupBurst(t, conns)
+	if n := walks.Load(); n > 16 {
+		t.Fatalf("%d walks for %d lookups at once", n, len(conns))
 	}
 }

@@ -11,10 +11,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/xtls/xray-core/common/errors"
 )
@@ -121,11 +123,11 @@ func keyedQuery(file, srcIP string, srcPort uint16, destIP string, destPort uint
 	if err != nil {
 		return nil
 	}
-	inode, err := findTCPSocketInode(netip.AddrPortFrom(local.Unmap(), srcPort), netip.AddrPortFrom(remote.Unmap(), destPort))
+	inode, uid, err := findTCPSocketInode(netip.AddrPortFrom(local.Unmap(), srcPort), netip.AddrPortFrom(remote.Unmap(), destPort))
 	if err != nil || inode == 0 {
 		return nil
 	}
-	q := &socketQuery{file: file, inode: strconv.FormatUint(uint64(inode), 10), best: -1, done: make(chan struct{})}
+	q := &socketQuery{file: file, inode: strconv.FormatUint(uint64(inode), 10), uid: uid, best: -1, done: make(chan struct{})}
 	lookupSocket(q)
 	if q.err != nil || q.pid == "" {
 		return nil
@@ -167,6 +169,7 @@ type socketQuery struct {
 	best      int
 	ambiguous bool
 	inode     string
+	uid       uint32 // the user whose program opened the socket
 	pid       string
 	err       error
 }
@@ -205,17 +208,26 @@ func (q *socketQuery) match(fields []string) {
 		return
 	}
 	if score > q.best {
-		q.best, q.inode, q.ambiguous = score, fields[9], false
+		uid, _ := strconv.ParseUint(fields[7], 10, 32)
+		q.best, q.inode, q.uid, q.ambiguous = score, fields[9], uint32(uid), false
 	} else if score == q.best && q.inode != fields[9] {
 		q.ambiguous = true
 	}
 }
 
-// openTable and readLink are swapped by tests to count and pause reads.
+// openTable, readLink and processUser are swapped by tests to count, pause and direct reads.
 var (
-	openTable = func(name string) (io.ReadCloser, error) { return os.Open(name) }
-	readLink  = os.Readlink
+	openTable   = func(name string) (io.ReadCloser, error) { return os.Open(name) }
+	readLink    = os.Readlink
+	processUser = processUID
 )
+
+// processUID returns the effective user id of a process, as this user namespace numbers it.
+func processUID(pid string) (uint32, error) {
+	var stat syscall.Stat_t
+	err := syscall.Stat("/proc/"+pid, &stat)
+	return stat.Uid, err
+}
 
 // scanTable offers each row of one /proc/net table to every query for that table.
 func scanTable(file string, queries []*socketQuery) error {
@@ -251,15 +263,18 @@ var lookups struct {
 
 func lookupSocket(q *socketQuery) {
 	lookups.Lock()
+	lookups.next = append(lookups.next, q)
 	lead := !lookups.reading
-	if lead {
-		lookups.reading = true
-	} else {
-		lookups.next = append(lookups.next, q)
-	}
+	lookups.reading = true
 	lookups.Unlock()
 	if lead {
-		runLookups([]*socketQuery{q})
+		// With few CPUs the rest of a burst has not run yet: let it ask before the batch starts.
+		runtime.Gosched()
+		lookups.Lock()
+		batch := lookups.next
+		lookups.next = nil
+		lookups.Unlock()
+		runLookups(batch)
 	}
 	<-q.done
 }
@@ -319,14 +334,20 @@ func startNextLookups() {
 
 // recentOwners lists the processes that owned the last looked-up sockets, newest
 // first. A full scan readlinks every open file on the host (14 ms at 10k fds),
-// while apps open their connections in bursts.
+// while apps open their connections in bursts, and dozens of them take turns.
 var recentOwners struct {
 	sync.Mutex
 	pids []string
 }
 
+const (
+	maxRecentOwners = 128
+	newestOwners    = 8 // tried newest first, the older ones in the order of the full walk
+)
+
 // findOwners walks the recent owners' descriptors, then every process's, until each wanted socket
-// link has an owner. Each lookup returns as soon as its own socket is found.
+// link has an owner. Each lookup returns as soon as its own socket is found. The full walk reads
+// the programs of the sockets' users first; the others follow, since a socket can be passed on.
 func findOwners(wanted map[string][]*socketQuery) {
 	if len(wanted) == 0 {
 		return
@@ -334,22 +355,40 @@ func findOwners(wanted map[string][]*socketQuery) {
 	recentOwners.Lock()
 	recent := slices.Clone(recentOwners.pids)
 	recentOwners.Unlock()
+	// Of several programs that hold one socket, an older owner names the one the walk would.
+	slices.Sort(recent[min(len(recent), newestOwners):])
+	read := make(map[string]bool, len(recent))
 	for _, pid := range recent {
 		if claimSockets(pid, wanted) {
 			return
 		}
+		read[pid] = true
 	}
 
+	users := map[uint32]bool{}
+	for _, queries := range wanted {
+		users[queries[0].uid] = true
+	}
+	var otherUsers []string
 	procDir, err := os.ReadDir("/proc")
 	if err == nil {
 		for _, entry := range procDir {
 			pid := entry.Name()
-			if !entry.IsDir() || slices.Contains(recent, pid) {
+			if !entry.IsDir() || read[pid] {
 				continue
 			}
 			if _, err := strconv.Atoi(pid); err != nil {
 				continue
 			}
+			if uid, err := processUser(pid); err != nil || !users[uid] {
+				otherUsers = append(otherUsers, pid)
+				continue
+			}
+			if claimSockets(pid, wanted) {
+				return
+			}
+		}
+		for _, pid := range otherUsers {
 			if claimSockets(pid, wanted) {
 				return
 			}
@@ -369,7 +408,7 @@ func rememberOwner(pid string) {
 	recentOwners.Lock()
 	defer recentOwners.Unlock()
 	others := slices.DeleteFunc(recentOwners.pids, func(p string) bool { return p == pid })
-	recentOwners.pids = append([]string{pid}, others[:min(len(others), 7)]...)
+	recentOwners.pids = append([]string{pid}, others[:min(len(others), maxRecentOwners-1)]...)
 }
 
 // claimSockets hands pid the wanted sockets among its descriptors; true once none is left. It

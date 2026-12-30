@@ -278,8 +278,9 @@ and a path that ends with `/` for the whole folder.
   computers' shares are not followed, as an elevated process also asks about other accounts'
   programs. Test: `common/net/find_process_windows_test.go`,
   `app/router/process_link_windows_test.go`.
-- `common/net/find_process_linux.go`: the lookup asks netlink for one socket and tries the recent
-  socket owners before scanning every process. Test: `common/net/find_process_linux_test.go`.
+- `common/net/find_process_linux.go`: the lookup asks netlink for one socket and tries the last 128
+  socket owners before scanning every process, those of the socket's user first. Each must still hold
+  the socket. A burst shares its walks also on one CPU. Test: `common/net/find_process_linux_test.go`.
 - `common/net/{find_process_android,socket_owner,socket_owner_other}.go`,
   `common/session/session.go`, `app/dispatcher/open_connections.go`, `app/router/condition.go`,
   `proxy/dns/{dns,ipv6_check}.go`: Android names the owner of a socket only while the socket exists,
