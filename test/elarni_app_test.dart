@@ -5268,7 +5268,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(control.settings.perAppMode, 'proxyOnly');
     expect(bar, findsNothing);
-    expect(find.byKey(const Key('per-app-saved')), findsOneWidget);
+    // On the heading, which is scrolled away.
+    expect(
+      find.byKey(const Key('per-app-saved'), skipOffstage: false),
+      findsOneWidget,
+    );
   });
 
   testWidgets('long unsaved app names leave the save bar and the leave '
@@ -5617,6 +5621,48 @@ void main() {
       expect(control.metricsReads, disconnectedReads);
     },
   );
+
+  testWidgets('new monitoring counters redraw their own lines, not the window', (
+    tester,
+  ) async {
+    var heap = 8;
+    final control = FakeTunnelControl()
+      ..phase = 'connected'
+      ..settings = const TunnelSettings(monitoringEnabled: true)
+      ..onMetrics = () => {
+        'backend': 'xrayTun',
+        'state': 'connected',
+        'counters': {
+          'heapAllocBytes': heap * 1024 * 1024,
+          'uplinkBytes': heap,
+          'downlinkBytes': heap * 2,
+        },
+      };
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    final lines = find.textContaining('Runtime:');
+    expect(tester.widget<Text>(lines).data, contains('8.0 MB'));
+    // The first reading of the other polls can still change something.
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    var drawn = 0;
+    debugOnRebuildDirtyWidget = (element, _) {
+      if (element.widget is ElarniHome) drawn++;
+    };
+    try {
+      for (heap = 9; heap < 12; heap++) {
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(tester.widget<Text>(lines).data, contains('$heap.0 MB'));
+      }
+    } finally {
+      debugOnRebuildDirtyWidget = null;
+    }
+    expect(drawn, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'Home rates the macOS packet tunnel counters, its bytes out as the download',

@@ -33,6 +33,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux: the first change after a start is nearly as quick as the next ones. Elarni remembers that this version already checked the
   saved servers, and checks them all again when the app, its settings, the rules or the servers are not the ones it checked.
 - Windows and Linux: an account can hold about 16,000 servers instead of about 8,000.
+- Windows, macOS and Linux: with monitoring on, new counters redraw only their own lines on Home, not the whole window every two seconds.
+- Windows, macOS and Linux: the routing editor stays quick with thousands of sites in a profile.
+- Windows, macOS and Linux: Per-app routing opens and answers at once with hundreds of apps in the list.
 - Android: with thousands of servers, choosing a server and every other small change take a fraction of the time and memory they took, and
   a change that does not fit the memory is refused instead of ending the app and its connection.
 - iPhone: with 150 to 225 open connections the VPN no longer keeps the processor busy freeing memory. On an iPhone 17 Pro Max with 200

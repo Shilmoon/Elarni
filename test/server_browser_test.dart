@@ -747,10 +747,14 @@ void main() {
         expect(control.metricsReads, greaterThan(reads));
         expect(control.stateReads, greaterThan(stateReads));
         expect(tester.widget(country), same(initial));
+        final lines = find.textContaining('Runtime:');
+        expect(tester.widget<Text>(lines).data, contains('Packets: 0 in'));
         control.packets = 1;
         await tester.pump(const Duration(seconds: 2));
         await tester.pumpAndSettle();
-        expect(tester.widget(country), isNot(same(initial)));
+        // A new nested counter is seen, and redraws only its own lines.
+        expect(tester.widget<Text>(lines).data, contains('Packets: 1 in'));
+        expect(tester.widget(country), same(initial));
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       },

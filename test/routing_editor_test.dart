@@ -5,6 +5,7 @@ import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_policy.dart';
+import 'package:elarni/routing_rules_editor.dart' show RuleCheckPanel;
 import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
@@ -719,6 +720,102 @@ void main() {
     },
   );
 
+  testWidgets('a redraw without an edit keeps the draft, and every edit reaches it', (tester) async {
+    String shown() =>
+        tester.widget<RuleCheckPanel>(find.byType(RuleCheckPanel)).profileJson;
+    final mounted = await mountDirect(
+      tester,
+      initialSection: 0,
+      value: profile()..addAll({
+        'DirectSites': ['domain:a.example', 'domain:b.example'],
+        'GeoipUrl': 'https://old.example/geoip.dat',
+        'ManagedSources': [
+          {
+            'id': 'list',
+            'url': 'https://lists.example/a.txt',
+            'destination': 'direct',
+            'matchMode': 'subdomains',
+          },
+        ],
+        'DnsHosts': {'a.example': '192.0.2.1'},
+      }),
+    );
+    final opened = shown();
+    // As when the window redraws around the editor.
+    tester.element(find.byType(RoutingEditor)).markNeedsBuild();
+    await tester.pump();
+    expect(identical(shown(), opened), isTrue);
+    for (final tab in ['DNS', 'Advanced', 'Rules']) {
+      await section(tester, tab);
+      expect(identical(shown(), opened), isTrue, reason: tab);
+    }
+    expect(mounted.draft.dirty, isFalse);
+
+    /// Makes an [edit], which the draft then has as [changed] says.
+    Future<void> reaches(
+      String name,
+      Future<void> Function() edit,
+      Object? Function(Map<String, Object?> draft) changed,
+    ) async {
+      final before = changed(jsonDecode(shown()) as Map<String, Object?>);
+      await edit();
+      await tester.pumpAndSettle();
+      final after = changed(jsonDecode(shown()) as Map<String, Object?>);
+      expect(jsonEncode(after), isNot(jsonEncode(before)), reason: name);
+      expect(mounted.draft.dirty, isTrue, reason: name);
+    }
+
+    Future<void> tap(String key) =>
+        tapShown(tester, find.byKey(ValueKey(key)));
+    Object? source(Map<String, Object?> draft) => draft['ManagedSources'];
+
+    await reaches(
+      'a rule taken out',
+      () => tap('routing-remove:domain:a.example'),
+      (draft) => draft['DirectSites'],
+    );
+    await section(tester, 'Advanced');
+    await reaches(
+      'geofile link',
+      () => type(tester, 'routing-field:Geoipurl', 'https://new.example/geoip.dat'),
+      (draft) => draft['Geoipurl'],
+    );
+    await reaches('strategy', () async {
+      final strategy = find.byWidgetPredicate(
+        (widget) => switch (widget.key) {
+          ValueKey<String>(:final value) => value.startsWith('routing-strategy:'),
+          _ => false,
+        },
+      );
+      await tapShown(tester, strategy.last);
+    }, (draft) => draft['DomainStrategy']);
+    await reaches('list destination', () => tap('routing-source-destination:0:block'), source);
+    await reaches('list match', () => tap('routing-source-matchMode:0:exact'), source);
+    await reaches(
+      'list link',
+      () => type(tester, 'routing-source-url:0', 'https://lists.example/b.txt'),
+      source,
+    );
+    await reaches('list removed', () => tap('routing-source-remove:0'), source);
+    await section(tester, 'DNS');
+    await reaches(
+      'host address',
+      () => type(tester, 'routing-host-address:0', '192.0.2.9'),
+      (draft) => draft['DnsHosts'],
+    );
+    await reaches(
+      'resolver address',
+      () => type(tester, 'routing-dns-ip:0', '9.9.9.9'),
+      (draft) => '${draft['DnsLookups']}${draft['RemoteDNSIP']}',
+    );
+    await reaches('Fake DNS', () => tap('routing-fake-dns'), (draft) => draft);
+    // What the checks read is what Save writes.
+    final last = jsonDecode(shown());
+    await tester.tap(find.text('Validate and save'));
+    await tester.pumpAndSettle();
+    expect(jsonDecode(mounted.saved()!), last);
+  });
+
   testWidgets('removing every list and host saves them empty', (tester) async {
     String? saved;
     await openEditor(
@@ -1037,6 +1134,27 @@ void main() {
       expect((result['RemoteDNSIP'], result['DomesticDNSIP']), ('1.1.1.1', '8.8.8.8'));
     });
 
+    testWidgets('taking one name out of System DNS is an edit, and is saved', (tester) async {
+      final mounted = await mountDirect(
+        tester,
+        initialSection: 1,
+        value: profile()
+          ..['DnsLookups'] = {
+            'Version': 1,
+            'Resolvers': [{'Type': 'DoU', 'IP': '1.1.1.1'}],
+            'SystemDomains': ['*.internal.lan', 'nas.home.arpa'],
+          },
+      );
+      expect(mounted.draft.dirty, isFalse);
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-system-remove:nas.home.arpa')));
+      expect(find.byKey(const ValueKey('routing-dns-system:nas.home.arpa')), findsNothing);
+      expect(mounted.draft.dirty, isTrue);
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      final result = jsonDecode(mounted.saved()!) as Map;
+      expect((result['DnsLookups'] as Map)['SystemDomains'], ['*.internal.lan']);
+    });
+
     testWidgets('the kill switch notice keeps the names', (tester) async {
       String? saved;
       final value = profile()
@@ -1295,9 +1413,12 @@ void main() {
     });
 
     testWidgets('Undo is withheld while DNS preview settles or fails', (tester) async {
-      var failCompose = false;
+      var failCompose = false, refuse = false;
       final ed = await mountDirect(tester, initialSection: 2, settleDelay: const Duration(milliseconds: 150), handler: (op, p) {
         if (op == 'dnsCompose' && failCompose) throw PlatformException(code: 'native_unavailable');
+        if (op == 'dnsCompose' && refuse) {
+          return {...liveDomain(op, p), 'ok': false, 'issues': [{'code': 'emptySystemNames'}]};
+        }
         return null;
       });
       await type(tester, 'routing-field:Name', 'Renamed');
@@ -1322,6 +1443,15 @@ void main() {
       expect(find.byKey(const ValueKey('routing-undo:0')), findsNothing);
       expect(find.byKey(const Key('routing-dns-unreadable')), findsOneWidget);
       expect(ed.draft.dirty, isTrue);
+
+      // Save asks again and gets an answer that keeps the editor open.
+      failCompose = false;
+      refuse = true;
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(ed.saved(), isNull);
+      expect(find.byType(RoutingEditor), findsOneWidget);
+      expect(find.byKey(const Key('routing-dns-unreadable')), findsNothing);
     });
 
     testWidgets('initial dnsDraft/dnsCompose and Undo reload block edits while keeping Cancel enabled', (tester) async {

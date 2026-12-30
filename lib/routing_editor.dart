@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'elarni_widgets.dart';
@@ -174,6 +175,15 @@ typedef _EditorSnapshot = ({
   Map<String, dynamic> profile,
   RoutingPolicy? policy,
   DnsDraftData dns,
+});
+
+/// The draft as the page shows it: encoded, and whether it differs from the
+/// profile as it opened.
+typedef _DraftSync = ({
+  String json,
+  DnsComposeInput? dnsInput,
+  DnsComposeData? dnsComposed,
+  bool edited,
 });
 
 class _RoutingEditorState extends State<RoutingEditor> {
@@ -407,16 +417,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       }
       _loadPresets();
     }
-    if (_dnsReady && !_loadingDns) {
-      final composed = _syncDnsCompose(_dnsComposeInput());
-      if (composed != null) {
-        final draft = _composeWith(composed);
-        final draftJson = jsonEncode(draft);
-        _syncDescribe(draft, draftJson, notify: false);
-        _syncOverview(draftJson, notify: false);
-      }
-      _syncNormalize(_profile, notify: false);
-    }
+    if (_dnsReady && !_loadingDns) _syncDraft();
   }
 
   /// Shows [profile] in the fields: as it opened, or as an undo leaves it.
@@ -837,6 +838,93 @@ class _RoutingEditorState extends State<RoutingEditor> {
         after: snapshots.after,
       ),
       notify: notify,
+    );
+  }
+
+  _DraftSync? _draftSync;
+  List<Object?> _draftSyncInputs = const [];
+
+  /// All that [_syncDraft] reads. A list that an edit can change in place is
+  /// here by its names; the sites of a field are one text.
+  List<Object?> get _draftInputs => [
+    widget.explain,
+    widget.explain.cacheEpoch,
+    widget.serverCarriesUdp,
+    widget.customDns,
+    _draftFiles,
+    _presets ?? widget.explain.peekPresets(),
+    _original,
+    _baseline,
+    _baselinePolicy,
+    _policy,
+    _initialNormalized,
+    _dnsReady,
+    _loadingDns,
+    _dnsCompose.key == null,
+    _dnsCompose.pending,
+    _dnsCompose.error,
+    _dnsCompose.value,
+    _dnsCompose.lastGood,
+    _placedRows,
+    for (final MapEntry(:key, :value) in _profile.entries) ...[key, value],
+    for (final field in _fields.values) field.text,
+    for (final field in _geofileFields.values) field.text,
+    ..._geofileTexts.values,
+    for (final row in _sources) ...[
+      for (final MapEntry(:key, :value) in row.source.entries) ...[key, value],
+      row.url.text,
+    ],
+    for (final row in _hosts) ...[row.host.text, row.address.text],
+    for (final row in _dnsRows) ...[
+      row.id,
+      row.type,
+      row.url.text,
+      row.ip.text,
+      row.domains == null,
+      row.domains?.length,
+      ...?row.domains,
+      row.lists.length,
+      ...row.lists,
+    ],
+    _system?.length,
+    ...?_system,
+    _importedHosts,
+    _fakeDns,
+    _domesticDomainsAbsent,
+    _implicitOwnerId,
+    _unsupportedDns,
+  ];
+
+  /// Composes the draft and asks for what is shown of it. Encoding a long one
+  /// takes many frames, so while nothing it reads changed the last one stays.
+  _DraftSync _syncDraft() {
+    final inputs = _draftInputs;
+    // After a failure the answer can come another way, as when Save asks.
+    final failed =
+        _dnsCompose.error ??
+        _overview.error ??
+        _draftDescribe.error ??
+        _draftNormalize.error;
+    if (_draftSync case final last?
+        when failed == null && listEquals(inputs, _draftSyncInputs)) {
+      return last;
+    }
+    final dnsInput = _dnsReady && !_loadingDns ? _dnsComposeInput() : null;
+    final dnsComposed = dnsInput == null ? null : _syncDnsCompose(dnsInput);
+    final draft = _composeWith(dnsComposed ?? _dnsCompose.lastGood);
+    final json = jsonEncode(draft);
+    if (dnsComposed != null) {
+      _syncOverview(json, notify: false);
+      _syncDescribe(draft, json, notify: false);
+    }
+    if (_dnsReady) _syncNormalize(_profile, notify: false);
+    // As read before the work: what the answers changed is one more change.
+    _draftSyncInputs = inputs;
+    return _draftSync = (
+      json: json,
+      dnsInput: dnsInput,
+      dnsComposed: dnsComposed,
+      edited: !jsonEquals(draft, _baseline),
     );
   }
 
@@ -2649,15 +2737,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       );
 
   Widget _page(BuildContext context) {
-    final dnsInput = _dnsReady && !_loadingDns ? _dnsComposeInput() : null;
-    final dnsComposed = dnsInput == null ? null : _syncDnsCompose(dnsInput);
-    final draft = _composeWith(dnsComposed ?? _dnsCompose.lastGood);
-    final profileJson = jsonEncode(draft);
-    if (dnsComposed != null) {
-      _syncOverview(profileJson, notify: false);
-      _syncDescribe(draft, profileJson, notify: false);
-    }
-    if (_dnsReady) _syncNormalize(_profile, notify: false);
+    final (json: profileJson, :dnsInput, :dnsComposed, :edited) =
+        _syncDraft();
     final unreadable = _overview.error != null || _dnsCompose.error != null;
     final overview = unreadable ? null : _overview.value;
     final canUndo =
@@ -2687,7 +2768,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final dirty =
         _dnsReady &&
         (changes.isNotEmpty ||
-            !jsonEquals(draft, _baseline) ||
+            edited ||
             !routingPolicyEquals(_policy, _baselinePolicy) ||
             _pendingAdds.isNotEmpty ||
             (dnsComposed == null &&

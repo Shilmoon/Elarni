@@ -3262,6 +3262,7 @@ extension _HomePages on _ElarniHomeState {
             addSemanticIndexes: false,
             itemCount: nodes.length,
             itemBuilder: (context, index) => ElarniTableRow(
+              index: index,
               key: ValueKey('row:${nodes[index].id}'),
               child: _subscriptionRow(nodes[index], group, selecting: selecting),
             ),
@@ -3654,29 +3655,57 @@ extension _HomePages on _ElarniHomeState {
     );
   }
 
-  Widget _homeContent(String memory, String activity) {
+  /// What the core runs and uses, on Home while monitoring is on.
+  String _monitoringText(Map<String, Object?> metrics) {
+    final counters = Map<String, Object?>.from(
+      metrics['counters'] as Map? ?? const <String, Object?>{},
+    );
+    String megabytes(Object? value) =>
+        (((value as num?)?.toDouble() ?? 0) / (1024 * 1024)).toStringAsFixed(1);
+    final xrayMetrics = {'xrayTun', 'xrayProxy'}.contains(metrics['backend']);
+    final memoryLimit = _settings.memoryLimitMB == 0
+        ? l10n.memoryLimitAutomatic
+        : l10n.megabytesValue(megabytes(counters['memoryLimitBytes']));
+    final extensionMemory = l10n.extensionMemory(
+      megabytes(metrics['extensionMemoryBytes']),
+    );
+    final memory = xrayMetrics
+        ? '${l10n.xrayHeap(megabytes(counters['heapAllocBytes']), memoryLimit)}${widget.desktopCore ? ' ${l10n.softLimit}' : ' · $extensionMemory'}'
+        : extensionMemory;
+    final sessions = l10n.sessionsSummary(
+      counters['activeTcpSessions'] ?? 0,
+      counters['activeUdpSessions'] ?? 0,
+    );
+    final activity = xrayMetrics
+        ? '${l10n.trafficSummary(counters['uplinkBytes'] ?? 0, counters['downlinkBytes'] ?? 0)} · $sessions'
+        : '${l10n.packetsSummary(counters['packetsIn'] ?? 0, counters['packetsOut'] ?? 0)} · $sessions';
+    final backend = switch (metrics['backend']) {
+      null || 'none' => l10n.stateDisconnected,
+      'xrayTun' || 'nativeTun2Proxy' => l10n.systemWideVpn,
+      'xrayProxy' =>
+        _settings.systemProxy ? l10n.systemProxy : l10n.localProxyOnly,
+      final other => '$other',
+    };
+    final state = _connectionStateLabel(metrics['state']);
+    return '${l10n.runtime}: $backend · $state\n$memory\n$activity';
+  }
+
+  Widget _homeContent() {
     final scheme = Theme.of(context).colorScheme;
-    Widget monitoring() {
-      final backend = switch (_metrics['backend']) {
-        null || 'none' => l10n.stateDisconnected,
-        'xrayTun' || 'nativeTun2Proxy' => l10n.systemWideVpn,
-        'xrayProxy' =>
-          _settings.systemProxy ? l10n.systemProxy : l10n.localProxyOnly,
-        final other => '$other',
-      };
-      final state = _connectionStateLabel(_metrics['state']);
-      return Padding(
-        padding: const EdgeInsets.all(24),
-        child: Text(
-          '${l10n.runtime}: $backend · $state\n$memory\n$activity',
+    Widget monitoring() => Padding(
+      padding: const EdgeInsets.all(24),
+      child: ValueListenableBuilder(
+        valueListenable: _metrics,
+        builder: (context, metrics, _) => Text(
+          _monitoringText(metrics),
           style: TextStyle(
             color: scheme.onSurfaceVariant,
             fontSize: 12,
             height: 1.5,
           ),
         ),
-      );
-    }
+      ),
+    );
     // Marking from Home catches the moment a problem shows.
     Widget recording() => Wrap(
       alignment: WrapAlignment.center,

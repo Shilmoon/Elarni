@@ -1331,8 +1331,7 @@ extension _HomeController on _ElarniHomeState {
     _monitorTimer?.cancel();
     _monitorTimer = null;
     if (!_ratesWanted) _forgetTraffic();
-    if (!_settings.monitoringEnabled)
-      _set(() => _metrics = const <String, Object?>{});
+    if (!_settings.monitoringEnabled) _metrics.value = const {};
     if (!_settings.monitoringEnabled && !_ratesWanted) return;
     _refreshMetrics();
     _monitorTimer = Timer.periodic(
@@ -1398,7 +1397,7 @@ extension _HomeController on _ElarniHomeState {
     if (!mounted) return;
     _recordTraffic(value);
     if (!_settings.monitoringEnabled) return;
-    if (!_sameJson(_metrics, value)) _set(() => _metrics = value);
+    if (!_sameJson(_metrics.value, value)) _metrics.value = value;
   }
 
   /// Leaving the per-app page with edits not saved asks whether to save them,
