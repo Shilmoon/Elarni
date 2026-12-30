@@ -23,6 +23,16 @@ type IdleRecords struct {
 	input    *bytes.Reader // decrypted, in the memory of raw
 	raw      *bytes.Buffer // as it arrived
 	readable *buf.Readable
+	ended    atomic.Bool // a read returned an error, which TLS tells again without the socket
+}
+
+// Read reads conn, the TLS connection, and notes its end. It may come with the last bytes, where io.ReadFull drops it.
+func (r *IdleRecords) Read(conn net.Conn, b []byte) (int, error) {
+	n, err := conn.Read(b)
+	if err != nil {
+		r.ended.Store(true)
+	}
+	return n, err
 }
 
 func (r *IdleRecords) find(conn any) bool {
@@ -38,6 +48,9 @@ func (r *IdleRecords) find(conn any) bool {
 // Wait returns once a read of conn, a TLS connection over the network connection below, would not wait for the
 // network, or at once if it cannot tell.
 func (r *IdleRecords) Wait(conn any, below net.Conn) {
+	if r.ended.Load() {
+		return
+	}
 	if !r.known {
 		r.readable = buf.NewReadable(below)
 	}

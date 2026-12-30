@@ -79,6 +79,9 @@ type UConn struct {
 	records    tls.IdleRecords
 }
 
+// Read also notes the end for WaitReadable (Elarni).
+func (c *UConn) Read(b []byte) (int, error) { return c.records.Read(c.UConn, b) }
+
 // WaitReadable implements what buf.SingleReader asks for before it takes a buffer (Elarni).
 func (c *UConn) WaitReadable() { c.records.Wait(c.Conn, c.NetConn()) }
 

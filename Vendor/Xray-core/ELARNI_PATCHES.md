@@ -159,7 +159,8 @@ and a path that ends with `/` for the whole folder.
   connections of apps that had no traffic for the longest time, but no DNS, no health check and none
   whose traffic it does not know, for the iOS extension that runs out of memory (libXray's
   `memory/pressure.go`). The activity timer of the outbound tells when the last traffic was, and
-  `OnOpen` tells of each new connection. Test: `app/dispatcher/idlest_test.go`.
+  `OnOpen` tells of each new connection; without it no activity is kept. They end after the lock of
+  the dispatcher is released. Test: `app/dispatcher/idlest_test.go`.
 - `app/dispatcher/{open_connections,flow_route}.go`, `app/router/dns_context.go`,
   `app/router/session/context.go`, `app/routing/flow_route.go`: `CloseMovedConnections`, for a live
   change of the ordinary rules, ends every open connection that the new rules send elsewhere or
@@ -1406,8 +1407,9 @@ and a path that ends with `/` for the whole folder.
   at 52 MB and most of its connections wait. On Unix a TCP read takes its buffers only for the
   attempt and gives them back when nothing is there. A TLS or REALITY read waits for the socket
   before it takes a buffer, and the record buffer, 48 KB after a download, goes back to the pool for
-  the wait. After an error it reads at once, as TLS remembers that. Vision lets go of that buffer
-  when it changes to a direct copy. Windows, whose reads complete instead of reporting data, keeps
+  the wait. Once a read of the connection returned an error, also one that nobody looked at, every
+  reader of it reads at once, as TLS remembers its end. Vision lets go of that buffer when it
+  changes to a direct copy. Windows, whose reads complete instead of reporting data, keeps
   its TCP read buffers. Test: `common/buf/idle_reader_test.go`,
   `transport/internet/tls/idle_records_test.go`.
 

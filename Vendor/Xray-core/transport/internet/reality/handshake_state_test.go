@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xtls/reality"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 )
@@ -74,7 +75,9 @@ func TestRealityHandshakeStateIsDroppedAfterVerification(t *testing.T) {
 				return
 			}
 			if c, err := Server(context.Background(), raw, config); err == nil {
-				io.Copy(c, c)
+				io.CopyN(c, c, 19)
+				c.(*Conn).CloseWrite() // close_notify; TCP stays open
+				io.Copy(io.Discard, c)
 				c.Close()
 			}
 		}()
@@ -101,6 +104,17 @@ func TestRealityHandshakeStateIsDroppedAfterVerification(t *testing.T) {
 		}
 		if _, err := io.ReadFull(conn, got); err != nil || string(got) != message {
 			t.Fatalf("signed %v: read %q: %v", signed, got, err)
+		}
+		// The connection remembers its end, whoever read it.
+		if _, err := conn.Read(got); err != io.EOF {
+			t.Fatalf("signed %v: the end reads %v", signed, err)
+		}
+		raw.SetDeadline(time.Now().Add(2 * time.Second))
+		start := time.Now()
+		mb, err := buf.NewReader(conn).ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+		if took := time.Since(start); err != io.EOF || took > time.Second {
+			t.Errorf("signed %v: a new reader took %v and returned %v, want EOF at once", signed, took, err)
 		}
 	}
 }

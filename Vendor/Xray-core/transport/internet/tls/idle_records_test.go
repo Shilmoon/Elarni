@@ -193,3 +193,85 @@ func TestReadAfterTheEndOfTLSDoesNotWait(t *testing.T) {
 		})
 	}
 }
+
+// Elarni: that end may have come together with the last bytes, where io.ReadFull drops it, before there was a reader:
+// a reply that is a header only.
+func TestReadAfterAHeaderThatEndedTLSDoesNotWait(t *testing.T) {
+	_, _, serverCert, _ := generateTestCAAndLeaf(t, "loopback.test")
+	listener, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	for _, test := range []struct {
+		name   string
+		client func(gonet.Conn, *tls.Config) gonet.Conn
+	}{
+		{"utls", func(c gonet.Conn, config *tls.Config) gonet.Conn { return UClient(c, config, &utls.HelloChrome_Auto) }},
+		{"go", Client},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, err := gonet.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			below, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer below.Close()
+			raw.SetDeadline(time.Now().Add(10 * time.Second))
+			held := &heldWrites{Conn: below}
+			sent := make(chan error, 1)
+			go func() {
+				server := tls.Server(held, &tls.Config{Certificates: []tls.Certificate{serverCert}, MaxVersion: tls.VersionTLS12})
+				err := server.Handshake()
+				held.hold = true
+				if err == nil {
+					_, err = server.Write([]byte{0, 0})
+				}
+				if err == nil {
+					err = server.CloseWrite() // close_notify; TCP stays open
+				}
+				if err == nil {
+					below.SetWriteDeadline(time.Time{}) // CloseWrite lets no write follow
+					_, err = below.Write(held.held)
+				}
+				sent <- err
+			}()
+			conn := test.client(raw, &tls.Config{ServerName: "loopback.test", InsecureSkipVerify: true})
+			if err := conn.(Interface).HandshakeContext(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-sent; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(conn, make([]byte, 2)); err != nil {
+				t.Fatal(err)
+			}
+			raw.SetDeadline(time.Now().Add(2 * time.Second))
+			start := time.Now()
+			mb, err := buf.NewReader(conn).ReadMultiBuffer()
+			buf.ReleaseMulti(mb)
+			if took := time.Since(start); err != io.EOF || took > time.Second {
+				t.Errorf("the read after the header took %v and returned %v, want EOF at once", took, err)
+			}
+		})
+	}
+}
+
+// heldWrites keeps what is written once hold is set, to send it in one piece.
+type heldWrites struct {
+	gonet.Conn
+	hold bool
+	held []byte
+}
+
+func (c *heldWrites) Write(b []byte) (int, error) {
+	if !c.hold {
+		return c.Conn.Write(b)
+	}
+	c.held = append(c.held, b...)
+	return len(b), nil
+}
