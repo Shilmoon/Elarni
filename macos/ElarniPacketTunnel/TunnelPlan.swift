@@ -13,6 +13,18 @@ struct SecretValue {
 struct TunnelPlan: Codable, Sendable {
   static let schemaVersion = 1
   static let policySchemaVersion = 2
+  /// The largest packet a tunnel extension can pass to the system: its interface holds each one in a buffer of 4,096
+  /// bytes, 32 of them reserved, refuses a larger MTU and drops a larger packet (xnu, bsd/net/if_utun.c). Android and
+  /// Windows have no such limit and use 9,000.
+  static let largestMTU: UInt16 = 4_064
+
+  /// The MTU of a new plan. A tunnel that runs keeps its own: a plan with another one needs a restart, which the kill
+  /// switch refuses to an automatic change of server, so an app update would have stopped those.
+  static func mtu(running plan: Data?) -> UInt16 {
+    guard let plan, let object = try? JSONSerialization.jsonObject(with: plan) as? [String: Any],
+          let running = (object["mtu"] as? NSNumber)?.intValue, (1280...Int(largestMTU)).contains(running) else { return largestMTU }
+    return UInt16(running)
+  }
 
   let schemaVersion: Int
   let secretRef: String

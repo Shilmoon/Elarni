@@ -94,3 +94,12 @@ Paths are relative to this folder, except those that start with `native/`, `thir
   gets no reply, since that is nobody's source address, nor does one longer than 1,240 bytes, which
   may not fit one packet of the tunnel. Tests: `src/lib.rs`,
   `native/elarni-packet-bridge/src/tests.rs`.
+
+## Large packets
+
+- `src/lib.rs`: a reply is copied in pieces that fill whole segments. Upstream's 8,192 bytes leave a
+  short third packet behind two of 4,064 bytes, the MTU of the Apple tunnels. Test:
+  `a_waiting_reply_goes_on_in_full_segments`.
+- `src/lib.rs`: a connection may send 32 KiB ahead of the proxy instead of 64, since large packets fill
+  that buffer and an iOS extension has 52 MB for all of them. Test in `native/elarni-packet-bridge`:
+  `a_connection_may_send_32_kib_ahead_of_the_proxy`.

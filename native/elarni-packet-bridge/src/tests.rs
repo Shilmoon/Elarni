@@ -433,6 +433,34 @@ fn tcp_segment(
     [ip, tcp].concat()
 }
 
+// The stack holds what a connection sent until the proxy takes it, for each of 256 connections, inside the 52 MB an
+// iOS extension may use. The window is that bound, and larger packets fill it: 64 KiB grew a burst of 200 uploads by 5 MB.
+#[test]
+fn a_connection_may_send_32_kib_ahead_of_the_proxy() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bridge = started(elarni_packet_bridge_new(port, 4064, 4, 4, 8, 4064));
+    let syn = tcp_syn([10, 0, 0, 2], [192, 0, 2, 10], 40_000, 443);
+    let (mut packet, mut written) = ([0; 4064], 0);
+    unsafe {
+        assert_eq!(
+            elarni_packet_bridge_submit(bridge, syn.as_ptr(), syn.len()),
+            ElarniPacketStatus::Ok
+        );
+        assert_eq!(
+            elarni_packet_bridge_wait(bridge, 5000),
+            ElarniPacketStatus::Ok
+        );
+        assert_eq!(
+            elarni_packet_bridge_receive(bridge, packet.as_mut_ptr(), packet.len(), &mut written),
+            ElarniPacketStatus::Ok
+        );
+        elarni_packet_bridge_free(bridge);
+    }
+    assert_eq!(packet[33] & 0x12, 0x12, "not a SYN-ACK");
+    assert_eq!(u16::from_be_bytes([packet[34], packet[35]]), 32 * 1024);
+}
+
 // A server that speaks first (SSH, SMTP, FTP) may have its greeting arrive with the SOCKS reply, in
 // one read. The handshake kept those bytes and the client waited for a greeting that never came.
 #[test]
@@ -944,6 +972,56 @@ fn large_udp_relay_replies_arrive_whole() {
             "a {size}-byte reply arrived as {} bytes",
             reply.len()
         );
+    }
+}
+
+// The system drops a packet that is larger than its interface takes, and an app sizes its datagrams by
+// the interface: both directions pass datagrams around the MTU and far above it, in packets that fit.
+#[test]
+fn datagrams_around_the_mtu_pass_in_packets_that_fit_it() {
+    for mtu in [1280, 1500, 4064] {
+        let socks = FakeSocks::start();
+        let bridge = started(elarni_packet_bridge_new(
+            socks.port, mtu as u16, 4, 4, 256, 65_535,
+        ));
+        for size in [mtu - 28, mtu - 27, 9000, 60_000] {
+            let payload = vec![b'a'; size];
+            send_from_app(bridge, 40_000, "192.0.2.10:443", &payload);
+            let events = socks.events_until(Duration::from_secs(5), |events| {
+                !datagrams(events).is_empty()
+            });
+            let sent = datagrams(&events);
+            assert!(
+                sent.len() == 1 && sent[0].payload.len() == size,
+                "MTU {mtu}: the app's {size} bytes did not reach the relay whole"
+            );
+            socks.reply(sent[0].id, sent[0].client, "192.0.2.10:443", &payload);
+            let (mut packet, mut received, mut last) = (vec![0; 65_535], 0, false);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(last && received == size + 8) {
+                assert!(
+                    Instant::now() < deadline,
+                    "MTU {mtu}: {received} of {size} came back"
+                );
+                let mut written = 0;
+                let status = unsafe {
+                    elarni_packet_bridge_receive(
+                        bridge,
+                        packet.as_mut_ptr(),
+                        packet.len(),
+                        &mut written,
+                    )
+                };
+                if status != ElarniPacketStatus::Ok {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                assert!(written <= mtu, "a packet of {written} bytes at MTU {mtu}");
+                received += written - 20;
+                last |= packet[6] & 0x20 == 0;
+            }
+        }
+        unsafe { elarni_packet_bridge_free(bridge) };
     }
 }
 

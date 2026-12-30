@@ -1682,6 +1682,9 @@ final class NativePacketBridge: PacketBridge, @unchecked Sendable {
     }
   }
 
+  /// Packets each queue of the bridge holds: 96 of 4,064 bytes take the memory that 256 of 1,500 took.
+  private static let queuePackets = 96
+
   private func startBlocking(
     socksPort: UInt16,
     mtu: UInt16,
@@ -1704,7 +1707,7 @@ final class NativePacketBridge: PacketBridge, @unchecked Sendable {
       created = credentials.username.withUnsafeBytes { username in
         credentials.password.withUnsafeBytes { password in
           elarni_packet_bridge_new_authenticated(
-            socksPort, mtu, tcpMaxConnections, udpMaxConnections, 256, 65_535,
+            socksPort, mtu, tcpMaxConnections, udpMaxConnections, Self.queuePackets, 65_535,
             username.bindMemory(to: UInt8.self).baseAddress, username.count,
             password.bindMemory(to: UInt8.self).baseAddress, password.count
           )
@@ -1712,7 +1715,7 @@ final class NativePacketBridge: PacketBridge, @unchecked Sendable {
       }
     } else {
       created = elarni_packet_bridge_new(
-        socksPort, mtu, tcpMaxConnections, udpMaxConnections, 256, 65_535
+        socksPort, mtu, tcpMaxConnections, udpMaxConnections, Self.queuePackets, 65_535
       )
     }
     guard let created else {
