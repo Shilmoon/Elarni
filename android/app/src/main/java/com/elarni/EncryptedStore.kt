@@ -81,7 +81,9 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
         pendingFile.delete()
     }
     private fun writeAtomic(target: AtomicFile, targetAad: ByteArray, value: JSONObject) = withinMemory {
-        val plain = value.toString().toByteArray(Charsets.UTF_8)
+        var plain = value.toString().toByteArray(Charsets.UTF_8)
+        // The keys of the checked servers only save time: a catalog that fits alone is saved without them.
+        if (plain.size > MAX_BYTES && value.remove(PolicyRouting.CHECKED) != null) plain = value.toString().toByteArray(Charsets.UTF_8)
         if (plain.size > MAX_BYTES) throw AppFailure("input_too_large")
         try {
             val sealed = seal(plain, targetAad, key(!exists()))

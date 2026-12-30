@@ -539,6 +539,62 @@ class AndroidE2E {
             }
         } finally { store.save(original) }
     }
+    /** The checks an earlier process saved spare the next one the same work, and never a server they were not made of. */
+    @Test fun e_savedChecksHoldOnlyForTheServersTheyWereMadeOf() {
+        val store = EncryptedStore(ui.activity); val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")
+        call("import", obj("text" to (0 until 3).joinToString("\n") { link("Checked $it", 18081 + it) }))
+        val id = snapshot().nodes.first().getString("id"); val broken = snapshot().nodes.last().getString("id")
+        val original = store.load()!!; val saved = file.readBytes(); val keys = original.getString(PolicyRouting.CHECKED).chunked(43)
+        assertEquals(3, keys.size)
+        fun kept(name: String) = Catalog::class.java.getDeclaredField(name).apply { isAccessible = true }.get(null) as MutableMap<*, *>
+        /** Opens [bytes] as a new process does; [check] gets the repository and the checks it took from the file. */
+        fun open(bytes: ByteArray, check: suspend (Repository, Set<Any?>) -> Unit) {
+            file.writeBytes(bytes)
+            kept("validated").clear(); kept("checked").clear()
+            val opened = Repository(ui.activity.application as ElarniApplication)
+            try { runBlocking { opened.awaitReady(); check(opened, kept("validated").keys.toSet()) } } finally { opened.scope.cancel() }
+        }
+        fun sealed(checked: String, change: (Catalog) -> Unit = {}): ByteArray {
+            store.save(PolicyRouting.journalEnvelope(JSONObject(original.getJSONObject("committed").toString()).also { change(Catalog(it)) }, checked))
+            return file.readBytes()
+        }
+        suspend fun Repository.change() = execute("favorite", obj("id" to id, "value" to true))
+        val other = "e2e-${System.nanoTime()}"; val foreign = EncryptedStore(ui.activity, other); val foreignFile = File(ui.activity.noBackupFilesDir, "$other.v1.enc")
+        try {
+            open(saved) { opened, known ->
+                assertNull(opened.state.value.error); assertEquals(keys.toSet(), known)
+                opened.change()
+                assertEquals(keys.toSet(), kept("validated").keys.toSet())
+                assertEquals(keys.joinToString(""), store.load()!!.getString(PolicyRouting.CHECKED))
+            }
+            // A server the core refuses is refused whatever the file says of the others, or of the one it replaced.
+            for (checked in listOf("", keys.joinToString(""), keys.reversed().joinToString(""), List(3) { keys[0] }.joinToString("")))
+                open(sealed(checked) { it.node(broken).getJSONObject("config").getJSONArray("outbounds").getJSONObject(0).put("protocol", "nope") }) { opened, _ ->
+                    assertEquals("unsupported_profile", try { opened.change(); "accepted" } catch (failure: AppFailure) { failure.code })
+                }
+            // The checks of another version of the app or the core are none: all are made again.
+            Catalog.compiler = "another"; kept("validated").clear(); kept("checked").clear()
+            val older = Catalog(JSONObject(original.getJSONObject("committed").toString())).let { it.validateNodes(); Catalog.passed(it)!! }
+            assertTrue(older.chunked(43).none(keys::contains))
+            open(sealed(older)) { opened, known ->
+                assertTrue(known.none(keys::contains))
+                opened.change()
+                assertEquals(keys.joinToString(""), store.load()!!.getString(PolicyRouting.CHECKED))
+            }
+            // A damaged file, and one of another store, open to nothing.
+            foreign.save(original)
+            for (bad in listOf(saved.clone().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }, foreignFile.readBytes()))
+                open(bad) { opened, known -> assertEquals("storage_corrupt", opened.state.value.error); assertEquals(emptySet<Any?>(), known) }
+            // A catalog that fits alone is saved without them; one that does not is refused as before.
+            fun large(size: Int) = PolicyRouting.journalEnvelope(obj("text" to "a".repeat(size)), keys[0].repeat(100))
+            foreign.save(large(EncryptedStore.MAX_BYTES - 1000))
+            assertFalse(foreign.load()!!.has(PolicyRouting.CHECKED))
+            assertEquals("input_too_large", expectFailure { foreign.save(large(EncryptedStore.MAX_BYTES)) })
+        } finally {
+            store.save(original); foreignFile.delete()
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("${ui.activity.packageName}.$other.v1")
+        }
+    }
     @Test fun e_resetKeepsTheDamagedCatalogBesideTheNewOne() {
         val store = EncryptedStore(ui.activity)
         val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")

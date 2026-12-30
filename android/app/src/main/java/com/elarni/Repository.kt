@@ -188,6 +188,8 @@ class Repository(private val app: ElarniApplication) {
     private val epoch = AtomicLong()
     private val stopRequested = AtomicBoolean(false)
     private val store = EncryptedStore(app)
+    /** The keys of the last servers that all passed ([Catalog.passed]); a save before this process has checked them keeps them. */
+    private var checked = ""
     private val assets = RoutingAssets(app)
     val engine = Engine(app, assets)
     private var catalog = Catalog.empty()
@@ -359,11 +361,12 @@ class Repository(private val app: ElarniApplication) {
             clearPending: () -> Unit,
             value: Catalog,
             candidate: Catalog? = null,
+            checked: String = "",
         ) {
             if (candidate != null) {
                 savePending(PolicyRouting.stagedPendingEnvelope(candidate.data))
             } else {
-                saveCommitted(PolicyRouting.journalEnvelope(committed = value.data))
+                saveCommitted(PolicyRouting.journalEnvelope(committed = value.data, checked = checked))
                 runCatching { clearPending() }
             }
         }
@@ -1121,7 +1124,11 @@ class Repository(private val app: ElarniApplication) {
     /** Opens the saved catalog, under the lock. A failure leaves the placeholder in memory and says why. */
     private fun open() {
         try {
-            openCatalogFromStore(store::load, store::hasPending, store::clearPending)?.let { (recovered, hadInlinePending) ->
+            // The compiler is the app's: its version, the installation, which an update of the same version changes too, and the core's.
+            Catalog.compiler = runCatching { listOf(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime,
+                Native.call("xrayVersion").getString("version")).joinToString("\n") }.getOrElse { newId() }
+            val load = { store.load()?.also { checked = it.string(PolicyRouting.CHECKED); Catalog.recall(checked) } }
+            openCatalogFromStore(load, store::hasPending, store::clearPending)?.let { (recovered, hadInlinePending) ->
                 // Recovery publishes only the last committed configuration, never an interrupted candidate.
                 catalog = recovered
                 // Before validation, which derives the DNS flag from the mode and so hides the old pair.
@@ -1314,7 +1321,8 @@ class Repository(private val app: ElarniApplication) {
         // Saving marks the catalog changed for publish(), even when the save fails.
         edits++
         if (loadFailed) return
-        persistCatalog(store::save, store::savePending, store::clearPending, value, candidate)
+        if (candidate == null) Catalog.passed(value)?.let { checked = it }
+        persistCatalog(store::save, store::savePending, store::clearPending, value, candidate, checked)
     }
     private fun state(value: String) {
         if (value != mutable.value.connection) {
