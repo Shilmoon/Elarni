@@ -3012,7 +3012,9 @@ func TestProbeSchedulerAsyncDispatcherDynamicWaitAbortNeverBecomesFailureEvidenc
 							defer asyncWG.Done()
 							defer obsCancel()
 							close(obsEntered)
-							_ = adm.MarkDialStart(obsCtx, "198.51.100.77:443")
+							if err := adm.MarkDialStart(obsCtx, "198.51.100.77:443"); err == nil {
+								t.Error("the dial of a probe that is over went out")
+							}
 						}()
 						<-obsEntered
 						<-dialCtx.Done()
@@ -3385,4 +3387,51 @@ func TestProbeSchedulerExpiredDynamicWaiterBeforeHolderReleaseNeverBecomesFailur
 		close(releaseHold)
 		<-holdDone
 	})
+}
+
+// What a probe's flow left behind, as a tunnel's socket, dials with a context that outlives the probe: neither
+// refused nor counted. A dial that waited for its turn as the probe ended, whose context may be alive too, is refused,
+// and so is a late one with the probe's own.
+func TestProbeSchedulerLetsWhatOutlivesAProbeDial(t *testing.T) {
+	sched, _ := newTestProbeScheduler(t, ProbeSchedulerOptions{MaxGlobalConcurrency: 4})
+	run := func(fn func(context.Context, ProbeAdmission)) {
+		sched.Run(context.Background(), ProbeRequest{Keys: []string{"origin.example"}, TrackDialStart: true, BypassCoalesce: true}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+			fn(ctx, adm)
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}
+	var probe, carrier context.Context
+	var over ProbeAdmission
+	waited := make(chan error, 1)
+	run(func(ctx context.Context, adm ProbeAdmission) {
+		probe, carrier, over = ctx, context.WithoutCancel(ctx), adm
+		if err := adm.MarkDialStart(ctx, "198.51.100.1:443"); err != nil {
+			t.Error(err)
+		}
+		go func() { waited <- adm.MarkDialStart(carrier, "198.51.100.2:443") }() // the clock stands still: it waits
+		waitCondition(t, 2*time.Second, "the second dial waits", func() bool { return sched.Stats().DynamicWaiting == 1 })
+	})
+	if err := <-waited; !errors.Is(err, ErrProbeCancelled) {
+		t.Errorf("a dial that waited as the probe ended: %v", err)
+	}
+	for range 2 { // no spacing between them: the clock stands still
+		if err := over.MarkDialStart(carrier, "198.51.100.3:443"); err != nil {
+			t.Errorf("a dial after the probe: %v", err)
+		}
+	}
+	if err := over.MarkDialStart(probe, "198.51.100.4:443"); !errors.Is(err, ErrProbeCancelled) {
+		t.Errorf("a late dial of the probe itself: %v", err)
+	}
+	if stats := sched.Stats(); stats.InFlight != 0 || stats.DynamicWaiting != 0 {
+		t.Errorf("after the dials: %+v", stats)
+	}
+	sched.mu.Lock()
+	if len(sched.inFlightByKey) != 0 || !sched.lastStart["198.51.100.3"].IsZero() {
+		t.Errorf("the dials were counted: %v %v", sched.inFlightByKey, sched.lastStart)
+	}
+	sched.mu.Unlock()
+	sched.Stop()
+	if err := over.MarkDialStart(carrier, "198.51.100.3:443"); err != nil {
+		t.Errorf("a dial after the scheduler's end: %v", err)
+	}
 }

@@ -358,6 +358,16 @@ and a path that ends with `/` for the whole folder.
   `AddAfter`). The unwrapping that lets Vision and the TUN writer move large batches works through
   it. While a read counter asks for `EachRead`, `CopyRawConnIfExist` does not splice, because the
   kernel counts spliced bytes only a megabyte at a time.
+- `app/proxyman/outbound/{health,handler}.go`, `proxy/{tuic,shadowquic,wireguard}/client.go`,
+  `transport/internet/stat/connection.go`: these three proxies open the sockets to their servers
+  themselves, so the account did not see what waited there, and only the failover's own probe, every
+  30 s, noticed a dead server. They now report each flow's dial (`WatchDial`) and bytes
+  (`WatchFlow`). Test: `proxy/{tuic,shadowquic,wireguard}/account_test.go` with
+  `internal/outboundtest/account.go`.
+- `common/session/context.go`, `app/proxyman/outbound/handler.go`: a probe's context can carry a flag
+  (`ContextWithProbeHeard`) that is set when the server itself was heard: its TLS or REALITY
+  handshake over raw TCP ended, or a site took a connection through WireGuard. Test:
+  `proxy/wireguard/account_test.go`, `Vendor/libXray/xray/failover_slow_line_test.go`.
 - `app/observatory/burst/{ping,healthping}.go`, `app/observatory/observer.go`: sample counts,
   intervals and the number of checks in one round are bounded (256, 24 h and 1,024), and a round
   continues where the last one stopped. The observer waits at least 10 s between rounds. A direct
@@ -773,8 +783,11 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/{dialer,system_dialer,udp_candidates}.go`, `common/session/context.go`: a
   scheduled check reports the address of every dial it makes and may be told to wait, so checks of
   servers that share an address keep their distance (`xray/probe_scheduler.go` in libXray). Such a
-  check dials one address instead of racing several. The name of a server is resolved with the DNS
-  of its flow. Test: `transport/internet/flow_dns_test.go`.
+  check dials one address instead of racing several, but what outlives it, as a tunnel that its flow
+  opened, dials like any other afterwards (`DialsForProbe`). A `dialerProxy` hop ends with the
+  connection over it when that is a probe's, so that a probe that was given up dials nothing more.
+  The name of a server is resolved with the DNS of its flow. Test:
+  `transport/internet/{flow_dns,udp_candidates,redirect}_test.go`.
 
 ## TLS, REALITY and uTLS
 
@@ -1149,6 +1162,13 @@ and a path that ends with `/` for the whole folder.
   there and brings an engine back that the change took down. A listening socket
   (`proxy/wireguard/server.go`) is not moved. A masked bind counts as one whose interface is
   unknown, so a change opens it again too. Test: `proxy/wireguard/path_restore_test.go`.
+- `proxy/wireguard/{bind,client}.go`: a client's socket is opened again, on another port, when the
+  server has answered nothing for 12.5 s to datagrams it answers within 10 s (`KeepaliveTimeout`).
+  Both engines send every further handshake from the same port, so a tunnel whose port a censor or a
+  NAT froze stayed dead until the network changed. The keys stay. `CarrierReplacement` spaces the
+  sockets. AmneziaWG's keepalives, which are owed no answer, are told by their sizes, with
+  S4 and `content_padding_addition`. With `random_trailers` they can have any size from there up,
+  and the socket is seldom opened again for silence. Test: `proxy/wireguard/frozen_test.go`.
 - `proxy/wireguard/sleep.go`, `proxy/wireguard/{bind,client,amnezia}.go`: both engines expire a
   peer's send keys, so that its next packet starts a handshake, when the wall clock shows that the
   device slept 60 s or more since the peer's last handshake (or the last expiry) and the key is

@@ -334,6 +334,7 @@ func testFailoverTimings() failoverTimings {
 		stall:           300 * time.Millisecond,
 		probe:           300 * time.Millisecond,
 		hedge:           100 * time.Millisecond,
+		step:            70 * time.Millisecond,
 		idle:            time.Hour,
 		gap:             50 * time.Millisecond,
 		cooldown:        400 * time.Millisecond,

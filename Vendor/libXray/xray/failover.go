@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -130,6 +131,8 @@ type failoverTimings struct {
 	probe time.Duration
 	// How long a probe waits for one page before it asks the next one too.
 	hedge time.Duration
+	// How long a round waits for the backup it asked last before it asks the next one beside it.
+	step time.Duration
 	// The least time between two connections the selector opens for its probes and transfer
 	// checks: a censor counts the handshakes to a name that come together.
 	spacing time.Duration
@@ -198,6 +201,7 @@ var defaultFailoverTimings = failoverTimings{
 	stall:      3 * time.Second,
 	probe:      DefaultProbeNetworkTimeout,
 	hedge:      time.Second,
+	step:       700 * time.Millisecond,
 	spacing:    DefaultProbeKeySpacing,
 	idle:       30 * time.Second,
 	gap:        5 * time.Second,
@@ -253,6 +257,8 @@ type failoverMember struct {
 	missing bool
 	// Under a reserve policy its checks download its transfer pages in turn: the next one first.
 	download int
+	// The server itself was heard in its last check, whether its page answered in time or not.
+	spoke atomic.Bool
 }
 
 type failover struct {
@@ -923,7 +929,7 @@ func (f *failover) client(check context.Context, member *failoverMember, heard *
 		if dialObs != nil {
 			dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
 		}
-		return session.ContextWithProbe(dialCtx), nil
+		return session.ContextWithProbeHeard(session.ContextWithProbe(dialCtx), &member.spoke), nil
 	})
 	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: failoverRoots}
 	return client
@@ -942,7 +948,13 @@ func (f *failover) client(check context.Context, member *failoverMember, heard *
 //
 // The probe notes nothing: what it showed counts once it settles (noteProbe).
 func (f *failover) probe(parent context.Context, member *failoverMember, priority ProbePriority, strict bool) ProbeOutcome {
-	if len(f.spec.Targets) == 0 {
+	return f.probePages(parent, member, f.spec.Targets, priority, priority, strict)
+}
+
+// probePages is probe with the targets in the order they are asked, and with a priority of its own
+// for those after the first.
+func (f *failover) probePages(parent context.Context, member *failoverMember, targets []FailoverTarget, priority, later ProbePriority, strict bool) ProbeOutcome {
+	if len(targets) == 0 {
 		return ProbeOutcomeInconclusive
 	}
 	probeCtx, probeCancel := context.WithCancel(parent)
@@ -950,7 +962,7 @@ func (f *failover) probe(parent context.Context, member *failoverMember, priorit
 	// The network time an XDNS member's targets, asked one at a time, still have between them.
 	left := f.timings.probe
 
-	runAttempt := func(target FailoverTarget, admittedCh chan<- struct{}) ProbeOutcome {
+	runAttempt := func(target FailoverTarget, priority ProbePriority, admittedCh chan<- struct{}) ProbeOutcome {
 		eval := func(dialCtx context.Context, dialObs session.ProbeDialObserver) ProbeRunResult {
 			if member.xdns {
 				began := f.now()
@@ -1031,14 +1043,18 @@ func (f *failover) probe(parent context.Context, member *failoverMember, priorit
 		return res.Outcome
 	}
 
-	answers := make(chan ProbeOutcome, len(f.spec.Targets))
+	answers := make(chan ProbeOutcome, len(targets))
 	var wg sync.WaitGroup
-	launch := func(target FailoverTarget) chan struct{} {
+	launch := func(page int) chan struct{} {
+		priority := priority
+		if page > 0 {
+			priority = later
+		}
 		admittedCh := make(chan struct{}, 1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			answers <- runAttempt(target, admittedCh)
+			answers <- runAttempt(targets[page], priority, admittedCh)
 		}()
 		return admittedCh
 	}
@@ -1065,11 +1081,11 @@ func (f *failover) probe(parent context.Context, member *failoverMember, priorit
 probeLoop:
 	for !passed {
 		if launched == answered {
-			if launched == len(f.spec.Targets) || probeCtx.Err() != nil || f.changed.Load() || left <= 0 {
+			if launched == len(targets) || probeCtx.Err() != nil || f.changed.Load() || left <= 0 {
 				break
 			}
 			stopHedge()
-			admittedCh = launch(f.spec.Targets[launched])
+			admittedCh = launch(launched)
 			launched++
 		}
 		select {
@@ -1089,7 +1105,7 @@ probeLoop:
 			}
 		case <-admittedCh:
 			admittedCh = nil
-			if launched < len(f.spec.Targets) && f.timings.hedge > 0 && !member.xdns {
+			if launched < len(targets) && f.timings.hedge > 0 && !member.xdns {
 				stopHedge()
 				hedgeTimer = f.clock().NewTimer(f.timings.hedge)
 				hedgeC = hedgeTimer.C()
@@ -1102,7 +1118,7 @@ probeLoop:
 			if probeCtx.Err() != nil || f.changed.Load() {
 				break probeLoop
 			}
-			admittedCh = launch(f.spec.Targets[launched])
+			admittedCh = launch(launched)
 			launched++
 		case <-parent.Done():
 			break probeLoop
@@ -1198,9 +1214,21 @@ func (f *failover) transfer(parent context.Context, member *failoverMember, prio
 // check probes the server in use: loosely, as its own traffic is the first evidence, unless
 // strict, which qualifies it.
 func (f *failover) check(ctx context.Context, priority ProbePriority, strict bool) ProbeOutcome {
+	f.members[f.active].spoke.Store(false)
 	outcome := f.probe(ctx, f.members[f.active], priority, strict)
 	if outcome == ProbeOutcomeSuccess || outcome.IsFailureEvidence() {
 		f.checks++
+	}
+	return outcome
+}
+
+// confirm probes the server in use because its traffic waits. A server that is gone says nothing at all; one that was
+// heard while the probe's page came too late, as over a slow line that loses packets, is asked once more: a round
+// would leave it for a backup on the same line, and end what waits on it.
+func (f *failover) confirm(ctx context.Context) ProbeOutcome {
+	outcome := f.check(ctx, ProbePriorityOutage, false)
+	if outcome.IsFailureEvidence() && f.members[f.active].spoke.Load() {
+		outcome = f.check(ctx, ProbePriorityOutage, false)
 	}
 	return outcome
 }
@@ -1360,6 +1388,164 @@ func (f *failover) lookupRetry(asked time.Time) bool {
 	}
 }
 
+// backupAnswer is what the probe of a backup came to: the backup's turn in the round and its place
+// among the members, when its probe began, and the routing it began under.
+type backupAnswer struct {
+	turn, place int
+
+	outcome    ProbeOutcome
+	began      time.Time
+	generation uint64
+}
+
+func (a backupAnswer) passed() bool { return a.outcome == ProbeOutcomeSuccess }
+
+// backupProbes asks the backups of one round in turn. The next one is asked when the one before it
+// failed or has not answered for step: a dead server is told from a slow one only by its probe's
+// limit, and with several of them in a row a round took that long for each. The probes under way go on
+// and may still answer first. How many run at once, and how far apart those to one name start, is the
+// scheduler's.
+type backupProbes struct {
+	f       *failover
+	parent  context.Context
+	places  []int // of the backups among the members, by turn
+	late    int   // the turn of the first of those that failed lately: they wait until all the others failed
+	rest    []int // the turns to come
+	last    int   // the turn that was taken last
+	running int
+	alone   bool            // nothing starts beside the probe under way
+	ctx     context.Context // of the probes under way
+	cancel  context.CancelFunc
+	answers chan backupAnswer
+	ready   []backupAnswer // in, but not returned yet
+	step    ProbeTimer     // runs since the last turn was taken; nil when the next one may be
+}
+
+func (f *failover) askBackups(parent context.Context, candidates, late []int) *backupProbes {
+	b := &backupProbes{f: f, parent: parent, places: slices.Concat(candidates, late), late: len(candidates),
+		answers: make(chan backupAnswer, len(f.members))}
+	for turn := range b.places {
+		b.rest = append(b.rest, turn)
+	}
+	b.ctx, b.cancel = context.WithCancel(parent)
+	return b
+}
+
+// next returns the next answer, false when every backup has given one. For one that passed it ends
+// the other probes: the transfer check that follows needs their place in the scheduler. Whoever had
+// not answered gets another turn when that check fails.
+func (b *backupProbes) next() (backupAnswer, bool) {
+	for len(b.ready) == 0 {
+		b.ask()
+		if b.running == 0 {
+			return backupAnswer{}, false
+		}
+		var due <-chan time.Time
+		if b.step != nil {
+			due = b.step.C()
+		}
+		select {
+		case answer := <-b.answers:
+			b.take(answer)
+		case <-due:
+			b.step = nil
+		}
+	}
+	for len(b.answers) != 0 {
+		b.take(<-b.answers)
+	}
+	// Of two that passed the user's first; the failures before them, so that they count.
+	slices.SortFunc(b.ready, func(x, y backupAnswer) int {
+		if x.passed() != y.passed() {
+			if x.passed() {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(x.turn, y.turn)
+	})
+	answer := b.ready[0]
+	b.ready = b.ready[1:]
+	if answer.passed() {
+		b.pause()
+	}
+	return answer, true
+}
+
+// ask starts the probe whose turn it is, if it is due. The traffic of a reserve server is metered and
+// each probe of an XDNS server is a tunnel of its own: they too wait for all before them, and nothing
+// starts beside them.
+func (b *backupProbes) ask() {
+	if len(b.rest) == 0 || b.step != nil {
+		return
+	}
+	turn := b.rest[0]
+	place := b.places[turn]
+	member := b.f.members[place]
+	alone := member.reserve || member.xdns
+	if b.running != 0 && (alone || b.alone || turn == b.late) {
+		return
+	}
+	b.alone = alone
+	b.rest, b.last = b.rest[1:], turn
+	b.running++
+	b.step = b.f.clock().NewTimer(b.f.timings.step)
+	// Where few probes may run at once, the servers' first pages go before anyone's second one. Every
+	// other server begins with another page: one that no server reaches then holds up only half of them.
+	// Not a reserve server, which is to answer one metered request, nor an XDNS server.
+	pages, later := b.f.spec.Targets, ProbePriorityOutage
+	if len(b.rest) != 0 {
+		later = ProbePriorityNormal
+	}
+	if first := turn % len(pages); !alone {
+		pages = slices.Concat(pages[first:], pages[:first])
+	}
+	ctx, answer := b.ctx, backupAnswer{turn: turn, place: place, began: b.f.now(), generation: coreGeneration.Load()}
+	go func() {
+		answer.outcome = b.f.probePages(ctx, member, pages, ProbePriorityOutage, later, b.f.policy)
+		b.answers <- answer
+	}()
+}
+
+func (b *backupProbes) take(answer backupAnswer) {
+	b.running--
+	b.ready = append(b.ready, answer)
+	if answer.turn == b.last {
+		b.dueNow()
+	}
+}
+
+func (b *backupProbes) dueNow() {
+	if b.step != nil {
+		b.step.Stop()
+		b.step = nil
+	}
+}
+
+// pause ends the probes under way and gives those that had not answered their turns back.
+func (b *backupProbes) pause() {
+	b.cancel()
+	for b.running != 0 {
+		b.take(<-b.answers)
+	}
+	b.ready = slices.DeleteFunc(b.ready, func(answer backupAnswer) bool {
+		cancelled := answer.outcome == ProbeOutcomeCancelled
+		if cancelled {
+			b.rest = append(b.rest, answer.turn)
+		}
+		return cancelled
+	})
+	slices.Sort(b.rest)
+	b.dueNow()
+	b.ctx, b.cancel = context.WithCancel(b.parent)
+}
+
+// stop ends the probes under way.
+func (b *backupProbes) stop() {
+	b.pause()
+	b.cancel()
+}
+
 // round follows a failure of the server in use, in the making since doubted: the first backup
 // that answers, and whose transfer does not hang, takes the traffic. Without one the traffic
 // stays, and the next round waits.
@@ -1405,13 +1591,18 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	if early >= 0 && len(candidates)+len(cooling) == 0 {
 		cooling = append(cooling, early)
 	}
-	for _, i := range append(candidates, cooling...) {
-		member := f.members[i]
+	backups := f.askBackups(ctx, candidates, cooling)
+	defer backups.stop()
+	for {
 		if ctx.Err() != nil || f.changed.Load() {
 			return
 		}
-		generation, began := coreGeneration.Load(), f.now()
-		outcome, verdict := f.probe(ctx, member, ProbePriorityOutage, f.policy), ""
+		answer, asked := backups.next()
+		if !asked {
+			break
+		}
+		i, outcome, generation, began, verdict := answer.place, answer.outcome, answer.generation, answer.began, ""
+		member := f.members[i]
 		if outcome == ProbeOutcomeCancelled {
 			return
 		}
@@ -1656,7 +1847,7 @@ func (f *failover) run(ctx context.Context) {
 				continue
 			}
 			generation, probed := coreGeneration.Load(), f.now()
-			outcome := f.check(ctx, ProbePriorityOutage, false)
+			outcome := f.confirm(ctx)
 			if !outcome.IsFailureEvidence() && outcome != ProbeOutcomeSuccess {
 				continue
 			}

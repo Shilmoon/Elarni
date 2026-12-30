@@ -70,6 +70,7 @@ func (c valuesContext) Value(key any) any {
 }
 
 type Client struct {
+	parent   *proxyman.Handler
 	config   *ClientConfig
 	policy   *policy.Instance
 	up, down stats.Counter
@@ -150,6 +151,7 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	instance := runtime.MustFromContext(ctx)
 	closeCtx, closeCancel := context.WithCancel(parent.Ctx)
 	return &Client{
+		parent:      parent,
 		config:      config,
 		policy:      instance.Policy,
 		up:          parent.UplinkCounter,
@@ -175,13 +177,14 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	ob.Name, ob.CanSpliceCopy = "shadowquic", 3
 	target := ob.Target
 
-	conn, up, err := c.connect(ctx)
+	local, up, err := c.connect(ctx)
 	if err != nil {
 		return errors.New("ShadowQUIC client unavailable").Base(err)
 	}
 	// Elarni: the flow holds its client until it ends, also when a network change gave new flows another.
 	defer c.release(up)
-	defer conn.Close()
+	defer local.Close()
+	conn := net.Conn(&stat.CounterConnection{Connection: local, ReadCounter: c.down, WriteCounter: c.up})
 
 	request := &protocol.RequestHeader{Version: 5, Command: protocol.RequestCommandTCP, Address: target.Address, Port: target.Port, User: up.login}
 	var localUDP *net.UDPConn
@@ -211,9 +214,14 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	timer := signal.CancelAfterInactivity(ctx, cancel, p.Timeouts.ConnectionIdle)
 	exchange := proxy.NewExchange(ctx, timer, p.Timeouts, target)
 
+	// The client answers the handshake above itself: only what comes after it is the server's.
+	down, asked, closed := c.parent.WatchFlow(ctx, local, c.down, c.up)
+	defer closed()
+
 	var reader buf.Reader
 	var writer buf.Writer
 	if request.Command == protocol.RequestCommandTCP {
+		conn = &stat.CounterConnection{Connection: local, ReadCounter: down, WriteCounter: asked}
 		reader, writer = buf.NewReader(conn), buf.NewWriter(conn)
 	} else {
 		// Reuse the pre-bound loopback socket locked to the ShadowQUIC relay's port.
@@ -234,7 +242,7 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 				}
 			}
 		}()
-		counted := c.count(datagrams)
+		counted := &stat.CounterConnection{Connection: datagrams, ReadCounter: down, WriteCounter: asked}
 		reader, writer = &socks.UDPReader{Reader: counted}, &socks.UDPWriter{Writer: counted, Request: request}
 	}
 	requestDone := func() error {
@@ -278,14 +286,6 @@ func (c *boundLoopbackUDPConn) RemoteAddr() net.Addr {
 	return c.peer
 }
 
-// count adds a flow's bytes to the outbound's traffic counters, when it has them.
-func (c *Client) count(conn net.Conn) net.Conn {
-	if c.up == nil && c.down == nil {
-		return conn
-	}
-	return &stat.CounterConnection{Connection: conn, ReadCounter: c.down, WriteCounter: c.up}
-}
-
 // connect opens a connection to the listener of the client for a new flow, starting a client first when
 // none runs, and counts the flow on that client: the caller gives it back with release. A listener that is
 // gone is replaced once.
@@ -298,7 +298,7 @@ func (c *Client) connect(ctx context.Context) (net.Conn, *upstream, error) {
 		var dialer net.Dialer
 		conn, err := dialer.DialContext(ctx, "tcp4", up.address)
 		if err == nil {
-			return c.count(conn), up, nil
+			return conn, up, nil
 		}
 		c.release(up)
 		if attempt > 0 || ctx.Err() != nil {

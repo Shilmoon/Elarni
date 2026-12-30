@@ -360,6 +360,14 @@ func (slot *activeProbeSlot) abort(err error) error {
 	return err
 }
 
+// outlivedBy reports whether dial, a dial of the slot that starts now, comes after the probe, whose context ends before
+// its slot is released. The probe's flow left behind what makes it, as a tunnel or a connection that others share: it is
+// no probe's any more, and neither refused nor counted. One that waited for its turn as the slot was released is refused:
+// a dialerProxy hop of the probe may be behind it.
+func (slot *activeProbeSlot) outlivedBy(dial context.Context) bool {
+	return slot.released && dial.Err() == nil
+}
+
 // contextErr returns why the probe or this dial of it was given up, nil while it is wanted.
 func (slot *activeProbeSlot) contextErr(dial context.Context) error {
 	for _, ctx := range []context.Context{slot.baseCtx, dial, slot.probeCtx} {
@@ -1034,6 +1042,9 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 func (s *ProbeScheduler) startDialLocked(ctx context.Context, slot *activeProbeSlot, ipKey string) (*dynamicKeyWaiter, error) {
 	if ctx.Err() != nil {
 		return nil, slot.abort(classifyDialWaitContextError(ctx))
+	}
+	if slot.outlivedBy(ctx) {
+		return nil, nil
 	}
 	now := s.clock.Now()
 	s.processLocked(now)

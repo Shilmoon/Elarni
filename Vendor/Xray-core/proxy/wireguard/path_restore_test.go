@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
@@ -106,6 +107,7 @@ type sceneOptions struct {
 	sockopt  *internet.SocketConfig // the outbound's socket settings
 	udpMasks []internet.UDPMask
 	holdLoss bool
+	settings map[string]string // more AmneziaWG settings of both ends
 }
 
 func newRestoreScene(t *testing.T, amnezia bool) *restoreScene {
@@ -166,6 +168,7 @@ func newRestoreSceneWith(t *testing.T, o sceneOptions) *restoreScene {
 	settings := map[string]string{}
 	if o.amnezia {
 		settings = map[string]string{"jc": "2", "jmin": "10", "jmax": "20", "h1": "100000-100100", "h2": "200000-200100", "h3": "300000-300100", "h4": "400000-400100"}
+		maps.Copy(settings, o.settings)
 	}
 	s := &restoreScene{}
 	f := newTunnelFixture(t, fixtureOptions{amnezia: o.amnezia, settings: settings, dns: offlineDNS{&atomic.Bool{}},

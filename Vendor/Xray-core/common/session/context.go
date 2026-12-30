@@ -22,6 +22,7 @@ const (
 
 	probeKey             ctx.SessionKey = 14 // Elarni: failover probe marker
 	probeDialObserverKey ctx.SessionKey = 15 // Elarni: probe physical dial observer
+	probeHeardKey        ctx.SessionKey = 17 // Elarni: whether a probe's server said anything
 	udpFlowKey           ctx.SessionKey = 16 // Elarni: which flow of its app socket a UDP flow is
 )
 
@@ -175,13 +176,25 @@ func MitmServerNameFromContext(ctx context.Context) string {
 
 // ContextWithProbe marks what is dialed with ctx as a failover probe of the server.
 func ContextWithProbe(ctx context.Context) context.Context {
-	return context.WithValue(ctx, probeKey, true)
+	return context.WithValue(ctx, probeKey, ctx)
 }
 
 // IsProbe reports whether ctx carries the failover probe marker set by ContextWithProbe.
 func IsProbe(ctx context.Context) bool {
-	val, _ := ctx.Value(probeKey).(bool)
-	return val
+	return ctx.Value(probeKey) != nil
+}
+
+// DialsForProbe reports whether what is dialed with ctx is a probe's, by either of its marks. What a probe's flow left
+// behind, as a tunnel, dials later with a context that has the marks (context.WithoutCancel) but outlived the probe.
+func DialsForProbe(ctx context.Context) bool {
+	probe, _ := ctx.Value(probeKey).(context.Context)
+	observed, _ := ctx.Value(probeDialObserverKey).(observedProbe)
+	for _, marked := range []context.Context{probe, observed.ctx} {
+		if marked != nil && (marked.Err() == nil || ctx.Err() != nil) {
+			return true
+		}
+	}
+	return false
 }
 
 // ProbeDialObserver is invoked immediately before a physical socket connect or bind for a
@@ -189,19 +202,38 @@ func IsProbe(ctx context.Context) bool {
 // Returning a non-nil error aborts the physical dial before any packet is sent.
 type ProbeDialObserver func(ctx context.Context, network, address string) error
 
+// observedProbe is an observer and the context of the probe it was attached to.
+type observedProbe struct {
+	ProbeDialObserver
+	ctx context.Context
+}
+
 // ContextWithProbeDialObserver attaches obs to ctx so physical probe dials report their
 // actual start time and resolved address to the shared probe scheduler.
 func ContextWithProbeDialObserver(ctx context.Context, obs ProbeDialObserver) context.Context {
 	if obs == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, probeDialObserverKey, obs)
+	return context.WithValue(ctx, probeDialObserverKey, observedProbe{obs, ctx})
 }
 
 // ProbeDialObserverFromContext returns the physical dial observer attached to ctx, if any.
 func ProbeDialObserverFromContext(ctx context.Context) ProbeDialObserver {
-	obs, _ := ctx.Value(probeDialObserverKey).(ProbeDialObserver)
-	return obs
+	observed, _ := ctx.Value(probeDialObserverKey).(observedProbe)
+	return observed.ProbeDialObserver
+}
+
+// ContextWithProbeHeard has heard set when the server of a probe dialed with ctx is heard, though the probe's page may
+// not answer in time.
+func ContextWithProbeHeard(ctx context.Context, heard *atomic.Bool) context.Context {
+	return context.WithValue(ctx, probeHeardKey, heard)
+}
+
+// ProbeHeard notes that the server of the probe that dialed with ctx, if one did, was heard.
+func ProbeHeard(ctx context.Context) {
+	if heard, _ := ctx.Value(probeHeardKey).(*atomic.Bool); heard != nil {
+		heard.Store(true)
+	}
 }
 
 // UDPFlow tells a UDP flow from the others of the same source, which the inbound serves at the same time.
