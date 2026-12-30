@@ -12,11 +12,14 @@ use socks::SocksProxyManager;
 pub use socks5_impl::protocol::UserKey;
 use std::{
     collections::VecDeque,
+    mem::MaybeUninit,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Poll, ready},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},
     sync::Mutex,
     task::JoinSet,
@@ -316,24 +319,36 @@ fn reply_buffer(mtu: u16, app: IpAddr) -> usize {
 }
 
 /// Unlike `tokio::io::copy`, which reads on while a write waits and drops what it holds when that read fails,
-/// this passes on every byte it read before a cut.
+/// this passes on every byte it read before a cut. It reads up to `size` bytes, at most [`COPY_BUFFER`], into the stack and
+/// keeps only what the writer does not take at once, so a waiting copy holds no buffer.
 async fn copy<R, W>(reader: &mut R, writer: &mut W, size: usize) -> tokio::io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin + ?Sized,
     W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    let mut buf = vec![0; size];
     let mut total = 0;
     loop {
-        match reader.read(&mut buf).await? {
-            0 => break, // EOF
-            n => {
-                total += n as u64;
-                writer.write_all(&buf[..n]).await?;
+        let (read, rest) = std::future::poll_fn(|cx| {
+            let mut space = [MaybeUninit::uninit(); COPY_BUFFER];
+            let mut buf = ReadBuf::uninit(&mut space[..size]);
+            ready!(Pin::new(&mut *reader).poll_read(cx, &mut buf))?;
+            let mut rest = buf.filled();
+            while !rest.is_empty() {
+                match Pin::new(&mut *writer).poll_write(cx, rest) {
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(written) => rest = &rest[written?..],
+                    Poll::Pending => break,
+                }
             }
+            Poll::Ready(std::io::Result::Ok((buf.filled().len(), rest.to_vec())))
+        })
+        .await?;
+        if read == 0 {
+            return Ok(total); // EOF
         }
+        total += read as u64;
+        writer.write_all(&rest).await?;
     }
-    Ok(total)
 }
 
 async fn handle_tcp_session(mut tcp_stack: IpStackTcpStream, proxy_handler: Arc<Mutex<dyn ProxyHandler>>, mtu: u16) -> crate::Result<()> {
@@ -533,7 +548,8 @@ async fn handle_proxy_session(server: &mut TcpStream, proxy_handler: Arc<Mutex<d
             launched = true;
         }
 
-        let mut buf = [0_u8; 4096];
+        // Elarni: on the heap; in the session's task the room stayed taken for as long as the session lived.
+        let mut buf = vec![0_u8; 4096];
         let len = server.read(&mut buf).await?;
         if len == 0 {
             return Err("server closed accidentially".into());
@@ -714,6 +730,91 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(2), relay).await.is_ok();
         assert!(ended, "relay did not finish after early reply");
         assert!(shut.load(Ordering::SeqCst), "app side did not get a FIN after early reply");
+    }
+
+    // Counts what this thread holds, for the test of an idle session's memory.
+    struct Counting;
+    thread_local!(static HELD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            _ = HELD.try_with(|held| held.set(held.get() + layout.size() as isize));
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, block: *mut u8, layout: std::alloc::Layout) {
+            _ = HELD.try_with(|held| held.set(held.get() - layout.size() as isize));
+            unsafe { std::alloc::System.dealloc(block, layout) }
+        }
+    }
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        (near, listener.accept().await.unwrap().0)
+    }
+
+    // Elarni: iOS ends the extension at 52 MB, and most of the connections it holds are idle.
+    #[tokio::test]
+    async fn an_idle_session_holds_no_copy_buffers() {
+        let ((mut app, stack), (server, mut proxy)) = (tcp_pair().await, tcp_pair().await);
+        let ((t_rx, t_tx), (s_rx, s_tx)) = (stack.into_split(), server.into_split());
+        let before = HELD.get();
+        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx, super::COPY_BUFFER));
+        for _ in 0..3 {
+            let mut part = [0_u8; 4];
+            app.write_all(b"ping").await.unwrap();
+            proxy.read_exact(&mut part).await.unwrap();
+            proxy.write_all(b"pong").await.unwrap();
+            app.read_exact(&mut part).await.unwrap();
+            assert_eq!(&part, b"pong");
+        }
+        let held = HELD.get() - before;
+        assert!(held < 4096, "an idle session holds {held} bytes");
+        drop((app, proxy));
+        _ = relay.await.unwrap();
+
+        let (mut server, _proxy) = tcp_pair().await;
+        let address = "127.0.0.1:1".parse().unwrap();
+        let info = super::SessionInfo::new(address, address, super::IpProtocol::Tcp);
+        let handler = super::SocksProxyManager::new(address, None);
+        let handler = super::ProxyHandlerManager::new_proxy_handler(&handler, info, false).await.unwrap();
+        // Part of the session's task, which keeps this room for as long as the session lives.
+        let handshake = std::mem::size_of_val(&super::handle_proxy_session(&mut server, handler));
+        assert!(
+            handshake < 2048,
+            "the SOCKS handshake takes {handshake} bytes of the session's task"
+        );
+    }
+
+    // Elarni: a slow writer gets every byte in order, also those read just before the reader's side is cut.
+    #[tokio::test]
+    async fn copy_passes_on_what_it_read_before_a_cut() {
+        struct Cut(Vec<u8>);
+        impl tokio::io::AsyncRead for Cut {
+            fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+                if self.0.is_empty() {
+                    return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+                }
+                let n = self.0.len().min(buf.remaining());
+                buf.put_slice(&self.0.drain(..n).collect::<Vec<_>>());
+                Poll::Ready(Ok(()))
+            }
+        }
+        let sent: Vec<u8> = (0..100_000_u32).map(|i| (i % 251) as u8).collect();
+        let (mut writer, mut slow) = tokio::io::duplex(1000);
+        let mut reader = Cut(sent.clone());
+        let mut got = Vec::new();
+        let (result, _) = tokio::join!(
+            async {
+                let result = super::copy(&mut reader, &mut writer, super::COPY_BUFFER).await;
+                drop(writer);
+                result
+            },
+            slow.read_to_end(&mut got)
+        );
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(got == sent, "{} of {} bytes arrived", got.len(), sent.len());
     }
 
     // Elarni: the replies a real stack gives; the checksums are those of the packets below.

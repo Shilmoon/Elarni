@@ -51,11 +51,15 @@ func (r *idleRelease) check(now time.Time, allocated uint64, goroutines int) boo
 // releaseWhenIdle returns pooled buffers to the system when the core goes idle. Without a
 // memory limit an idle Go process collects only every 2 minutes, and a sync.Pool keeps its
 // buffers through one collection, so 150-340 MB stayed after a burst for minutes.
-func releaseWhenIdle() {
+// It calls tick, unless that is nil, each time it wakes.
+func releaseWhenIdle(tick func()) {
 	var r idleRelease
 	var last uint64
 	samples := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}, {Name: "/sched/goroutines:goroutines"}}
 	for now := range time.Tick(5 * time.Second) {
+		if tick != nil {
+			tick()
+		}
 		metrics.Read(samples)
 		allocated := samples[0].Value.Uint64()
 		if r.check(now, allocated-last, int(samples[1].Value.Uint64())) {

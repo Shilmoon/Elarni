@@ -1,9 +1,10 @@
 package strmatcher
 
-// LinearValueMatcher is an implementation of ValueMatcher.
+import "strings"
+
+// LinearValueMatcher is an implementation of ValueMatcher that tries `substr` and `regex` patterns one by one.
 type LinearValueMatcher struct {
-	full   *FullMatcherGroup
-	domain *DomainMatcherGroup
+	names  *MphMatcherGroup // Elarni: full and domain; a map and a tree of maps took 185 bytes a name
 	substr *SubstrMatcherGroup
 	regex  *SimpleMatcherGroup
 }
@@ -16,15 +17,15 @@ func NewLinearValueMatcher() *LinearValueMatcher {
 func (g *LinearValueMatcher) Add(matcher Matcher, value uint32) {
 	switch matcher := matcher.(type) {
 	case FullMatcher:
-		if g.full == nil {
-			g.full = NewFullMatcherGroup()
-		}
-		g.full.AddFullMatcher(matcher, value)
+		g.addName(matcher.Pattern(), mphKindFull, value)
 	case DomainMatcher:
-		if g.domain == nil {
-			g.domain = NewDomainMatcherGroup()
+		switch pattern := matcher.Pattern(); pattern {
+		case "": // matches nothing
+		case ".": // names that end in a dot, but not the empty one
+			g.addName("", mphKindParent, value)
+		default:
+			g.addName(strings.TrimPrefix(pattern, "."), mphKindDomain, value)
 		}
-		g.domain.AddDomainMatcher(matcher, value)
 	case SubstrMatcher:
 		if g.substr == nil {
 			g.substr = new(SubstrMatcherGroup)
@@ -38,44 +39,39 @@ func (g *LinearValueMatcher) Add(matcher Matcher, value uint32) {
 	}
 }
 
+func (g *LinearValueMatcher) addName(pattern string, kind uint8, value uint32) {
+	if g.names == nil {
+		g.names = NewMphMatcherGroup()
+	}
+	g.names.addExact(pattern, kind, value)
+}
+
 // Build implements ValueMatcher.Build.
-func (*LinearValueMatcher) Build() error {
+func (g *LinearValueMatcher) Build() error {
+	if g.names != nil {
+		return g.names.Build()
+	}
 	return nil
 }
 
 // Match implements ValueMatcher.Match.
 func (g *LinearValueMatcher) Match(input string) []uint32 {
-	// Allocate capacity to prevent matches escaping to heap
-	result := make([][]uint32, 0, 5)
-	if g.full != nil {
-		if matches := g.full.Match(input); len(matches) > 0 {
-			result = append(result, matches)
-		}
-	}
-	if g.domain != nil {
-		if matches := g.domain.Match(input); len(matches) > 0 {
-			result = append(result, matches)
-		}
+	var result []uint32
+	if g.names != nil {
+		result = g.names.Match(input)
 	}
 	if g.substr != nil {
-		if matches := g.substr.Match(input); len(matches) > 0 {
-			result = append(result, matches)
-		}
+		result = append(result, g.substr.Match(input)...)
 	}
 	if g.regex != nil {
-		if matches := g.regex.Match(input); len(matches) > 0 {
-			result = append(result, matches)
-		}
+		result = append(result, g.regex.Match(input)...)
 	}
-	return CompositeMatches(result)
+	return result
 }
 
 // MatchAny implements ValueMatcher.MatchAny.
 func (g *LinearValueMatcher) MatchAny(input string) bool {
-	if g.full != nil && g.full.MatchAny(input) {
-		return true
-	}
-	if g.domain != nil && g.domain.MatchAny(input) {
+	if g.names != nil && g.names.MatchAny(input) {
 		return true
 	}
 	if g.substr != nil && g.substr.MatchAny(input) {

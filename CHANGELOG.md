@@ -64,6 +64,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - gRPC servers on a path of 150 ms or more: with two downloads running, those started after them are faster, and all together up to 1.7
   times as fast. They use a second connection to the server, and at most a third, instead of sharing one. A call beside them can get
   more delay.
+- iPhone, Android: each open connection takes less memory, so more of them fit before iOS ends the VPN. Windows, macOS and Linux use
+  less too.
+- Long lists of domains written into routing rules take a third of the memory they took, most noticeably on iPhone and Android, where
+  such a list left less room for open connections. The VPN also starts sooner with them.
+- iPhone: when the VPN is about to run out of the memory iOS allows it, it closes the connections that apps have not used for the
+  longest time. iOS used to end the VPN and every connection with it.
 
 ### Fixed
 

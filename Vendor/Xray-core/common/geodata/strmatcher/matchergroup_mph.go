@@ -29,6 +29,9 @@ const (
 // mphKinds are the slot flags in the order Match reports their values.
 var mphKinds = [...]uint32{mphFull, mphParent, mphDomain}
 
+// mphStart is the suffix hash of an empty string. With 0, zero bytes at the end of a pattern did not change its hash (Elarni).
+const mphStart = 1
+
 // mphMultipliers are odd multipliers for the suffix hash. Build moves to the next one if two patterns collide.
 var mphMultipliers = [...]uint64{0x9e3779b97f4a7c15, 0xc2b2ae3d27d4eb4f, 0x165667b19e3779f9, 0x27d4eb2f165667c5}
 
@@ -78,17 +81,23 @@ func (g *MphMatcherGroup) AddDomainMatcher(matcher DomainMatcher, value uint32) 
 }
 
 func (g *MphMatcherGroup) add(pattern string, kind uint8, value uint32) {
-	if g.arena != "" {
-		panic(errMphBuilt)
-	}
 	pattern = strings.ToLower(pattern)
-	off := uint32(len(g.buf))
-	g.buf = append(g.buf, pattern...)
-	g.entries = append(g.entries, mphEntry{off: off, value: value, n: uint32(len(pattern)), kind: kind})
+	off := g.addExact(pattern, kind, value)
 	if len(pattern) > 0 && pattern[0] == '.' {
 		// ".x" has always matched "*.x" as well, so it also gets a parent-only record for "x"
 		g.entries = append(g.entries, mphEntry{off: off + 1, value: value, n: uint32(len(pattern) - 1), kind: mphKindParent})
 	}
+}
+
+// addExact adds a lowercase pattern without a meaning of its own for a leading dot, and returns where it starts in buf.
+func (g *MphMatcherGroup) addExact(pattern string, kind uint8, value uint32) uint32 {
+	if g.arena != "" {
+		panic(errMphBuilt)
+	}
+	off := uint32(len(g.buf))
+	g.buf = append(g.buf, pattern...)
+	g.entries = append(g.entries, mphEntry{off: off, value: value, n: uint32(len(pattern)), kind: kind})
+	return off
 }
 
 func (g *MphMatcherGroup) key(i uint32) []byte {
@@ -268,7 +277,7 @@ next:
 
 // mphHash is the suffix hash of s, taken from the right: the hash of s[i:] is the state after reading s[i].
 func mphHash(mul uint64, s string) uint64 {
-	h := uint64(0)
+	h := uint64(mphStart)
 	for i := len(s) - 1; i >= 0; i-- {
 		h = h*mul + uint64(s[i])
 	}
@@ -375,7 +384,7 @@ func (g *MphMatcherGroup) appendValues(dst []uint32, e, want uint32) []uint32 {
 func (g *MphMatcherGroup) Match(input string) []uint32 {
 	var stack [8]uint32
 	parents := stack[:0] // TLD side first
-	h, mul := uint64(0), g.mul
+	h, mul := uint64(mphStart), g.mul
 	for i := len(input) - 1; i >= 0; i-- {
 		if input[i] == '.' {
 			if e := g.lookup(h, input[i+1:]); e&(mphDomain|mphParent) != 0 {
@@ -397,7 +406,7 @@ func (g *MphMatcherGroup) Match(input string) []uint32 {
 
 // MatchAny implements MatcherGroup.MatchAny.
 func (g *MphMatcherGroup) MatchAny(input string) bool {
-	h, mul := uint64(0), g.mul
+	h, mul := uint64(mphStart), g.mul
 	for i := len(input) - 1; i >= 0; i-- {
 		if input[i] == '.' && g.lookup(h, input[i+1:])&(mphDomain|mphParent) != 0 {
 			return true
@@ -416,7 +425,7 @@ type mphSuffix struct {
 // mphSuffixes appends the suffix hashes of the parent domains of input to dst, TLD side first, and returns them
 // with the hash of input itself: what MatchAny computes, computed once for several groups.
 func mphSuffixes(dst []mphSuffix, mul uint64, input string) ([]mphSuffix, uint64) {
-	h := uint64(0)
+	h := uint64(mphStart)
 	for i := len(input) - 1; i >= 0; i-- {
 		if input[i] == '.' {
 			dst = append(dst, mphSuffix{h, i + 1})

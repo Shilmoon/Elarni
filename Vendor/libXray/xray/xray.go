@@ -145,7 +145,7 @@ func GetRuntimeMetrics() (RuntimeMetrics, error) {
 		}
 		return 0
 	}
-	for _, tag := range []string{"elarni-tun", "elarni-socks", "elarni-http"} {
+	for _, tag := range appInbounds {
 		result.UplinkBytes += value("inbound>>>" + tag + ">>>traffic>>>uplink")
 		result.DownlinkBytes += value("inbound>>>" + tag + ">>>traffic>>>downlink")
 	}

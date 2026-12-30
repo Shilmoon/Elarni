@@ -4,7 +4,6 @@ package dns
 import (
 	"context"
 	go_errors "errors"
-	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -41,7 +40,7 @@ type DNS struct {
 	ctx                    context.Context
 	cancel                 context.CancelFunc
 	domainMatcher          geodata.DomainMatcher
-	matcherInfos           []*DomainMatcherInfo
+	matchedRules           matchedRules
 	tag                    string
 	checkSystem            bool
 	script                 *scriptEngine
@@ -59,12 +58,6 @@ type DNS struct {
 	fakeDNS    dns.FakeDNSEngine
 	started    bool
 	closed     bool
-}
-
-// DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
-type DomainMatcherInfo struct {
-	clientIdx  uint16
-	domainRule string
 }
 
 // New creates a new DNS server with given configuration.
@@ -130,7 +123,7 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
 	}
 
 	clients := make([]*Client, 0, len(config.NameServer))
-	matcherInfos := make([]*DomainMatcherInfo, 0)
+	var matched matchedRules
 	effectiveRules := make([]*geodata.DomainRule, 0)
 
 	for _, ns := range config.NameServer {
@@ -139,21 +132,11 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
 			// Prioritize local domains with specific TLDs or those without any dot for the local DNS
 			if isLocalNameServer {
 				effectiveRules = append(effectiveRules, localTLDsAndDotlessDomainsRules...)
-				for _, rule := range localTLDsAndDotlessDomainsRules {
-					matcherInfos = append(matcherInfos, &DomainMatcherInfo{
-						clientIdx:  uint16(clientIdx),
-						domainRule: rule.String(),
-					})
-				}
+				matched.add(clientIdx, localTLDsAndDotlessDomainsRules)
 			}
 
 			effectiveRules = append(effectiveRules, ns.Domain...)
-			for _, rule := range ns.Domain {
-				matcherInfos = append(matcherInfos, &DomainMatcherInfo{
-					clientIdx:  uint16(clientIdx),
-					domainRule: rule.String(),
-				})
-			}
+			matched.add(clientIdx, ns.Domain)
 		}
 
 		myClientIP := clientIP
@@ -222,7 +205,7 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
 		ipOption:               &ipOption,
 		clients:                clients,
 		domainMatcher:          domainMatcher,
-		matcherInfos:           matcherInfos,
+		matchedRules:           matched,
 		tag:                    defaultTag,
 		disableFallback:        config.DisableFallback,
 		disableFallbackIfMatch: config.DisableFallbackIfMatch,
@@ -505,7 +488,7 @@ func (s *DNS) ServerFor(domain string) (net.Destination, bool) {
 	matches := s.domainMatcher.Match(strings.TrimSuffix(strings.ToLower(domain), "."))
 	slices.Sort(matches)
 	for _, match := range matches {
-		client := s.clients[s.matcherInfos[match].clientIdx]
+		client := s.clients[s.matchedRules.clients[match]]
 		if client.tag == s.tag && client.endpoint.Address != nil {
 			return client.endpoint, true
 		}
@@ -532,7 +515,7 @@ func (s *DNS) sortClients(ctx context.Context, allClients []*Client, domain stri
 	clients := make([]*Client, 0, len(allClients))
 	clientUsed := make([]bool, len(allClients))
 	clientNames := make([]string, 0, len(allClients))
-	domainRules := []string{}
+	rules := matchedText{rules: &s.matchedRules}
 
 	// Priority domain matching
 	hasMatch := false
@@ -541,20 +524,19 @@ func (s *DNS) sortClients(ctx context.Context, allClients []*Client, domain stri
 		sort.Slice(matchSlice, func(i, j int) bool {
 			return matchSlice[i] < matchSlice[j]
 		})
-		for _, match := range matchSlice {
-			info := s.matcherInfos[match]
-			client := allClients[info.clientIdx]
-			domainRule := info.domainRule
-			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))
-			if clientUsed[info.clientIdx] {
+		for i, match := range matchSlice {
+			clientIdx := s.matchedRules.clients[match]
+			client := allClients[clientIdx]
+			rules.matches = matchSlice[:i+1]
+			if clientUsed[clientIdx] {
 				continue
 			}
-			clientUsed[info.clientIdx] = true
+			clientUsed[clientIdx] = true
 			clients = append(clients, client)
 			clientNames = append(clientNames, client.Name())
 			hasMatch = true
 			if client.finalQuery {
-				logDecision(ctx, domain, domainRules, clientNames)
+				logDecision(ctx, domain, rules, clientNames)
 				return clients
 			}
 		}
@@ -570,13 +552,13 @@ func (s *DNS) sortClients(ctx context.Context, allClients []*Client, domain stri
 			clients = append(clients, client)
 			clientNames = append(clientNames, client.Name())
 			if client.finalQuery {
-				logDecision(ctx, domain, domainRules, clientNames)
+				logDecision(ctx, domain, rules, clientNames)
 				return clients
 			}
 		}
 	}
 
-	logDecision(ctx, domain, domainRules, clientNames)
+	logDecision(ctx, domain, rules, clientNames)
 
 	if len(clients) == 0 {
 		if len(allClients) > 0 {
@@ -591,9 +573,9 @@ func (s *DNS) sortClients(ctx context.Context, allClients []*Client, domain stri
 	return clients
 }
 
-func logDecision(ctx context.Context, domain string, domainRules []string, clientNames []string) {
-	if len(domainRules) > 0 {
-		errors.LogDebug(ctx, "domain ", domain, " matches following rules: ", domainRules)
+func logDecision(ctx context.Context, domain string, rules matchedText, clientNames []string) {
+	if len(rules.matches) > 0 {
+		errors.LogDebug(ctx, "domain ", domain, " matches following rules: ", rules)
 	}
 	if len(clientNames) > 0 {
 		errors.LogDebug(ctx, "domain ", domain, " will use DNS in order: ", clientNames)

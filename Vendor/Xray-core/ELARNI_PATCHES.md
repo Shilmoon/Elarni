@@ -155,6 +155,12 @@ and a path that ends with `/` for the whole folder.
   alters a route it ends the connections where a per-app rule gave the old route or gives the new
   one, also a connection routed by the old rules that the change missed before it was listed: a rule
   generation is checked after the insert. Test: `app/dispatcher/open_connections_test.go`.
+- `app/dispatcher/{idlest,open_connections}.go`, `common/signal/timer.go`: `CloseIdlest` ends the open
+  connections of apps that had no traffic for the longest time, but no DNS, no health check and none
+  whose traffic it does not know, for the iOS extension that runs out of memory (libXray's
+  `memory/pressure.go`). The activity timer of the outbound tells when the last traffic was, and
+  `OnOpen` tells of each new connection; without it no activity is kept. They end after the lock of
+  the dispatcher is released. Test: `app/dispatcher/idlest_test.go`.
 - `app/dispatcher/{open_connections,flow_route}.go`, `app/router/dns_context.go`,
   `app/router/session/context.go`, `app/routing/flow_route.go`: `CloseMovedConnections`, for a live
   change of the ordinary rules, ends every open connection that the new rules send elsewhere or
@@ -322,6 +328,14 @@ and a path that ends with `/` for the whole folder.
   1 MiB since the collection before the last one, on iOS 64 KiB, where 1 MiB raised the peak of a
   reload. Not since the last one: what a step drops may have been alive then. Test:
   `common/geodata/collect_test.go`.
+- `common/geodata/domain_{matcher,registry}.go`,
+  `common/geodata/strmatcher/{valuematcher_linear,matchergroup_mph}.go`, `app/dns/{dns,matched_rules}.go`:
+  a rule for a domain that the configuration lists itself takes 53 bytes instead of 320 on iOS and
+  Android, and 53 instead of 250 on the desktops. iOS and Android keep these names in the compact
+  table of the geosites, with the matches in the same order. The parsed rules are kept only on the
+  desktops and only where one of them names a geosite, for the reload. The DNS keeps the rules for
+  its debug log as they are encoded and writes their text when it logs. Test:
+  `common/geodata/inline_rules_test.go`, `app/dns/matched_rules_test.go`.
 
 ## Outbound handlers and server health
 
@@ -813,6 +827,12 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/tls/tls.go`, `transport/internet/reality/reality.go`: uTLS and REALITY client
   connections pack small buffers into full ones before writing, since each write is a TLS record and
   a system call.
+- `transport/internet/tls/tls.go`, `transport/internet/reality/reality.go`: a uTLS client connection
+  over TLS 1.3 frees the state of its finished handshake (`DropHandshakeState`): hello, extensions
+  and private keys, 17 KB for each open connection. REALITY does so after it verified the server,
+  which reads the hellos. A TLS 1.2 connection keeps the state, as a browser's hello allows one
+  renegotiation and uTLS reads it then. Test:
+  `transport/internet/{tls,reality}/handshake_state_test.go`.
 - `transport/internet/tls/ech.go`: the caches of ECH configurations and DNS clients are bounded, as
   is the body of a DNS-over-HTTPS answer. Test: `transport/internet/tls/ech_test.go`.
 - `transport/internet/reality/reality.go`: a fingerprint without an X25519MLKEM768 key share is
@@ -1432,6 +1452,17 @@ and a path that ends with `/` for the whole folder.
   `proxy/http/{interrupt,upload_end}_test.go`.
 - `common/buf/stats.go`: `SizeStatWriter`, which counts the bytes written, passes on the failure of
   a reply and the state of its drain to the writer it wraps.
+- `common/buf/{io,reader,readv_reader,readv_windows,readable_unix,readable_other}.go`,
+  `transport/internet/tls/{idle_records,tls}.go`, `transport/internet/reality/reality.go`,
+  `proxy/proxy.go`: a connection that waits for data holds no buffer, because iOS ends the extension
+  at 52 MB and most of its connections wait. On Unix a TCP read takes its buffers only for the
+  attempt and gives them back when nothing is there. A TLS or REALITY read waits for the socket
+  before it takes a buffer, and the record buffer, 48 KB after a download, goes back to the pool for
+  the wait. Once a read of the connection returned an error, also one that nobody looked at, every
+  reader of it reads at once, as TLS remembers its end. Vision lets go of that buffer when it
+  changes to a direct copy. Windows, whose reads complete instead of reporting data, keeps
+  its TCP read buffers. Test: `common/buf/idle_reader_test.go`,
+  `transport/internet/tls/idle_records_test.go`.
 
 ## Configuration
 
