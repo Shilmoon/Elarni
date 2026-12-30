@@ -333,6 +333,10 @@ impl AsyncRead for IpStackTcpStream {
             self.temp_read_buffer.drain(..n);
             len += n;
         }
+        // Elarni: an idle stream keeps no segment that was read to its end.
+        if self.temp_read_buffer.is_empty() {
+            self.temp_read_buffer = Vec::new();
+        }
         let mut tcb = self.tcb.lock().unwrap();
         if tcb.take_unread(len) && tcb.get_state() != TcpState::Closed {
             // Announce the reopened window; the read already succeeded, so a send error is left to the task.

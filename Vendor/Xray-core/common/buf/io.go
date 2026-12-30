@@ -152,26 +152,35 @@ func NewReader(reader io.Reader) Reader {
 		}
 	}
 
+	inner, counter := reader, stats.Counter(nil)
+	statConn, isCounted := reader.(*stat.CounterConnection)
+	if isCounted {
+		inner, counter = statConn.Connection, statConn.ReadCounter
+	}
+
 	_, isFile := reader.(*os.File)
 	if !isFile && useReadV() {
-		if sc, ok := reader.(syscall.Conn); ok {
+		sc, ok := inner.(syscall.Conn)
+		if isCounted { // Elarni: it reads one buffer at a time, so all it gains is to wait without one
+			_, isTCP := inner.(*net.TCPConn)
+			ok = isTCP && lazyReads
+		}
+		if ok {
 			rawConn, err := sc.SyscallConn()
 			if err != nil {
 				errors.LogInfoInner(context.Background(), err, "failed to get sysconn")
 			} else {
-				var counter stats.Counter
-
-				if statConn, ok := reader.(*stat.CounterConnection); ok {
-					reader = statConn.Connection
-					counter = statConn.ReadCounter
-				}
-				return NewReadVReader(reader, rawConn, counter)
+				r := NewReadVReader(inner, rawConn, counter)
+				r.single = isCounted
+				return r
 			}
 		}
 	}
 
+	idle, _ := inner.(idleReader)
 	return &SingleReader{
 		Reader: reader,
+		idle:   idle,
 	}
 }
 

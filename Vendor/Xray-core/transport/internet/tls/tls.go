@@ -33,7 +33,14 @@ var (
 type Conn struct {
 	*tls.Conn
 	suppressCloseNotify atomic.Bool
+	records             IdleRecords
 }
+
+// WaitReadable implements what buf.SingleReader asks for before it takes a buffer (Elarni).
+func (c *Conn) WaitReadable() { c.records.Wait(c.Conn, c.NetConn()) }
+
+// ReleaseRecords is for a connection that is read past its TLS layer from now on (Elarni).
+func (c *Conn) ReleaseRecords() { c.records.Release(c.Conn) }
 
 const tlsCloseTimeout = 250 * time.Millisecond
 
@@ -90,7 +97,14 @@ func Server(c net.Conn, config *tls.Config) net.Conn {
 type UConn struct {
 	*utls.UConn
 	dropHandshake sync.Once
+	records       IdleRecords
 }
+
+// WaitReadable implements what buf.SingleReader asks for before it takes a buffer (Elarni).
+func (c *UConn) WaitReadable() { c.records.Wait(c.Conn, c.NetConn()) }
+
+// ReleaseRecords is for a connection that is read past its TLS layer from now on (Elarni).
+func (c *UConn) ReleaseRecords() { c.records.Release(c.Conn) }
 
 var _ Interface = (*UConn)(nil)
 

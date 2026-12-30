@@ -1387,6 +1387,15 @@ and a path that ends with `/` for the whole folder.
   `proxy/http/{interrupt,upload_end}_test.go`.
 - `common/buf/stats.go`: `SizeStatWriter`, which counts the bytes written, passes on the failure of
   a reply and the state of its drain to the writer it wraps.
+- `common/buf/{io,reader,readv_reader,readv_windows,readable_unix,readable_other}.go`,
+  `transport/internet/tls/{idle_records,tls}.go`, `transport/internet/reality/reality.go`,
+  `proxy/proxy.go`: a connection that waits for data holds no buffer, because iOS ends the extension
+  at 52 MB and most of its connections wait. On Unix a TCP read takes its buffers only for the
+  attempt and gives them back when nothing is there. A TLS or REALITY read waits for the socket
+  before it takes a buffer, and the record buffer, 48 KB after a download, goes back to the pool for
+  the wait. Vision lets go of that buffer when it changes to a direct copy. Windows, whose reads
+  complete instead of reporting data, keeps its TCP read buffers. Test:
+  `common/buf/idle_reader_test.go`, `transport/internet/tls/idle_records_test.go`.
 
 ## Configuration
 

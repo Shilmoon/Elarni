@@ -1,0 +1,133 @@
+//go:build unix && !openbsd
+
+package tls
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"io"
+	gonet "net"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	utls "github.com/refraction-networking/utls"
+	"github.com/xtls/xray-core/common/buf"
+)
+
+func heapInUse() uint64 {
+	var stats runtime.MemStats
+	runtime.GC()
+	runtime.GC() // what a pool held goes with the second one
+	runtime.ReadMemStats(&stats)
+	return stats.HeapInuse
+}
+
+// Elarni: a TLS connection kept a buffer of up to 48 KB, for its largest records, while it waited for the next one,
+// and its reader held another 8 KB.
+func TestWaitingTLSReadsHoldNoRecordBuffer(t *testing.T) {
+	const conns = 40
+	_, _, serverCert, _ := generateTestCAAndLeaf(t, "loopback.test")
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{serverCert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16<<10)
+	for _, test := range []struct {
+		name      string
+		handshake bool // without one, the first read has to make it
+		client    func(gonet.Conn, *tls.Config) gonet.Conn
+	}{
+		{"utls", true, func(c gonet.Conn, config *tls.Config) gonet.Conn { return UClient(c, config, &utls.HelloChrome_Auto) }},
+		{"utls first read", false, func(c gonet.Conn, config *tls.Config) gonet.Conn { return UClient(c, config, &utls.HelloChrome_Auto) }},
+		{"go", true, Client},
+		{"go first read", false, Client},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			type end struct {
+				server gonet.Conn
+				read   chan string
+				err    chan error
+			}
+			ends := make([]end, conns)
+			var readers sync.WaitGroup
+			t.Cleanup(readers.Wait) // after the connections are closed
+			for i := range ends {
+				raw, err := gonet.Dial("tcp", listener.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { raw.Close() })
+				raw.SetDeadline(time.Now().Add(20 * time.Second))
+				server, err := listener.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { server.Close() })
+				ends[i] = end{server, make(chan string, 1), make(chan error, 1)}
+				ready := make(chan struct{})
+				readers.Go(func() {
+					conn := test.client(raw, &tls.Config{ServerName: "loopback.test", InsecureSkipVerify: true})
+					if test.handshake {
+						if err := conn.(Interface).HandshakeContext(context.Background()); err != nil {
+							t.Error(err)
+						}
+					}
+					reader := buf.NewReader(conn)
+					for size := 5; ; size = len(payload) {
+						var got []byte
+						for len(got) < size {
+							mb, err := reader.ReadMultiBuffer()
+							if err != nil {
+								ends[i].err <- err
+								return
+							}
+							got = append(got, mb.String()...)
+							buf.ReleaseMulti(mb)
+							if size == len(payload) && string(got) == "next" {
+								break
+							}
+						}
+						if size == 5 {
+							close(ready)
+						} else {
+							ends[i].read <- string(got)
+						}
+					}
+				})
+				if _, err := io.WriteString(server, "hello"); err != nil {
+					t.Fatal(err)
+				}
+				<-ready
+			}
+			before := heapInUse()
+			for _, end := range ends {
+				if _, err := end.server.Write(payload); err != nil {
+					t.Fatal(err)
+				}
+				if got := <-end.read; got != string(payload) {
+					t.Fatalf("the bytes differ: %d of %d", len(got), len(payload))
+				}
+			}
+			grown := int64(heapInUse()) - int64(before)
+			for deadline := time.Now().Add(3 * time.Second); grown > conns*8<<10 && time.Now().Before(deadline); {
+				time.Sleep(20 * time.Millisecond)
+				grown = int64(heapInUse()) - int64(before)
+			}
+			if grown > conns*8<<10 {
+				t.Errorf("after a download each of %d waiting connections holds %d KB more", conns, grown/conns>>10)
+			}
+			io.WriteString(ends[0].server, "next")
+			if got := <-ends[0].read; got != "next" {
+				t.Errorf("read %d bytes", len(got))
+			}
+			ends[0].server.Close()
+			if err := <-ends[0].err; err != io.EOF {
+				t.Errorf("a closed connection reads %v", err)
+			}
+		})
+	}
+}

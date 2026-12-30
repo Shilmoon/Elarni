@@ -118,6 +118,9 @@ packet builder, so there is one builder. `IpStackUdpStream::recv_datagram`
 returns `Ok(Some(0))` for zero-length UDP datagrams and `Ok(None)` only when
 the stream closes, so empty keepalives are relayed instead of ending the stream.
 
+An idle `IpStackTcpStream` keeps no segment that its reader has read to the end
+(`poll_read`, `src/stream/tcp.rs`).
+
 `TcpConfig.close_wait_timeout` is removed: nothing read it.
 
 `Cargo.toml` asks for etherparse 0.20.4 or newer, the first release with the fix

@@ -76,7 +76,14 @@ type UConn struct {
 	ServerName string
 	AuthKey    []byte
 	Verified   bool
+	records    tls.IdleRecords
 }
+
+// WaitReadable implements what buf.SingleReader asks for before it takes a buffer (Elarni).
+func (c *UConn) WaitReadable() { c.records.Wait(c.Conn, c.NetConn()) }
+
+// ReleaseRecords is for a connection that is read past its TLS layer from now on (Elarni).
+func (c *UConn) ReleaseRecords() { c.records.Release(c.Conn) }
 
 func (c *UConn) Close() error {
 	return c.NetConn().Close()

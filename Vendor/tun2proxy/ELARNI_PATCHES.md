@@ -47,6 +47,9 @@ Paths are relative to this folder, except those that start with `native/`, `thir
 - `src/lib.rs`: when the proxy resets the connection in the middle of a reply, the app gets a RST
   and the upload ends too. A FIN would pass a cut reply without a length for a complete one. A reply
   that ended normally still ends with a FIN. Test: `src/lib.rs`.
+- `src/lib.rs`: an idle session holds no copy buffers, 16 KB before, nor the 4 KB that the SOCKS
+  handshake reads into: iOS ends the extension at 52 MB. The copy reads into the stack and keeps
+  only what the writer does not take at once. Test: `src/lib.rs`.
 
 ## DNS
 
