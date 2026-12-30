@@ -899,7 +899,14 @@ class _RoutingEditorState extends State<RoutingEditor> {
   /// takes many frames, so while nothing it reads changed the last one stays.
   _DraftSync _syncDraft() {
     final inputs = _draftInputs;
-    if (_draftSync case final last? when listEquals(inputs, _draftSyncInputs)) {
+    // After a failure the answer can come another way, as when Save asks.
+    final failed =
+        _dnsCompose.error ??
+        _overview.error ??
+        _draftDescribe.error ??
+        _draftNormalize.error;
+    if (_draftSync case final last?
+        when failed == null && listEquals(inputs, _draftSyncInputs)) {
       return last;
     }
     final dnsInput = _dnsReady && !_loadingDns ? _dnsComposeInput() : null;

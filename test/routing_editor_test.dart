@@ -1413,9 +1413,12 @@ void main() {
     });
 
     testWidgets('Undo is withheld while DNS preview settles or fails', (tester) async {
-      var failCompose = false;
+      var failCompose = false, refuse = false;
       final ed = await mountDirect(tester, initialSection: 2, settleDelay: const Duration(milliseconds: 150), handler: (op, p) {
         if (op == 'dnsCompose' && failCompose) throw PlatformException(code: 'native_unavailable');
+        if (op == 'dnsCompose' && refuse) {
+          return {...liveDomain(op, p), 'ok': false, 'issues': [{'code': 'emptySystemNames'}]};
+        }
         return null;
       });
       await type(tester, 'routing-field:Name', 'Renamed');
@@ -1440,6 +1443,15 @@ void main() {
       expect(find.byKey(const ValueKey('routing-undo:0')), findsNothing);
       expect(find.byKey(const Key('routing-dns-unreadable')), findsOneWidget);
       expect(ed.draft.dirty, isTrue);
+
+      // Save asks again and gets an answer that keeps the editor open.
+      failCompose = false;
+      refuse = true;
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(ed.saved(), isNull);
+      expect(find.byType(RoutingEditor), findsOneWidget);
+      expect(find.byKey(const Key('routing-dns-unreadable')), findsNothing);
     });
 
     testWidgets('initial dnsDraft/dnsCompose and Undo reload block edits while keeping Cancel enabled', (tester) async {

@@ -1605,8 +1605,10 @@ class _RenderSliverCard extends RenderProxySliver {
 /// the keyboard focus is in it, and Tab and the arrows go on from it after it
 /// was scrolled away.
 class ElarniTableRow extends StatefulWidget {
-  const ElarniTableRow({required this.child, super.key});
+  const ElarniTableRow({required this.index, required this.child, super.key});
 
+  /// The place among the rows: those beside this one are one off.
+  final int index;
   final Widget child;
 
   @override
@@ -1624,6 +1626,30 @@ class _ElarniTableRowState extends State<ElarniTableRow>
 
   @override
   bool get wantKeepAlive => _focused;
+
+  /// An edit can take away the control that has the focus. The one before gets
+  /// it then, which after scrolling can be far away or gone: keep it near.
+  @override
+  void didUpdateWidget(ElarniTableRow old) {
+    super.didUpdateWidget(old);
+    final had = primaryFocus?.context;
+    if (!_focused || had == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || had.mounted) return;
+      int? away(FocusNode? node) => switch (node?.context
+          ?.findAncestorWidgetOfExactType<ElarniTableRow>()) {
+        final row? => (row.index - widget.index).abs(),
+        null => null,
+      };
+      final scope = FocusScope.of(context, createDependency: false);
+      if (away(scope.focusedChild) case 0 || 1) return;
+      final all = scope.traversalDescendants;
+      (all.where((node) => away(node) == 0).firstOrNull ??
+              all.where((node) => away(node) == 1).firstOrNull)
+          ?.requestFocus();
+      _reveal(context);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1643,6 +1669,15 @@ class _ElarniTableRowState extends State<ElarniTableRow>
         ),
       ),
     );
+  }
+}
+
+void _reveal(BuildContext target) {
+  for (final edge in const [
+    ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+    ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+  ]) {
+    Scrollable.ensureVisible(target, alignmentPolicy: edge);
   }
 }
 
@@ -1667,12 +1702,7 @@ class _MoveFromRow<T extends Intent> extends Action<T> {
         viewport.getOffsetToReveal(target, 0).offset + target.paintBounds.height;
     if (position.pixels > enters && position.pixels < leaves)
       return move.invoke(intent);
-    for (final edge in const [
-      ScrollPositionAlignmentPolicy.keepVisibleAtStart,
-      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-    ]) {
-      Scrollable.ensureVisible(focused, alignmentPolicy: edge);
-    }
+    _reveal(focused);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (row.mounted) move.invoke(intent);
     });
@@ -1708,21 +1738,30 @@ class _MoveBackIntoTable extends PreviousFocusAction {
     if (row == null) return moved;
     final page = Scrollable.of(row.context);
     if (Scrollable.maybeOf(from.context!) == page) return moved;
+    // Until the end is built, a key would press the control the focus leaves.
+    KeyEventResult hold(KeyEvent _) => KeyEventResult.handled;
     void toEnd() {
       final position = page.position;
       if (position.extentAfter == 0) {
+        FocusManager.instance.removeEarlyKeyEventHandler(hold);
         super.invoke(intent);
         return;
       }
       // Where the end is stays an estimate until the last row is laid out.
       position.jumpTo(position.maxScrollExtent);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (page.mounted && from.context != null) toEnd();
+        // The control can be gone by now, or the focus elsewhere.
+        if (page.mounted && from.hasPrimaryFocus) {
+          toEnd();
+        } else {
+          FocusManager.instance.removeEarlyKeyEventHandler(hold);
+        }
       });
     }
 
     if (page.position.extentAfter == 0) return moved;
     from.requestFocus();
+    FocusManager.instance.addEarlyKeyEventHandler(hold);
     toEnd();
     return true;
   }

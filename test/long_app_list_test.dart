@@ -176,6 +176,46 @@ void main() {
     expect(position.pixels, 3000);
   });
 
+  testWidgets('taking an app off by key after scrolling leaves the focus by it', (
+    tester,
+  ) async {
+    final position = await _open(tester, 200);
+    position.jumpTo(3000);
+    await tester.pumpAndSettle();
+    final app = [
+      for (var i = 0; i < 200; i++)
+        if (_remove(i).hitTestable().evaluate().isNotEmpty) i,
+    ][2];
+    _focus(tester, _remove(app - 1));
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 3; i++) {
+      await _press(tester, LogicalKeyboardKey.tab);
+    }
+    expect(_has(_remove(app)), isTrue);
+    // The row that had the focus before is dropped, and made anew.
+    position.jumpTo(9000);
+    await tester.pumpAndSettle();
+    position.jumpTo(3000);
+    await tester.pumpAndSettle();
+    await _press(tester, LogicalKeyboardKey.space);
+    final restore = find.byKey(Key('per-app-restore:${_app(app)}'));
+    expect(restore, findsOneWidget);
+    expect(_has(restore), isTrue, reason: '${FocusManager.instance.primaryFocus}');
+    expect(position.pixels, 3000);
+
+    // Also from a row that is off screen: what the focus is on comes back.
+    _focus(tester, _remove(app + 1));
+    await tester.pumpAndSettle();
+    position.jumpTo(9000);
+    await tester.pumpAndSettle();
+    await _press(tester, LogicalKeyboardKey.space);
+    final next = find.byKey(Key('per-app-restore:${_app(app + 1)}'));
+    expect(_has(next), isTrue);
+    _expectOnScreen(tester);
+    await _press(tester, LogicalKeyboardKey.space);
+    expect(next, findsNothing);
+  });
+
   // A row just above or under the window is built, and the one beyond it is
   // not: the focus has nowhere to go until the row is back on screen.
   for (final (name, key, shift, under) in const [
@@ -277,6 +317,45 @@ void main() {
     await _press(tester, LogicalKeyboardKey.tab, shift: true);
     expect(_has(_remove(199)), isTrue);
     _expectOnScreen(tester);
+  });
+
+  testWidgets('a key right after Shift+Tab into the list presses nothing', (
+    tester,
+  ) async {
+    final position = await _open(tester, 200);
+    await tester.tap(_remove(0));
+    await tester.pumpAndSettle();
+    final discard = find.byKey(const Key('per-app-revert'));
+    final save = find.byKey(const Key('per-app-save'));
+    final removed = find.byKey(
+      ValueKey('per-app-removed:${_app(0)}'),
+      skipOffstage: false,
+    );
+    Future<void> back() async {
+      position.jumpTo(0);
+      _focus(tester, discard);
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+    }
+
+    await back();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(discard, findsOneWidget, reason: 'the edits are gone');
+    expect(_has(_remove(199)), isTrue);
+    position.jumpTo(0);
+    await tester.pumpAndSettle();
+    expect(removed, findsOneWidget);
+
+    // The focus went elsewhere meanwhile: it stays there, and keys work.
+    await back();
+    _focus(tester, save);
+    await tester.pumpAndSettle();
+    expect(_has(save), isTrue);
+    await _press(tester, LogicalKeyboardKey.space);
+    expect(discard, findsNothing);
   });
 
   testWidgets('a screen reader is told which item of the page is on top', (

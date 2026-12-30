@@ -3262,6 +3262,7 @@ extension _HomePages on _ElarniHomeState {
             addSemanticIndexes: false,
             itemCount: nodes.length,
             itemBuilder: (context, index) => ElarniTableRow(
+              index: index,
               key: ValueKey('row:${nodes[index].id}'),
               child: _subscriptionRow(nodes[index], group, selecting: selecting),
             ),

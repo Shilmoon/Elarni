@@ -3929,7 +3929,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         FocusTraversalGroup(
           child: SliverMainAxisGroup(
             slivers: [
-              SliverToBoxAdapter(child: ElarniTableRow(child: selected.top)),
+              SliverToBoxAdapter(
+                child: ElarniTableRow(index: -1, child: selected.top),
+              ),
               // What is under the rows is one more of them: it comes and goes
               // with the end of the list. The page counts the editor as one
               // item, whatever is on screen.
@@ -3937,6 +3939,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 addSemanticIndexes: false,
                 itemCount: selected.count + 1,
                 itemBuilder: (context, index) => ElarniTableRow(
+                  index: index,
                   child: index < selected.count
                       ? selected.row(index)
                       : Column(
