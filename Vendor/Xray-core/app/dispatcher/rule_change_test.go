@@ -254,6 +254,48 @@ func TestAChangeOfTheOrdinaryRulesLooksUpTheProgramOfAUDPFlowOnce(t *testing.T) 
 	f.change(t, 1, program, fromInbound("", "elarni-tun", "elarni-app-0"))
 }
 
+// A group's connection stays while the rules leave it to that group, also on the server the group has left since, and
+// ends when they give it to another owner, also when both use one server: a dead server or a choice of the new group
+// would not reach it.
+func TestAChangeOfTheOrdinaryRulesEndsWhatItGivesAnotherGroup(t *testing.T) {
+	f := newOpenFixture(t)
+	for _, tag := range []string{"client-a", "client-b"} {
+		f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+	}
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+	gate := fromPort("elarni-per-app-listed-0", 50004, "elarni-apps-0")
+	set := func(rules ...*router.RoutingRule) {
+		t.Helper()
+		common.Must(f.router.ReloadRules(&router.Config{Rule: append([]*router.RoutingRule{gate}, rules...), BalancingRule: []*router.BalancingRule{
+			{Tag: "g1", OutboundSelector: []string{"none"}}, {Tag: "g2", OutboundSelector: []string{"none"}}}}, false))
+	}
+	set(fromPortBalancer("1", 50001, "g1"), fromPortBalancer("2", 50002, "g1"), fromPortBalancer("3", 50003, "g1"), fromPortBalancer("4", 50004, "g1"), fromPort("5", 50005, "client-a"))
+	common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{Revision: 1, BlockTag: "elarni-block", Groups: []router.PolicyGroupConfig{
+		{Balancer: "g1", Member: "client-a", Members: []string{"client-a", "client-b"}}, {Balancer: "g2", Member: "client-a", Members: []string{"client-a"}}}}))
+	kept, toGroup, toServer, again, fixed := f.open(t, "elarni-tun", 50001), f.open(t, "elarni-tun", 50002), f.open(t, "elarni-tun", 50003), f.open(t, "elarni-tun", 50004), f.open(t, "elarni-tun", 50005)
+	flow := f.openFlow(t, 50001)
+	peer := net.UDPDestination(net.ParseAddress("192.0.2.2"), 3478)
+	if ctx, _ := f.d.InUseRoute(context.Background()); !f.d.SharesOutbound(ctx, flow, peer, peer) {
+		t.Fatal("a peer of the same group does not share the flow")
+	}
+	common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "client-b"}}))
+	if ended, _ := f.d.CloseMovedConnections(); ended != 0 {
+		t.Fatalf("a change that moves nothing ended %d connections", ended)
+	}
+	toPeer := fromPortBalancer("6", 50001, "g2")
+	toPeer.Ip = toAddress("", "192.0.2.2/32", "").Ip
+	set(toPeer, fromPortBalancer("1", 50001, "g1"), fromPortBalancer("2", 50002, "g2"), fromPort("3", 50003, "client-a"), fromPortBalancer("4", 50004, "g2"), fromPort("5", 50005, "client-a"))
+	if ended, _ := f.d.CloseMovedConnections(); ended != 4 {
+		t.Errorf("the change ended %d connections, want 4", ended)
+	}
+	for name, connection := range map[string]*heldOpen{"another group's": toGroup, "a server's": toServer, "another group's after a loopback": again} {
+		connection.endedAndGone(t, "the connection that is "+name+" now")
+	}
+	if kept.ended() || fixed.ended() {
+		t.Error("a connection whose owner is the same was ended")
+	}
+}
+
 // What an open connection is asked again with is what it was routed by. Its name's addresses then are looked up no
 // second time: a lookup may fail, wait, or give addresses that the connection does not go to. When the new rules ask
 // for addresses that were never looked up, nothing tells its route, and it is ended.

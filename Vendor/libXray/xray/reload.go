@@ -300,11 +300,6 @@ func rulesChanged(running, next string) (perApp, ordinary bool) {
 	return unread || !slices.Equal(perAppBefore, perAppAfter), unread || !slices.Equal(ordinaryBefore, ordinaryAfter)
 }
 
-func perAppRulesChanged(running, next string) bool {
-	perApp, _ := rulesChanged(running, next)
-	return perApp
-}
-
 func loadReloadConfigAndSets(configJSON string, held *ruleSets) (*core.Config, *router.Config, map[string]*router.Config, error) {
 	var (
 		config *core.Config
@@ -507,17 +502,24 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	routingCommitMu.Unlock()
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
-	// The rules and outbounds are in place: a connection whose route changed is ended, and its app
-	// reconnects by the new one. The others stay.
-	perApp, ordinary := rulesChanged(running, configJSON)
+	movedGone = endMoved(running, configJSON)
+	return nil
+}
+
+// endMoved ends the open connections whose route the new rules change, now that these and their outbounds are in
+// place: their apps reconnect by them. The others stay. The caller runs gone once it holds no lock: it waits, for a
+// bounded time, until the outbounds of the ended connections are done. Holds coreServerMu.
+func endMoved(running, next string) (gone func()) {
+	perApp, ordinary := rulesChanged(running, next)
 	if open, ok := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher); ok {
 		if ordinary {
-			_, movedGone = open.CloseMovedConnections()
+			_, gone = open.CloseMovedConnections()
+			return gone
 		} else if perApp {
 			open.CloseMovedPerAppConnections()
 		}
 	}
-	return nil
+	return func() {}
 }
 
 // stageReload builds the servers a reload restores (stageRestore) and the outbounds it adds, none of
@@ -722,6 +724,9 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 		}
 	}
 
+	// As without a policy (ReloadRoutingRestoring), after the news of the reload.
+	movedGone := func() {}
+	defer func() { movedGone() }()
 	notify := false
 	defer func() {
 		if notify {
@@ -861,11 +866,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
-	if perAppRulesChanged(running, configJSON) {
-		if open, ok := coreServer.Dispatcher.(*dispatcher.DefaultDispatcher); ok {
-			open.CloseMovedPerAppConnections()
-		}
-	}
+	movedGone = endMoved(running, configJSON)
 	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
 	if err != nil {
 		return PolicyGroupsSnapshot{}, err

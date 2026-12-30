@@ -33,6 +33,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- With server groups, an edit of the routing rules while connected closes the open connections that it sends elsewhere or blocks. They
+  used to stay on their old route.
 - Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
   other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
 - Windows, Linux, Android, iPhone, iPad: Connect, choosing a server and every other change no longer wait while the app updates a

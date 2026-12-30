@@ -305,7 +305,7 @@ func TestOnlyAChangeOfThePerAppRulesReroutes(t *testing.T) {
 		{"the rules' order", config(listed, other), config(other, listed), true},
 		{"rules that cannot be read", config(listed, other), `{"routing":{"rules":[1]}}`, true},
 	} {
-		if got := perAppRulesChanged(test.before, test.after); got != test.changed {
+		if got, _ := rulesChanged(test.before, test.after); got != test.changed {
 			t.Errorf("%s: changed %t, want %t", test.name, got, test.changed)
 		}
 	}
