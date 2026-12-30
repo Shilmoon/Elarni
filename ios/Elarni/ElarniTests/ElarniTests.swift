@@ -8372,12 +8372,12 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.probes.values.filter { $0.serverFailure }.count, 100)
   }
 
-  /// The core refuses a 33rd proxy test at once, which would show a working server as failed.
+  /// The core refuses a 97th proxy test at once, which would show a working server as failed.
   func testProxyTestsStayWithinTheCoresLimit() async throws {
-    let prepared = (0..<33).map { _ in UUID().uuidString.lowercased() }
+    let prepared = (0..<97).map { _ in UUID().uuidString.lowercased() }
     let admitted = prepared.filter { (try? NativeAPI.invoke("prepareProbe", ["operationId": $0, "timeout": 5])) != nil }
     for id in admitted { _ = try NativeAPI.invoke("releaseProbe", ["operationId": id]) }
-    XCTAssertEqual(admitted.count, 32)
+    XCTAssertEqual(admitted.count, 96)
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
     await model.start()
