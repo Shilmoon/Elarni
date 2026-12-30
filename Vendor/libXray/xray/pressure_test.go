@@ -103,7 +103,7 @@ func TestLittleMemoryEndsAnIdleConnection(t *testing.T) {
 	fresh := open()
 
 	// The packet bridge passes a reset on to the app.
-	if err := <-sees; !errors.Is(err, syscall.ECONNRESET) {
+	if err := <-sees; !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.Errno(10054)) { // WSAECONNRESET
 		t.Errorf("the app of the idle connection sees %v, not a reset", err)
 	}
 	for name, c := range map[string]net.Conn{"the used connection": used, "the new connection": fresh, "the core's own connection": check} {

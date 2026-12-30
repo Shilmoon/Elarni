@@ -203,6 +203,7 @@ func TestDownloadsShareAConnectionOnAShortPath(t *testing.T) {
 	p.download(t)
 	p.download(t)
 	p.wait(t, "every connection has two downloads", func() bool { return p.pool(p.dest)[1].downloads(time.Now()) == 2 })
+	p.pool(p.dest)[1].roundTrip.CompareAndSwap(0, 1) // the clock of Windows may stand still that long, and 0 is not known
 	p.mu.Lock()
 	p.widenings[p.dest] = &internet.CarrierReplacement{}
 	p.mu.Unlock()
