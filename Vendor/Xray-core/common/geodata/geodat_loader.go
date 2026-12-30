@@ -4,12 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"io"
-	"runtime"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/geodata/strmatcher"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -29,7 +29,7 @@ func checkFile(file, code string) error {
 }
 
 func loadFile(file, code string) ([]byte, error) {
-	runtime.GC() // peak mem
+	strmatcher.CollectGarbage() // peak mem
 	r, size, err := filesystem.OpenAsset(file)
 	if err != nil {
 		return nil, errors.New("failed to open ", file).Base(err)
@@ -47,7 +47,7 @@ func loadIP(file, code string) ([]*CIDR, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer runtime.GC() // peak mem
+	defer strmatcher.CollectGarbage() // peak mem
 	var geoip GeoIP
 	if err := proto.Unmarshal(bs, &geoip); err != nil {
 		return nil, errors.New("error unmarshal IP in ", file, ":", code).Base(err)
@@ -59,7 +59,7 @@ func loadIP(file, code string) ([]*CIDR, error) {
 // that has all the "@"-separated attrs. It decodes the entry while reading the file instead of
 // unmarshalling it into a []*Domain, so value is only valid during fn.
 func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
-	runtime.GC() // peak mem
+	strmatcher.CollectGarbage() // peak mem
 	r, size, err := filesystem.OpenAsset(file)
 	if err != nil {
 		return errors.New("failed to open ", file).Base(err)

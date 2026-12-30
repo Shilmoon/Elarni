@@ -49,6 +49,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone and Mac: updating a subscription with hundreds of servers no longer stops the window for a moment.
 - iPhone and Mac: adding servers to a group with hundreds of them is faster.
 - Mac: while no server changed, the open window no longer reads the whole server list again every five seconds.
+- Connecting, changing rules while connected and proxy tests are faster with routing rules, most of all with many separate IP rules: with
+  2,000 of them a connection starts in less than 0.1 s instead of 4 s and more, and a changed rule applies as fast.
 
 ### Fixed
 
