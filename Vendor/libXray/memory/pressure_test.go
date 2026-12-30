@@ -66,6 +66,7 @@ func TestPressureCollectsRarely(t *testing.T) {
 	}{
 		{"most of the reserve is left", 7 << 20, 0},
 		{"little is left", 3 << 20, 0},
+		{"next to nothing is left", 600 << 10, 0},
 		{"nothing is left", 0, 0},
 		{"ending the few new ones does not help", 3 << 20, 1},
 	} {
@@ -123,6 +124,23 @@ func TestPressureDoesNotPauseWhenMemoryFalls(t *testing.T) {
 		pressure.Relieve()
 		if took := time.Since(start); took > 100*time.Millisecond {
 			t.Errorf("a new shortage waited %v", took)
+		}
+	})
+}
+
+// Next to the limit the few connections that open during one pause would be enough for iOS to end them all.
+func TestPressureDoesNotPauseNextToTheLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := phone{room: 600 << 10, each: 80 << 10}
+		pressure := p.pressure()
+		for range 10 {
+			pressure.Relieve()
+		}
+		p.busy = 5
+		start := time.Now()
+		pressure.Relieve()
+		if took := time.Since(start); p.busy != 0 || took > 100*time.Millisecond {
+			t.Errorf("%d of 5 new connections are left after %v", p.busy, took)
 		}
 	})
 }

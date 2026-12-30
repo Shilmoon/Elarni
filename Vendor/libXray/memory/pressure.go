@@ -73,13 +73,15 @@ func missing(want, room uint64) int { return int((want+spare-room)/connectionByt
 // collect returns garbage to iOS, and what the connections held that just ended. A phone that stays short of memory
 // must not do that all the time, as each time reads the whole heap: 20 new connections a second cost 0.6 cores.
 func (p *Pressure) collect(ended int) {
-	for time.Since(p.collected) < p.pause && p.Available()+spare > p.left {
+	much := min(spare, p.left/2) // next to the limit, little is much
+	helps := ended > 0 && uint64(ended)*connectionBytes >= much
+	for !helps && time.Since(p.collected) < p.pause && p.Available() >= p.left-much {
 		time.Sleep(collectStep)
 	}
 	before := p.Available()
 	debug.FreeOSMemory()
 	p.collected, p.left = time.Now(), p.Available()
-	if p.left >= reserve/2 || p.left >= before+spare || ended*connectionBytes >= spare {
+	if helps || p.left >= reserve/2 || p.left >= before+spare {
 		p.pause = 0
 	} else {
 		p.pause = min(2*p.pause+collectStep, collectGap)
