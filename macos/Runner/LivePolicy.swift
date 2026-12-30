@@ -90,7 +90,7 @@ struct PolicyLiveSnapshot: Codable, Equatable, Sendable {
 }
 
 /// What an app knows of the server groups of its running tunnel.
-struct LivePolicyState {
+struct LivePolicyState: Equatable {
   /// The last status, kept while the running groups are unknown: it tells the next one of the same tunnel from another's.
   private var last: PolicyLiveSnapshot?
   var snapshot: PolicyLiveSnapshot? { error == nil ? last : nil }
@@ -261,8 +261,15 @@ extension LivePolicyHost {
   }
 
   private func accept(_ status: PolicyLiveSnapshot) {
-    livePolicy.accept(status)
+    updateLivePolicy { $0.accept(status) }
     livePolicyAccepted()
+  }
+
+  /// The apps read the groups every two seconds. On iOS a write redraws the screens that show them even when it is equal.
+  private func updateLivePolicy(_ change: (inout LivePolicyState) -> Void) {
+    var state = livePolicy
+    change(&state)
+    if state != livePolicy { livePolicy = state }
   }
 
   /// The status in the tunnel's answer. One that is lost or does not fit leaves the running groups unknown, as does a
@@ -282,7 +289,7 @@ extension LivePolicyHost {
         reply = try await sendToTunnel(request, timeout: timeout)
       }
     } catch {
-      if current() { livePolicy.fail("policy_session_changed") }
+      if current() { updateLivePolicy { $0.fail("policy_session_changed") } }
       throw PolicyLiveControlError.code("policy_session_changed")
     }
     guard current() else { throw PolicyLiveControlError.code("policy_session_changed") }
@@ -290,7 +297,7 @@ extension LivePolicyHost {
       return try policyRevisionHistory.liveSnapshot(reply)
     } catch let error as PolicyLiveControlError {
       if operation == "readPolicyGroups" || ["policy_runtime_unsupported", "policy_invalid"].contains(error.errorCode) {
-        livePolicy.fail(error.errorCode)
+        updateLivePolicy { $0.fail(error.errorCode) }
       }
       throw error
     }

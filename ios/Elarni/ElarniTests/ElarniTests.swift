@@ -10689,6 +10689,25 @@ final class ElarniTests: XCTestCase {
     tunnel.session.livePolicyHandler = { core.reply($0) }
     await model.readLivePolicy()
 
+    // The same answer, or the same failure, every two seconds redraws no screen that shows the groups; another does.
+    let reads: [(name: String, handler: ([String: Any]) -> [String: Any]?, redraws: Bool)] = [
+      ("the same groups", { core.reply($0) }, false),
+      ("groups that cannot be read", { _ in malformed }, true),
+      ("the same failure", { _ in malformed }, false),
+      ("the groups again", { core.reply($0) }, true),
+      ("another server", { core.groups[0].active = 1; core.sequence += 1; return core.reply($0) }, true),
+      ("the first server", { core.groups[0].active = 0; core.sequence += 1; return core.reply($0) }, true),
+    ]
+    for (name, handler, redraws) in reads {
+      let redrawn = expectation(description: "\(name): a view of the groups is redrawn")
+      redrawn.isInverted = !redraws
+      withObservationTracking { _ = model.livePolicy } onChange: { redrawn.fulfill() }
+      tunnel.session.livePolicyHandler = handler
+      await model.readLivePolicy()
+      await fulfillment(of: [redrawn], timeout: 0.05)
+    }
+    tunnel.session.livePolicyHandler = { core.reply($0) }
+
     // 2. Live selectPolicyMember: zero tunnel switches/restarts, repeated request, conflict, lost reply, compensation.
     try await select("m-b", generation: 1, requestID: "ios-req-1")
     XCTAssertEqual(savedMember(), "m-b")
