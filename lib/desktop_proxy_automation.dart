@@ -78,12 +78,22 @@ extension _ProxyAutomation on DesktopProxy {
     bool ready(String key) =>
         !asked.contains(key) &&
         !(_refreshBackoff[key]?.until.isAfter(now) ?? false);
+    // An answer that could not be kept leaves a back-off, and one that the
+    // provider refused for good counts no failures.
+    bool failed(String key, CatalogMap item, String failures) =>
+        _refreshBackoff.containsKey(key) || (item[failures] ?? 0) != 0;
     // Lazy: whether an item is due is asked of the library.
     Iterable<({String kind, String id, bool failed})> due() sync* {
       for (final source in catalog.sources) {
         final id = source['id']! as String;
         if (ready('source:$id') && catalog.subscriptionRefreshDue(source))
-          yield (kind: 'source', id: id, failed: (source['failures'] ?? 0) != 0);
+          yield (
+            kind: 'source',
+            id: id,
+            failed:
+                source['status'] == 'failed' ||
+                failed('source:$id', source, 'failures'),
+          );
       }
       for (final (kind, at, longest, failures) in const [
         ('managed', 'nextManagedRefreshAt', 86400, 'managedFailures'),
@@ -92,16 +102,26 @@ extension _ProxyAutomation on DesktopProxy {
         for (final route in catalog.routes) {
           final id = route['id']! as String;
           if (ready('$kind:$id') && catalog.refreshDue(route[at], longest))
-            yield (kind: kind, id: id, failed: (route[failures] ?? 0) != 0);
+            yield (
+              kind: kind,
+              id: id,
+              failed: failed('$kind:$id', route, failures),
+            );
         }
     }
 
-    final next =
-        due().where((item) => !item.failed).firstOrNull ?? due().firstOrNull;
+    ({String kind, String id, bool failed})? next;
+    for (final item in due()) {
+      if (!item.failed) {
+        next = item;
+        break;
+      }
+      next ??= item;
+    }
     if (next == null) return false;
     final (:kind, :id, failed: _) = next;
     asked.add('$kind:$id');
-    var failed = false;
+    var fetchFailed = false;
     final download = _download = _Download(
       kind,
       id,
@@ -122,7 +142,7 @@ extension _ProxyAutomation on DesktopProxy {
       }
       download.routed = false;
       if (download.failed && download.tunnel != _tunnelChanges) return true;
-      failed = download.failed;
+      fetchFailed = download.failed;
       while (await _turnToApply(download)) {
         // The user's edits wait for this instead of failing busy, as they do
         // behind automation.
@@ -167,7 +187,7 @@ extension _ProxyAutomation on DesktopProxy {
       _scheduleAutomation();
     }
     // Without a network, as right after a wake, the others would only fail too.
-    return !failed || (await _physicalPath()).isNotEmpty;
+    return !fetchFailed || (await _physicalPath()).isNotEmpty;
   }
 
   // Makes every request of [download] on a draft of [catalog], which is then

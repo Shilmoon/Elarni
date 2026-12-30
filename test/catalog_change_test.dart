@@ -1,5 +1,6 @@
 // A change of one server costs that server, not the account: what is known of the other servers is kept, the window is
 // told once, and a change that leaves the tunnel alone is one save.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/routing_policy.dart' show catalogVersionV2;
 
 import 'support/connected_proxy.dart' hide failsWith;
 import 'support/fake_core.dart';
@@ -74,6 +76,67 @@ CatalogMap _stored() {
   return catalog.data;
 }
 
+/// [stored] with a routing profile of [profile] for its subscription.
+CatalogMap _withRoute(
+  CatalogMap stored,
+  CatalogMap profile, [
+  CatalogMap route = const {},
+]) {
+  final catalog = DesktopCatalog(stored, (_, _) async => {}, liveDomain)
+    ..importRouting(
+      jsonEncode({
+        'Name': 'Route',
+        'RemoteDNSType': 'DoH',
+        'DomesticDNSType': 'DoH',
+        ...profile,
+      }),
+      asNew: true,
+    );
+  final parsed = catalog.routes.single;
+  catalog
+    ..deleteRoute(parsed['id']! as String)
+    ..putRoute({...parsed, 'enabled': true, 'id': 'route', ...route})
+    ..assignRouting('source', 'route');
+  return catalog.data;
+}
+
+/// [stored] with a rule to a group of the servers 3 and 5.
+CatalogMap _withPolicy(CatalogMap stored) => {
+  ..._withRoute(stored, const {}, {
+    'policy': {
+      'version': 1,
+      'rules': [
+        for (final action in ['block', 'direct', 'proxy'])
+          {'kind': 'builtin', 'action': action},
+        {
+          'kind': 'custom',
+          'id': 'rule',
+          'domains': ['full:policy.example'],
+          'target': {'kind': 'group', 'groupId': 'group'},
+        },
+      ],
+    },
+  }),
+  'version': catalogVersionV2,
+  'revision': 1,
+  'policyBindings': const <Object?>[],
+  'policyGroups': [
+    {
+      'id': 'group',
+      'name': 'Group',
+      'strategy': 'select',
+      'selectedMemberId': 'a',
+      'members': [
+        for (final (id, node) in [('a', 'node-3'), ('b', 'node-5')])
+          {
+            'id': id,
+            'server': {'subscriptionId': 'source', 'nodeId': node},
+          },
+      ],
+    },
+  ],
+};
+
 final class _Bench {
   // [programs]: a folder with a core and a library, for the store's stamp.
   _Bench({
@@ -82,12 +145,17 @@ final class _Bench {
     Directory? programs,
     String appVersion = '1.0.0',
     this.fresh = false,
+    bool policyGroups = false,
+    Duration? refreshInterval,
   }) : disk = disk ?? {'version': 1, 'committed': stored ?? _stored()} {
     proxy = DesktopProxy(
       corePath: '${programs?.path ?? 'unused'}/core',
       domainPath: '${programs?.path ?? 'unused'}/domain',
       appVersion: appVersion,
+      policyGroupsEnabled: policyGroups,
+      refreshInterval: refreshInterval,
       domainSync: (operation, payload) {
+        onAsk?.call(operation, payload);
         asked.update(operation, (n) => n + 1, ifAbsent: () => 1);
         return liveDomain(operation, payload);
       },
@@ -128,7 +196,13 @@ final class _Bench {
         return {'revision': '${++revision}'};
       },
       startProcess: (_) async => FakeSessionProcess(
-        (_) async => {'success': false, 'error': 'fetch_failed'},
+        (request) async => switch (core?.call(
+          request['method']! as String,
+          catalogMap(request['payload'] ?? const {}),
+        )) {
+          final data? => {'success': true, 'data': data},
+          null => {'success': false, 'error': 'fetch_failed'},
+        },
       ),
     );
   }
@@ -142,6 +216,21 @@ final class _Bench {
   String? refuses;
   var revision = 1, failLoad = false;
   Future<bool> Function(CatalogMap document)? onSave;
+  void Function(String operation, CatalogMap payload)? onAsk;
+  // What the core answers; it fails what has none.
+  CatalogMap? Function(String method, CatalogMap payload)? core;
+
+  /// The provider sends [servers] from now on.
+  void feed(List<CatalogMap> servers) => core = (method, payload) =>
+      switch (method) {
+        'fetchSubscription' => {
+          'url': payload['url'],
+          'body': 'feed',
+          'approvedChain': const <String>[],
+        },
+        'importClientProfiles' => {'profiles': servers},
+        _ => null,
+      };
   late final DesktopProxy proxy;
 
   Future<void> start() async {
@@ -338,8 +427,15 @@ void main() {
     tearDown(() => programs.deleteSync(recursive: true));
 
     // What a run that made one change leaves in the store.
-    Future<CatalogMap> used() async {
-      final bench = _Bench(programs: programs);
+    Future<CatalogMap> used({
+      CatalogMap? stored,
+      bool policyGroups = false,
+    }) async {
+      final bench = _Bench(
+        stored: stored,
+        programs: programs,
+        policyGroups: policyGroups,
+      );
       addTearDown(bench.proxy.dispose);
       await bench.proxy.request('selectNode', {'id': 'node-1'});
       // Each server, before the change and after it, is one compile.
@@ -351,11 +447,13 @@ void main() {
     Future<_Bench> next(
       CatalogMap disk, {
       String appVersion = '1.0.0',
+      bool policyGroups = false,
     }) async {
       final bench = _Bench(
         disk: disk,
         programs: programs,
         appVersion: appVersion,
+        policyGroups: policyGroups,
       );
       addTearDown(bench.proxy.dispose);
       await bench.proxy.request('subscriptions');
@@ -461,6 +559,121 @@ void main() {
         expect(bench.compiled.toSet(), hasLength(_count));
       });
 
+    test('a refresh compiles only the servers that are not as they were', () async {
+      final disk = await used();
+      final feed = [for (var i = 0; i < _count; i++) _server(i)];
+      final same = await next(copyCatalog(disk));
+      same.feed(feed);
+      final revisions = same.revisions;
+      await same.proxy.request('refreshSubscription', {'id': 'source'});
+      expect(same.revisions, revisions);
+      expect(same.compiled, isEmpty);
+
+      final other = await next(copyCatalog(disk));
+      other.feed([...feed]..[7] = _server(7, host: '203.0.113.7'));
+      await other.proxy.request('refreshSubscription', {'id': 'source'});
+      expect(other.compiled.toSet(), hasLength(1));
+      expect(other.revisions, hasLength(_count));
+    });
+
+    // The run after [change] has nothing to compile.
+    Future<void> known(
+      CatalogMap disk,
+      Future<void> Function(_Bench bench) change, {
+      bool policyGroups = false,
+      String appVersion = '1.0.0',
+    }) async {
+      final bench = await next(
+        copyCatalog(disk),
+        policyGroups: policyGroups,
+        appVersion: appVersion,
+      );
+      await change(bench);
+      final after = await next(
+        copyCatalog(bench.disk),
+        policyGroups: policyGroups,
+        appVersion: appVersion,
+      );
+      await after.proxy.request('setNodeFavorite', {
+        'nodeId': 'node-9',
+        'favorite': true,
+      });
+      expect(after.compiled, isEmpty);
+    }
+
+    test('a feed in another order leaves the stamp of the new order', () async {
+      await known(await used(), (bench) async {
+        bench.feed([for (var i = _count; i-- > 0;) _server(i)]);
+        await bench.proxy.request('refreshSubscription', {'id': 'source'});
+        expect(bench.revisions.keys.first, 'node-${_count - 1}');
+      });
+    });
+
+    test('new geofiles under the same rules leave the stamp of the new ones', () async {
+      final stored = _withRoute(_stored(), {
+        'Geositeurl': 'https://lists.test/geosite.dat',
+      }, {'assetRevision': 'a' * 64});
+      await known(await used(stored: stored), (bench) async {
+        bench.core = (method, _) => method != 'prepareRoutingAssets'
+            ? null
+            : {
+                'assetRevision': 'b' * 64,
+                'geofileStatus': 'ready',
+                'reductionStatus': 'disabled',
+                'geofiles': const <Object?>[],
+                'skippedGeodata': const <Object?>[],
+              };
+        await bench.proxy.request('refreshRoutingGeofiles', {'id': 'route'});
+        expect(
+          catalogList(bench.saved['profiles']).single['assetRevision'],
+          'b' * 64,
+        );
+      });
+    });
+
+    for (final (what, method, args) in <(String, String, CatalogMap)>[
+      (
+        'a change that no server reads',
+        'setNodeFavorite',
+        {'nodeId': 'node-4', 'favorite': true},
+      ),
+      (
+        'a change of a server in a group',
+        'setNodeIPPreference',
+        {'nodeId': 'node-3', 'preference': 'ipv6'},
+      ),
+      (
+        'a choice in a group',
+        'selectPolicyMember',
+        {'id': 'group', 'memberId': 'b'},
+      ),
+    ])
+      test('$what under a policy leaves the stamp of its revision', () async {
+        final stored = _withPolicy(_stored());
+        await known(
+          await used(stored: stored, policyGroups: true),
+          policyGroups: true,
+          (bench) async {
+            final before = bench.saved['revision']! as int;
+            await bench.proxy.request(method, args);
+            expect(bench.saved['revision'], greaterThan(before));
+          },
+        );
+      });
+
+    test('a first change after an update that is not saved leaves no old stamp', () async {
+      await known(await used(), appVersion: '1.0.1', (bench) async {
+        bench.onSave = (_) async => true;
+        await expectLater(
+          bench.proxy.request('selectNode', {'id': 'node-2'}),
+          _failsWith('storage_unavailable'),
+        );
+        expect(bench.compiled.toSet(), hasLength(_count));
+        bench.onSave = null;
+        await bench.proxy.request('selectNode', {'id': 'node-2'});
+      });
+    });
+
     test('a change that fails leaves the stamp of what is stored', () async {
       final bench = await next(await used());
       final stamp = bench.disk['compiled'];
@@ -495,6 +708,26 @@ void main() {
       );
       expect(bench.documents, isEmpty);
     });
+  });
+
+  test('a look for what is due asks about each subscription once', () async {
+    final bench = _Bench(refreshInterval: const Duration(milliseconds: 20));
+    addTearDown(bench.proxy.dispose);
+    // The questions of one look come without a pause.
+    final looks = <int>[];
+    var asked = 0;
+    bench.onAsk = (operation, payload) {
+      if (operation != 'subscriptionSchedule' || payload['op'] != 'due') return;
+      if (asked++ == 0)
+        scheduleMicrotask(() {
+          looks.add(asked);
+          asked = 0;
+        });
+    };
+    await bench.proxy.request('subscriptions');
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(looks, isNotEmpty);
+    expect(looks, everyElement(1));
   });
 
   test('an account over 16 MiB is read and saved, and its limit has its own words', () async {

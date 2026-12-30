@@ -289,7 +289,11 @@ void main() {
     // The next look is far away: what one pass leaves waits for it.
     const tick = Duration(milliseconds: 700);
     String url(int i) => '$_url/$i';
-    void Function(DesktopCatalog) sources(int n, {int? failing}) => (catalog) {
+    void Function(DesktopCatalog) sources(
+      int n, {
+      int? failing,
+      CatalogMap failure = const {'failures': 1, 'refreshError': 'fetch_failed'},
+    }) => (catalog) {
       for (var i = 1; i < n; i++)
         catalog.putSource({
           'id': 'source-$i',
@@ -298,11 +302,7 @@ void main() {
           'status': 'ready',
           'url': url(i),
           'nodes': <Object?>[],
-          if (i == failing) ...{
-            'failures': 1,
-            'refreshError': 'fetch_failed',
-            'nextRefreshAt': 1,
-          },
+          if (i == failing) ...{...failure, 'nextRefreshAt': 1},
         });
     };
     int fresh(_Bench b) => catalogList(b.stored()['subscriptions'])
@@ -358,6 +358,46 @@ void main() {
       expect(
         [for (final one in b.downloads) one.payload['url']],
         [_url, url(2), url(3), url(1)],
+      );
+    });
+
+    test('one that its provider refused for good is asked after the others', () async {
+      final b = await bench(
+        catalog: sources(
+          4,
+          failing: 1,
+          failure: {
+            'status': 'failed',
+            'failures': 0,
+            'refreshError': 'authentication_failed',
+          },
+        ),
+        refreshInterval: tick,
+      );
+      for (var n = 0; n < 4; n++) (await b.download(n)).complete(_feed());
+      expect(
+        [for (final one in b.downloads) one.payload['url']],
+        [_url, url(2), url(3), url(1)],
+      );
+    });
+
+    test('one whose result could not be kept is asked after the others', () async {
+      final b = await bench(catalog: sources(3), refreshInterval: tick);
+      final first = await b.download(0);
+      b.onSave = () async => throw StateError('disk full');
+      first.complete(_feed());
+      await waitUntil(() => b.notices.isNotEmpty);
+      b.onSave = null;
+      for (var n = 1; n < 3; n++) (await b.download(n)).complete(_feed());
+      await waitUntil(() => fresh(b) == 2);
+      // Its retry time is not here yet.
+      await Future<void>.delayed(tick * 2);
+      expect(b.downloads, hasLength(3));
+      b.ahead = const Duration(days: 3);
+      for (var n = 3; n < 6; n++) (await b.download(n)).complete(_feed());
+      expect(
+        [for (final one in b.downloads.skip(3)) one.payload['url']],
+        [url(1), url(2), _url],
       );
     });
 

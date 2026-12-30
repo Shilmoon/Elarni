@@ -933,11 +933,7 @@ extension _ProxyCatalog on DesktopProxy {
       candidate.validate();
       _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
-      final (
-        :beforeSemantics,
-        :candidateSemantics,
-        :stamp,
-      ) = await _semantics(
+      final (:beforeSemantics, :candidateSemantics) = await _semantics(
         before,
         candidate,
         // Two servers may compile to the same config.
@@ -974,6 +970,17 @@ extension _ProxyCatalog on DesktopProxy {
       if (candidate.isV2 && candidate.revision == before.revision) {
         candidate.bumpRevision();
       }
+      final stamp = _stampAfter(
+        beforeSemantics,
+        // The revisions are among what the servers under a policy compile from.
+        revised.isEmpty &&
+                (candidate.revision == before.revision ||
+                    candidateSemantics.values.every(
+                      (node) => node.dependencyKey.isEmpty,
+                    ))
+            ? candidateSemantics
+            : _compileTexts(candidate, _semanticsPass),
+      );
       // What cannot be told of must fail the change while nothing is saved.
       reply?.call(candidate);
       final sameAssets =
@@ -1100,7 +1107,9 @@ extension _ProxyCatalog on DesktopProxy {
       // intact before the running tunnel changes, so a failure from there to
       // the save below leaves the prior state recoverable. A change that leaves
       // the tunnel alone is one atomic save.
-      if (restart || selection != null && wasConnected) {
+      if (restart ||
+          wasConnected &&
+              _runningMember(candidate, selection?['id']) != null) {
         final Object pendingJournal = journalKind != null || candidate.isV2
             ? <String, Object?>{
                 'kind':
@@ -1445,12 +1454,12 @@ extension _ProxyCatalog on DesktopProxy {
   // earlier one of the same app when the store's stamp says so. Without that
   // the first pass compiles them all, so a stored server that this app refuses
   // still fails it. [_Semantics.compiled] of one left out is null in both, as
-  // the same inputs compile to the same config. The new stamp is [candidate]'s.
+  // the same inputs compile to the same config. From then on the stamp in use
+  // is that of [before].
   Future<
     ({
       Map<String, _Semantics> beforeSemantics,
       Map<String, _Semantics> candidateSemantics,
-      String? stamp,
     })
   >
   _semantics(
@@ -1461,21 +1470,21 @@ extension _ProxyCatalog on DesktopProxy {
     final pass = ++_semanticsPass;
     final was = _compileTexts(before, pass),
         now = _compileTexts(candidate, pass);
-    final known =
-        _allCompiled ||
-        _compiledStamp != null && _compiledStamp == _stampOf(was);
+    final stamp = _allCompiled ? _compiledStamp : _stampOf(was);
+    final known = _allCompiled || stamp != null && stamp == _compiledStamp;
     final changed = {
       for (final MapEntry(key: id, value: node) in now.entries)
         if (!node.reads(was[id])) id,
     };
     await _digest(before, was, known ? changed : {...was.keys}, pass);
+    _allCompiled = true;
+    _compiledStamp = stamp;
     await _digest(
       candidate,
       now,
       known ? changed.union(checked) : {...now.keys},
       pass,
     );
-    _allCompiled = true;
     if (known)
       for (final id in checked.difference(changed))
         was[id]?.compiled = now[id]?.compiled;
@@ -1484,13 +1493,27 @@ extension _ProxyCatalog on DesktopProxy {
       entries.removeWhere((_, entry) => entry.pass < pass - 1);
       return entries.isEmpty;
     });
-    return (
-      beforeSemantics: was,
-      candidateSemantics: now,
-      stamp: changed.isEmpty && was.length == now.length && known
-          ? _compiledStamp ?? _stampOf(now)
-          : _stampOf(now),
-    );
+    return (beforeSemantics: was, candidateSemantics: now);
+  }
+
+  // The stamp of the servers in [now], given those of the catalog in use,
+  // whose stamp holds when nothing in it changed, their order included.
+  String? _stampAfter(
+    Map<String, _Semantics> was,
+    Map<String, _Semantics> now,
+  ) {
+    final before = was.entries.iterator;
+    return was.length == now.length &&
+            now.entries.every(
+              (node) =>
+                  before.moveNext() &&
+                  before.current.key == node.key &&
+                  before.current.value.assetRevision ==
+                      node.value.assetRevision &&
+                  node.value.reads(before.current.value),
+            )
+        ? _compiledStamp
+        : _stampOf(now);
   }
 
   // One digest of everything the servers in [nodes] compile from and of the
@@ -1860,6 +1883,16 @@ extension _ProxyCatalog on DesktopProxy {
         : null;
   }
 
+  // The slot that the running tunnel has for the member chosen in the group
+  // [id] of [catalog], if the tunnel uses that group and it can be chosen in.
+  int? _runningMember(DesktopCatalog catalog, Object? id) {
+    final group = _runningPolicySlotMap[id];
+    if (group == null || group.strategy != 'select') return null;
+    return group.memberSlots[catalog.policyGroups
+        .where((group) => group['id'] == id)
+        .firstOrNull?['selectedMemberId']];
+  }
+
   /// Gives the running group of [selection] the member chosen in [candidate]; null when this tunnel has no such group
   /// or member.
   Future<({int group, int member, CatalogMap? undo})?> _switchPolicyMember(
@@ -1869,12 +1902,9 @@ extension _ProxyCatalog on DesktopProxy {
   ) async {
     final id = selection['id']! as String;
     final group = _runningPolicySlotMap[id];
-    int? chosen(DesktopCatalog catalog) =>
-        group?.memberSlots[catalog.policyGroups
-            .where((group) => group['id'] == id)
-            .firstOrNull?['selectedMemberId']];
-    final member = chosen(candidate), previous = chosen(before);
-    if (group == null || group.strategy != 'select' || member == null) {
+    final member = _runningMember(candidate, id),
+        previous = _runningMember(before, id);
+    if (group == null || member == null) {
       if (selection['expectedGroupGeneration'] == null) return null;
       throw desktopError('policy_revision_conflict');
     }
