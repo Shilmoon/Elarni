@@ -171,8 +171,9 @@ internal fun waitStrip(waiting: Flow<Boolean>, runs: Flow<Boolean>, after: Long 
     }
 }.distinctUntilChanged()
 
-// Up to two probes share an SNI, so 8 servers that share one take at most four probe timeouts.
-private const val CONNECTED_TEST_BATCH = 24
+// 32 servers start at once and the next 32 within a second ([ProbePlaces]), so a part of servers that share nothing takes at most
+// a second more than one probe timeout. Up to two probes share an SNI, so 8 servers that share one take at most four timeouts.
+private const val CONNECTED_TEST_BATCH = 64
 private const val CONNECTED_TEST_SHARED = 8
 private const val CRASH_RESTORE_MS = 10 * 60_000L
 

@@ -1758,7 +1758,7 @@ class AndroidE2E {
     // A test holds the lock that failover needs, so while connected it lets go of it after each part.
     @Test fun e_aTestWhileConnectedGoesInPartsOfTheServersAsTheyAreThen() {
         val pool = Executors.newSingleThreadExecutor()
-        try { whileConnected(count = 40, shared = 16) { _, source, move ->
+        try { whileConnected(count = 80, shared = 16) { _, source, move ->
             /** How many servers had their result each time another command got its turn. The first one moves the last 16. */
             fun turns(ids: List<String>?): List<Int> {
                 val before = repo.state.value.pings
@@ -1768,29 +1768,29 @@ class AndroidE2E {
                 move()
                 val turns = mutableListOf(done())
                 while (!test.isDone) { call("read"); turns += done() }
-                assertEquals(40, test.get().getJSONArray("results").length())
+                assertEquals(80, test.get().getJSONArray("results").length())
                 return turns.distinct()
             }
             val named = turns(snapshot().nodes.map { it.getString("id") })
             val whole = turns(null)
-            // 24 with an address each, then no more than eight that share one: two of those run at a time.
-            assertEquals(mapOf("named" to listOf(24, 32, 40), "whole" to listOf(24, 32, 40)), mapOf("named" to named, "whole" to whole))
+            // 64 with an address each, then no more than eight that share one: two of those run at a time.
+            assertEquals(mapOf("named" to listOf(64, 72, 80), "whole" to listOf(64, 72, 80)), mapOf("named" to named, "whole" to whole))
         } } finally { pool.shutdownNow() }
     }
     @Test fun e_aCancelBetweenTwoPartsOfATestEndsIt() {
         val pool = Executors.newFixedThreadPool(2)
-        try { whileConnected(count = 30, shared = 0) { feed, source, move ->
+        try { whileConnected(count = 80, shared = 0) { feed, source, move ->
             val test = testing(pool, source, snapshot().nodes.map { it.getString("id") })
             ui.waitUntil(10_000) { repo.state.value.busy }
             // The refresh waits for the first part, and its slow download keeps the second waiting while Cancel comes.
             feed.stall = 1500; val requests = feed.requests.get()
             val refresh = pool.submit { runCatching(move) }
             ui.waitUntil(10_000) { feed.requests.get() > requests }
-            assertEquals(24, repo.state.value.pings.size)
+            assertEquals(64, repo.state.value.pings.size)
             repo.cancel()
             refresh.get(15, java.util.concurrent.TimeUnit.SECONDS)
             assertEquals("cancelled", expectFailure { try { test.get(30, java.util.concurrent.TimeUnit.SECONDS) } catch (error: java.util.concurrent.ExecutionException) { throw error.cause!! } })
-            assertEquals("No server of the next part starts", 24, repo.state.value.pings.size)
+            assertEquals("No server of the next part starts", 64, repo.state.value.pings.size)
         } } finally { pool.shutdownNow() }
     }
     @Test fun e_testingEveryServerOfAFullCatalog() {

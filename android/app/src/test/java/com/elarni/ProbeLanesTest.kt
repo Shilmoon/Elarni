@@ -98,19 +98,19 @@ class ProbeLanesTest {
     @Test fun aPartOfAConnectedTestIsBoundedAlsoWhereServersShareAName() {
         fun parts(ids: List<String>, size: Int, together: Int, keys: (String) -> Set<String>) =
             generateSequence(ids) { left -> left.drop(ProbeLanes.part(left, size, together, keys).size) }.takeWhile { it.isNotEmpty() }.map { ProbeLanes.part(it, size, together, keys) }.toList()
-        val ids = (1..60).map { "n$it" }
-        assertEquals(listOf(24, 24, 12), parts(ids, 24, 8) { setOf(it) }.map { it.size })
+        val ids = (1..150).map { "n$it" }
+        assertEquals(listOf(64, 64, 22), parts(ids, 64, 8) { setOf(it) }.map { it.size })
         // Two of one name run at a time: more than eight in a part would hold the lock for more than four timeouts.
-        assertEquals(listOf(8, 8, 8, 8, 8, 8, 8, 4), parts(ids, 24, 8) { setOf("one") }.map { it.size })
-        val mixed = parts(ids, 24, 8) { id -> setOf(id, if (id.drop(1).toInt() % 2 == 0) "even" else id) }
+        assertEquals(List(18) { 8 } + 6, parts(ids, 64, 8) { setOf("one") }.map { it.size })
+        val mixed = parts(ids, 64, 8) { id -> setOf(id, if (id.drop(1).toInt() % 2 == 0) "even" else id) }
         assertEquals(ids, mixed.flatten())
         assertTrue(mixed.all { part -> part.count { it.drop(1).toInt() % 2 == 0 } <= 8 })
         // Each shares a name with the one before and an address with the next: all of them wait for each other.
-        assertTrue(parts(ids, 24, 8) { id -> id.drop(1).toInt().let { setOf("${it - 1}", "$it") } }.all { it.size <= 8 })
+        assertTrue(parts(ids, 64, 8) { id -> id.drop(1).toInt().let { setOf("${it - 1}", "$it") } }.all { it.size <= 8 })
         // Two groups that a server joins count as one.
-        assertEquals(listOf(8, 3), parts((1..11).map { "n$it" }, 24, 8) { id ->
+        assertEquals(listOf(8, 3), parts((1..11).map { "n$it" }, 64, 8) { id ->
             when (val i = id.drop(1).toInt()) { in 1..4 -> setOf("a"); in 5..8 -> setOf("b"); 9 -> setOf("a", "b"); else -> setOf("$i") } }.map { it.size })
-        assertEquals(emptyList<List<String>>(), parts(emptyList(), 24, 8) { emptySet() })
+        assertEquals(emptyList<List<String>>(), parts(emptyList(), 64, 8) { emptySet() })
     }
 
     private fun loadFixture() = fixture("probe_schedule.json").also { assertEquals(1, it.getInt("schemaVersion")) }
