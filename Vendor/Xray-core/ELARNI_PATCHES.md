@@ -307,6 +307,13 @@ and a path that ends with `/` for the whole folder.
   are keyed by the version of the asset, so a swapped file is read again. The IP matcher keeps the
   order of the addresses it filters and does not lose one when coarse and fine prefixes are mixed.
   Test: `common/geodata/{asset_cache,ip_matcher_regression}_test.go`.
+- `common/geodata/{geodat_loader,ip_matcher}.go`,
+  `common/geodata/strmatcher/{collect,indexmatcher_mph,valuematcher_mph}.go`: upstream forces a
+  garbage collection two or three times for every matcher, to keep the peak of the memory low. Each
+  goes through all that the process holds, so 2,000 rules of one address each took 4.5 s to start.
+  `strmatcher.CollectGarbage` collects at the same places, but only when the process has allocated
+  1 MiB since it last did, on iOS 64 KiB, where 1 MiB raised the peak of a reload. Test:
+  `common/geodata/collect_test.go`.
 
 ## Outbound handlers and server health
 
