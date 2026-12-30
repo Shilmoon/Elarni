@@ -810,7 +810,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** The servers the running core's start carries over XDNS ([xdnsServers]); empty while none runs. */
     @Volatile private var xdnsServers: Set<String> = emptySet()
     /** Which servers' own profiles are DNS tunnels, read once per configuration revision. */
-    val dnsTunnels = DnsTunnels { config -> Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints") }
+    val dnsTunnels = DnsTunnels { config -> if (DnsTunnels.masked(config)) Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints") else emptyList() }
     /** Whether no check through the running core says anything of server [id] of [catalog] ([Companion.uncheckable]). Such a
      *  check does not name the outbound it takes, so Direct or another outbound may answer it: [id]'s health stays unchecked. */
     fun uncheckable(catalog: Catalog, id: String) = running && uncheckable(xdnsServers, coreRevisions, id, catalog, dnsTunnels)
@@ -1572,6 +1572,16 @@ class Lookups(private val queries: Map<String, Future<List<InetAddress>>>) {
  *  ([endpoints]) reports it, on the outbound the summary describes ([Catalog.summaryOutbound]). A server is read once per
  *  configuration revision, never in Compose or at each publication, and nothing the catalog says of it counts. */
 class DnsTunnels(private val endpoints: (JSONObject) -> List<JSONObject>) {
+    companion object {
+        /** Whether an outbound of [config] has a mask that names XDNS. Without one profileEndpoints reports no resolver, and
+         *  asking it for each server took most of the time to open a large catalog. The rest of the XDNS grammar stays its
+         *  matter. Keys and the name count in any case, as there; ignoreCase also takes the long s and the Kelvin sign. */
+        fun masked(config: JSONObject): Boolean = config.optJSONArray("outbounds")?.let { outbounds -> (0 until outbounds.length()).any { index ->
+            values(outbounds.opt(index), "streamSettings").flatMap { values(it, "finalmask") }.any { it.toString().contains("xdns", ignoreCase = true) }
+        } } == true
+        private fun values(of: Any?, key: String): List<Any> =
+            (of as? JSONObject)?.run { keys().asSequence().filter { it.equals(key, ignoreCase = true) }.map(::get).toList() }.orEmpty()
+    }
     private var known = HashMap<String, Boolean>()
     private fun key(node: JSONObject) = node.string("id") + "\n" + node.string("configurationRevision", node.string("id"))
     /** Whether [node], at its current revision, is one; an unreadable profile is none. */

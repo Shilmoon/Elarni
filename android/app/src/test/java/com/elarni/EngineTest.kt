@@ -2017,6 +2017,26 @@ class EngineTest {
         assertEquals(5, reads.size)
     }
 
+    // The domain library is asked only about a configuration with such a mask: whatever it reports a resolver for has one,
+    // in any spelling it takes, and no ordinary configuration costs a call.
+    @Test fun everyConfigurationWithAResolverIsAskedAbout() {
+        fun resolvers(config: JSONObject) = try { Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints").count { Engine.xdnsResolver(it) } } catch (_: AppFailure) { 0 }
+        val cases = JSONObject(repoFile("Vendor/libXray/share/testdata/xdns_cases.json").readText()).getJSONArray("cases").objects()
+        val spellings = listOf<(String) -> String>({ it }, { it.replace("\"xdns\"", "\"XDNS\"") }, { it.replace("\"streamSettings\"", "\"STREAMSETTINGS\"") },
+            { it.replace("\"finalmask\"", "\"FinalMask\"") }, { it.replace("\"streamSettings\"", "\"\u017ftreamSettings\"") },
+            { it.replace("\"finalmask\"", "\"finalma\u017f\u212a\"") }, { it.replace("\"xdns\"", "\"xdn\u017f\"") }, { it.replace("\"xdns\"", "\"\\u0078dns\"") })
+        val found = IntArray(spellings.size)
+        for (case in cases) spellings.forEachIndexed { index, spell ->
+            val config = try { JSONObject(spell(case.getString("raw"))) } catch (_: org.json.JSONException) { return@forEachIndexed }
+            if (resolvers(config) > 0) { found[index]++; assertTrue("$index ${case.getString("name")}", DnsTunnels.masked(config)) }
+        }
+        assertTrue(found.toList().toString(), found[0] > 0 && found.last() == found[0])
+        for (plain in listOf(profile("vless"), JSONObject(), obj("outbounds" to "xdns"), obj("remarks" to "xdns", "outbounds" to JSONArray(listOf(
+            obj("tag" to "xdns", "streamSettings" to obj("network" to "kcp", "finalmask" to obj("udp" to JSONArray(listOf(obj("type" to "mkcp-aes128gcm")))))), "xdns"))))) {
+            assertFalse(plain.toString(), DnsTunnels.masked(plain)); assertEquals(0, resolvers(plain))
+        }
+    }
+
     // A check through the running core says nothing of a selection whose own profile is a DNS tunnel, nor of a server the core
     // carries over XDNS, whatever revision the catalog holds now, though the core started with that server at that revision.
     @Test fun aSelectionTheCoreDoesNotRunOverXdnsIsUncheckableByItsOwnProfile() {
