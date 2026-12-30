@@ -167,6 +167,60 @@ func TestLinuxProbeConfigRejectsMismatchedProxyAndDirectPrimaryOutbounds(t *test
 	}
 }
 
+// The compiler leads a test to the server it chose, which need not be the first outbound: the probe tests that
+// one, and still refuses to test Direct.
+func TestLinuxProbeConfigTestsTheServerTheCompilerLeadsTo(t *testing.T) {
+	const guard = `{"type":"field","inboundTag":["elarni-socks"],"ip":["192.0.2.0/30"],"outboundTag":"elarni-block"}`
+	const lead = `{"type":"field","network":"tcp,udp","inboundTag":["elarni-socks"],`
+	for _, tc := range []struct{ name, first, lead, want string }{
+		{"another server", "vless", lead + `"outboundTag":"two"}`, "two"},
+		{"a server after Direct", "freedom", lead + `"outboundTag":"two"}`, "two"},
+		{"a balancer", "freedom", lead + `"balancerTag":"pool"}`, "two"},
+		{"Direct", "vless", lead + `"outboundTag":"direct"}`, ""},
+		{"no such outbound", "vless", lead + `"outboundTag":"gone"}`, ""},
+		{"a list of sites", "vless", `{"type":"field","inboundTag":["elarni-socks"],"domain":["a.example"],"outboundTag":"two"}`, "one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"inbounds":[{"tag":"elarni-socks","protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[` +
+				`{"tag":"one","protocol":"` + tc.first + `","settings":{}},` +
+				`{"tag":"two","protocol":"vless","settings":{},"streamSettings":{"sockopt":{"dialerProxy":"hop"}}},` +
+				`{"tag":"hop","protocol":"trojan","settings":{}},{"tag":"direct","protocol":"freedom"},{"tag":"elarni-block","protocol":"blackhole"}],` +
+				`"routing":{"balancers":[{"tag":"pool","selector":["elarni-exact:two","elarni-exact:hop"]}],"rules":[` + guard + `,` + tc.lead + `]}}`
+			text, _, err := linuxProbeConfig(raw, "socks5://127.0.0.1:10890")
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("accepted: %s", text)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config struct {
+				Outbounds []struct{ Tag, Protocol string } `json:"outbounds"`
+				Routing   struct {
+					Balancers []any                          `json:"balancers"`
+					Rules     []struct{ OutboundTag string } `json:"rules"`
+				} `json:"routing"`
+			}
+			if err := json.Unmarshal([]byte(text), &config); err != nil {
+				t.Fatal(err)
+			}
+			if len(config.Routing.Rules) != 1 || config.Routing.Rules[0].OutboundTag != tc.want || len(config.Routing.Balancers) != 0 {
+				t.Fatalf("routing: %+v", config.Routing)
+			}
+			if config.Outbounds[0].Tag != tc.want {
+				t.Fatalf("outbounds: %+v", config.Outbounds)
+			}
+			for _, outbound := range config.Outbounds {
+				if outbound.Protocol == "freedom" || tc.want == "two" && outbound.Tag == "one" {
+					t.Fatalf("an outbound the server does not need stayed: %+v", config.Outbounds)
+				}
+			}
+		})
+	}
+}
+
 func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t *testing.T) {
 	// Duplicate tag shadowing the primary proxy with a secondary freedom outbound must be rejected.
 	duplicate := `{"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":10890}],` +

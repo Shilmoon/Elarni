@@ -669,6 +669,7 @@ or owns a tunnel through a privileged copy of itself.
   bypass the tunnel, with limits on their number and memory. It serves only the cores of the app
   that started the supervisor, known by their parent process, its start time and their program; any
   other program is denied and probes by itself. Its deadlines grow with the samples of a probe.
+  It tests the server that the compiler's rule for the test's listener names, not always the first.
   Test: `cmd/elarni-core/{probe_linux,probe_caller_linux,probe_deadlines}_test.go`.
 - `cmd/elarni-core/platform_linux.go`: the encrypted catalog on Linux, recording directories and the
   lookup of system tools in fixed root-owned places, never through PATH. Test:
