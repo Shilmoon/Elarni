@@ -97,6 +97,11 @@ final class ElarniRoutingEditorUITests: XCTestCase {
 
     // The Rules card opens the editor on its Rules tab.
     element("routing.step.rules.open").tap()
+    // It shows every rule, also those the page folds into "N more" on a narrow iPhone.
+    for rule in ["domain:ru", "geosite:category-ru", "full:intranet.example"] {
+      let chip = app.buttons["routing.editor.chip.direct.\(rule)"]
+      XCTAssertTrue(chip.waitForExistence(timeout: 5), "\(rule) is not in the editor")
+    }
     let addDirect = app.buttons["routing.editor.add.direct"]
     func addToDirect() {
       reach(addDirect)
