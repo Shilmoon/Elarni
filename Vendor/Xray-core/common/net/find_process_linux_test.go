@@ -657,6 +657,49 @@ func TestLinuxSharedSocketKeepsItsOwner(t *testing.T) {
 	awaitLookup(t, findAsync("udp", srcPort, peerPort), want)
 }
 
+// The first lookup of a batch takes others along. It returns with its own answer, not with theirs.
+func TestLinuxFirstLookupDoesNotWaitForItsBatch(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPID, childTCP, _ := socketChild(t, executable, listener.Addr().String())
+	own := loopbackConns(t, 1)[0]
+	setRecentOwners(t, strconv.Itoa(os.Getpid()))
+	childReached, childWalk := make(chan struct{}), make(chan struct{})
+	reachChild, unblockChild := sync.OnceFunc(func() { close(childReached) }), sync.OnceFunc(func() { close(childWalk) })
+	readLink = func(path string) (string, error) {
+		if strings.HasPrefix(path, "/proc/"+strconv.Itoa(childPID)+"/fd/") {
+			reachChild()
+			<-childWalk
+		}
+		return os.Readlink(path)
+	}
+	t.Cleanup(func() { readLink = os.Readlink })
+	t.Cleanup(unblockChild)
+
+	// The child's lookup is queued already when this program's starts the batch.
+	reading := func(is bool) {
+		lookups.Lock()
+		lookups.reading = is
+		lookups.Unlock()
+	}
+	reading(true)
+	other := findAsync("tcp", childTCP, port(listener.Addr()))
+	awaitQueued(t, 1)
+	reading(false)
+	first := findAsync("tcp", port(own.LocalAddr()), port(own.RemoteAddr()))
+	awaitSignal(t, childReached, "the walk through the child")
+	awaitLookup(t, first, os.Getpid())
+	unblockChild()
+	awaitLookup(t, other, childPID)
+}
+
 // On one CPU a short lookup ends before the next of its burst runs. They still share their walks.
 func TestLinuxBurstSharesItsWalksOnOneCPU(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))

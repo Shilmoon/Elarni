@@ -274,7 +274,11 @@ func lookupSocket(q *socketQuery) {
 		batch := lookups.next
 		lookups.next = nil
 		lookups.Unlock()
-		runLookups(batch)
+		if len(batch) == 1 {
+			runLookups(batch)
+		} else {
+			go runLookups(batch) // this lookup must not wait for the others
+		}
 	}
 	<-q.done
 }
