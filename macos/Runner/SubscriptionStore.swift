@@ -295,7 +295,7 @@ final class SubscriptionStore {
 
   private var catalog: SubscriptionCatalog
   // A join or restore must not replace edits saved while the helper was running.
-  private var catalogRevision: UInt64 = 0
+  private(set) var catalogRevision: UInt64 = 0
   // Tracks durable catalog edits that can invalidate an in-flight refresh candidate
   // (excluding concurrent selection/metadata updates explicitly merged at publication): those of
   // the whole catalog, and those of one subscription, which leave the others' candidates valid.
@@ -2057,12 +2057,12 @@ final class SubscriptionStore {
   }
 
   func configurationRevision(nodeID: String) throws -> String {
-    guard let node = catalog.subscriptions.flatMap(\.nodes).first(where: { $0.id == nodeID }) else { throw SubscriptionError.notFound }
-    return try nodeRevision(node)
-  }
-
-  private func nodeRevision(_ node: SubscriptionNode) throws -> String {
-    try nodeRevision(node, scope: revisionScope(subscriptionID: subscriptionID(nodeID: node.id), context: previewContext()))
+    // A server test asks this several times for each server: nothing here copies the servers.
+    for record in catalog.subscriptions {
+      guard let index = record.nodes.firstIndex(where: { $0.id == nodeID }) else { continue }
+      return try nodeRevision(record.nodes[index], scope: revisionScope(subscriptionID: record.id, context: previewContext()))
+    }
+    throw SubscriptionError.notFound
   }
 
   /// What a server's revision covers besides the server, the same for every server of a subscription:
@@ -2137,6 +2137,32 @@ final class SubscriptionStore {
       $0.lastSuccessRevision = revision
       $0.lastSuccessSession = session
     }
+  }
+
+  /// `recordSuccess` for the answers of a test of many servers, in one save of the catalog.
+  func recordSuccesses(_ answers: [(nodeID: String, revision: String, at: Date)]) throws {
+    var places: [String: (subscription: Int, node: Int)] = [:]
+    for (index, record) in catalog.subscriptions.enumerated() {
+      for (position, node) in record.nodes.enumerated() { places[node.id] = (index, position) }
+    }
+    let previous = catalog, context = previewContext()
+    var scopes: [Int: RevisionScope] = [:], changed = Set<Int>()
+    for answer in answers {
+      guard let place = places[answer.nodeID] else { continue }
+      let node = catalog.subscriptions[place.subscription].nodes[place.node]
+      let scope = try scopes[place.subscription]
+        ?? revisionScope(subscriptionID: catalog.subscriptions[place.subscription].id, context: context)
+      scopes[place.subscription] = scope
+      guard try nodeRevision(node, scope: scope) == answer.revision else { continue }
+      catalog.subscriptions[place.subscription].nodes[place.node].lastSuccessAt = answer.at
+      catalog.subscriptions[place.subscription].nodes[place.node].lastSuccessRevision = answer.revision
+      catalog.subscriptions[place.subscription].nodes[place.node].lastSuccessSession = nil
+      changed.insert(place.subscription)
+    }
+    guard !changed.isEmpty else { return }
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
+    // A refresh under way of another subscription goes on.
+    for index in changed { subscriptionEditRevisions[catalog.subscriptions[index].id, default: 0] &+= 1 }
   }
 
   /// The compile of a stored server, nil for a Telegram proxy, which has none.

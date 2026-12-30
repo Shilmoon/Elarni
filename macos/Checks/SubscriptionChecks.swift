@@ -2828,6 +2828,14 @@ struct SubscriptionChecks {
     try expect(store.outboundRef(nodeID: nodeID) == profileRef && node(store)["lastSuccessCurrent"] as? Bool == true,
       "a refresh that changed only the profile's meta replaced the stored secret and its health")
     print("PASS a refresh the shared merge finds unchanged keeps the stored secret and its health")
+    let answered = Date(timeIntervalSince1970: 1_800_000_000)
+    try store.recordSuccesses([(nodeID, "a revision of before", answered), ("gone", "any", answered)])
+    try expect(node(store)["lastSuccessAt"] as? Double != 1_800_000_000, "an answer of a changed server was recorded")
+    try store.recordSuccesses([("gone", "any", answered), (nodeID, store.configurationRevision(nodeID: nodeID), answered)])
+    store = try openStore()
+    try expect(node(store)["lastSuccessAt"] as? Double == 1_800_000_000 && node(store)["lastSuccessCurrent"] as? Bool == true,
+      "a batch of answers was not saved with their own times")
+    print("PASS a batch of answers saves those whose server is still the one that was tested")
     // The tunnel plan names the outbound's secret, so a kept reference keeps the running tunnel.
     try await mode("reality_0a1b")
     _ = try await store.refresh(id: id)

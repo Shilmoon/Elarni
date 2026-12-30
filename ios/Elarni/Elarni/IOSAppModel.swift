@@ -94,6 +94,10 @@ final class IOSAppModel {
   @ObservationIgnored private var remindersTask: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
+  /// Answers of the running test of many servers that are not in the catalog yet, for at most a second: a save writes
+  /// the whole catalog.
+  @ObservationIgnored private var unsavedAnswers: [(nodeID: String, revision: String, at: Date)] = []
+  @ObservationIgnored private var answersTimer: Task<Void, Never>?
   @ObservationIgnored let probeStarts = ProbeStartSpacing()
   @ObservationIgnored var probeNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   @ObservationIgnored var probeSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
@@ -649,6 +653,7 @@ final class IOSAppModel {
     maintenance?.cancel(); maintenance = nil
     trafficTask?.cancel(); trafficTask = nil; traffic.reset()
     guard active else {
+      try? saveAnswers()
       refreshAllStopped = true
       store?.cancelRefreshes(); store?.routing.cancelManagedRefreshes(); probeTask?.cancel()
       commands.invalidateAutomatic()
@@ -3418,6 +3423,7 @@ final class IOSAppModel {
         let mode = self.preferences.probeMode
         let intentRevision = self.commands.revision
         self.testingIDs = Set(eligible.map(\.id))
+        defer { do { try self.saveAnswers() } catch { self.show(error) } }
         enum BulkProbeEvent {
           case result(String, ProbeResult)
           case laneReady
@@ -3435,7 +3441,7 @@ final class IOSAppModel {
               try Task.checkCancellation()
               let result: ProbeResult
               do {
-                let delay = try await self.probe(node, mode: mode)
+                let delay = try await self.measure(node, mode: mode, together: true).delay
                 result = ProbeResult(milliseconds: delay, status: "Passed", revision: node.revision, date: Date(), mode: mode)
               } catch is CancellationError { throw CancellationError() }
               catch AutomationFailure.staleContext { throw AutomationFailure.staleContext }
@@ -3506,6 +3512,14 @@ final class IOSAppModel {
       }
       if !checked { exitFailures.insert(node.id) }
     }
+  }
+
+  /// Saves the answers a test holds. One that cannot be saved is tried again with the next ones.
+  private func saveAnswers() throws {
+    answersTimer?.cancel(); answersTimer = nil
+    guard !unsavedAnswers.isEmpty else { return }
+    try catalog().recordSuccesses(unsavedAnswers)
+    unsavedAnswers = []
   }
 
   func cancelTests() { probeTask?.cancel() }
@@ -3585,7 +3599,7 @@ final class IOSAppModel {
   }
 
   private func measure(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil, expectedPlan: Data? = nil,
-                       trace: Bool = false, samples: Int? = nil, deadline: Double? = nil, space: Bool = false,
+                       trace: Bool = false, samples: Int? = nil, deadline: Double? = nil, space: Bool = false, together: Bool = false,
                        validate: (() throws -> Void)? = nil) async throws -> (delay: Int, exit: [String: Any]?, delays: [Double]) {
     let store = try catalog()
     let revision = try store.configurationRevision(nodeID: node.id)
@@ -3627,7 +3641,17 @@ final class IOSAppModel {
     }
     try Task.checkCancellation()
     guard commands.revision == intentRevision, try store.configurationRevision(nodeID: node.id) == revision else { throw AutomationFailure.staleContext }
-    if !["tcp", "icmp"].contains(mode) { try store.recordSuccess(nodeID: node.id, revision: revision) }
+    if !["tcp", "icmp"].contains(mode) {
+      if together {
+        unsavedAnswers.append((node.id, revision, Date()))
+        if answersTimer == nil {
+          answersTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            try? self?.saveAnswers()
+          }
+        }
+      } else { try store.recordSuccess(nodeID: node.id, revision: revision) }
+    }
     return (delay, exit, delays)
   }
 

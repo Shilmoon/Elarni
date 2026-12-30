@@ -1912,6 +1912,8 @@ struct NativeControlChecks {
       ("published a refresh", { _ = try await store.refresh(id: other.subscription) }, { group(other.subscription)["status"] as? String == "ready" }),
       ("recorded a success", { try store.recordSuccess(nodeID: other.node, revision: store.configurationRevision(nodeID: other.node), session: "s") },
         { node(other.subscription)["lastSuccessAt"] != nil }),
+      ("recorded a test's answers", { try store.recordSuccesses([(other.node, store.configurationRevision(nodeID: other.node), Date(timeIntervalSince1970: 9))]) },
+        { node(other.subscription)["lastSuccessAt"] as? Double == 9 }),
       ("renamed a server", { _ = try store.renameNode(id: other.node, name: "Meanwhile") },
         { node(other.subscription)["name"] as? String == "Meanwhile" }),
       ("lost a server", { _ = try store.deleteNodes(ids: [leaving]) }, { !store.nodeIDs(subscriptionID: two).contains(leaving) }),
@@ -1929,6 +1931,11 @@ struct NativeControlChecks {
     do {
       _ = try await store.refresh(id: mine.subscription)
       failures.append("a success recorded for the subscription's own server did not discard its older refresh")
+    } catch is CancellationError {}
+    meanwhile = { try store.recordSuccesses([(mine.node, store.configurationRevision(nodeID: mine.node), Date())]) }
+    do {
+      _ = try await store.refresh(id: mine.subscription)
+      failures.append("answers recorded for the subscription's own server did not discard its older refresh")
     } catch is CancellationError {}
     guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
     print("PASS a refresh is discarded for an edit of its own subscription only")

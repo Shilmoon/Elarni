@@ -8182,6 +8182,50 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
   }
 
+  /// A proxy test of many servers saves its answers together, not the whole catalog for each: what was measured is still
+  /// saved a second later when the app is ended, and at once when it leaves the screen or the test is cancelled.
+  func testServerTestSavesItsAnswersTogether() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    try await model.importInput((0..<40).map { "socks://s\($0).example.com:1080#Batch%20\($0)" }.joined(separator: "\n"))
+    let store = try XCTUnwrap(model.store)
+    func saved() throws -> Int {
+      let root = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(fixture.dir.appendingPathComponent("subscriptions-v1.json"))) as? [String: Any])
+      return (root["subscriptions"] as? [[String: Any]] ?? []).flatMap { $0["nodes"] as? [[String: Any]] ?? [] }.filter { $0["lastSuccessAt"] != nil }.count
+    }
+    var asked = 0, answered = 30
+    model.probeReplyOverride = { _ in
+      asked += 1
+      let place = asked
+      while place > answered { try await Task.sleep(for: .milliseconds(5)) }
+      return ["delay": 10]
+    }
+    func wait(_ what: String, until done: () throws -> Bool) async throws {
+      let started = ProcessInfo.processInfo.systemUptime
+      while try !done() {
+        guard ProcessInfo.processInfo.systemUptime - started < 5 else { return XCTFail(what) }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+    }
+    let before = store.catalogRevision
+    model.testServers(model.nodes)
+    try await wait("the first answers did not come") { model.probes.count == 30 }
+    XCTAssertLessThanOrEqual(store.catalogRevision - before, 3, "each answer saved the catalog")
+    try await wait("an ended app loses its answers") { try saved() == 30 }
+    XCTAssertEqual(model.testingIDs.count, 10)
+    answered = 35
+    try await wait("the next answers did not come") { model.probes.count == 35 }
+    model.setForeground(false)
+    XCTAssertEqual(try saved(), 35, "leaving the screen lost answers")
+    try await wait("the test did not end") { !model.busy && model.testingIDs.isEmpty }
+    asked = 0; answered = 5
+    model.testServers(Array(model.nodes.suffix(5)))
+    try await wait("the last answers did not come") { model.probes.count == 40 && !model.busy && model.testingIDs.isEmpty }
+    XCTAssertEqual(try saved(), 40, "a finished test left answers unsaved")
+    XCTAssertEqual(model.nodes.filter { $0.lastSuccess != nil && $0.successCurrent }.count, 40, "the list does not show them")
+  }
+
   /// TCP tests send no TLS name, so servers of one name are tested together; proxy tests of them stay 0.5 s apart.
   func testTCPTestsOfOneNameStartTogether() async throws {
     let model = IOSAppModel()
