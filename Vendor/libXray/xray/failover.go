@@ -1409,10 +1409,11 @@ type backupProbes struct {
 	f       *failover
 	parent  context.Context
 	places  []int // of the backups among the members, by turn
-	late    int   // the turn of the first of those that failed lately: it waits for all before it
+	late    int   // the turn of the first of those that failed lately: they wait until all the others failed
 	rest    []int // the turns to come
 	last    int   // the turn that was taken last
 	running int
+	alone   bool            // nothing starts beside the probe under way
 	ctx     context.Context // of the probes under way
 	cancel  context.CancelFunc
 	answers chan backupAnswer
@@ -1472,7 +1473,8 @@ func (b *backupProbes) next() (backupAnswer, bool) {
 }
 
 // ask starts the probe whose turn it is, if it is due. The traffic of a reserve server is metered and
-// each probe of an XDNS server is a tunnel of its own: they too wait for all before them.
+// each probe of an XDNS server is a tunnel of its own: they too wait for all before them, and nothing
+// starts beside them.
 func (b *backupProbes) ask() {
 	if len(b.rest) == 0 || b.step != nil {
 		return
@@ -1480,19 +1482,22 @@ func (b *backupProbes) ask() {
 	turn := b.rest[0]
 	place := b.places[turn]
 	member := b.f.members[place]
-	if b.running != 0 && (member.reserve || member.xdns || turn == b.late) {
+	alone := member.reserve || member.xdns
+	if b.running != 0 && (alone || b.alone || turn == b.late) {
 		return
 	}
+	b.alone = alone
 	b.rest, b.last = b.rest[1:], turn
 	b.running++
 	b.step = b.f.clock().NewTimer(b.f.timings.step)
 	// Where few probes may run at once, the servers' first pages go before anyone's second one. Every
 	// other server begins with another page: one that no server reaches then holds up only half of them.
+	// Not a reserve server, which is to answer one metered request, nor an XDNS server.
 	pages, later := b.f.spec.Targets, ProbePriorityOutage
 	if len(b.rest) != 0 {
 		later = ProbePriorityNormal
 	}
-	if first := turn % len(pages); !member.xdns {
+	if first := turn % len(pages); !alone {
 		pages = slices.Concat(pages[first:], pages[:first])
 	}
 	ctx, answer := b.ctx, backupAnswer{turn: turn, place: place, began: b.f.now(), generation: coreGeneration.Load()}

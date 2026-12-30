@@ -134,6 +134,35 @@ func TestFailoverAsksAgainWhomAStalledBackupCutOff(t *testing.T) {
 	}
 }
 
+// Nothing starts beside the probe of an XDNS server: an ordinary server whose answer ended it, and whose transfer
+// then hangs, had it asked twice.
+func TestFailoverAsksNobodyBesideAnXDNSServer(t *testing.T) {
+	timings := roundTimings()
+	scene := newRoundScene(t, "Abc", timings, FailoverSpec{
+		Targets: []FailoverTarget{{URL: "http://probe.test/slow"}}, Transfers: []FailoverTarget{{URL: "http://probe.test/big"}}})
+	scene.members[1].xdns = true
+	scene.servers[1].slow = 10 * timings.step
+	scene.servers[2].frozen.Store(200)
+	if active, _ := scene.run(); active != "b" || scene.dialed() != "b" {
+		t.Fatalf("the traffic goes to %s after asking %q", active, scene.dialed())
+	}
+}
+
+// Every request to a reserve server is metered: it is asked for the first page first, whatever its turn, and for
+// the next only when that one hangs.
+func TestFailoverAsksAReserveForTheFirstPage(t *testing.T) {
+	timings := roundTimings()
+	timings.probe, timings.returns = 400*time.Millisecond, []time.Duration{time.Hour}
+	scene := newRoundScene(t, "ABc", timings, FailoverSpec{
+		Targets: []FailoverTarget{{URL: "http://probe.test/", ExpectedStatus: 200}, {URL: "http://probe.test/slow", ExpectedStatus: 200}}})
+	scene.policy = true
+	scene.members[2].reserve = true
+	scene.servers[2].slow = 15 * time.Second
+	if active, _ := scene.run(); active != "c" || strings.Count(scene.dialed(), "c") != 1 {
+		t.Fatalf("the traffic goes to %s after asking %q", active, scene.dialed())
+	}
+}
+
 // A metered reserve server, an XDNS server and one that failed lately are asked only once every server
 // before them failed.
 func TestFailoverKeepsServersForLaterUntilTheOthersFailed(t *testing.T) {
