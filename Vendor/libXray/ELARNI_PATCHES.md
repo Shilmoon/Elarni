@@ -392,7 +392,9 @@ and a path that ends with `/` for the whole folder.
   part of one. Test: `share/catalog_backup_test.go`.
 - `cmd/elarni-core/catalog_envelope.go`: Windows and Linux share the catalog envelope: bounded
   reading, checks of the save payload, the comparison of revisions, clearing the plain text from
-  memory, and a durable replacement through a temporary file. Test:
+  memory, and a durable replacement through a temporary file. A catalog may take 32 MiB, 16,384
+  servers of 2 KiB; only `saveCatalog` and the reply to `loadCatalog` may pass the 16 MiB of a
+  message, and a larger catalog is refused with `catalog_limit`. Test:
   `cmd/elarni-core/catalog_envelope_test.go`.
 - `cmd/elarni-core/catalog_aside.go`: a stored catalog that cannot be decrypted or parsed, or that
   the app rejects, is set aside under a free name instead of being overwritten. A busy store or a

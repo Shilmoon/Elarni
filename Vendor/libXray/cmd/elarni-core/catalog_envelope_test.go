@@ -44,9 +44,9 @@ func TestReadCatalogBounded(t *testing.T) {
 	if _, err := readBoundedCatalog(errReader{err: errors.New("boom")}); err == nil || err.Error() != "storage_unavailable" {
 		t.Fatalf("read error = %v, want storage_unavailable", err)
 	}
-	bounded, err := readBoundedCatalog(bytes.NewReader(bytes.Repeat([]byte{'a'}, maxMessage+8192)))
-	if err != nil || len(bounded) != maxMessage+4097 {
-		t.Fatalf("bounded read = (len=%d, err=%v), want %d", len(bounded), err, maxMessage+4097)
+	bounded, err := readBoundedCatalog(bytes.NewReader(bytes.Repeat([]byte{'a'}, maxCatalogMessage+8192)))
+	if err != nil || len(bounded) != maxCatalogMessage+4097 {
+		t.Fatalf("bounded read = (len=%d, err=%v), want %d", len(bounded), err, maxCatalogMessage+4097)
 	}
 }
 
@@ -84,10 +84,6 @@ func TestCatalogEnvelopeParse(t *testing.T) {
 
 func TestCatalogSavePayloadValidation(t *testing.T) {
 	current := catalogEnvelope{Version: 1}
-	oversizedCatalog := `{"pad":"` + strings.Repeat("x", maxCatalogBytes-9) + `"}`
-	if len(oversizedCatalog) != maxCatalogBytes+1 {
-		t.Fatalf("oversizedCatalog len = %d, want %d", len(oversizedCatalog), maxCatalogBytes+1)
-	}
 	for name, raw := range map[string]string{
 		"empty":            ``,
 		"invalid json":     `{`,
@@ -100,7 +96,6 @@ func TestCatalogSavePayloadValidation(t *testing.T) {
 		"array catalog":    `{"revision":"","catalog":[]}`,
 		"string catalog":   `{"revision":"","catalog":"{}"}`,
 		"wrong rev type":   `{"revision":123,"catalog":{}}`,
-		"oversized":        `{"revision":"","catalog":` + oversizedCatalog + `}`,
 	} {
 		if _, plain, err := prepareCatalogSave(current, json.RawMessage(raw)); err == nil || err.Error() != "invalid_catalog" || plain != nil {
 			t.Errorf("prepareCatalogSave(%s) = (plain=%v, err=%v), want invalid_catalog", name, plain != nil, err)
@@ -113,6 +108,28 @@ func TestCatalogSavePayloadValidation(t *testing.T) {
 	defer clear(plain)
 	if next.Version != 1 || len(next.Revision) != 64 || string(next.Catalog) != `{"ok":true}` {
 		t.Fatalf("unexpected next envelope: %+v (%s)", next, next.Catalog)
+	}
+}
+
+// The size of a catalog has its own answer, since the user can delete something.
+func TestCatalogSizeLimit(t *testing.T) {
+	save := func(pad string) error {
+		catalog := `{"pad":"` + pad + `"}`
+		_, plain, err := prepareCatalogSave(catalogEnvelope{Version: 1}, json.RawMessage(`{"revision":"","catalog":`+catalog+`}`))
+		if err != nil && plain != nil {
+			t.Error("a refused save returned its text")
+		}
+		return err
+	}
+	if err := save(strings.Repeat("x", maxCatalogBytes-10)); err != nil {
+		t.Errorf("a catalog at the limit: %v", err)
+	}
+	if err := save(strings.Repeat("x", maxCatalogBytes-9)); err == nil || err.Error() != "catalog_limit" {
+		t.Errorf("a catalog one byte over the limit: %v, want catalog_limit", err)
+	}
+	// Escaped, it would be saved and then be too large to load.
+	if err := save(strings.Repeat("&", maxCatalogBytes/2)); err == nil || err.Error() != "catalog_limit" {
+		t.Errorf("a catalog that grows past the reply: %v, want catalog_limit", err)
 	}
 }
 

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math';
+import 'package:crypto/crypto.dart' show sha256;
 
 import 'connection_diagnostics.dart' show wintunFailure;
 import 'desktop_automation.dart';
@@ -40,6 +41,32 @@ List<CatalogMap> catalogList(Object? value) =>
     (value as List? ?? []).map(catalogMap).toList();
 CatalogMap copyCatalog(CatalogMap value) =>
     catalogMap(jsonDecode(jsonEncode(value)));
+
+/// Whether two JSON values encode to the same text, without encoding what they
+/// share.
+bool sameJson(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    final others = b.entries.iterator;
+    for (final MapEntry(:key, :value) in a.entries) {
+      others.moveNext();
+      if (key != others.current.key || !sameJson(value, others.current.value))
+        return false;
+    }
+    return true;
+  }
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!sameJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  // 1 and 1.0 are equal, but two texts.
+  return a == b && a is int == b is int;
+}
+
 final _secureRandom = Random.secure();
 String desktopID() => List.generate(
   32,
@@ -185,7 +212,9 @@ final class DesktopCatalog {
     int policyGroupImportVersion = policyGroupImportDisabled,
     this.releaseCheckpoint = hostPolicyReleaseCheckpoint,
     Map<Object?, NodeFacts>? facts,
+    Map<String, CatalogMap>? locations,
   }) : _facts = facts ?? {},
+       _locations = locations ?? {},
        clock = clock ?? DateTime.now,
        _portableDefaults = portableDefaults,
        policyGroupImportVersion = _checkedImportCap(policyGroupImportVersion);
@@ -235,20 +264,44 @@ final class DesktopCatalog {
       'assignments': <String, Object?>{},
     };
   }
-  DesktopCatalog copy() => _with(copyCatalog(data), facts: _facts);
+  /// A copy to edit. It shares the servers' configs, the bulk of a catalog:
+  /// an edit gives a server another config, and never writes into the one it
+  /// has, so what is known of a config holds for each catalog with it.
+  DesktopCatalog copy() =>
+      _with(copyData(data), facts: _facts, locations: _locations);
+
+  static CatalogMap copyData(CatalogMap data) => {
+    for (final MapEntry(:key, :value) in data.entries)
+      key: key == 'subscriptions' ? _copied(value, servers: true) : _copied(value),
+  };
+
+  static Object? _copied(Object? value, {bool servers = false}) =>
+      switch (value) {
+        final Map map => <String, Object?>{
+          for (final MapEntry(:key, :value) in map.entries)
+            key as String: servers && key == 'config'
+                ? value
+                : _copied(value, servers: servers),
+        },
+        final List list => <Object?>[
+          for (final item in list) _copied(item, servers: servers),
+        ],
+        _ => value,
+      };
 
   /// A copy that shares its servers, the bulk of a catalog, with this one: for
   /// work that changes none of them.
   DesktopCatalog draft() => _with({
-    ...copyCatalog({...data}..remove('subscriptions')),
+    ...copyData({...data}..remove('subscriptions')),
     'subscriptions': sources,
-  }, facts: _facts);
+  }, facts: _facts, locations: _locations);
 
   /// This catalog's host values over other [data]. Only a whole copy shares
-  /// [facts]: the cache drops what the catalog that asks lacks.
+  /// [facts] and [locations]: the caches drop what the catalog that asks lacks.
   DesktopCatalog _with(
     CatalogMap data, {
     Map<Object?, NodeFacts>? facts,
+    Map<String, CatalogMap>? locations,
   }) => DesktopCatalog(
     data,
     native,
@@ -258,6 +311,7 @@ final class DesktopCatalog {
     policyGroupImportVersion: policyGroupImportVersion,
     releaseCheckpoint: releaseCheckpoint,
     facts: facts,
+    locations: locations,
   );
 
   CompileSource get compileSource => (
@@ -1632,7 +1686,8 @@ final class DesktopCatalog {
     data['profiles'] = items;
   }
 
-  final _locations = <String, CatalogMap>{};
+  // By name, shared with the copies.
+  final Map<String, CatalogMap> _locations;
 
   Map<String, CatalogMap> _parsedLocations(Iterable<String> names) {
     final unique = <String>{...names};
@@ -1655,7 +1710,8 @@ final class DesktopCatalog {
           final reply = domain('serverLocation', {'names': batch});
           final entries = reply['locations'];
           if (entries is List && entries.length == batch.length) {
-            if (_locations.length + batch.length > 8192) _locations.clear();
+            if (_locations.length + batch.length > 8192)
+              _locations.removeWhere((name, _) => !unique.contains(name));
             for (var i = 0; i < batch.length; i++) {
               if (entries[i] is Map) {
                 final entry = catalogMap(entries[i]);
@@ -1677,7 +1733,23 @@ final class DesktopCatalog {
     return result;
   }
 
+  /// What the window shows of the servers. A change asks for it before its save,
+  /// for its reply and for the window that hears of it: all get the same one
+  /// until an edit replaces a part of [data].
   CatalogMap snapshot() {
+    final (:of, :shown) = _shown ?? (of: const <String, Object?>{}, shown: null);
+    if (shown != null &&
+        of.length == data.length &&
+        data.entries.every((entry) => identical(entry.value, of[entry.key])))
+      return shown;
+    final built = _buildSnapshot();
+    _shown = (of: {...data}, shown: built);
+    return built;
+  }
+
+  ({CatalogMap of, CatalogMap? shown})? _shown;
+
+  CatalogMap _buildSnapshot() {
     final locations = _parsedLocations([
       for (final source in sources)
         for (final node in catalogList(source['nodes']))
@@ -1895,8 +1967,29 @@ final class DesktopCatalog {
   }
 
   // Snapshots ask for every server's lanes; a server's config map is replaced
-  // whenever it changes.
+  // whenever it changes, and only then.
   static final _endpoints = Expando<_EndpointFacts>();
+
+  static final _configTexts = Expando<String>();
+
+  /// [config] as text, kept as long as the config is.
+  static String configText(Object? config) => config is Map
+      ? _configTexts[config] ??= jsonEncode(config)
+      : jsonEncode(config);
+
+  static final _configDigests = Expando<String>();
+
+  /// The SHA-256 of [configText], kept as long.
+  static String configDigest(Object? config) => config is Map
+      ? _configDigests[config] ??= sha256
+            .convert(utf8.encode(configText(config)))
+            .toString()
+      : sha256.convert(utf8.encode(configText(config))).toString();
+
+  // [next], or the config a server [had] when it reads the same: what is known
+  // of that one then holds.
+  static Object? _keptConfig(Object? had, CatalogMap next) =>
+      had is Map && configText(had) == configText(next) ? had : next;
 
   static List<CatalogMap> _managedStatus(CatalogMap item, String? managedCode) {
     final profile = item['profile'] is Map
@@ -3077,7 +3170,10 @@ final class DesktopCatalog {
         'name': nodePlan['providerName']! as String,
         // Its place in this feed, the order the next refresh pairs in.
         'feedIndex': nodePlan['feedIndex']! as int,
-        'config': catalogMap(merged['config'] ?? item['config']),
+        'config': _keptConfig(
+          old?['config'],
+          catalogMap(merged['config'] ?? item['config']),
+        ),
         'favorite': nodePlan['favorite'] == true,
         'configurationRevision': nodePlan['keepRevision'] == true && old != null
             ? old['configurationRevision'] ?? old['id']

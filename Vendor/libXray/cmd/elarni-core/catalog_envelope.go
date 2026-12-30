@@ -9,7 +9,12 @@ import (
 	"os"
 )
 
-const maxCatalogBytes = 12 * 1024 * 1024
+// 16,384 servers of 2 KiB. A whole catalog, sealed or as a message, takes more
+// when Go escapes its text, so it has a larger limit than any other message.
+const (
+	maxCatalogBytes   = 32 * 1024 * 1024
+	maxCatalogMessage = 48 * 1024 * 1024
+)
 
 type catalogEnvelope struct {
 	Version  int             `json:"version"`
@@ -17,10 +22,10 @@ type catalogEnvelope struct {
 	Catalog  json.RawMessage `json:"catalog"`
 }
 
-// readBoundedCatalog reads at most maxMessage+4097 bytes so oversized catalog
+// readBoundedCatalog reads at most maxCatalogMessage+4097 bytes so oversized catalog
 // files are rejected without unbounded allocation.
 func readBoundedCatalog(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxMessage+4097))
+	data, err := io.ReadAll(io.LimitReader(r, maxCatalogMessage+4097))
 	if err != nil {
 		return nil, errors.New("storage_unavailable")
 	}
@@ -46,9 +51,12 @@ func prepareCatalogSave(current catalogEnvelope, payload json.RawMessage) (catal
 		Catalog  json.RawMessage `json:"catalog"`
 	}
 	if decodeStrictJSON(payload, &incoming) != nil ||
-		len(incoming.Catalog) == 0 || len(incoming.Catalog) > maxCatalogBytes ||
+		len(incoming.Catalog) == 0 ||
 		incoming.Catalog[0] != '{' || !json.Valid(incoming.Catalog) {
 		return catalogEnvelope{}, nil, errors.New("invalid_catalog")
+	}
+	if len(incoming.Catalog) > maxCatalogBytes {
+		return catalogEnvelope{}, nil, errors.New("catalog_limit")
 	}
 	if incoming.Revision != current.Revision {
 		return catalogEnvelope{}, nil, errors.New("storage_conflict")
@@ -61,6 +69,11 @@ func prepareCatalogSave(current catalogEnvelope, payload json.RawMessage) (catal
 	plain, err := json.Marshal(next)
 	if err != nil {
 		return catalogEnvelope{}, nil, errors.New("invalid_catalog")
+	}
+	// What is saved must fit the reply that loads it.
+	if len(plain) > maxCatalogMessage-4096 {
+		clear(plain)
+		return catalogEnvelope{}, nil, errors.New("catalog_limit")
 	}
 	return next, plain, nil
 }

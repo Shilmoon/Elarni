@@ -267,7 +267,7 @@ func clearLinuxCatalogKey(root string) error {
 }
 
 func protectLinuxCatalog(key, data []byte, decrypt bool) ([]byte, error) {
-	if len(data) == 0 || len(data) > maxMessage+4096 {
+	if len(data) == 0 || len(data) > maxCatalogMessage+4096 {
 		return nil, errors.New("storage_corrupt")
 	}
 	block, err := aes.NewCipher(key)

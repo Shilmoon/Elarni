@@ -120,7 +120,7 @@ func acquireCatalog(root string) (*os.File, error) {
 }
 
 func protectCatalog(data []byte, decrypt bool) ([]byte, error) {
-	if len(data) == 0 || len(data) > maxMessage+4096 {
+	if len(data) == 0 || len(data) > maxCatalogMessage+4096 {
 		return nil, errors.New("storage_corrupt")
 	}
 	in := windows.DataBlob{Size: uint32(len(data)), Data: &data[0]}
