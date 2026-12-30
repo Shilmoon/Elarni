@@ -1228,6 +1228,7 @@ extension TunnelMethodChannel {
       var runtime = settings.compilerRuntime
       runtime["httpInboundEnabled"] = false
       runtime["allowLan"] = false
+      runtime["probe"] = true
       let config = try Self.compilePingConfig(outbound: outbound, socksPort: Self.freePort(),
         routes: snapshot.routes, runtime: runtime, assetDirectory: snapshot.assetDirectory,
         profilePreferredIP: settings.profilePreferredIP)

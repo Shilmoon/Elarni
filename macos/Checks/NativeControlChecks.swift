@@ -4860,6 +4860,15 @@ struct NativeControlChecks {
     _ = try await store.refresh(id: id)
     guard let named = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap({ $0["nodes"] as? [[String: Any]] ?? [] })
       .first(where: { $0["name"] as? String == "Named" })?["id"] as? String else { throw Failure(message: "ping fixture with a name") }
+    // Its rules send everything direct, and nothing answers at its address.
+    _ = try await store.registerProfiles("""
+      {"remarks": "Direct", "outbounds": [{"tag": "proxy", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 9}]}},
+        {"tag": "direct", "protocol": "freedom"}],
+       "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]}}
+      """)
+    _ = try await store.refresh(id: id)
+    guard let direct = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap({ $0["nodes"] as? [[String: Any]] ?? [] })
+      .first(where: { $0["name"] as? String == "Direct" })?["id"] as? String else { throw Failure(message: "a server with a direct rule") }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
@@ -4895,6 +4904,36 @@ struct NativeControlChecks {
     do { _ = try await ping("proxy"); throw Failure(message: "proxy ping accepted an empty test URL") }
     catch let failure as Failure where failure.message == "pingNode: operation_failed" {}
     print("PASS TCP ping needs no test URL; proxy ping still requires one")
+
+    // The proxy test asks the server under test, whatever its own rules say: this one answers nothing, and its rules send
+    // everything direct, where the test page does answer.
+    let page = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(page) }
+    var pageAddress = address
+    pageAddress.sin_port = 0
+    let serving = withUnsafeMutablePointer(to: &pageAddress) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        bind(page, $0, length) == 0 && listen(page, 4) == 0 && getsockname(page, $0, &length) == 0
+      }
+    }
+    guard page >= 0, serving else { throw Failure(message: "test page listener") }
+    Thread.detachNewThread {
+      while true {
+        let client = accept(page, nil, nil)
+        guard client >= 0 else { return }
+        var request = [UInt8](repeating: 0, count: 4096)
+        _ = read(client, &request, request.count)
+        let answer = Array("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".utf8)
+        _ = write(client, answer, answer.count)
+        close(client)
+      }
+    }
+    do {
+      _ = try await messenger.call("pingNode", arguments: ["nodeId": direct, "protocol": "proxy", "method": "GET", "mode": "default",
+        "timeout": 5, "url": "http://127.0.0.1:\(UInt16(bigEndian: pageAddress.sin_port))/"])
+      throw Failure(message: "a dead server passed its proxy test by a direct rule")
+    } catch let failure as Failure where failure.message.hasPrefix("pingNode: ") {}
+    print("PASS a proxy test goes to its server past the rules that send traffic direct")
 
     // Include all networks sends the Runner's own probes into the tunnel, whose stack completes
     // any handshake itself: a test of the unselected server would report a made-up latency or fail.

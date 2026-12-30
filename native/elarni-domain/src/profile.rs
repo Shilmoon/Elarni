@@ -1870,6 +1870,7 @@ fn compile_tunnel_internal(
     owned_runtime.fragmentation_enabled = false;
     owned_runtime.preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
     owned_runtime.policy_routing = None;
+    owned_runtime.probe = false;
     // Custom without resolvers takes the app's default, as Default does.
     if matches!(
         runtime.profile_dns_mode,
@@ -2418,7 +2419,9 @@ fn compile_tunnel_internal(
         policy_draft = Some(layer.manifest_draft);
         policy_reachable_groups = layer.reachable_groups;
         policy_max_members_per_group = layer.max_members_per_group;
-    } else if let Some(routes) = routes {
+    } else if let Some(routes) = routes
+        && !runtime.probe
+    {
         let mut overlay = compile_routes(&routes.rules, routes.fallback_action)?;
         if routes.fallback_action.is_none() {
             overlay.pop();
@@ -2469,6 +2472,16 @@ fn compile_tunnel_internal(
     // An explicit rule preserves Xray's original first-outbound fallback even
     // after generated helpers are appended, including after loopback re-entry.
     rules.extend(trailing_fallback_rules);
+    if runtime.probe {
+        lead_probe_to_server(
+            &mut rules,
+            routing_object,
+            &tagged_outbounds(&outbounds),
+            &reentry_tag,
+            &ingress,
+            dns_proxy.as_ref(),
+        );
+    }
     let failover = if failover_members.is_empty() {
         None
     } else {
@@ -5620,15 +5633,16 @@ struct CatchAlls<'a> {
 
 impl<'a> CatchAlls<'a> {
     fn of(config: &'a Value) -> Self {
+        Self::among(json_array(&config["routing"]["rules"]), |rule| {
+            rule_is_unconditional_catchall(rule)
+                || rule_is_unconditional_tcp_provider_policy_catchall(rule)
+        })
+    }
+
+    fn among(rules: &'a [Value], is_catch_all: impl Fn(&Value) -> bool) -> Self {
         let mut by_inbound = BTreeMap::new();
         let mut others = None;
-        for rule in json_array(&config["routing"]["rules"])
-            .iter()
-            .filter(|rule| {
-                rule_is_unconditional_catchall(rule)
-                    || rule_is_unconditional_tcp_provider_policy_catchall(rule)
-            })
-        {
+        for rule in rules.iter().filter(|rule| is_catch_all(rule)) {
             let Some(tags) = rule_inbounds(rule) else {
                 others = Some(rule);
                 break;
@@ -5721,6 +5735,78 @@ fn resolve_effective_default_target_for_inbound<'a>(
         }
         return (EffectiveDefaultTarget::FirstOutbound, current_inbound);
     }
+}
+
+/// Sends what enters the listeners of a test's core to the server under test: where the server's own
+/// configuration sends the traffic none of its rules picks out, or, when that is no server (a
+/// catch-all to Direct), where its DNS goes (`dns_proxy`). A configuration without a server keeps
+/// its rules.
+fn lead_probe_to_server(
+    rules: &mut Vec<Value>,
+    routing: &mut serde_json::Map<String, Value>,
+    by_tag: &BTreeMap<&str, &Value>,
+    reentry_tag: &str,
+    ingress: &[Value],
+    dns_proxy: Option<&DnsProxyTarget>,
+) {
+    let failed = BTreeSet::new();
+    let to_server = |tag: &str| outbound_reaches_live_client(tag, by_tag, &failed);
+    let member = |selector: &Value| {
+        selector
+            .as_str()
+            .and_then(|selector| {
+                selector.strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
+            })
+            .filter(|tag| to_server(tag))
+            .map(str::to_owned)
+    };
+    let balancer_member = |tag: &str| {
+        let balancer = json_array(routing.get("balancers").unwrap_or(&Value::Null))
+            .iter()
+            .find(|balancer| balancer["tag"] == tag)?;
+        json_array(&balancer["selector"]).iter().find_map(member)
+    };
+    // A test's request is TCP: a catch-all for TCP alone decides it too.
+    let catch_alls = CatchAlls::among(rules, |rule| {
+        rule_tcp_udp_coverage(rule).0 && rule.as_object().is_some_and(rule_has_only_catchall_keys)
+    });
+    let own = match resolve_effective_default_target_for_inbound(
+        &catch_alls,
+        by_tag,
+        &failed,
+        Some(reentry_tag),
+    ) {
+        (EffectiveDefaultTarget::Outbound(tag), _) if to_server(tag) => Some(("outboundTag", tag)),
+        (EffectiveDefaultTarget::Balancer(tag), _) if balancer_member(tag).is_some() => {
+            Some(("balancerTag", tag))
+        }
+        _ => None,
+    };
+    let Some((key, tag)) = own.or(match dns_proxy {
+        Some(DnsProxyTarget::Outbound { tag, .. }) => Some(("outboundTag", tag.as_str())),
+        Some(DnsProxyTarget::Balancer { tag, .. }) => Some(("balancerTag", tag.as_str())),
+        None => None,
+    }) else {
+        return;
+    };
+    let mut rule = json!({"type": "field", "network": "tcp,udp", "inboundTag": ingress});
+    rule[key] = json!(tag);
+    if key == "balancerTag"
+        && let Some(first) = balancer_member(tag)
+        && let Some(balancer) = routing
+            .get_mut("balancers")
+            .and_then(Value::as_array_mut)
+            .and_then(|all| all.iter_mut().find(|balancer| balancer["tag"] == tag))
+    {
+        // A balancer that has measured nothing yet, as in every new core, picks its fallback.
+        if nonempty_tag(balancer.get("fallbackTag")).is_some_and(|tag| !to_server(tag)) {
+            balancer["fallbackTag"] = json!(first);
+        }
+        if let Some(selectors) = balancer["selector"].as_array_mut() {
+            selectors.retain(|selector| member(selector).is_some());
+        }
+    }
+    rules.insert(0, rule);
 }
 
 fn is_live_unchained_direct(outbound: &Value, failed: &BTreeSet<String>) -> bool {

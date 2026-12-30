@@ -1033,7 +1033,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         probe: Boolean = false,
         link: NetworkMove.Link? = null,
     ): Prepared {
-        val compiled = catalog.compileTunnelWithPolicy(id, backups, app, inboundAuth, revisionOverride = revisionOverride, allowPolicy = allowPolicy)
+        val compiled = catalog.compileTunnelWithPolicy(id, backups, app, inboundAuth, revisionOverride = revisionOverride, allowPolicy = allowPolicy, probe = probe)
         val failover = compiled.failover
         val manifest = compiled.policyManifest
         val reply = profileEndpoints(compiled); val endpoints = Automation.physicalEndpoints(reply).let { if (probe) probeable(it) else it }

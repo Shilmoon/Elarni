@@ -32,6 +32,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Testing servers with a proxy test, on every platform: a routing profile that sends unlisted sites directly, or lists the address of the
+  test page as direct, no longer makes dead servers pass. The test goes through the server it tests. Only the test of the server you
+  are connected to still goes through the connection and its rules.
 - Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
   other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
 - Windows, Linux, Android, iPhone, iPad: Connect, choosing a server and every other change no longer wait while the app updates a

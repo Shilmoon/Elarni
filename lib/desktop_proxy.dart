@@ -1232,6 +1232,7 @@ final class DesktopProxy {
     CompileSource source,
     String nodeId,
     List<String> backups,
+    bool probe,
   ) => Isolate.run(
     () => _withDomain(path, (request) {
       final catalog = _workerCatalog(source, request);
@@ -1240,6 +1241,7 @@ final class DesktopProxy {
         catalog,
         catalog.node(nodeId),
         backups: backups,
+        probe: probe,
       );
     }),
   );
@@ -1344,6 +1346,7 @@ final class DesktopProxy {
     DesktopCatalog catalog,
     CatalogMap node, {
     List<String> backups = const [],
+    bool probe = false,
   }) {
     final source = catalog.sources.firstWhere(
       (source) =>
@@ -1357,6 +1360,7 @@ final class DesktopProxy {
       catalog.settings,
       nodeIpPreference: node['ipPreference'] as String?,
       backups: backups,
+      probe: probe,
     );
     // Whose choice it is when the tunnel sends everything Direct: a tunnel
     // is asked for `serverUse`. The routing profile is the user's when they
@@ -1498,6 +1502,7 @@ final class DesktopProxy {
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
     List<String> backups = const [],
+    bool probe = false,
   }) {
     final settings = nodeSettings.listeners;
     final plan = settingsPlanRequest(catalog.domain, {
@@ -1549,6 +1554,7 @@ final class DesktopProxy {
           ...catalogMap(plan['compilerRuntime']),
           if (settings.inboundAuthEnabled)
             'inboundAuth': catalog.data['inboundCredentials'],
+          if (probe) 'probe': true,
           'perAppMode': settings.perAppMode,
           'perAppProcesses': settings.perAppProcesses,
           'perAppTargets': catalog.perAppTargets(settings),

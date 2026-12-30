@@ -1,12 +1,18 @@
 part of 'desktop_proxy.dart';
 
 extension _ProxyCatalog on DesktopProxy {
-  // A probe core's config: one server, and no failover.
+  // A probe core's config: one server, whatever the rules say, and no
+  // failover.
   Future<String> _prepareConfig(
     DesktopCatalog catalog,
     CatalogMap node, {
     int? manualProbe,
-  }) async => (await _prepare(catalog, node, manualProbe: manualProbe)).config;
+  }) async => (await _prepare(
+    catalog,
+    node,
+    manualProbe: manualProbe,
+    probe: true,
+  )).config;
 
   // The servers the selected one's core may move to by itself; none where
   // the core is not asked to.
@@ -165,6 +171,7 @@ extension _ProxyCatalog on DesktopProxy {
     void Function(void Function())? stageAddresses,
     bool automatic = false,
     bool live = false,
+    bool probe = false,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -185,7 +192,7 @@ extension _ProxyCatalog on DesktopProxy {
           ? _vpnLogin
           : {'username': token(), 'password': token()};
     }
-    final compiled = await _compileTunnel(catalog, node, backups);
+    final compiled = await _compileTunnel(catalog, node, backups, probe);
     final raw = compiled.raw;
     final config = catalogMap(jsonDecode(raw));
     final compiledManifest = compiled.policyManifest;
@@ -1876,16 +1883,18 @@ extension _ProxyCatalog on DesktopProxy {
       (await _compileTunnel(catalog, node)).raw;
 
   // A tunnel's config: with [backups] behind the server, and what the
-  // compiler made of them.
+  // compiler made of them. A [probe]'s goes to the server past every rule.
   Future<_CompiledTunnel> _compileTunnel(
     DesktopCatalog catalog,
     CatalogMap node, [
     List<String> backups = const [],
+    bool probe = false,
   ]) async {
     final reply = _domainIO != null
         ? await _domainIO(backups.isEmpty ? 'compileProfile' : 'compileTunnel', {
             'nodeId': node['id']! as String,
             if (backups.isNotEmpty) 'backups': backups,
+            if (probe) 'probe': true,
             'catalog': catalog.data,
           })
         : await DesktopProxy._compileTunnelOff(
@@ -1893,6 +1902,7 @@ extension _ProxyCatalog on DesktopProxy {
             catalog.compileSource,
             node['id']! as String,
             backups,
+            probe,
           );
     if (_domainIO != null && _nodeHasActivePolicy(catalog, node)) {
       assertPolicyVersion(reply);

@@ -169,6 +169,10 @@ pub struct RuntimeOptions {
     /// Include all networks): a profile's System DNS names go to its resolvers like any other.
     #[serde(default)]
     pub system_dns_unavailable: bool,
+    /// The core of a test of one server: whatever enters its listeners goes to that server, past
+    /// every rule that would send it direct, block it or give it to another server.
+    #[serde(default)]
+    pub probe: bool,
     /// Versioned per-rule policy routing runtime closure (Plan §3.2). Absent for all v1 compiles.
     #[serde(default, deserialize_with = "some_non_null")]
     pub policy_routing: Option<PolicyRoutingRuntime>,
@@ -207,6 +211,7 @@ impl Default for RuntimeOptions {
             failover_candidates: Vec::new(),
             failover_budget: None,
             system_dns_unavailable: false,
+            probe: false,
             policy_routing: None,
             policy_group_import_version: crate::profile::POLICY_GROUP_IMPORT_DISABLED,
         }
