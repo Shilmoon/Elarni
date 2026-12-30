@@ -1204,6 +1204,63 @@ class AndroidVpnE2E {
             shell("appops set $other ACTIVATE_VPN default")
         }
     }
+    // Android lists the network of a VPN some time after its interface is up: a start at boot that comes in between leaves it.
+    @Test fun automaticStartLeavesAVpnThatAndroidDoesNotListYet() {
+        val other = "com.elarni.traffic.b"
+        shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
+        shell("appops set $other ACTIVATE_VPN allow")
+        try {
+            useServer("socks://127.0.0.1:1#Unlisted%20fixture")
+            repeat(4) { round ->
+                shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn")
+                val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+                while (!otherVpn() && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(1)
+                runBlocking { repo.requestConnect(false) }
+                Thread.sleep(1500)
+                assertTrue("A start took the VPN from another app, round $round", otherVpn())
+                assertEquals("disconnected", repo.state.value.connection)
+                assertEquals("vpn_revoked", repo.state.value.error)
+                shell("am force-stop $other")
+                ui.waitUntil(10_000) { !otherVpn() && !ElarniVpnService.foreignVpn(ui.activity) }
+            }
+        } finally {
+            repo.requestStop()
+            shell("am force-stop $other")
+            shell("appops set $other ACTIVATE_VPN default")
+        }
+    }
+    // Many apps ask Android at their own start whether they still have the consent, which ends the preparation of this app's
+    // waiting start; without a VPN of theirs that start connects.
+    @Test fun waitingStartConnectsAfterAnotherAppOnlyAskedForItsConsent() {
+        val other = "com.elarni.traffic.b"
+        shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
+        shell("appops set $other ACTIVATE_VPN allow")
+        val repository = repo
+        val originalLookup = repository.engine.lookupHost
+        SocksFixture().use { upstream ->
+            try {
+                useServer("socks://fixture.invalid:${upstream.port}#Consent%20fixture")
+                val asked = java.util.concurrent.CountDownLatch(1); val answer = java.util.concurrent.CountDownLatch(1)
+                repository.engine.lookupHost = { _, _ ->
+                    asked.countDown(); answer.await(12, java.util.concurrent.TimeUnit.SECONDS)
+                    listOf(InetAddress.getByName("127.0.0.1"))
+                }
+                runBlocking { repo.requestConnect(false) }
+                assertTrue("The start did not look the server up", asked.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode consent")
+                ui.waitUntil(10_000) { shell("pidof $other").isNotBlank() }
+                Thread.sleep(1000) // It asks in its onCreate.
+                answer.countDown()
+                runCatching { ui.waitUntil(15_000) { repo.state.value.connection == "connected" } }
+                assertEquals("${repo.state.value.error}", "connected", repo.state.value.connection)
+            } finally {
+                repository.engine.lookupHost = originalLookup
+                repo.requestStop()
+                shell("am force-stop $other")
+                shell("appops set $other ACTIVATE_VPN default")
+            }
+        }
+    }
     // Android starts an always-on VPN before establish(), while isAlwaysOn() still reads false; that start overrides an earlier Disconnect.
     @Test fun alwaysOnStartAfterDisconnectConnects() {
         SocksFixture().use { upstream ->

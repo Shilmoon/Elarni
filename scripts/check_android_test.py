@@ -73,7 +73,7 @@ elif 'am instrument' in text:
         si = _re.search(r'shardIndex (\d+)', text)
         num_shards = int(ns.group(1)) if ns else 1
         shard_idx = int(si.group(1)) if si else 0
-        counts = {'com.elarni.AndroidE2E': 90, 'com.elarni.AndroidUIE2E': 72, 'com.elarni.AndroidVpnE2E': 39}
+        counts = {'com.elarni.AndroidE2E': 90, 'com.elarni.AndroidUIE2E': 72, 'com.elarni.AndroidVpnE2E': 41}
         with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-order.txt', 'a') as logf:
             logf.write(f'{serial} {cls}\n')
         if cls in counts:
@@ -419,7 +419,7 @@ class AcceptanceVerdict(unittest.TestCase):
                                       (('emulator-5554', 'emulator-5556'), True)):
             for case, cls, count, chain in (('catalog', 'com.elarni.AndroidE2E', 90, self.CATALOG_ORDER),
                                             ('ui', 'com.elarni.AndroidUIE2E', 72, []),
-                                            ('vpn', 'com.elarni.AndroidVpnE2E', 39, self.DEATH_ORDER)):
+                                            ('vpn', 'com.elarni.AndroidVpnE2E', 41, self.DEATH_ORDER)):
                 with self.subTest(case=case, emulators=len(serials), windows_host=windows_host):
                     methods, extras, pieces, output = self._run_sharded_case(case, serials, windows_host=windows_host)
                     self.assertEqual(len(methods), count, output)
