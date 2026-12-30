@@ -3466,8 +3466,11 @@ final class IOSAppModel {
             while held < Self.testPlaces, keys.count < testsAtOnce, let (key, node) = lanes.next(at: now) {
               keys[node.id] = key; places[node.id] = now + 1; held += 1; enqueue(node)
             }
-            guard keys.count < testsAtOnce, let lane = lanes.nextStart() else { return }
-            let next = held < Self.testPlaces ? lane : max(lane, places.values.filter { $0 > now }.min() ?? now)
+            guard keys.count < testsAtOnce else { return }
+            // Nothing starts before a place is free: a wake no later than that needs no look at the whole queue.
+            let free = held < Self.testPlaces ? now : places.values.filter { $0 > now }.min() ?? now
+            guard free < wake, let lane = lanes.nextStart() else { return }
+            let next = max(lane, free)
             guard next < wake else { return }
             wake = next
             group.addTask {
@@ -3660,7 +3663,10 @@ final class IOSAppModel {
             try? self?.saveAnswers()
           }
         }
-      } else { try store.recordSuccess(nodeID: node.id, revision: revision) }
+      } else {
+        try store.recordSuccess(nodeID: node.id, revision: revision)
+        unsavedAnswers.removeAll { $0.nodeID == node.id }
+      }
     }
     return (delay, exit, delays)
   }

@@ -1390,6 +1390,37 @@ struct SubscriptionChecks {
       try rejects { _ = try infoStore.sharingText(id: nodeID, subscription: false) }
       try rejects { _ = try infoStore.backupCatalog() }
     }
+    // A page that answers while a refresh runs: its links stay, and no secret stays without an owner. The refresh merges
+    // them in, or ends in silence when it waited to publish.
+    func infoOwned() throws -> [String] {
+      try infoStore.reclaimRetiredSecrets()
+      return infoSecrets.values.keys.filter { $0.contains("subscription.\(infoID).") }.map { $0.components(separatedBy: ".final.")[0] }.sorted()
+    }
+    func numbered(_ number: Int) throws -> SubscriptionAccountPage {
+      let link = url.appendingPathComponent("feed").absoluteString + "?kind=json&page=\(number)"
+      return try infoStore.accountPage(subscriptionID: infoID, info: ["formatLinks": ["json": link]])
+    }
+    func learnPage(_ number: Int) throws { try expect(try infoStore.learn(from: numbered(number)), "page \(number) taught nothing") }
+    // The catalog's links are the page's: it has nothing left to teach.
+    func keepsPage(_ number: Int) throws -> Bool { !infoStore.learns(from: try numbered(number)) }
+    let owned = try infoOwned()
+    let mergedRef = try infoStore.outboundRef(nodeID: infoStore.nodeIDs(subscriptionID: infoID).first!), mergeReads = infoSecrets.queries[mergedRef]
+    let merging = Task { try await infoStore.refresh(id: infoID) }
+    let mergeDeadline = Date().addingTimeInterval(20)
+    while infoSecrets.queries[mergedRef] == mergeReads, Date() < mergeDeadline { await Task.yield() }
+    try learnPage(3)
+    _ = try await merging.value
+    let mergedOwned = try infoOwned(), mergedKept = try keepsPage(3)
+    let publishInfo = infoStore.publishRefresh
+    infoStore.publishRefresh = { try learnPage(4); try await publishInfo?($0) }
+    var silent = false
+    do { _ = try await infoStore.refresh(id: infoID) } catch is CancellationError { silent = true }
+    infoStore.publishRefresh = publishInfo
+    let waitedOwned = try infoOwned(), waitedKept = try keepsPage(4)
+    try check("an account page read during a refresh keeps its links and leaves no secret behind") {
+      try expect(mergedKept && mergedOwned == owned, "during the merge: links kept \(mergedKept), secrets \(mergedOwned.count) of \(owned.count)")
+      try expect(waitedKept && waitedOwned == owned && silent, "before publication: links kept \(waitedKept), secrets \(waitedOwned.count) of \(owned.count), silent \(silent)")
+    }
     // Switching to json, then opening Details when the account page stops advertising json, must keep the
     // active json link so subsequent refreshes do not fail with invalidURL.
     let jsonAnswer = try await approveRefresh(infoStore, id: infoID, format: "json")
@@ -3380,6 +3411,36 @@ struct SubscriptionChecks {
     store.invokeCore = core
     print("PASS an edit made during backup validation survives the restore")
 
+    // A refresh that another change cancels takes its new secrets with it, also while that change's journal is open.
+    _ = try await store.registerProfiles(links(20140..<20150))
+    let owned = secrets.values
+    let storing = Task { try await store.refresh(id: restored) }
+    let deadline = Date().addingTimeInterval(20)
+    while secrets.values.count == owned.count, Date() < deadline { await Task.yield() }
+    let stored = secrets.values.count - owned.count
+    store.cancelRefreshes()
+    try store.beginRoutingPublication()
+    try await rejectsAsync { _ = try await storing.value }
+    let storingLeft = secrets.values.count - owned.count
+    try store.rollbackPublication()
+    let restoring = CoreGate(minimum: 1)
+    store.publishRefresh = { candidate in
+      await restoring.pass(1)
+      try await publish(candidate)
+    }
+    defer { restoring.release() }
+    let pendingPublication = Task { try await store.refresh(id: restored) }
+    for _ in 0..<1000 where !restoring.waiting { try await Task.sleep(for: .milliseconds(5)) }
+    _ = try await store.beginBackupRestore(backup)
+    restoring.release()
+    try await rejectsAsync { _ = try await pendingPublication.value }
+    try store.rollbackPublication()
+    store.publishRefresh = publish
+    let left = secrets.values.count - owned.count
+    try expect((1..<10).contains(stored) && storingLeft == 0 && secrets.values == owned,
+      "a cancelled refresh left secrets: \(storingLeft) of the \(stored) it had stored, \(left) after a restore")
+    print("PASS a refresh cancelled by a restore leaves no secret behind")
+
     // The helper keeps a Clash or WireGuard refusal's kind, which the window words apart.
     let refusals = [
       ("proxies:\n  - {name: a, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\nmode: weird\n",
@@ -3397,7 +3458,7 @@ struct SubscriptionChecks {
     try expect(state() == before, "a refused import changed the catalog")
     print("PASS Clash and WireGuard refusals keep their own words through the helper")
     report.forEach { print("  \($0)") }
-    return 8
+    return 10
   }
 
   static func rejects(_ body: () throws -> Void) throws {

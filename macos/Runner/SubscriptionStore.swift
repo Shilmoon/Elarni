@@ -1048,11 +1048,15 @@ final class SubscriptionStore {
         warning: warning
       )
     } catch {
-      // If rollback is incomplete, retain candidate secrets for conservative recovery.
-      if transaction == nil {
-        let retained = Set(catalog.subscriptions.flatMap {
+      // An open journal keeps what it names: this refresh's own after an incomplete rollback, or, from another change,
+      // the catalog its rollback brings back.
+      let journal = try? transaction.map {
+        (refs: $0.candidateSecretRefs, prior: try JSONDecoder().decode(SubscriptionCatalog.self, from: $0.subscriptions))
+      }
+      if transaction == nil || journal != nil {
+        let retained = Set((catalog.subscriptions + (journal?.prior.subscriptions ?? [])).flatMap {
           $0.allNodes.map(\.outboundRef) + ($0.retiredSecretRefs ?? []) + [$0.finalURLRef].compactMap { $0 }
-        }).union(activeSnapshotSecretRefs())
+        }).union(activeSnapshotSecretRefs()).union(journal?.refs ?? [])
         newRefs.filter { !retained.contains($0) }.forEach(deleteSecret)
       }
       if error is CancellationError { throw error }
@@ -2047,6 +2051,8 @@ final class SubscriptionStore {
       if let newRef { deleteSecret(newRef) }
       throw error
     }
+    // A refresh in flight merges again, or is discarded: it would put the old links back.
+    if newRef != nil { subscriptionEditRevisions[page.subscriptionID, default: 0] &+= 1 }
     // No journal names the old links: a refresh in flight retires them again, which deletes nothing.
     if newRef != nil, let old = previous.subscriptions[update.index].finalURLRef { deleteSecret(old) }
     return true

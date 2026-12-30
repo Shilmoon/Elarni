@@ -8226,6 +8226,40 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.nodes.filter { $0.lastSuccess != nil && $0.successCurrent }.count, 40, "the list does not show them")
   }
 
+  /// An answer whose save failed waits for the next save, which must not put it over a newer one saved meanwhile.
+  func testALateSaveKeepsANewerAnswer() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    try await model.importInput("socks://late.example.com:1080#Late")
+    let node = try XCTUnwrap(model.nodes.first)
+    model.probeReplyOverride = { _ in ["delay": 10, "exit": ["ip": "192.0.2.1", "country": "NL"]] }
+    func wait(_ what: String, until done: () -> Bool) async throws {
+      let started = ProcessInfo.processInfo.systemUptime
+      while !done() {
+        guard ProcessInfo.processInfo.systemUptime - started < 5 else { return XCTFail(what) }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+    }
+    func allowWrites(_ allowed: Bool) throws {
+      try FileManager.default.setAttributes([.posixPermissions: allowed ? 0o755 : 0o555], ofItemAtPath: fixture.dir.path)
+    }
+    defer { try? allowWrites(true) }
+    try allowWrites(false)
+    model.testServers([node])
+    try await wait("the test did not end") { model.probes.count == 1 && !model.busy && model.testingIDs.isEmpty }
+    try allowWrites(true)
+    model.reload()
+    XCTAssertNil(model.nodes.first?.lastSuccess, "the save did not fail")
+    try await Task.sleep(for: .milliseconds(20))
+    let newer = Date()
+    model.checkExit(node)
+    try await wait("the single check did not end") { model.exits[node.id] != nil && !model.busy }
+    model.setForeground(false)
+    model.reload()
+    XCTAssertGreaterThanOrEqual(try XCTUnwrap(model.nodes.first?.lastSuccess), newer, "an older answer replaced a newer one")
+  }
+
   /// Servers that do not answer a TCP test hold their places for a second, not for the whole timeout: the others are tested
   /// meanwhile, never more than 96 at once, and the dead ones still get their full time.
   func testDeadServersGiveTheirPlacesAway() async throws {
