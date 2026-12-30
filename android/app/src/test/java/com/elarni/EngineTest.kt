@@ -552,6 +552,37 @@ class EngineTest {
         assertEquals(2, taken)
     }
 
+    // The memory ran out while the app read the core's answer: the core has the reload, and the reload back must be one it takes.
+    @Test fun aReloadWhoseAnswerDoesNotFitTheMemoryCanBeTakenBack() {
+        fun started(): Pair<FakePolicyBridge, Engine.PolicySessionController> {
+            val bridge = FakePolicyBridge()
+            val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+            val (config, manifest) = sampleCompiledManifest(1L)
+            controller.startCore(config, manifest, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+            return bridge to controller
+        }
+        fun Engine.PolicySessionController.reload(revision: Long, taken: () -> Unit = {}): JSONObject {
+            val (config, manifest) = sampleCompiledManifest(revision)
+            return reloadRouting(config, manifest, sampleSlotMap(revision), emptyList(), emptySet(), 10.0, online = true, taken = taken)!!
+        }
+        val (bridge, controller) = started()
+        var taken = 0
+        bridge.spoilStatus = { bridge.spoilStatus = {}; throw OutOfMemoryError("test") }
+        assertThrows(OutOfMemoryError::class.java) { controller.reload(2L) { taken++ } }
+        assertEquals("The core has it", 2L, bridge.revision); assertEquals(1, taken)
+        assertEquals(2L, controller.activeRevision)
+        assertFalse(controller.reload(3L).optBoolean("unknown"))
+        assertEquals(3L, bridge.revision)
+
+        // No memory to ask the core either: the caller still knows, and the refused reload back makes it start the core again.
+        val (full, other) = started()
+        full.spoilStatus = { throw OutOfMemoryError("test") }
+        assertThrows(OutOfMemoryError::class.java) { other.reload(2L) { taken++ } }
+        assertEquals(2, taken)
+        full.spoilStatus = {}
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { other.reload(3L) }
+    }
+
     @Test fun atomicReloadRoutingPreservesLiveChoicesRollsBackOnFailureAndKeepsLegacyValid() {
         val bridge = FakePolicyBridge()
         val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
@@ -985,7 +1016,8 @@ class EngineTest {
         var failNextPersist = false
         var publishedSnapshot = controller.latestSnapshot!!.copy()
 
-        fun runSelect(memberId: String, requestId: String, expectedGen: Long): JSONObject {
+        fun runSelect(memberId: String, requestId: String, expectedGen: Long,
+                      select: (String, String, String, String, Long, Long) -> JSONObject = controller::selectPolicyMember): JSONObject {
             val outcome = Repository.applyLivePolicySelection(
                 currentCatalog = catalog,
                 groupId = "g-select",
@@ -995,7 +1027,8 @@ class EngineTest {
                 expectedRevision = 1L,
                 expectedGroupGeneration = expectedGen,
                 previousSnapshot = publishedSnapshot,
-                selectLive = controller::selectPolicyMember,
+                selectLive = select,
+                readLive = controller::readPolicyGroups,
                 persistCatalog = { next ->
                     if (failNextPersist) throw AppFailure("storage_unavailable")
                     persistedCount++
@@ -1038,6 +1071,24 @@ class EngineTest {
         assertEquals("Compensated replay must never persist", 2, persistedCount)
         assertEquals("Compensated replay must never mutate core", 0, bridge.activeMemberByGroup[0])
         expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) { runSelect("m-a", "req-3", 3L) }
+
+        // Step 5: the core took m-b and its answer did not fit the memory: the core goes back to m-a, and nothing is saved.
+        fun generation() = bridge.groupGenerations.getValue(0)
+        val before = generation()
+        bridge.spoilStatus = { bridge.spoilStatus = {}; throw OutOfMemoryError("test") }
+        expectFailureCode("input_too_large") { runSelect("m-b", "req-4", before) }
+        assertEquals("Chosen and taken back", before + 2, generation())
+        assertEquals(0, bridge.activeMemberByGroup[0]); assertEquals(2, persistedCount)
+
+        // Step 6: the memory ran out before the core had the choice: there is nothing to take back.
+        val requests = bridge.selectRequests.size
+        expectFailureCode("input_too_large") { runSelect("m-b", "req-5", generation(), select = { _, _, _, _, _, _ -> throw OutOfMemoryError("test") }) }
+        assertEquals(requests, bridge.selectRequests.size); assertEquals(before + 2, generation())
+
+        // Step 7: a refusal by the core asks nothing further.
+        val reads = bridge.readCount
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { runSelect("m-b", "req-6", 1L) }
+        assertEquals(reads, bridge.readCount)
     }
 
     @Test fun finding4_f3RecoveryExceptionNeverStallsInFlightAndRetriesAfterBackoff() {

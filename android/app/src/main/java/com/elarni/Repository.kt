@@ -472,7 +472,8 @@ class Repository(private val app: ElarniApplication) {
         /**
          * Production live `selectPolicyMember` driver used by [Repository.command].
          * The core refuses a repeated `requestId` once anything changed the group since, so an older one never
-         * overwrites a newer choice; a choice that could not be saved is taken back in the core.
+         * overwrites a newer choice; a choice that could not be saved, or whose answer did not fit the memory, is taken back
+         * in the core.
          */
         internal fun applyLivePolicySelection(
             currentCatalog: Catalog,
@@ -491,6 +492,7 @@ class Repository(private val app: ElarniApplication) {
                 expectedRevision: Long,
                 expectedGroupGeneration: Long,
             ) -> JSONObject,
+            readLive: () -> JSONObject,
             persistCatalog: (Catalog) -> Unit,
             validateCatalog: (Catalog) -> Unit = { it.validate() },
         ): LivePolicySelectionOutcome {
@@ -504,18 +506,23 @@ class Repository(private val app: ElarniApplication) {
             nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
             nextCatalog.data.put("revision", maxOf(currentCatalog.revision + 1L, nextCatalog.revision))
             validateCatalog(nextCatalog)
-            val snap = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+            var answer: JSONObject? = null
             val published = try {
-                withinMemory { snap.copy().also { persistCatalog(nextCatalog) } }
-            } catch (persistErr: Exception) {
-                val generation = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.getLong("generation")
-                if (previousMemberId.isNotEmpty() && previousMemberId != memberId && generation != null) runCatching {
-                    selectLive(groupId, previousMemberId, newId(), snap.getString("session"), snap.getLong("revision"), generation)
+                withinMemory {
+                    selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+                        .also { answer = it }.copy().also { persistCatalog(nextCatalog) }
                 }
-                throw persistErr
+            } catch (error: Exception) {
+                // Without an answer the core refused the choice, unless the memory ran out: then its groups tell.
+                val live = answer ?: if (error.cause is OutOfMemoryError) runCatching(readLive).getOrNull() else null
+                val group = live?.objects("groups")?.firstOrNull { it.string("groupId") == groupId }
+                if (previousMemberId.isNotEmpty() && previousMemberId != memberId && group != null && group.string("activeMemberId") != previousMemberId) runCatching {
+                    selectLive(groupId, previousMemberId, newId(), live.getString("session"), live.getLong("revision"), group.getLong("generation"))
+                }
+                throw error
             }
             return LivePolicySelectionOutcome(
-                response = obj("snapshot" to snap, "persisted" to true),
+                response = obj("snapshot" to answer, "persisted" to true),
                 nextCatalog = nextCatalog,
                 publishedSnapshot = published,
             )
@@ -2139,6 +2146,7 @@ class Repository(private val app: ElarniApplication) {
                             expectedGroupGeneration = guards.expectedGroupGeneration,
                             previousSnapshot = engine.policyGroupsSnapshot,
                             selectLive = engine.policy::selectPolicyMember,
+                            readLive = engine.policy::readPolicyGroups,
                             persistCatalog = ::persist,
                         )
                     } catch (persistErr: Exception) {

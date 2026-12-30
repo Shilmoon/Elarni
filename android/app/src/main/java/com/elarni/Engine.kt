@@ -513,7 +513,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
          * Atomically reloads routing rules, outbounds, and matching manifest under [runtimeLock].
          * Legacy non-policy sessions remain valid with config-only `ReloadRouting`; policy sessions
          * require a matching manifest + capabilities and roll back with zero state mutation on failure.
-         * [taken] is called as soon as the core took the reload: what fails after that leaves the new rules in it.
+         * [taken] is called as soon as the core took the reload, or may have: what fails after that leaves the new rules in it.
          */
         fun reloadRouting(
             configUtf8: String,
@@ -536,7 +536,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             verifyCapabilities(requireReload = true, requireSelection = policyManifest.objects("groups").isNotEmpty())
             val session = activeSessionId.ifEmpty { throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED) }
             val expectedRev = activeRevision
-            val rawSnap = bridge.reloadRoutingWithPolicy(configUtf8, policyManifest, session, expectedRev)
+            val rawSnap = try { bridge.reloadRoutingWithPolicy(configUtf8, policyManifest, session, expectedRev) } catch (error: OutOfMemoryError) {
+                // The core may have the reload and only its answer did not fit: the reload back must name the revision it is at.
+                taken()
+                runCatching { bridge.readPolicyGroups() }.onSuccess { activeRevision = it.optLong("revision", expectedRev) }
+                throw error
+            }
             taken()
             val nextRev = rawSnap.optLong("revision", policyManifest.optLong("revision", expectedRev))
             activeRevision = nextRev

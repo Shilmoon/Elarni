@@ -1102,12 +1102,12 @@ class RepositoryTest {
         assertEquals("input_too_large", assertThrows(AppFailure::class.java) { full.copy() }.code)
         assertEquals("The core keeps its server", "input_too_large", assertThrows(AppFailure::class.java) {
             Repository.applyLivePolicySelection(full, "g", "b", "request", "session", 1L, 1L, null,
-                selectLive = { _, _, _, _, _, _ -> error("switched the core before the copy") }, persistCatalog = { error("saved") })
+                selectLive = { _, _, _, _, _, _ -> error("switched the core before the copy") }, readLive = { error("read") }, persistCatalog = { error("saved") })
         }.code)
         val catalog = Catalog(JSONObject("""{"version":2,"revision":1,"policyGroups":[{"id":"g","strategy":"select","selectedMemberId":"a"}]}"""))
         assertThrows(OutOfMemoryError::class.java) {
             Repository.applyLivePolicySelection(catalog, "g", "b", "request", "session", 1L, 1L, null,
-                selectLive = { _, _, _, _, _, _ -> error("switched the core before the check") }, persistCatalog = { error("saved") }, validateCatalog = { outOfMemory() })
+                selectLive = { _, _, _, _, _, _ -> error("switched the core before the check") }, readLive = { error("read") }, persistCatalog = { error("saved") }, validateCatalog = { outOfMemory() })
         }
         // The core's answer does not fit once more: the core takes the choice back, and nothing is saved.
         val chosen = mutableListOf<String>()
@@ -1116,7 +1116,7 @@ class RepositoryTest {
         }
         assertEquals("input_too_large", assertThrows(AppFailure::class.java) {
             Repository.applyLivePolicySelection(catalog, "g", "b", "request", "session", 1L, 1L, null,
-                selectLive = { _, member, _, _, _, _ -> chosen += member; answer }, persistCatalog = { error("saved") }, validateCatalog = {})
+                selectLive = { _, member, _, _, _, _ -> chosen += member; answer }, readLive = { error("read") }, persistCatalog = { error("saved") }, validateCatalog = {})
         }.code)
         assertEquals(listOf("b", "a"), chosen)
     }
