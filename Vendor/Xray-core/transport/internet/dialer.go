@@ -380,7 +380,7 @@ func dialSource(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 }
 
 func isScheduledProbe(ctx context.Context) bool {
-	return session.IsProbe(ctx) || session.ProbeDialObserverFromContext(ctx) != nil
+	return session.DialsForProbe(ctx)
 }
 
 // DialSystem calls system dialer to create a network connection.

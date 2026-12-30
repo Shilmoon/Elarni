@@ -766,8 +766,9 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/{dialer,system_dialer,udp_candidates}.go`, `common/session/context.go`: a
   scheduled check reports the address of every dial it makes and may be told to wait, so checks of
   servers that share an address keep their distance (`xray/probe_scheduler.go` in libXray). Such a
-  check dials one address instead of racing several. The name of a server is resolved with the DNS
-  of its flow. Test: `transport/internet/flow_dns_test.go`.
+  check dials one address instead of racing several, but what outlives it, as a tunnel that its flow
+  opened, dials like any other afterwards (`DialsForProbe`). The name of a server is resolved with
+  the DNS of its flow. Test: `transport/internet/{flow_dns,udp_candidates}_test.go`.
 
 ## TLS, REALITY and uTLS
 

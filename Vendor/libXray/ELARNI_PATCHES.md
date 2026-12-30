@@ -279,10 +279,16 @@ and a path that ends with `/` for the whole folder.
   `cmd/elarni-core/failover_test.go`.
 - `xray/failover.go`: a round asks the next backup when the last one asked has not answered for
   0.7 s, and lets the probes under way go on: each dead backup cost a whole probe, 4 s. The probe
-  scheduler's limits and spacing hold. Metered reserves, XDNS servers and the servers that failed
-  lately still wait until every server before them failed. Where the scheduler has no room, first
-  pages go before second ones, and every other server begins with another page. Test:
-  `xray/failover_round_test.go`.
+  scheduler's limits and spacing hold. A metered reserve and an XDNS server wait until every server
+  before them failed, and nothing starts beside them. The servers that failed lately wait until all
+  the others failed; among themselves they are asked 0.7 s apart like any backup. Where the
+  scheduler has no room, first pages go before second ones, and every other server but a reserve or
+  an XDNS server begins with another page. Test: `xray/failover_round_test.go`.
+- `xray/probe_scheduler.go`: a dial whose context outlived its probe, whose slot is released, goes
+  on uncounted. An outbound that keeps the context of its first flow for its later sockets
+  (WireGuard, TUIC, port hopping, the XDNS resolvers) was refused every one of them when that flow
+  was a probe's. A late dial of the probe itself is refused as before. Test:
+  `xray/probe_carrier_test.go`, `xray/probe_scheduler_test.go`.
 - `xray/failover.go`: a server in use whose confirming probe failed, but that was heard meanwhile
   (`session.ProbeHeard`), is asked once more before a round. On a slow line that loses packets one
   probe may miss its limit, and a round now finds a backup in 2 s. Test:

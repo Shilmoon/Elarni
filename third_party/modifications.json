@@ -969,6 +969,7 @@
         "Vendor/libXray/xray/policy_reasons_test.go",
         "Vendor/libXray/xray/policy_test.go",
         "Vendor/libXray/xray/probe.go",
+        "Vendor/libXray/xray/probe_carrier_test.go",
         "Vendor/libXray/xray/probe_scheduler.go",
         "Vendor/libXray/xray/probe_scheduler_test.go",
         "Vendor/libXray/xray/probe_test.go",
