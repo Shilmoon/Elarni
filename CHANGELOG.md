@@ -19,6 +19,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux: a proxy test of many servers starts one core process for all of them instead of one for each server.
 - Windows, macOS and Linux: renaming a server, or another change that leaves the servers under test as they are, no longer ends a
   running test of many servers. A server the change does alter is tested again.
+- Windows, macOS and Linux: testing many servers no longer waits long for dead ones. A server that has not answered after a second gives its
+  place to the next one and still gets its whole time. On a Mac this holds for Direct TCP tests.
 - Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
   copy of all the others.
 - A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is

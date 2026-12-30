@@ -973,6 +973,14 @@ extension _HomeController on _ElarniHomeState {
         (widget.windows || widget.linux) &&
         !{TunnelState.disconnected, TunnelState.prepared}.contains(_state);
     final places = coreLimited ? 8 : 32;
+    // A test without an answer after a second, of a server that is most
+    // likely dead, leaves its place to the next one and runs on. A proxy test
+    // on a Mac is a process of its own, so there it keeps the place.
+    int mostRunning() =>
+        coreLimited ||
+            !widget.windows && !widget.linux && _pingProtocol != 'tcp'
+        ? places
+        : 96;
     var running = 0;
     final again = <String>{};
     var listed = _subscriptions;
@@ -1067,7 +1075,7 @@ extension _HomeController on _ElarniHomeState {
             }
           }
         }
-        final next = run != _pingRun || _busy
+        final next = run != _pingRun || _busy || running >= mostRunning()
             ? null
             : queues.entries
                   .where(
@@ -1096,10 +1104,14 @@ extension _HomeController on _ElarniHomeState {
           });
         }
         final place = Completer<void>();
+        final leaves = mostRunning() == places
+            ? null
+            : Timer(const Duration(seconds: 1), place.complete);
         running++;
         unawaited(
           test(nodeId, lanes).whenComplete(() {
-            place.complete();
+            leaves?.cancel();
+            if (!place.isCompleted) place.complete();
             running--;
             wakeWorkers();
           }),

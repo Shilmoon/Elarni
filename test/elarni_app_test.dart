@@ -1292,14 +1292,15 @@ void main() {
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
         expect(calls, List.generate(32, (i) => i));
-        await tester.pump(const Duration(seconds: 6));
-        pending[0].complete(passed('0', 10));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 16));
-        expect(calls, List.generate(33, (i) => i));
-        await tester.pump(const Duration(seconds: 2));
-        await tester.pump();
+        // Tests without an answer after a second leave their places.
+        await tester.pump(const Duration(milliseconds: 990));
+        expect(calls, List.generate(32, (i) => i));
+        await tester.pump(const Duration(milliseconds: 10));
+        await tester.pump(const Duration(milliseconds: 10));
         expect(calls, List.generate(34, (i) => i));
+        await tester.pump(const Duration(seconds: 5));
+        pending[0].complete(passed('0', 10));
+        await tester.pump(const Duration(milliseconds: 1500));
         for (var i = 1; i < 34; i++) {
           pending[i].complete(passed('$i', 10));
         }
@@ -1333,6 +1334,43 @@ void main() {
             ),
           ],
         );
+
+    for (final protocol in ['tcp', 'proxy']) {
+      testWidgets(
+        'dead servers leave their places in a bulk $protocol test, up to 96 at a time, on ${platform.name}',
+        (tester) async {
+          desktopPreferences(tester, jsonEncode({'pingProtocol': protocol}));
+          final pending = <Completer<PingResult>>[];
+          final control = FakeTunnelControl()..snapshot = servers(120);
+          await pumpOn(tester, control, platform);
+          await tester.pumpAndSettle();
+          control.onPing = (_) {
+            pending.add(Completer<PingResult>());
+            return pending.last.future;
+          };
+          await reveal(tester, find.byKey(const Key('ping-all')));
+          await tester.tap(find.byKey(const Key('ping-all')));
+          await tester.pump();
+          expect(pending, hasLength(32));
+          for (var second = 0; second < 4; second++) {
+            await tester.pump(const Duration(seconds: 1));
+            await tester.pump(const Duration(milliseconds: 10));
+          }
+          // On a Mac each proxy test is a process of its own.
+          final most = protocol == 'proxy' && platform == TargetPlatform.macOS
+              ? 32
+              : 96;
+          expect(pending, hasLength(most));
+          pending[1].complete(passed('1', 10));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 10));
+          expect(pending, hasLength(most + 1));
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump(const Duration(seconds: 9));
+        },
+        variant: TargetPlatformVariant.only(platform),
+      );
+    }
 
     testWidgets(
       'a rename leaves a bulk test alone, and a changed server is tested again, on ${platform.name}',
