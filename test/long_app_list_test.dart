@@ -174,6 +174,14 @@ void main() {
     );
     expect(_has(_remove(app)), isTrue);
     expect(position.pixels, 3000);
+
+    // The next one, further up, is no matter of the row taken off before.
+    _focus(tester, _remove(app - 2));
+    await tester.pumpAndSettle();
+    await _press(tester, LogicalKeyboardKey.space);
+    final restore = find.byKey(Key('per-app-restore:${_app(app - 2)}'));
+    expect(_has(restore), isTrue, reason: '${FocusManager.instance.primaryFocus}');
+    expect(position.pixels, 3000);
   });
 
   testWidgets('taking an app off by key after scrolling leaves the focus by it', (
@@ -349,10 +357,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(removed, findsOneWidget);
 
-    // The focus went elsewhere meanwhile: it stays there, and keys work.
+    // The focus went elsewhere meanwhile: it stays there, and keys work at once.
     await back();
     _focus(tester, save);
-    await tester.pumpAndSettle();
+    await tester.idle();
     expect(_has(save), isTrue);
     await _press(tester, LogicalKeyboardKey.space);
     expect(discard, findsNothing);

@@ -1636,6 +1636,10 @@ class _ElarniTableRowState extends State<ElarniTableRow>
     if (!_focused || had == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || had.mounted) return;
+      // Nothing tells the row that the focus left it with the control. If it
+      // comes back here, the row hears of that.
+      _focused = false;
+      updateKeepAlive();
       int? away(FocusNode? node) => switch (node?.context
           ?.findAncestorWidgetOfExactType<ElarniTableRow>()) {
         final row? => (row.index - widget.index).abs(),
@@ -1739,7 +1743,9 @@ class _MoveBackIntoTable extends PreviousFocusAction {
     final page = Scrollable.of(row.context);
     if (Scrollable.maybeOf(from.context!) == page) return moved;
     // Until the end is built, a key would press the control the focus leaves.
-    KeyEventResult hold(KeyEvent _) => KeyEventResult.handled;
+    KeyEventResult hold(KeyEvent _) => from.hasPrimaryFocus
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
     void toEnd() {
       final position = page.position;
       if (position.extentAfter == 0) {
