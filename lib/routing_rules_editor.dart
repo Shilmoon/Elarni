@@ -1116,15 +1116,17 @@ class _RuleLanesState extends State<RuleLanes> {
     final siteSet = siteLines.toSet();
     // Save keeps each rule once; so do the chips.
     final rules = {...siteLines, ...ipLines}.toList();
-    final chips = <Widget>[], singles = <Widget>[];
-    for (final rule in rules) {
-      final field = siteSet.contains(rule) ? RuleField.sites : RuleField.ips;
+    RuleField fieldOf(String rule) =>
+        siteSet.contains(rule) ? RuleField.sites : RuleField.ips;
+    final chips = <Widget>[], singles = <String>[];
+    Widget chipOf(String rule) {
+      final field = fieldOf(rule);
       final view = widget.labels[(field, rule)];
       final name = view == null ? rule : ruleViewLabel(view);
       final size = view == null ? null : ruleViewSize(view);
       final plain = view?.plain ?? false;
       final overlap = _overlapFor(action, field, rule);
-      final chip = _popover(
+      return _popover(
         action: action,
         rule: rule,
         details: (close) => _details(
@@ -1150,7 +1152,12 @@ class _RuleLanesState extends State<RuleLanes> {
           removeKey: ValueKey('routing-remove:$rule'),
         ),
       );
-      (view?.list == null ? singles : chips).add(chip);
+    }
+
+    for (final rule in rules) {
+      widget.labels[(fieldOf(rule), rule)]?.list == null
+          ? singles.add(rule)
+          : chips.add(chipOf(rule));
     }
     final collapse =
         singles.length > _shownSingles && !_showAll.contains(action);
@@ -1227,7 +1234,9 @@ class _RuleLanesState extends State<RuleLanes> {
                 runSpacing: 6,
                 children: [
                   ...chips,
-                  ...collapse ? singles.take(_shownSingles) : singles,
+                  for (final rule
+                      in collapse ? singles.take(_shownSingles) : singles)
+                    chipOf(rule),
                   if (collapse)
                     ActionChip(
                       key: ValueKey('routing-more:${action.name}'),

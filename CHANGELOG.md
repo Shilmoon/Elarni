@@ -26,6 +26,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   Subscriptions page, a far jump in Home's long server list holds the window for much less time, and server groups that did not
   change no longer redraw the window every five seconds.
 - Windows, macOS and Linux: with monitoring on, new counters redraw only their own lines on Home, not the whole window every two seconds.
+- Windows, macOS and Linux: the routing editor stays quick with thousands of sites in a profile.
 - Android: with thousands of servers, choosing a server and every other small change take a fraction of the time and memory they took, and
   a change that does not fit the memory is refused instead of ending the app and its connection.
 - iPhone: with 150 to 225 open connections the VPN no longer keeps the processor busy freeing memory. On an iPhone 17 Pro Max with 200
