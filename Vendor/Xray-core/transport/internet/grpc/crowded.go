@@ -15,7 +15,9 @@ import (
 // Elarni: all flows to a server shared one connection and so one congestion window, which on a lossy or long path
 // carries a fraction of the line: four downloads got 39 Mbit/s of 100 at 300 ms and 1 % loss. New flows get another
 // connection once every one in the pool carries crowded downloads, on a long path (see longPath). Nothing else opens
-// one, for a censor sees each. A flow never moves, so downloads that all start together stay on one.
+// one, for a censor sees each. A flow never moves, so downloads that all start together stay on one. maxConnections
+// limits only these: beside connections that a network change or a freeze left with their flows, the one that takes
+// over is always dialed.
 const (
 	maxConnections = 3
 	crowded        = 2
@@ -115,7 +117,7 @@ func (d *dialer) leastLoaded(ctx context.Context, dest net.Destination, first *c
 	})
 	if load >= crowded && d.connectionsLocked(dest) < maxConnections && d.longPath(dest) && d.widenings[dest].Allow() {
 		errors.LogDebug(ctx, "dialing another gRPC connection to ", dest, ": each has ", load, " downloads or more")
-		go d.connect(ctx, dest, func(fresh *client) bool {
+		go d.connect(withOwnOutbounds(ctx), dest, func(fresh *client) bool {
 			if d.clients[dest] != first {
 				return false // a network change or a freeze came between
 			}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/internal/freezetest"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/grpc/encoding"
@@ -20,7 +21,7 @@ import (
 const (
 	askEcho     = 'e' // every byte back
 	askDownload = 'd' // 3 MB/s without an end
-	askPage     = 'p' // 200 KB, then the end
+	askPage     = 'p' // bulkBytes at once, then nothing
 )
 
 type crowdedPool struct {
@@ -50,7 +51,8 @@ func newCrowdedPool(t *testing.T, config *Config) *crowdedPool {
 				conn.Write(ask)
 				io.Copy(conn, conn)
 			case askPage:
-				conn.Write(make([]byte, 200<<10))
+				conn.Write(make([]byte, bulkBytes))
+				io.Copy(io.Discard, conn) // a browser keeps the connection to a site
 			case askDownload:
 				for {
 					if _, err := conn.Write(make([]byte, 30<<10)); err != nil {
@@ -230,15 +232,17 @@ func TestDownloadsTakeAtMostThreeConnections(t *testing.T) {
 // Pages, one download beside them, and downloads that ended open no connection.
 func TestBrowsingStaysOnOneConnection(t *testing.T) {
 	p := newCrowdedPool(t, &Config{ServiceName: "svc"})
+	bulkAfter = time.Second // no file takes that long on a busy machine
 	p.download(t)
 	p.wait(t, "a download", func() bool { return p.clients[p.dest].downloads(time.Now()) == 1 })
+	p.setRoundTrip(internet.AnotherCarrierRoundTrip)
 	for range 10 {
 		var files []stat.Connection
 		for range 6 {
 			files = append(files, p.open(t, askPage))
 		}
 		for _, file := range files {
-			if _, err := io.Copy(io.Discard, file); err != nil {
+			if _, err := io.CopyN(io.Discard, file, bulkBytes); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -305,6 +309,36 @@ func (p *crowdedPool) echoAfterWiden(t *testing.T) {
 	}
 }
 
+// The caller of Dial changes its outbounds once it has the connection, while another one is dialed with what they said.
+// Only the race detector sees that.
+func TestADialInTheBackgroundReadsNoOutboundOfTheCaller(t *testing.T) {
+	dial := func(t *testing.T, p *crowdedPool, ctx context.Context) {
+		ob := &session.Outbound{Target: p.dest}
+		conn, err := p.Dial(session.ContextWithOutbounds(ctx, []*session.Outbound{ob}), p.dest)
+		ob.CanSpliceCopy = 3
+		if err == nil {
+			t.Cleanup(func() { conn.Close() })
+		}
+		p.wait(t, "a second connection", func() bool { return p.path.Connections() == 2 })
+	}
+	t.Run("for a crowded pool", func(t *testing.T) {
+		p := newCrowdedPool(t, &Config{ServiceName: "svc"})
+		p.crowd(t, 1)
+		dial(t, p, context.Background())
+	})
+	t.Run("for a frozen connection", func(t *testing.T) {
+		p := newCrowdedPool(t, &Config{ServiceName: "svc"})
+		freezetest.Shorten(t)
+		p.echo(t)
+		p.path.Freeze()
+		frozen := p.clients[p.dest]
+		p.wait(t, "the connection is taken for frozen", func() bool { frozen.doubt.Sent(); return frozen.doubt.Frozen() })
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // it does not wait for the replacement
+		dial(t, p, ctx)
+	})
+}
+
 // The connections beside the first one share its end: a network change and the dialer's Close.
 func TestEveryConnectionOfThePoolEndsWithIt(t *testing.T) {
 	p := newCrowdedPool(t, &Config{ServiceName: "svc"})
@@ -321,9 +355,15 @@ func TestEveryConnectionOfThePoolEndsWithIt(t *testing.T) {
 	}
 	p.mu.Unlock()
 	p.echo(t)
+	p.mu.Lock()
+	all := append(old, p.pool(p.dest)...)
+	p.mu.Unlock()
+	if len(all) != 3 {
+		t.Fatalf("%d connections, want two old ones and a new one", len(all))
+	}
 	p.Close()
-	for _, c := range append(old, p.clients[p.dest]) {
-		if c != nil && c.GetState() != connectivity.Shutdown {
+	for _, c := range all {
+		if c.GetState() != connectivity.Shutdown {
 			t.Errorf("a connection is %v after the dialer closed", c.GetState())
 		}
 	}

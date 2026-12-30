@@ -255,6 +255,7 @@ func (d *dialer) replaceFrozen(ctx context.Context, dest net.Destination) {
 		c.closeIdle()
 		return
 	}
+	ctx = withOwnOutbounds(ctx) // the dial goes on when the caller stops waiting
 	replacement.Do(ctx, c.doubt, func() error { return d.replace(ctx, dest, c) })
 }
 
@@ -394,6 +395,18 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*clie
 	return c, nil
 }
 
+// withOwnOutbounds gives ctx a copy of its outbounds. The caller of Dial changes them once it has its connection, so a
+// dial in the background needs the copy before its goroutine starts.
+func withOwnOutbounds(ctx context.Context) context.Context {
+	chain := session.OutboundsFromContext(ctx)
+	outbounds := make([]*session.Outbound, len(chain))
+	for i, ob := range chain {
+		snapshot := *ob
+		outbounds[i] = &snapshot
+	}
+	return session.ContextWithOutbounds(ctx, outbounds)
+}
+
 // newClient makes a connection to dest, in no pool, and has it dial.
 func (d *dialer) newClient(ctx context.Context, dest net.Destination, isProbe bool, dialObs session.ProbeDialObserver) (*client, error) {
 	unshared := isProbe || dialObs != nil
@@ -404,12 +417,7 @@ func (d *dialer) newClient(ctx context.Context, dest net.Destination, isProbe bo
 
 	// Reconnects need the dial metadata, not the first stream's context.
 	id := c.IDFromContext(ctx)
-	chain := session.OutboundsFromContext(ctx)
-	outbounds := make([]*session.Outbound, len(chain))
-	for i, ob := range chain {
-		snapshot := *ob
-		outbounds[i] = &snapshot
-	}
+	outbounds := session.OutboundsFromContext(withOwnOutbounds(ctx))
 	var probeDialed atomic.Bool
 	dialOptions := []grpc.DialOption{
 		grpc.WithConnectParams(grpc.ConnectParams{

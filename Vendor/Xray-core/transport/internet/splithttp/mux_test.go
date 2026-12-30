@@ -416,6 +416,60 @@ func TestXmuxTriesAConnectionThatDoesNotComeUpOnceAMinute(t *testing.T) {
 			t.Errorf("%d of 8 flows tried again after a minute, want 1", n)
 		}
 	})
+	for _, closed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "beside a busy one, closed", false: "beside a busy one, still dialing"}[closed], func(t *testing.T) {
+			onFakeClock(t, func(t *testing.T) {
+				var conns []*freezingConn
+				m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: 3, To: 3}}, func() XmuxConn {
+					conns = append(conns, &freezingConn{})
+					return conns[len(conns)-1]
+				})
+				busy := m.GetXmuxClient(context.Background())
+				conns[0].up = true
+				flow := func() *XmuxClient {
+					busy.noteDownload(busyBytes, time.Now())
+					return m.GetXmuxClient(context.Background())
+				}
+				second := flow()
+				if second == busy || len(conns) != 2 {
+					t.Fatal("no second connection beside a busy one")
+				}
+				conns[1].closed = closed
+				if !closed && flow() != second {
+					t.Error("a flow did not wait for the handshake beside a busy connection")
+				}
+				time.Sleep(openBound)
+				for at := openBound; at < openPause; at += time.Second {
+					if flow() != busy || len(conns) != 2 {
+						t.Fatalf("%v after the dial a flow did not take the connection that is up; %d connections, want 2", at, len(conns))
+					}
+					time.Sleep(time.Second)
+				}
+				if flow() == busy {
+					t.Error("no flow tried again after a minute")
+				}
+				// Up now, it takes the flows. Once it closed the next one is opened at once: handshakes work.
+				last := conns[len(conns)-1]
+				last.up = true
+				third := flow()
+				if third == busy {
+					t.Error("a flow joined the busy connection although another one is up")
+				}
+				last.up, last.closed = false, true
+				if flow() == busy {
+					t.Error("no connection was opened after one that had come up closed")
+				}
+				// It does not come up either, but then the network changes.
+				time.Sleep(openBound)
+				m.retire()
+				busy = m.GetXmuxClient(context.Background())
+				conns[len(conns)-1].up = true
+				if flow() == busy {
+					t.Error("the pause outlived a network change")
+				}
+			})
+		})
+	}
 }
 
 // A new connection is quicker than a warm one queued behind a download, and a connection
@@ -450,9 +504,9 @@ func TestXmuxCapsSessionsPerHTTP3Connection(t *testing.T) {
 	}
 }
 
-type freezingConn struct{ up, stuck, persistent bool }
+type freezingConn struct{ up, stuck, persistent, closed bool }
 
-func (c *freezingConn) IsClosed() bool { return false }
+func (c *freezingConn) IsClosed() bool { return c.closed }
 func (c *freezingConn) warm() bool     { return c.up }
 func (c *freezingConn) frozen() bool   { return c.stuck }
 func (c *freezingConn) persist()       { c.persistent = true }
