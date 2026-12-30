@@ -2535,6 +2535,23 @@ void main() {
     }
   });
 
+  test('two documents are the same when their texts are', () {
+    const values = <Object?>[
+      null, true, false, 0, 1, 1.0, 1.5, '', '1', 'a',
+      <Object?>[], <Object?>[1], <Object?>[1, 2], <Object?>[2, 1],
+      <String, Object?>{}, {'a': 1}, {'a': 1.0}, {'a': null}, {'b': 1},
+      {'a': 1, 'b': 2}, {'b': 2, 'a': 1},
+      {'a': [1, {'b': 2}]}, {'a': [1, {'b': 3}]},
+    ];
+    for (final a in values)
+      for (final b in values)
+        expect(
+          sameJson(jsonDecode(jsonEncode(a)), jsonDecode(jsonEncode(b))),
+          jsonEncode(a) == jsonEncode(b),
+          reason: '${jsonEncode(a)} and ${jsonEncode(b)}',
+        );
+  });
+
   group('PR 27 Windows and Linux catalog v2', () {
     CatalogMap vlessServer(
       String id, {
@@ -3260,8 +3277,8 @@ void main() {
       );
       addTearDown(proxy.dispose);
 
-      // First save writes checkpoint with structured pending journal, commit save
-      // fails, rollback restores prior committed v1 catalog cleanly.
+      // Nothing runs, so the change is one save; it fails, and the store and
+      // the app keep the v1 catalog.
       await expectLater(
         proxy.request('createPolicyGroup', {
           'name': 'FailMidWrite',
@@ -3271,13 +3288,22 @@ void main() {
         }),
         throwsA(isA<PlatformException>()),
       );
-      expect(envelopes.first['pending'], isA<Map>());
-      expect(catalogMap(envelopes.first['pending'])['kind'], 'createPolicyGroup');
+      expect(envelopes, hasLength(1));
+      expect(envelopes.single['pending'], isNull);
       expect(catalogMap(catalogMap(stored)['committed'])['version'], 1);
 
-      // Now simulate an abrupt crash right after checkpoint (pending journal on disk)
-      // and verify a fresh DesktopProxy recovers the intact committed catalog and clears pending.
-      final crashedDisk = copyCatalog(envelopes.first);
+      // A crash between the two saves of a change to a running tunnel leaves its
+      // journal on disk (the test of catalog_change_test.dart sees it written):
+      // a fresh DesktopProxy recovers the intact committed catalog and clears it.
+      final crashedDisk = <String, Object?>{
+        'version': 1,
+        'committed': baseCatalogV1(),
+        'pending': {
+          'kind': 'createPolicyGroup',
+          'fromRevision': 0,
+          'targetRevision': 1,
+        },
+      };
       Object? recoveredDisk = crashedDisk;
       final recovered = buildProxy(
         loadStored: () => recoveredDisk,

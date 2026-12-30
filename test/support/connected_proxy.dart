@@ -60,6 +60,8 @@ connectedProxy({
   String? session,
   // Runs before each save of the catalog, which fails when it does.
   Future<void> Function()? onSave,
+  // Sees each document that is saved, the journal of a change too.
+  void Function(CatalogMap document)? onDocument,
   Future<bool> Function(ImportQuestion question)? confirmImport,
 }) async {
   final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -98,6 +100,7 @@ connectedProxy({
       if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
       if (method == 'saveCatalog') {
         await onSave?.call();
+        onDocument?.call(copyCatalog(catalogMap(payload['catalog'])));
         committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
         return {'revision': '${++revision}'};
       }

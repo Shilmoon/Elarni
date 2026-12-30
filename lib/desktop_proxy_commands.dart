@@ -189,7 +189,7 @@ extension _ProxyCommands on DesktopProxy {
           },
         };
       case 'subscriptions':
-        return _catalog!.snapshot();
+        return {..._catalog!.snapshot()};
       case 'routingProfiles':
         return _catalog!.routingSnapshot();
       case 'tunnelSettings':
@@ -392,7 +392,6 @@ extension _ProxyCommands on DesktopProxy {
               }
               final v2Result = candidate.restoreBackupV2(opened);
               return {
-                ...candidate.snapshot(),
                 if (v2Result['budget'] != null) 'budget': v2Result['budget'],
               };
             }
@@ -400,8 +399,9 @@ extension _ProxyCommands on DesktopProxy {
               'catalog': opened,
             });
             candidate.restoreBackup(catalogMap(validated['catalog']));
-            return candidate.snapshot();
+            return {};
           },
+          reply: (catalog) => catalog.snapshot(),
           refreshAssets: false,
           journalKind: 'restore_backup',
         );
@@ -1480,11 +1480,29 @@ extension _ProxyCommands on DesktopProxy {
         'addSubscription' ||
         'refreshSubscription' ||
         'setNodeIPPreference' ||
-        'selectProfileGroup' => {
-          'subscriptions': candidate.snapshot(),
-          'warning': warning,
-        },
-        'selectNode' => {'subscriptions': candidate.snapshot()},
+        'selectProfileGroup' => {'warning': warning},
+        'updateTunnelSettings' ||
+        'updateInboundCredentials' => candidate.settingsSnapshot(),
+        'duplicateRoutingProfile' => {'duplicatedId': duplicatedId},
+        'createRoutingProfile' => {'createdId': createdId},
+        _ => const {},
+      };
+    },
+      reply: (catalog) => switch (method) {
+        'createPolicyGroup' ||
+        'updatePolicyGroup' ||
+        'deletePolicyGroup' ||
+        'selectPolicyMember' ||
+        'updateRoutingPolicy' ||
+        'confirmRoutingTarget' ||
+        'updateTunnelSettings' ||
+        'updateInboundCredentials' => const {},
+        'importClientProfiles' ||
+        'addSubscription' ||
+        'refreshSubscription' ||
+        'setNodeIPPreference' ||
+        'selectProfileGroup' ||
+        'selectNode' => {'subscriptions': catalog.snapshot()},
         'renameSubscription' ||
         'hideSubscriptionMove' ||
         'hideSubscriptionPerApp' ||
@@ -1496,20 +1514,9 @@ extension _ProxyCommands on DesktopProxy {
         'showNode' ||
         'updateNodeConfig' ||
         'deleteSubscription' ||
-        'updateSubscriptionFetchOptions' => candidate.snapshot(),
-        'updateTunnelSettings' ||
-        'updateInboundCredentials' => candidate.settingsSnapshot(),
-        'duplicateRoutingProfile' => {
-          ...candidate.routingSnapshot(),
-          'duplicatedId': duplicatedId,
-        },
-        'createRoutingProfile' => {
-          ...candidate.routingSnapshot(),
-          'createdId': createdId,
-        },
-        _ => candidate.routingSnapshot(),
-      };
-    },
+        'updateSubscriptionFetchOptions' => catalog.snapshot(),
+        _ => catalog.routingSnapshot(),
+      },
       isSubscriptionRefresh: () => refreshedSubscription,
       automatic: automatic,
       expectedRevision: expectedRevision,

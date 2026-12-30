@@ -976,7 +976,9 @@ final class DesktopProxy {
     }
   }
 
-  Future<void> _save(CatalogMap document) async {
+  // [unsettled]: the save failed, and the store does not say whether it holds
+  // [document].
+  Future<void> _save(CatalogMap document, {void Function()? unsettled}) async {
     if (_storageLost) throw desktopError('storage_unavailable');
     try {
       final saved = await _storage('saveCatalog', {
@@ -987,7 +989,13 @@ final class DesktopProxy {
     } on Object {
       // Resolve a lost acknowledgement after atomic replacement by reading the
       // authoritative store, before attempting any compensating publication.
-      final actual = await _storage('loadCatalog', {});
+      final CatalogMap actual;
+      try {
+        actual = await _storage('loadCatalog', {});
+      } on Object {
+        unsettled?.call();
+        rethrow;
+      }
       if (jsonEncode(actual['catalog']) != jsonEncode(document)) rethrow;
       _revision = actual['revision']! as String;
     }

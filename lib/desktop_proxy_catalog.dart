@@ -789,6 +789,8 @@ extension _ProxyCatalog on DesktopProxy {
 
   Future<CatalogMap> _mutate(
     Future<CatalogMap> Function(DesktopCatalog) edit, {
+    // What the caller is told of the catalog, beside what [edit] returns.
+    CatalogMap Function(DesktopCatalog)? reply,
     bool forceRestart = false,
     bool refreshAssets = true,
     // A subscription refresh, which may take a server per-app routing names.
@@ -954,36 +956,13 @@ extension _ProxyCatalog on DesktopProxy {
           throw desktopError('per_app_target_chained', missing: newlyChained);
         }
       }
-      if (!forceRestart &&
-          jsonEncode(candidate.data) == jsonEncode(before.data))
-        return result;
+      if (!forceRestart && sameJson(candidate.data, before.data))
+        return {...result, ...?reply?.call(candidate)};
       if (candidate.isV2 && candidate.revision == before.revision) {
         candidate.bumpRevision();
       }
-      // Write a crash-safe refresh/mutation journal while keeping committed
-      // intact so a failure between writes leaves prior state recoverable.
-      final Object pendingJournal = journalKind != null || candidate.isV2
-          ? <String, Object?>{
-              'kind':
-                  journalKind ??
-                  (subscriptionRefresh ? 'subscription_refresh' : 'mutation'),
-              'fromRevision': before.revision,
-              'targetRevision': candidate.revision,
-              if (journalSubscriptionId != null)
-                'subscriptionId': journalSubscriptionId,
-              if (automatic) 'automatic': true,
-              'candidateDigest': sha256
-                  .convert(utf8.encode(jsonEncode(candidate.data)))
-                  .toString(),
-            }
-          : true;
-      await _save({
-        'version': 1,
-        'committed': before.data,
-        'pending': pendingJournal,
-      });
-      checkpoint = true;
-      _checkGeneration(generation);
+      // What cannot be told of must fail the change while nothing is saved.
+      reply?.call(candidate);
       final sameAssets =
           jsonEncode(_heldAssets(candidate)) == jsonEncode(_heldAssets(before));
       final coreLeft = _coreServersChanged(
@@ -1101,6 +1080,34 @@ extension _ProxyCatalog on DesktopProxy {
           throw selectedGeoFailure!;
         }
         throw desktopError('assets_missing');
+      }
+      // Write a crash-safe refresh/mutation journal while keeping committed
+      // intact before the running tunnel changes, so a failure from there to
+      // the save below leaves the prior state recoverable. A change that leaves
+      // the tunnel alone is one atomic save.
+      if (restart || selection != null && wasConnected) {
+        final Object pendingJournal = journalKind != null || candidate.isV2
+            ? <String, Object?>{
+                'kind':
+                    journalKind ??
+                    (subscriptionRefresh ? 'subscription_refresh' : 'mutation'),
+                'fromRevision': before.revision,
+                'targetRevision': candidate.revision,
+                if (journalSubscriptionId != null)
+                  'subscriptionId': journalSubscriptionId,
+                if (automatic) 'automatic': true,
+                'candidateDigest': sha256
+                    .convert(utf8.encode(jsonEncode(candidate.data)))
+                    .toString(),
+              }
+            : true;
+        await _save({
+          'version': 1,
+          'committed': before.data,
+          'pending': pendingJournal,
+        });
+        checkpoint = true;
+        _checkGeneration(generation);
       }
       // A choice in a running group goes to the core alone: no reload, no restart. The core refuses it when the session,
       // the revision or the group is not what the caller read.
@@ -1248,7 +1255,13 @@ extension _ProxyCatalog on DesktopProxy {
         _runningPolicyRevision = candidate.revision;
         _runningSnapshotDiverged = false;
       }
-      await _save({'version': 1, 'committed': candidate.data});
+      await _save({
+        'version': 1,
+        'committed': candidate.data,
+      }, unsettled: () => checkpoint = true);
+      // A sleep or a Disconnect meanwhile cancels the change: the store then
+      // gets back what the app goes on with.
+      checkpoint = true;
       _checkGeneration(generation);
       _catalog = candidate;
       // A server that left may come back under another route or DNS, with the
@@ -1304,7 +1317,7 @@ extension _ProxyCatalog on DesktopProxy {
         if (policyNotice != null) policyNotice,
       ];
       _listener?.call(notices.isEmpty ? null : notices.join('\n'));
-      return _currentResult(result, candidate);
+      return {...result, ...?reply?.call(candidate)};
     } on Object catch (error) {
       // The core has a choice that was not saved: it gets the old one back, or the rollback restarts the tunnel.
       if (livePolicySwitch case final live?) {
@@ -1408,13 +1421,6 @@ extension _ProxyCatalog on DesktopProxy {
     }
   }
 
-  CatalogMap _currentResult(CatalogMap result, DesktopCatalog catalog) => {
-    ...result,
-    if (result['subscriptions'] is Map) 'subscriptions': catalog.snapshot(),
-    if (result['subscriptions'] is List) ...catalog.snapshot(),
-    if (result.containsKey('profiles')) ...catalog.routingSnapshot(),
-  };
-
   // By server ID. Compiles, on a worker, only what no earlier pass compiled
   // from the same inputs.
   Future<Map<String, _Semantics>> _semantics(DesktopCatalog catalog) async {
@@ -1425,7 +1431,7 @@ extension _ProxyCatalog on DesktopProxy {
       final id = input.node['id']! as String;
       final node = nodes[id] = _Semantics(
         input.node['config'],
-        jsonEncode(input.node['config']),
+        DesktopCatalog.configText(input.node['config']),
         input.context == null
             ? ''
             : shared[input.context!] ??= jsonEncode(input.context),
