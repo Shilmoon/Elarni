@@ -293,7 +293,13 @@ final class SubscriptionStore {
   static let sharingDisabledMessage = "This provider has disabled sharing."
   static let noShareLinkSuffix = " has no share link. Share it from its own page."
 
-  private var catalog: SubscriptionCatalog
+  private var catalog: SubscriptionCatalog { didSet { shownChanges &+= 1 } }
+  /// Moves with everything of this store that `snapshot()` shows.
+  private var shownChanges: UInt64 = 0
+  private let instance = UUID().uuidString
+  /// Names what `snapshot()` shows: while it stays, so does the snapshot. Take it before the snapshot it is sent with: a
+  /// Keychain that could not be read meanwhile moves it, so that the next one is asked for again.
+  var snapshotKey: String { "\(instance) \(shownChanges) \(routing.changes) \(autoUpdateInterval()) \(previewContext())" }
   // A join or restore must not replace edits saved while the helper was running.
   private(set) var catalogRevision: UInt64 = 0
   // Tracks durable catalog edits that can invalidate an in-flight refresh candidate
@@ -579,6 +585,7 @@ final class SubscriptionStore {
       }
     }
     needsServerRoutingBackfill = pending
+    if pending { shownChanges &+= 1 }
     if changed {
       try? saveCatalog(affectsRefreshMerge: false)
     }
@@ -2146,9 +2153,9 @@ final class SubscriptionStore {
   }
   private var revisions: [String: (key: String, value: String)] = [:]
   /// Facts of servers whose record holds none, by secret: a changed config always gets a new one.
-  private var olderNodeFacts: [String: PolicyNodeFacts] = [:]
+  private var olderNodeFacts: [String: PolicyNodeFacts] = [:] { didSet { shownChanges &+= 1 } }
   /// Secrets the Keychain was found to have lost, so that a snapshot names their servers without asking it.
-  private var lostSecrets: Set<String> = []
+  private var lostSecrets: Set<String> = [] { didSet { shownChanges &+= 1 } }
 
   func recordSuccess(nodeID: String, revision: String, session: String? = nil) throws {
     guard try configurationRevision(nodeID: nodeID) == revision else { return }
@@ -4323,6 +4330,7 @@ final class SubscriptionStore {
     if let kept = linksRead[ref] { return kept }
     guard let data = try? readSecret(ref: ref),
           let links = try? JSONDecoder().decode(ProviderLinks.self, from: data) else {
+      shownChanges &+= 1
       return ProviderLinks()
     }
     if linksRead.count >= 1024 { linksRead.removeAll() }

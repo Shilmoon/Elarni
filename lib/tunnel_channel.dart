@@ -749,9 +749,23 @@ final class NativeTunnelControl
   Future<Map<String, Object?>> setVPNService(bool enabled) =>
       _mapResult('setVPNService', <String, Object?>{'enabled': enabled});
 
+  /// The last list read and the key the app named it by: while the key
+  /// stands, the app answers without the list, which with thousands of
+  /// servers takes megabytes.
+  ({String key, SubscriptionSnapshot list})? _listed;
+
   @override
-  Future<SubscriptionSnapshot> subscriptions() async =>
-      SubscriptionSnapshot.fromMap(await _mapResult('subscriptions'));
+  Future<SubscriptionSnapshot> subscriptions() async {
+    final known = _listed;
+    final reply = {
+      ...await _mapResult('subscriptions', {'known': ?known?.key}),
+    };
+    if (known != null && reply['unchanged'] == true) return known.list;
+    final key = reply.remove('key');
+    final list = SubscriptionSnapshot.fromMap(reply);
+    _listed = key is String ? (key: key, list: list) : null;
+    return list;
+  }
 
   @override
   Future<SubscriptionOperationResult> addSubscription(String url) async {

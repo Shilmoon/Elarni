@@ -390,7 +390,9 @@ final class RoutingStore {
 #else
   private static let appGroup = "group.com.elarni.mac"
 #endif
-  private var catalog: RoutingCatalog
+  private var catalog: RoutingCatalog { didSet { changes &+= 1 } }
+  /// Moves with every change of the profiles and assignments, saved or staged.
+  private(set) var changes: UInt64 = 0
   private(set) var currentRevision: UInt64 = 0
   private(set) var persistedRoutingRevision: UInt64 = 0
   private let catalogURL: URL

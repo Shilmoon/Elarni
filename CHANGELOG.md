@@ -35,6 +35,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   each server still gets its full time.
 - iPhone and Mac: updating a subscription with hundreds of servers no longer stops the window for a moment.
 - iPhone and Mac: adding servers to a group with hundreds of them is faster.
+- Mac: while no server changed, the open window no longer reads the whole server list again every five seconds.
 
 ### Fixed
 

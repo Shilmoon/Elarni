@@ -804,6 +804,7 @@ struct NativeControlChecks {
     try await selectionChecks(defaults: defaults)
     currentCheck = "freshInstallLoginChecks"
     try await freshInstallLoginChecks()
+    await record("unchangedListCheck") { try await unchangedListCheck(defaults: defaults) }
     await record("otherSubscriptionAssetsCheck") { try await otherSubscriptionAssetsCheck(defaults: defaults) }
     await record("connectAfterBackupRestorePreparesAssetsCheck") { try await connectAfterBackupRestorePreparesAssetsCheck(defaults: defaults) }
     await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
@@ -7878,6 +7879,62 @@ struct NativeControlChecks {
     try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
       .write(to: folder.appendingPathComponent("geosite.original.dat"))
     return digest
+  }
+
+  // The window asks for the servers every few seconds. While nothing it shows has changed it gets no list, and after
+  // any change, saved or not, it does.
+  static func unchangedListCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-unchanged-list-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let keychain = FixtureKeychain()
+    let (store, mine, other) = try await twoSubscriptions(directory, keychain: keychain)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    func shown() throws -> Data { try JSONSerialization.data(withJSONObject: store.snapshot(), options: [.sortedKeys]) }
+    var reply = try await messenger.call("subscriptions")
+    var key = reply["key"] as? String ?? ""
+    guard !key.isEmpty, (reply["subscriptions"] as? [Any])?.count == 2 else { throw Failure(message: "the list has no key") }
+    func expectUnchanged(_ when: String) async throws {
+      let reply = try await messenger.call("subscriptions", arguments: ["known": key])
+      guard reply["unchanged"] as? Bool == true, reply["subscriptions"] == nil else { throw Failure(message: "the unchanged list was sent again \(when)") }
+    }
+    try await expectUnchanged("at once")
+    var third = ""
+    let edits: [(String, () async throws -> Void)] = [
+      ("a favorite", { _ = try store.setFavorite(nodeID: mine.node, favorite: true) }),
+      ("a favorite changed in the window", { _ = try await messenger.call("setNodeFavorite", arguments: ["nodeId": other.node, "favorite": true]) }),
+      ("a server's name", { _ = try store.renameNode(id: other.node, name: "Renamed") }),
+      ("a subscription's name", { _ = try store.rename(id: other.subscription, name: "Renamed too") }),
+      ("a recorded success", { try store.recordSuccess(nodeID: mine.node, revision: store.configurationRevision(nodeID: mine.node), session: "s") }),
+      ("the selection", { try store.commitSelection(nodeID: other.node) }),
+      ("a hidden refresh", { _ = try await store.refresh(id: mine.subscription) }),
+      ("a routing profile", { try store.routing.importProviderOn(#"{"Name":"List","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:a.example"]}"#, subscriptionID: other.subscription) }),
+      ("a setting its servers run with", { _ = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true]) }),
+      ("a new subscription", { third = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1098#Third\nsocks://127.0.0.1:1099#Fourth") }),
+      ("its servers", { _ = try await store.refresh(id: third) }),
+      ("a deleted server", {
+        let group = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == third }
+        _ = try store.deleteNodes(ids: [(group?["nodes"] as? [[String: Any]])?.last?["id"] as? String ?? ""])
+      }),
+    ]
+    for (name, edit) in edits {
+      let before = try shown()
+      do { try await edit() } catch { throw Failure(message: "\(name): \(error)") }
+      guard try shown() != before else { throw Failure(message: "the fixture's edit changes nothing shown: \(name)") }
+      reply = try await messenger.call("subscriptions", arguments: ["known": key])
+      guard reply["unchanged"] == nil, let next = reply["key"] as? String else { throw Failure(message: "the window did not get \(name)") }
+      var list = reply; list["key"] = nil
+      guard try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys]) == shown() else { throw Failure(message: "the window got an old list after \(name)") }
+      key = next
+      try await expectUnchanged("after \(name)")
+    }
+    // Another store, as after a reset, starts its counts again: its key is still another one.
+    let again = try keychainStore(directory, group: "TEST.com.elarni.other-assets-checks", keychain: keychain).store
+    guard again.snapshotKey != store.snapshotKey else { throw Failure(message: "a new store took the key of the old one") }
+    print("PASS an unchanged server list is not sent again, and every change is")
   }
 
   // A server of a subscription that is not selected gets its routing geofiles before its plan is saved.
