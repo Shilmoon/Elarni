@@ -170,13 +170,13 @@ func ResetTCPConnection(connection TCPConnection) error {
 }
 
 // tcpSocketInode asks the kernel for the TCP socket from local to remote by its addresses, as
-// ss does for one socket, which needs no privilege and reads no table: its inode, or 0 when the
-// kernel has no such connection. An IPv6 socket without IPV6_V6ONLY that talks IPv4 is keyed by
-// the IPv4-mapped addresses.
-func tcpSocketInode(local, remote netip.AddrPort) (uint32, error) {
-	inode, err := tcpSocketInodeOf(local, remote)
+// ss does for one socket, which needs no privilege and reads no table: its inode and the id of
+// the user who opened it, or 0 when the kernel has no such connection. An IPv6 socket without
+// IPV6_V6ONLY that talks IPv4 is keyed by the IPv4-mapped addresses.
+func tcpSocketInode(local, remote netip.AddrPort) (inode, uid uint32, err error) {
+	inode, uid, err = tcpSocketInodeOf(local, remote)
 	if err != nil || inode != 0 || !local.Addr().Is4() || !remote.Addr().Is4() {
-		return inode, err
+		return inode, uid, err
 	}
 	mapped := func(address netip.AddrPort) netip.AddrPort {
 		return netip.AddrPortFrom(netip.AddrFrom16(address.Addr().As16()), address.Port())
@@ -184,29 +184,29 @@ func tcpSocketInode(local, remote netip.AddrPort) (uint32, error) {
 	return tcpSocketInodeOf(mapped(local), mapped(remote))
 }
 
-func tcpSocketInodeOf(local, remote netip.AddrPort) (uint32, error) {
+func tcpSocketInodeOf(local, remote netip.AddrPort) (inode, uid uint32, err error) {
 	reply, err := sockDiag(unix.SOCK_DIAG_BY_FAMILY, 0, ^uint32(0), local, remote)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if binary.NativeEndian.Uint16(reply[4:]) == unix.NLMSG_ERROR {
 		if err := sockDiagError(reply); err != unix.ENOENT {
-			return 0, err
+			return 0, 0, err
 		}
-		return 0, nil
+		return 0, 0, nil
 	}
 	// struct inet_diag_msg: family, state, timer, retrans, struct inet_diag_sockid, expires,
 	// rqueue, wqueue, uid, inode.
 	message := reply[unix.NLMSG_HDRLEN:]
 	if binary.NativeEndian.Uint16(reply[4:]) != unix.SOCK_DIAG_BY_FAMILY || len(message) < 72 {
-		return 0, syscall.EPROTO
+		return 0, 0, syscall.EPROTO
 	}
 	// The kernel answers with a listening socket when no connection has the addresses.
 	peer := message[24:40]
 	if binary.BigEndian.Uint16(message[6:8]) != remote.Port() || !diagAddrIs(peer, remote.Addr(), message[0]) {
-		return 0, nil
+		return 0, 0, nil
 	}
-	return binary.NativeEndian.Uint32(message[68:72]), nil
+	return binary.NativeEndian.Uint32(message[68:72]), binary.NativeEndian.Uint32(message[64:68]), nil
 }
 
 func diagAddrIs(raw []byte, addr netip.Addr, family byte) bool {
