@@ -8226,6 +8226,86 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.nodes.filter { $0.lastSuccess != nil && $0.successCurrent }.count, 40, "the list does not show them")
   }
 
+  /// Servers that do not answer a TCP test hold their places for a second, not for the whole timeout: the others are tested
+  /// meanwhile, never more than 96 at once, and the dead ones still get their full time.
+  func testDeadServersGiveTheirPlacesAway() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    var sockets: [Int32] = []; defer { sockets.forEach { Darwin.close($0) } }
+    func listener(_ backlog: Int32) throws -> UInt16 {
+      let fd = socket(AF_INET, SOCK_STREAM, 0); sockets.append(fd)
+      var address = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+      address.sin_len = UInt8(length); address.sin_family = sa_family_t(AF_INET); address.sin_addr.s_addr = inet_addr("127.0.0.1")
+      let bound = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0 }
+      }
+      guard bound, listen(fd, backlog) == 0 else { throw DarwinNetworkProbe.Failure.socketFailed }
+      return UInt16(bigEndian: address.sin_port)
+    }
+    // A full backlog answers no further connection.
+    let alive = try listener(128), dead = try listener(1)
+    for _ in 0..<4 {
+      let fd = socket(AF_INET, SOCK_STREAM, 0); sockets.append(fd)
+      _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+      var address = sockaddr_in(); address.sin_len = 16; address.sin_family = sa_family_t(AF_INET)
+      address.sin_port = dead.bigEndian; address.sin_addr.s_addr = inet_addr("127.0.0.1")
+      _ = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, 16) } }
+    }
+    // 60 dead, 60 alive, 40 dead and a last one alive, which has to wait: 96 dead ones are being tested.
+    let ports = Array(repeating: dead, count: 60) + Array(repeating: alive, count: 60) + Array(repeating: dead, count: 40) + [alive]
+    try await model.importInput(ports.enumerated().map {
+      String(format: "vless://11111111-1111-1111-1111-%012x@127.0.0.1:%d?security=tls&sni=p%d.example.com#Place%%20%d", $0, Int($1), $0, $0)
+    }.joined(separator: "\n"))
+    var preferences = model.preferences
+    preferences.probeMode = "tcp"; preferences.probeTimeout = 4
+    try model.savePreferences(preferences)
+    // The simulator has one loopback address, so each server gets a key of its own in its place.
+    let servers = model.nodes.enumerated().map { index, node in
+      var raw = node.raw
+      raw["probeKeys"] = ["address-\(index)"]; raw["probeAddressKeys"] = ["address-\(index)"]
+      return ServerNode(raw: raw, subscriptionID: node.subscriptionID)
+    }
+    XCTAssertEqual(servers.count, 161)
+    func measured() -> Int { model.probes.values.filter { $0.milliseconds != nil }.count }
+    let started = ProcessInfo.processInfo.systemUptime
+    model.testServers(servers)
+    var before = 0
+    while model.probes.count == measured(), ProcessInfo.processInfo.systemUptime - started < 10 {
+      before = measured()
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - started, 3.9, "a dead server was given up before its time")
+    XCTAssertEqual(before, 60, "servers measured while the first dead ones had their time")
+    while model.busy || !model.testingIDs.isEmpty, ProcessInfo.processInfo.systemUptime - started < 20 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(measured(), 61)
+    XCTAssertEqual(model.probes.values.filter { $0.serverFailure }.count, 100)
+  }
+
+  /// The core refuses a 33rd proxy test at once, which would show a working server as failed.
+  func testProxyTestsStayWithinTheCoresLimit() async throws {
+    let prepared = (0..<33).map { _ in UUID().uuidString.lowercased() }
+    let admitted = prepared.filter { (try? NativeAPI.invoke("prepareProbe", ["operationId": $0, "timeout": 5])) != nil }
+    for id in admitted { _ = try NativeAPI.invoke("releaseProbe", ["operationId": id]) }
+    XCTAssertEqual(admitted.count, 32)
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    try await model.importInput((0..<40).map { "socks://p\($0).example.com:1080#Place%20\($0)" }.joined(separator: "\n"))
+    var running = 0, most = 0
+    model.probeReplyOverride = { _ in
+      running += 1; most = max(most, running)
+      defer { running -= 1 }
+      try await Task.sleep(for: .milliseconds(1500))
+      return ["delay": 10]
+    }
+    model.testServers(model.nodes)
+    let started = ProcessInfo.processInfo.systemUptime
+    while model.probes.count < 40, ProcessInfo.processInfo.systemUptime - started < 15 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(most, 32)
+    XCTAssertEqual(model.probes.values.filter { $0.milliseconds != nil }.count, 40)
+  }
+
   /// TCP tests send no TLS name, so servers of one name are tested together; proxy tests of them stay 0.5 s apart.
   func testTCPTestsOfOneNameStartTogether() async throws {
     let model = IOSAppModel()

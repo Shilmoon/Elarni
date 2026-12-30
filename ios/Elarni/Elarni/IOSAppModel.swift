@@ -3410,6 +3410,9 @@ final class IOSAppModel {
     }
   }
 
+  /// How many tests hold a place: as many proxy tests as the core admits at once (`maxConcurrentProbes`).
+  private static let testPlaces = 32
+
   func testServers(_ values: [ServerNode]) {
     guard probeTask == nil, !probeQuarantined else { return }
     let eligible = values.filter { $0.format != "telegram" }
@@ -3426,7 +3429,7 @@ final class IOSAppModel {
         defer { do { try self.saveAnswers() } catch { self.show(error) } }
         enum BulkProbeEvent {
           case result(String, ProbeResult)
-          case laneReady
+          case startNext(Double)
         }
         try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
           let pacingStore = try? self.catalog()
@@ -3434,8 +3437,11 @@ final class IOSAppModel {
             self.pacingKeys(for: $0, in: pacingStore, handshake: !["tcp", "icmp"].contains(mode))
           }
           var keys: [String: Set<String>] = [:]
-          var running = 0
-          var waiting = false
+          // A server that does not answer a TCP test keeps its place for a second, not for its whole timeout: the test
+          // goes on beside the next ones. The core refuses further proxy tests, and a ping blocks a thread.
+          let testsAtOnce = mode == "tcp" ? 3 * Self.testPlaces : Self.testPlaces
+          var places: [String: Double] = [:]
+          var wake = Double.infinity
           func enqueue(_ node: ServerNode) {
             group.addTask { @MainActor in
               try Task.checkCancellation()
@@ -3456,32 +3462,36 @@ final class IOSAppModel {
           }
           @MainActor func fill() {
             let now = ProcessInfo.processInfo.systemUptime
-            while running < 32, let (key, node) = lanes.next(at: now) {
-              keys[node.id] = key; running += 1; enqueue(node)
+            var held = places.values.filter { $0 > now }.count
+            while held < Self.testPlaces, keys.count < testsAtOnce, let (key, node) = lanes.next(at: now) {
+              keys[node.id] = key; places[node.id] = now + 1; held += 1; enqueue(node)
             }
-            if running < 32, !waiting, let next = lanes.nextStart() {
-              waiting = true
-              group.addTask {
-                try await Task.sleep(for: .seconds(max(0, next - ProcessInfo.processInfo.systemUptime)))
-                return .laneReady
-              }
+            guard keys.count < testsAtOnce, let lane = lanes.nextStart() else { return }
+            let next = held < Self.testPlaces ? lane : max(lane, places.values.filter { $0 > now }.min() ?? now)
+            guard next < wake else { return }
+            wake = next
+            group.addTask {
+              try await Task.sleep(for: .seconds(max(0, next - ProcessInfo.processInfo.systemUptime)))
+              return .startNext(next)
             }
           }
           fill()
           while let event = try await group.next() {
             try Task.checkCancellation()
-            guard case let .result(id, result) = event else {
-              waiting = false
+            if case let .startNext(time) = event {
+              if time == wake { wake = .infinity }
               fill()
               continue
             }
+            guard case let .result(id, result) = event else { continue }
             guard self.commands.revision == intentRevision,
                   self.nodes.first(where: { $0.id == id })?.revision == result.revision else { throw AutomationFailure.staleContext }
             self.probes[id] = result
             self.testingIDs.remove(id)
             if let key = keys.removeValue(forKey: id) { lanes.finish(key) }
-            running -= 1
+            places[id] = nil
             fill()
+            if keys.isEmpty, lanes.nextStart() == nil { group.cancelAll(); break }
           }
         }
         self.lastCheck = Date()
