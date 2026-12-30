@@ -473,7 +473,7 @@ class Repository(private val app: ElarniApplication) {
          * Production live `selectPolicyMember` driver used by [Repository.command].
          * The core refuses a repeated `requestId` once anything changed the group since, so an older one never
          * overwrites a newer choice; a choice that could not be saved, or whose answer did not fit the memory, is taken back
-         * in the core.
+         * in the core. One that is or may be there still leaves with the core: [restartCore] starts it with the saved catalog.
          */
         internal fun applyLivePolicySelection(
             currentCatalog: Catalog,
@@ -494,6 +494,7 @@ class Repository(private val app: ElarniApplication) {
             ) -> JSONObject,
             readLive: () -> JSONObject,
             persistCatalog: (Catalog) -> Unit,
+            restartCore: (Exception) -> Unit,
             validateCatalog: (Catalog) -> Unit = { it.validate() },
         ): LivePolicySelectionOutcome {
             val existingGroup = currentCatalog.policyGroup(groupId)
@@ -514,10 +515,14 @@ class Repository(private val app: ElarniApplication) {
                 }
             } catch (error: Exception) {
                 // Without an answer the core refused the choice, unless the memory ran out: then its groups tell.
-                val live = answer ?: if (error.cause is OutOfMemoryError) runCatching(readLive).getOrNull() else null
-                val group = live?.objects("groups")?.firstOrNull { it.string("groupId") == groupId }
-                if (previousMemberId.isNotEmpty() && previousMemberId != memberId && group != null && group.string("activeMemberId") != previousMemberId) runCatching {
-                    selectLive(groupId, previousMemberId, newId(), live.getString("session"), live.getLong("revision"), group.getLong("generation"))
+                if (answer != null || error.cause is OutOfMemoryError) {
+                    val undone = runCatching {
+                        val live = answer ?: readLive()
+                        val group = live.objects("groups").first { it.string("groupId") == groupId }
+                        if (group.getLong("generation") != expectedGroupGeneration && group.string("activeMemberId") != previousMemberId)
+                            selectLive(groupId, previousMemberId, newId(), live.getString("session"), live.getLong("revision"), group.getLong("generation"))
+                    }.isSuccess
+                    if (!undone) restartCore(error)
                 }
                 throw error
             }
@@ -1912,24 +1917,7 @@ class Repository(private val app: ElarniApplication) {
             rollbackRuntime = { error ->
                 // Lists, geofiles and the config are prepared before the engine stops the old core, which then still serves.
                 // When live reload already mutated the running core, restore `before` before surfacing the commit error.
-                rollbackAppliedRuntime(
-                    error = error,
-                    started = started,
-                    liveReloaded = liveReloaded,
-                    wasRunning = wasRunning,
-                    engineRunning = { engine.running },
-                    isDropped = ::dropped,
-                    stopRequested = { stopRequested.get() },
-                    isCurrentGeneration = { epoch.get() == generation },
-                    reloadBefore = { engine.reloadRouting(before) },
-                    stopEngine = { engine.stop(releaseTunnel = !wantsRecovery()) },
-                    startBefore = { start(before, generation) },
-                    onConnected = { state("connected") },
-                    onFailed = {
-                        state("failed")
-                        if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
-                    },
-                )
+                restoreRuntime(error, before, generation, started, liveReloaded, wasRunning)
             },
             clearPending = {
                 runCatching { store.clearPending() }.onFailure { storageFailure = "storage_unavailable" }
@@ -1988,6 +1976,26 @@ class Repository(private val app: ElarniApplication) {
         app.scheduleRefresh(backgroundWork())
         return applySaveResult(candidate.revision, preserveLive)
     }
+    /** Takes the core back to [before] after a change of it failed with [error] ([rollbackAppliedRuntime]). */
+    private fun restoreRuntime(error: Exception, before: Catalog, generation: Long, started: Boolean, liveReloaded: Boolean, wasRunning: Boolean) =
+        rollbackAppliedRuntime(
+            error = error,
+            started = started,
+            liveReloaded = liveReloaded,
+            wasRunning = wasRunning,
+            engineRunning = { engine.running },
+            isDropped = ::dropped,
+            stopRequested = { stopRequested.get() },
+            isCurrentGeneration = { epoch.get() == generation },
+            reloadBefore = { engine.reloadRouting(before) },
+            stopEngine = { engine.stop(releaseTunnel = !wantsRecovery()) },
+            startBefore = { start(before, generation) },
+            onConnected = { state("connected") },
+            onFailed = {
+                state("failed")
+                if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
+            },
+        )
     /** The result of a refresh that applied, which says when it replaced the selected server [before], one now gone, and
      *  names the apps whose server it took ("perAppTargetsLeft") or chained ("perAppTargetsChained"); one whose server was
      *  already gone or chained before is not named again. */
@@ -2148,6 +2156,7 @@ class Repository(private val app: ElarniApplication) {
                             selectLive = engine.policy::selectPolicyMember,
                             readLive = engine.policy::readPolicyGroups,
                             persistCatalog = ::persist,
+                            restartCore = { state("connecting"); restoreRuntime(it, catalog, generation, started = true, liveReloaded = false, wasRunning = true) },
                         )
                     } catch (persistErr: Exception) {
                         mutable.update { it.copy(policyGroupsSnapshot = engine.policyGroupsSnapshot?.copy()) }

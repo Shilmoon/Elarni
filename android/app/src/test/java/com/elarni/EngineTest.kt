@@ -1015,6 +1015,7 @@ class EngineTest {
         var persistedCount = 0
         var failNextPersist = false
         var publishedSnapshot = controller.latestSnapshot!!.copy()
+        var restarts = 0
 
         fun runSelect(memberId: String, requestId: String, expectedGen: Long,
                       select: (String, String, String, String, Long, Long) -> JSONObject = controller::selectPolicyMember): JSONObject {
@@ -1034,6 +1035,7 @@ class EngineTest {
                     persistedCount++
                     catalog = next
                 },
+                restartCore = { restarts++ },
                 validateCatalog = { PolicyRouting.validateCatalogV2(it) },
             )
             publishedSnapshot = outcome.publishedSnapshot
@@ -1089,6 +1091,35 @@ class EngineTest {
         val reads = bridge.readCount
         expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { runSelect("m-b", "req-6", 1L) }
         assertEquals(reads, bridge.readCount)
+        assertEquals("None of these needed a new core", 0, restarts)
+
+        // Step 8: the choice is in the core and cannot be taken back: a new core starts with the saved catalog.
+        /** The restarts of a choice of m-b that fails with [code], from a core on m-a or, [blocked], on a group without a member. */
+        fun restartsOf(code: String, blocked: Boolean = false, select: (String, String, String, String, Long, Long) -> JSONObject = controller::selectPolicyMember): Int {
+            bridge.activeMemberByGroup[0] = 0; restarts = 0
+            val kept = catalog; val shown = publishedSnapshot
+            if (blocked) {
+                catalog = catalog.copy().also { it.policyGroup("g-select").remove("selectedMemberId") }
+                publishedSnapshot = shown.copy().also { it.objects("groups")[0].remove("activeMemberId") }
+            }
+            try { expectFailureCode(code) { runSelect("m-b", newId(), generation(), select) } } finally { catalog = kept; publishedSnapshot = shown; failNextPersist = false; bridge.spoilStatus = {} }
+            assertEquals("Nothing is saved", 2, persistedCount)
+            return restarts
+        }
+        val left = LinkedHashMap<String, Int>()
+        bridge.spoilStatus = { throw OutOfMemoryError("test") }
+        left["the memory is gone twice"] = restartsOf("input_too_large")
+        failNextPersist = true
+        left["the group had no member"] = restartsOf("storage_unavailable", blocked = true)
+        failNextPersist = true
+        left["the core refuses the way back"] = restartsOf("storage_unavailable") { group, member, request, session, revision, generation ->
+            if (member == "m-a") throw AppFailure("policy_member_unavailable")
+            controller.selectPolicyMember(group, member, request, session, revision, generation)
+        }
+        assertEquals(mapOf("the memory is gone twice" to 1, "the group had no member" to 1, "the core refuses the way back" to 1), left)
+        // Refused by the core, or never there: the core runs on, also with a group without a member.
+        assertEquals(0, restartsOf("policy_member_unavailable", blocked = true) { _, _, _, _, _, _ -> throw AppFailure("policy_member_unavailable") })
+        assertEquals(0, restartsOf("input_too_large", blocked = true) { _, _, _, _, _, _ -> throw OutOfMemoryError("test") })
     }
 
     @Test fun finding4_f3RecoveryExceptionNeverStallsInFlightAndRetriesAfterBackoff() {
