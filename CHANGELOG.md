@@ -59,6 +59,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   2,000 of them a connection starts in less than 0.1 s instead of 4 s and more, and a changed rule applies as fast.
 - iPhone, iPad and Mac: downloads and uploads through the VPN take less processor time, since the tunnel now carries packets of up to
   4,064 bytes instead of 1,500. A VPN that was connected during the update changes over at its next connect.
+- XHTTP servers on a path of 150 ms or more: several downloads that start together are up to 1.8 times as fast, most of all when the line
+  loses packets. They use a second connection to the server instead of sharing one. A call beside them can get more delay.
+- gRPC servers on a path of 150 ms or more: with two downloads running, those started after them are faster, and all together up to 1.7
+  times as fast. They use a second connection to the server, and at most a third, instead of sharing one. A call beside them can get
+  more delay.
 
 ### Fixed
 

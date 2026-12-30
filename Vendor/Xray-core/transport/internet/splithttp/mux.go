@@ -37,7 +37,8 @@ type XmuxClient struct {
 	windowBytes atomic.Int64
 	busyUntil   atomic.Int64
 
-	realtime bool // carries UDP flows only
+	realtime bool      // carries UDP flows only
+	taken    time.Time // when a flow got it last
 
 	closeOnce sync.Once
 	onClose   func()
@@ -56,9 +57,35 @@ func (c *XmuxClient) warm() bool {
 	return !ok || w.warm()
 }
 
+// answered is warm, but for a connection dialed with 0-RTT only once its server answered.
+func (c *XmuxClient) answered() bool {
+	if a, ok := c.XmuxConn.(interface{ answered() bool }); ok {
+		return a.answered()
+	}
+	return c.warm()
+}
+
+// roundTrip returns the round trip to the server, 0 where the transport does not know it.
+func (c *XmuxClient) roundTrip() time.Duration {
+	r, ok := c.XmuxConn.(interface{ roundTrip() time.Duration })
+	if !ok {
+		return 0
+	}
+	return r.roundTrip()
+}
+
 const (
 	busyWindow = time.Second
 	busyBytes  = 64 << 10
+)
+
+// Elarni: of the flows that start within together of each other one opens the pool's next connection. If that does not
+// come up, as when a censor blocks new connections and leaves the old ones, no other flow tries for openPause: they
+// take the one that is up, also a busy one once the new one closed or has been dialing for openBound.
+const (
+	together  = 250 * time.Millisecond
+	openPause = time.Minute
+	openBound = 3 * time.Second // three round trips on a slow path, one packet lost
 )
 
 // noteDownload records n downloaded bytes. Races between readers only blur the
@@ -136,6 +163,10 @@ type XmuxManager struct {
 	// where the transport cannot.
 	preDial func(context.Context, XmuxConn) *done.Instance
 
+	// opening is the connection that a flow opened last beside one that was up, nil once it is up too.
+	opening  *XmuxClient
+	openedAt time.Time
+
 	// Elarni: replacement spaces the connections that take over from frozen ones.
 	replacement internet.CarrierReplacement
 }
@@ -198,6 +229,7 @@ func (m *XmuxManager) newXmuxClient(realtime bool) *XmuxClient {
 		XmuxConn:  m.newConnFunc(),
 		leftUsage: -1,
 		realtime:  realtime,
+		taken:     time.Now(),
 	}
 	xmuxClient.onClose = func() {
 		m.untrackRetired(xmuxClient)
@@ -299,10 +331,10 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 
 	// Elarni: new sessions keep off connections that stopped passing packets. Those keep their places in the pool,
 	// for they may be heard again, until another one is up and, if their leaving makes room for a dial, that may start.
-	add := m.newXmuxClient
+	add, replacing := m.newXmuxClient, false
 	passing := slices.DeleteFunc(slices.Clone(pool), (*XmuxClient).frozen)
 	if len(passing) < len(pool) {
-		add = m.newReplacement
+		add, replacing = m.newReplacement, true
 	}
 	if len(passing) == 0 {
 		if create && m.replacement.Allow() {
@@ -342,14 +374,57 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 	// free, then off ones that still need a handshake.
 	now := time.Now()
 	quiet := func(c *XmuxClient) bool { return !c.busy(now) }
-	candidates := preferred(preferred(xmuxClients, quiet), (*XmuxClient).warm)
+	candidates := preferred(xmuxClients, quiet)
+	up := preferred(candidates, (*XmuxClient).warm)
+	free := len(up) > 0 && quiet(up[0]) && up[0].warm()
+	room := create && connections > 0 && len(pool) < int(connections)
 
-	if create && connections > 0 && len(pool) < int(connections) {
+	// Elarni: beside is whether another connection is up, busy or not. While the one opened last does not come up,
+	// flows take that.
+	standing := preferred(xmuxClients, (*XmuxClient).answered)
+	beside := !replacing && connections > 0 && len(standing) > 0 && standing[0].answered()
+	if m.opening != nil && (m.opening.answered() || m.opening.windowStart.Load() > m.openedAt.UnixNano()) {
+		m.opening = nil
+	}
+	waited := now.Sub(m.openedAt)
+	if beside && m.opening != nil && waited < openPause && (waited >= openBound || m.opening.XmuxConn.IsClosed()) {
+		return pick(preferred(standing, quiet), now), removed
+	}
+	take := func(from []*XmuxClient) (*XmuxClient, []*XmuxClient) {
+		picked := pick(from, now)
+		if beside && !picked.answered() && (m.opening == nil || waited >= openPause) {
+			m.opening, m.openedAt = picked, now
+		}
+		return picked, removed
+	}
+
+	// Elarni: a flow takes a warm connection, if one is free. Of several that start together the second one opens
+	// another connection on a long path, or all of them would share the congestion window of the first.
+	if free && !replacing {
+		cold := slices.IndexFunc(candidates, func(c *XmuxClient) bool { return !c.warm() })
+		if !create || (cold < 0 && !room) || !m.longPath() || (m.opening != nil && waited < openPause) ||
+			slices.ContainsFunc(up, func(c *XmuxClient) bool { return now.Sub(c.taken) >= together }) {
+			return take(up)
+		}
+		if cold < 0 {
+			errors.LogDebug(ctx, "XMUX: creating xmuxClient for flows that start together, xmuxClients = ", len(pool), ", realtime = ", realtime)
+			m.opening = add(realtime)
+		} else {
+			m.opening = pick(candidates[cold:cold+1], now)
+		}
+		m.openedAt = now
+		return m.opening, removed
+	}
+
+	if room {
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConnections was not hit, xmuxClients = ", len(pool), ", realtime = ", realtime)
 		fresh := add(realtime)
-		// The flow takes a warm connection, if one is free, while the new one does its handshake.
-		if len(candidates) > 0 && quiet(candidates[0]) && candidates[0].warm() && m.preDial != nil && m.preDial(ctx, fresh.XmuxConn) != nil {
-			return pick(candidates), removed
+		if beside {
+			m.opening, m.openedAt = fresh, now
+		}
+		// The flow takes a warm connection, if one is free, while the replacement of a frozen one does its handshake.
+		if free && m.preDial != nil && m.preDial(ctx, fresh.XmuxConn) != nil {
+			return pick(up, now), removed
 		}
 		return fresh, removed
 	}
@@ -361,7 +436,19 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = ", len(pool), ", realtime = ", realtime)
 		return add(realtime), removed
 	}
-	return pick(candidates), removed
+	return take(up)
+}
+
+// longPath reports whether another connection is worth its cost (see internet.AnotherCarrierRoundTrip). The shortest
+// round trip of the pool counts: a lost SYN or a name lookup makes one look longer.
+func (m *XmuxManager) longPath() bool {
+	var least time.Duration
+	for _, c := range m.xmuxClients {
+		if roundTrip := c.roundTrip(); roundTrip > 0 && (least == 0 || roundTrip < least) {
+			least = roundTrip
+		}
+	}
+	return least >= internet.AnotherCarrierRoundTrip
 }
 
 // newReplacement is newXmuxClient beside a connection that stopped passing packets.
@@ -395,9 +482,10 @@ func preferred(clients []*XmuxClient, keep func(*XmuxClient) bool) []*XmuxClient
 	return kept
 }
 
-func pick(xmuxClients []*XmuxClient) *XmuxClient {
+func pick(xmuxClients []*XmuxClient, now time.Time) *XmuxClient {
 	i, _ := rand.Int(rand.Reader, big.NewInt(int64(len(xmuxClients))))
 	xmuxClient := xmuxClients[i.Int64()]
+	xmuxClient.taken = now
 	if xmuxClient.leftUsage > 0 {
 		xmuxClient.leftUsage -= 1
 	}
@@ -412,6 +500,6 @@ func (m *XmuxManager) retire() []*XmuxClient {
 		m.trackRetired(xmuxClient) // before NotUsed, as in getXmuxClient
 		xmuxClient.NotUsed.Store(true)
 	}
-	m.xmuxClients = nil
+	m.xmuxClients, m.opening = nil, nil // the new path may let a connection come up
 	return retired
 }
