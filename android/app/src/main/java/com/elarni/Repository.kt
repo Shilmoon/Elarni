@@ -1793,7 +1793,7 @@ class Repository(private val app: ElarniApplication) {
             decision?.check()
             if (yields && engine.service?.tunnelOpen != true && vpnTaken(ElarniVpnService.foreignVpn(app), value.settings)) throw AppFailure(VPN_TAKEN)
             beforeStop()
-        }, networkGeneration = watch.generation) { check(generation) } }
+        }, networkGeneration = watch.generation, yields = yields && engine.service?.tunnelOpen != true) { check(generation) } }
         yields = false
         runs()
         scheduled?.rerouted()

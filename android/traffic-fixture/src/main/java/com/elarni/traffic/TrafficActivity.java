@@ -18,9 +18,9 @@ public final class TrafficActivity extends Activity {
         TextView text = new TextView(this); text.setText("Synthetic Elarni traffic check"); setContentView(text);
         String token = getIntent().getStringExtra("token");
         String mode = getIntent().getStringExtra("mode");
-        if ("vpn".equals(mode)) {
-            // Consent comes from appops; prepare() then makes this app the current VPN.
-            if (android.net.VpnService.prepare(this) == null) startService(new android.content.Intent(this, TrafficVpnService.class));
+        if ("vpn".equals(mode) || "consent".equals(mode)) {
+            // Consent comes from appops; prepare() then makes this app the current VPN, also without a tunnel.
+            if (android.net.VpnService.prepare(this) == null && "vpn".equals(mode)) startService(new android.content.Intent(this, TrafficVpnService.class));
             finish();
             return;
         }

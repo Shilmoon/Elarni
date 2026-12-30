@@ -1151,7 +1151,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     // decided: called after the preparation, right before the running core stops, the start's first change of the runtime; it
     // throws to drop a restart or switch decided on a network path that moved meanwhile ([PathDecision]), and the core runs on.
     fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), decided: () -> Unit = {},
-        networkGeneration: Long = 0L, valid: () -> Unit) = synchronized(Native.runtimeLock) {
+        networkGeneration: Long = 0L, yields: Boolean = false, valid: () -> Unit) = synchronized(Native.runtimeLock) {
         val owner = service ?: throw AppFailure("service_unavailable")
         // Read before the tunnel and rules resolve them, so an install meanwhile shows up as a change.
         val uids = if (catalog.settings.getBoolean("xrayTunEnabled")) Catalog.listedUids(catalog.settings, ::uid) else null
@@ -1181,7 +1181,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             LibXray.setAndroidSessionLimits(setting.getInt("tcpMaxConnections").toLong(), setting.getInt("udpMaxConnections").toLong())
             val limit = setting.getInt("memoryLimitMB").let { if (it == 0) 192 else it }
             Native.call("setMemoryLimit", obj("bytes" to limit.toLong() * 1024 * 1024))
-            if (vpn) LibXray.setTunFD(owner.establishTunnel(setting).toLong())
+            if (vpn) LibXray.setTunFD(owner.establishTunnel(setting, yields).toLong())
             // After establishTunnel, so service.selfOnly is known before deciding whether a physical network's DNS may be used.
             bootstrap(setting).let { (server, useDefault) -> resolver.install(server, useDefault) }
             valid()

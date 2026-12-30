@@ -442,19 +442,20 @@ class ElarniVpnService : VpnService() {
      *  switch the setting. Written by the test's thread and read on the repository's. */
     @Volatile var readLockdown: () -> Boolean = { isLockdownEnabled }
     private data class BuiltTunnel(val descriptor: ParcelFileDescriptor, val selfOnly: Boolean, val keepDiscovery: Boolean)
-    fun establishTunnel(settings: JSONObject): Int {
-        if (prepare(this) != null) throw AppFailure("vpn_consent_required")
+    fun establishTunnel(settings: JSONObject, yields: Boolean = false): Int {
+        // prepare() would take the VPN back from an app that got it since this start prepared it; establish() refuses then.
+        if (!yields && prepare(this) != null) throw AppFailure("vpn_consent_required")
         fun interfaceNames() = java.net.NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.toSet()
         var interfaces = interfaceNames()
         val lists = Catalog.tunnelApps(settings, packageName) { runCatching { packageManager.getApplicationInfo(it, 0).uid }.getOrNull() }
         var apps = lists.takeUnless { readLockdown() }
-        var replacement = tunnel(settings, apps)
+        var replacement = tunnel(settings, apps, yields)
         // Lockdown reads false until this app's VPN exists, and it blocks every app the lists leave out. Also built again when
         // per-app lists are off or leave none out: the tunnel lockdown takes keeps the local discovery route.
         if (needsLockdownRebuild(apps, replacement.keepDiscovery, readLockdown())) {
             apps = null; interfaces = interfaceNames()
             val split = replacement.descriptor
-            replacement = try { tunnel(settings, null) } finally { runCatching { split.close() } }
+            replacement = try { tunnel(settings, null, yields) } finally { runCatching { split.close() } }
         }
         // A failed start can keep its interface; only the newest predecessor is still needed.
         previousDescriptor?.let { runCatching { it.close() } }
@@ -468,7 +469,7 @@ class ElarniVpnService : VpnService() {
         return descriptor!!.fd
     }
     /** The tunnel for [apps] ([Catalog.tunnelApps]), whether this app alone enters it ([selfOnly]), and whether it kept discovery ([keepDiscovery]). */
-    private fun tunnel(settings: JSONObject, apps: Pair<Boolean, List<String>>?): BuiltTunnel {
+    private fun tunnel(settings: JSONObject, apps: Pair<Boolean, List<String>>?, yields: Boolean): BuiltTunnel {
         val builder = Builder().setSession("Elarni").setMtu(MTU).setMetered(false)
             .addAddress("198.51.100.253", 30).addAddress("fdfe:dcba:9876::1", 126)
             // Not a public resolver: automatic Private DNS would upgrade it to DNS-over-TLS, which skips the port-53 DNS route.
@@ -489,7 +490,18 @@ class ElarniVpnService : VpnService() {
         }
         val discovery = Build.VERSION.SDK_INT >= 29 && readLockdown()
         RoutePlan.installedRoutes(settings, keepDiscovery = discovery).forEach { builder.addRoute(it.address, it.bits) }
-        return BuiltTunnel(builder.establish() ?: throw AppFailure("vpn_consent_required"), alone, discovery)
+        val descriptor = builder.establish() ?: if (yields && vpnConsented(this)) {
+            if (otherVpnComes()) throw AppFailure("vpn_revoked")
+            if (prepare(this) == null) builder.establish() else null
+        } else null
+        return BuiltTunnel(descriptor ?: throw AppFailure("vpn_consent_required"), alone, discovery)
+    }
+    /** Whether another app holds the VPN now or in a moment: Android lists its network only after its interface is up. An app
+     *  that merely asked whether it has the consent took the VPN from this one too, and nothing comes. */
+    private fun otherVpnComes(): Boolean {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1000
+        while (!foreignVpn(this)) { if (android.os.SystemClock.elapsedRealtime() >= deadline) return false; Thread.sleep(20) }
+        return true
     }
     fun awaitTunnelReady(valid: () -> Unit) {
         val deadline = android.os.SystemClock.elapsedRealtime() + 5000
