@@ -783,6 +783,12 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/tls/tls.go`, `transport/internet/reality/reality.go`: uTLS and REALITY client
   connections pack small buffers into full ones before writing, since each write is a TLS record and
   a system call.
+- `transport/internet/tls/tls.go`, `transport/internet/reality/reality.go`: a uTLS client connection
+  over TLS 1.3 frees the state of its finished handshake (`DropHandshakeState`): hello, extensions
+  and private keys, 17 KB for each open connection. REALITY does so after it verified the server,
+  which reads the hellos. A TLS 1.2 connection keeps the state, as a browser's hello allows one
+  renegotiation and uTLS reads it then. Test:
+  `transport/internet/{tls,reality}/handshake_state_test.go`.
 - `transport/internet/tls/ech.go`: the caches of ECH configurations and DNS clients are bounded, as
   is the body of a DNS-over-HTTPS answer. Test: `transport/internet/tls/ech_test.go`.
 - `transport/internet/reality/reality.go`: a fingerprint without an X25519MLKEM768 key share is

@@ -340,6 +340,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		}
 		return nil, errors.New("REALITY: processed invalid connection")
 	}
+	tls.DropHandshakeState(uConn.UConn) // read last by VerifyPeerCertificate
 	return uConn, nil
 }
 
