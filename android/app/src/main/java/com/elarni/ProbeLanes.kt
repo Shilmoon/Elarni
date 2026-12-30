@@ -11,6 +11,7 @@ internal val PROBE_NON_FAILURE_CODES = setOf(
     "probe_queue_timeout",
     "probe_rate_limited",
     "probe_busy",
+    "probe_admission_failed",
     "probe_cancelled",
     "probe_network_changed",
     "probe_scheduler_closed",
@@ -183,23 +184,20 @@ internal class ProbeLanes(private val queue: MutableMap<String, Set<String>>, pr
 
     companion object {
         /**
-         * The parts a test of [ids] runs in while connected, in order. A part holds the lock until its last test ends, so it has at
-         * most [size] servers, and at most [together] that wait for each other, as they share a name or an address, directly or
+         * The first part of a test of [ids] while connected. A part holds the lock until its last test ends, so it has at most
+         * [size] servers, and at most [together] that wait for each other, as they share a name or an address, directly or
          * through others: a part then takes no longer than one of [together] servers would.
          */
-        fun parts(ids: List<String>, size: Int, together: Int, keys: (String) -> Set<String>): List<List<String>> {
-            val parts = mutableListOf<MutableList<String>>()
-            // The groups of the last part: their keys, and how many servers have them.
+        fun part(ids: List<String>, size: Int, together: Int, keys: (String) -> Set<String>): List<String> {
+            // The groups of the part: their keys, and how many servers have them.
             var groups = listOf<Pair<Set<String>, Int>>()
-            for (id in ids) {
+            return ids.take(size).takeWhile { id ->
                 val own = keys(id)
                 val (linked, apart) = groups.partition { (shared, _) -> own.any(shared::contains) }
                 val count = linked.sumOf { it.second } + 1
-                if (parts.isEmpty() || parts.last().size == size || count > together) { parts += mutableListOf(id); groups = listOf(own to 1); continue }
-                parts.last() += id
                 groups = apart + (linked.flatMap { it.first }.toSet() + own to count)
+                count <= together
             }
-            return parts
         }
     }
 }

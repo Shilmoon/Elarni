@@ -2044,19 +2044,18 @@ class Repository(private val app: ElarniApplication) {
         }
     }
     /** A test batch holds the lock until it ends, so while connected it runs [CONNECTED_TEST_BATCH] servers
-     *  at a time with a health check between parts: a long batch can't hold failover back. */
+     *  at a time with a health check between parts: a long batch can't hold failover back. The command itself takes each part,
+     *  from the catalog as it is then, and names the servers "left". A Cancel ends the whole test, also between two parts. */
     suspend fun ping(args: JSONObject): JSONObject {
-        val ids = args.strings("ids")
-        if (!engine.running || ids.size <= CONNECTED_TEST_SHARED) return execute("ping", args)
+        val asked = epoch.get()
         val results = JSONArray()
-        val published = Catalog(mutable.value.catalog, snapshot = true)
-        val parts = withContext(Dispatchers.IO) { ProbeLanes.parts(ids, CONNECTED_TEST_BATCH, CONNECTED_TEST_SHARED) { id -> published.nodeOrNull(id)?.let(Catalog::probeKeys).orEmpty() } }
-        for (part in parts) {
-            val done = execute("ping", args.copy().put("ids", JSONArray(part))).getJSONArray("results")
-            for (i in 0 until done.length()) results.put(done.get(i))
+        var next = args.copy().put("parts", true)
+        while (true) {
+            val done = execute("ping", next) { epoch.get() != asked }
+            done.getJSONArray("results").let { for (i in 0 until it.length()) results.put(it.get(i)) }
+            next = next.put("left", done.optJSONArray("left") ?: return obj("results" to results))
             tick()
         }
-        return obj("results" to results)
     }
     /** [manual]: the user started [command], not the background pass; a manual refresh that fails starts the short retries again.
      *  [download]: the scheduled refresh whose answers this applies. [ended]: as for [apply]. */
@@ -2203,22 +2202,28 @@ class Repository(private val app: ElarniApplication) {
                 val sourceId = args.string("sourceId")
                 val scope = if (sourceId.isEmpty()) catalog.nodes else catalog.source(sourceId).objects("nodes")
                 if (id.isNotEmpty() && scope.none { it.string("id") == id }) throw AppFailure("not_found")
-                val eligible = scope.filter { it.string("format") == "xrayProfile" }.map { it.getString("id") }
-                val ids = if (args.has("ids")) {
+                val eligible = scope.filter { it.string("format") == "xrayProfile" }.mapTo(LinkedHashSet()) { it.getString("id") }
+                // A server that went since the part before is not tested.
+                val asked = if (args.has("left")) args.strings("left").filter(eligible::contains) else if (args.has("ids")) {
                     val requested = args.optJSONArray("ids") ?: throw AppFailure("invalid_input")
                     if ((0 until requested.length()).any { requested.get(it) !is String }) throw AppFailure("invalid_input")
                     val values = args.strings("ids")
                     if (values.size != values.distinct().size || values.any { it !in eligible }) throw AppFailure("not_found")
                     values
-                } else if (id.isNotEmpty()) listOf(id) else eligible
+                } else if (id.isNotEmpty()) listOf(id) else eligible.toList()
                 val results = mutableListOf<JSONObject>()
-                if (ids.isEmpty()) return obj("results" to JSONArray())
+                if (asked.isEmpty()) return obj("results" to JSONArray())
                 val trace = args.optBoolean("trace")
                 // Ping runs as this app, so inside a tunnel this app alone enters its echo would measure the tunnel; the TCP
                 // check, bound to the physical network, stands in for it and the result says so.
                 val probing = if (args.string("protocol") == "icmp" && engine.service?.selfOnly == true) args.copy().put("protocol", "tcp") else args
                 // Each check keeps its options until it ends, without the list of every server tested.
-                val each = JSONObject().merge(probing).apply { remove("ids") }
+                val each = JSONObject().merge(probing).apply { remove("ids"); remove("left"); remove("parts") }
+                val scoped = scope.associateBy { it.getString("id") }
+                val handshake = probing.string("protocol") !in setOf("tcp", "icmp")
+                val lanesOf = HashMap<String, Set<String>>()
+                val laneKeys = { nodeID: String -> lanesOf.getOrPut(nodeID) { Catalog.probeKeys(scoped.getValue(nodeID), handshake) } }
+                val ids = if (args.optBoolean("parts") && engine.running) ProbeLanes.part(asked, CONNECTED_TEST_BATCH, CONNECTED_TEST_SHARED, laneKeys) else asked
                 if (trace) mutable.update { it.copy(exits = it.exits + ids.associateWith { nodeID -> obj("nodeId" to nodeID, "status" to "pending") }) }
                 // [places] bounds it.
                 val workers = Executors.newCachedThreadPool()
@@ -2228,11 +2233,9 @@ class Repository(private val app: ElarniApplication) {
                 // at a time so large subscriptions cannot queue catalog copies.
                 // TSPU freezes an SNI after more than 3 near-simultaneous handshakes: at most two probes share an SNI they send
                 // or a server address at a time, and starts on either are at least 500 ms apart.
-                val scoped = scope.associateBy { it.getString("id") }
                 val epoch = edits
                 val held = Catalog(catalog.data, snapshot = true)
-                val handshake = probing.string("protocol") !in setOf("tcp", "icmp")
-                val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it), handshake) }.toMutableMap(), probeStarts)
+                val lanes = ProbeLanes(ids.associateWithTo(LinkedHashMap(), laneKeys), probeStarts)
                 val keys = mutableMapOf<String, Set<String>>()
                 val places = ProbePlaces()
                 try {
@@ -2243,7 +2246,7 @@ class Repository(private val app: ElarniApplication) {
                         val options = each.copy()
                         keys[nodeID] = used; places.started(nodeID, now)
                         completed.submit(java.util.concurrent.Callable {
-                            check(generation)
+                            check(generation, ended)
                             val result = try { engine.probe(held, nodeID, options, epoch) }
                                 catch (error: Exception) { pingFailure(nodeID, error, now()) }
                             // The revision the check measured: through the running core, the one it started with ([Engine.checkedRevision]).
@@ -2255,13 +2258,13 @@ class Repository(private val app: ElarniApplication) {
                     // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what
                     // started since. The wait also ends when a held start may go.
                     while (results.size < ids.size) {
-                        check(generation)
+                        check(generation, ended)
                         while (submitNext()) { }
                         val now = android.os.SystemClock.elapsedRealtime()
                         val untilReady = if (places.free(now)) lanes.nextDelay(now) else places.freeIn(now)
                         val completion = completed.poll(untilReady?.coerceIn(1, 250) ?: 250, TimeUnit.MILLISECONDS) ?: continue
                         val result = completion.get()
-                        check(generation); results.add(result)
+                        check(generation, ended); results.add(result)
                         val nodeID = result.getString("nodeId")
                         mutable.update { if (trace) it.copy(exits = it.exits + (nodeID to result)) else it.copy(pings = it.pings + (nodeID to result)) }
                         lanes.finish(keys.remove(nodeID).orEmpty()); places.ended(nodeID)
@@ -2274,6 +2277,7 @@ class Repository(private val app: ElarniApplication) {
                 }
                 val byID = results.associateBy { it.getString("nodeId") }
                 return obj("results" to JSONArray(ids.map { byID.getValue(it) }))
+                    .apply { if (ids.size < asked.size) put("left", JSONArray(asked.drop(ids.size))) }
             }
         }
         // Before the edit: a stale one can name what is gone since, and would be refused for that instead.

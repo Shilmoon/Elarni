@@ -1326,7 +1326,7 @@ class EngineTest {
         val liveness = LivenessCheck()
         liveness.checked("srv-1:rev1", ok = true, time = 10.0) // Server passed once (eligible for DeadCore restart on 2 failures).
         var measuredCalls = 0
-        for (code in listOf("probe_queue_timeout", "probe_busy", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")) {
+        for (code in listOf("probe_queue_timeout", "probe_busy", "probe_admission_failed", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")) {
             val attempt = spacedProbeAttempt<JSONObject>(
                 targets = listOf(obj("url" to "https://a.example/")),
                 keys = setOf("host:a"),
@@ -1359,8 +1359,8 @@ class EngineTest {
         // 2. Recovery health consumer: repeated scheduler refusals never increment automation.failures or trigger Recovery.
         val automation = Automation(JSONObject()).apply { intent = true; online = true }
         var healthMeasured = 0
-        for (idx in 0 until 5) {
-            val code = listOf("probe_queue_timeout", "probe_busy", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")[idx]
+        for (idx in 0 until 6) {
+            val code = listOf("probe_queue_timeout", "probe_busy", "probe_admission_failed", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")[idx]
             val attempt = spacedProbeAttempt(
                 targets = listOf(obj("url" to "https://a.example/")),
                 keys = setOf("host:a"),

@@ -2446,7 +2446,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "export_expired" -> R.string.android_restarted_the_app_during_export
     "link_unavailable" -> R.string.no_app_could_open_this_link
     "ping_failed" -> R.string.the_server_test_failed_check_the
-    "probe_busy" -> R.string.an_earlier_server_test_is_still
+    "probe_busy", "probe_admission_failed" -> R.string.an_earlier_server_test_is_still
     "unsupported_ping_method" -> R.string.this_transport_does_not_support_that
     "hwid_required", "hwid_limit" -> R.string.the_provider_requires_device_registration_or
     "fetch_failed" -> R.string.the_download_failed_check_this_device

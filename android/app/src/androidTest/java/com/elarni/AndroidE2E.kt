@@ -1737,6 +1737,62 @@ class AndroidE2E {
             assertTrue("arrivals $times", times.size >= 6 && times.indices.drop(2).all { times[it] - times[it - 2] >= 50 })
         }
     }
+    /** Connected without a tunnel, with a subscription of [count] servers that never answer, the last [shared] of which move to
+     *  one address when [move] refreshes it; each test of them takes a second. */
+    private fun whileConnected(count: Int, shared: Int, test: (feed: HTTPFixture, source: String, move: () -> Unit) -> Unit) {
+        HTTPFixture().use { feed -> ServerSocket(0, 128, InetAddress.getByName("0.0.0.0")).use { silent ->
+            fun servers(moved: Boolean) = (1..count).joinToString("\n") { link("Silent $it", silent.localPort).replace("@127.0.0.1:", if (moved && it > count - shared) "@127.2.0.1:" else "@127.1.0.$it:") }
+            feed.body = servers(moved = false)
+            val source = subscribe(feed)
+            call("settings", obj("settings" to obj("xrayTunEnabled" to false)))
+            call("select", obj("id" to snapshot().nodes.first().getString("id")))
+            runBlocking { repo.requestConnect() }
+            ui.waitUntil(15_000) { repo.state.value.connection in listOf("connected", "failed") }
+            assertEquals("Connection error: ${repo.state.value.error}", "connected", repo.state.value.connection)
+            test(feed, source) { feed.body = servers(moved = true); call("refresh", obj("id" to source)) }
+        } }
+    }
+    private fun testing(pool: java.util.concurrent.ExecutorService, source: String, ids: List<String>?) = pool.submit<JSONObject> {
+        runBlocking { repo.ping(obj("sourceId" to source, "protocol" to "proxy", "url" to "http://127.0.0.1:9/", "timeout" to 1, "expectedStatus" to 204, "expectedBody" to "").apply { ids?.let { put("ids", JSONArray(it)) } }) }
+    }
+    // A test holds the lock that failover needs, so while connected it lets go of it after each part.
+    @Test fun e_aTestWhileConnectedGoesInPartsOfTheServersAsTheyAreThen() {
+        val pool = Executors.newSingleThreadExecutor()
+        try { whileConnected(count = 40, shared = 16) { _, source, move ->
+            /** How many servers had their result each time another command got its turn. The first one moves the last 16. */
+            fun turns(ids: List<String>?): List<Int> {
+                val before = repo.state.value.pings
+                fun done() = repo.state.value.pings.count { (id, result) -> before[id] !== result }
+                val test = testing(pool, source, ids)
+                ui.waitUntil(10_000) { repo.state.value.busy }
+                move()
+                val turns = mutableListOf(done())
+                while (!test.isDone) { call("read"); turns += done() }
+                assertEquals(40, test.get().getJSONArray("results").length())
+                return turns.distinct()
+            }
+            val named = turns(snapshot().nodes.map { it.getString("id") })
+            val whole = turns(null)
+            // 24 with an address each, then no more than eight that share one: two of those run at a time.
+            assertEquals(mapOf("named" to listOf(24, 32, 40), "whole" to listOf(24, 32, 40)), mapOf("named" to named, "whole" to whole))
+        } } finally { pool.shutdownNow() }
+    }
+    @Test fun e_aCancelBetweenTwoPartsOfATestEndsIt() {
+        val pool = Executors.newFixedThreadPool(2)
+        try { whileConnected(count = 30, shared = 0) { feed, source, move ->
+            val test = testing(pool, source, snapshot().nodes.map { it.getString("id") })
+            ui.waitUntil(10_000) { repo.state.value.busy }
+            // The refresh waits for the first part, and its slow download keeps the second waiting while Cancel comes.
+            feed.stall = 1500; val requests = feed.requests.get()
+            val refresh = pool.submit { runCatching(move) }
+            ui.waitUntil(10_000) { feed.requests.get() > requests }
+            assertEquals(24, repo.state.value.pings.size)
+            repo.cancel()
+            refresh.get(15, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("cancelled", expectFailure { try { test.get(30, java.util.concurrent.TimeUnit.SECONDS) } catch (error: java.util.concurrent.ExecutionException) { throw error.cause!! } })
+            assertEquals("No server of the next part starts", 24, repo.state.value.pings.size)
+        } } finally { pool.shutdownNow() }
+    }
     @Test fun e_testingEveryServerOfAFullCatalog() {
         // Four feeds of 1,024 servers reach the 4,096-server limit; every test worker copied all of them.
         // Each server has its own loopback address: servers that share one start 500 ms apart, two at a time, so the
