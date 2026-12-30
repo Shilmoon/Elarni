@@ -1,3 +1,4 @@
+mod carrier;
 pub mod inbound;
 pub mod outbound;
 mod quinn_wrapper;
