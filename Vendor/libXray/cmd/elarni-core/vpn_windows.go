@@ -1244,10 +1244,6 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		writeFrame(pipe, map[string]any{"ready": false, "error": code})
 		return 1, false, false
 	}
-	if held.load(request) != nil {
-		return fail("assets", nil)
-	}
-	filesystem.NewFileReader = func(string) (io.ReadCloser, error) { return nil, errors.New("file_access_denied") }
 	// The broker's session: a runas child shares it, the service's child runs in session 0.
 	var session uint32
 	broker, err := windows.GetProcessId(parent)
@@ -1258,6 +1254,29 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		return fail("adapter", err)
 	}
 	adapter := tunnelAdapter(session)
+	// Claimed before any route or adapter exists, so another user's live helper
+	// keeps the machine untouched; held until the guard has been released.
+	err = guard.claim()
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		writeFrame(pipe, map[string]any{"ready": false, "error": "vpn_guard_busy"})
+		return 1, false, false
+	}
+	if err != nil {
+		return fail("dns", err)
+	}
+	wintun, err := bundledWintun()
+	if err == nil {
+		err = loadPinnedWintun(wintun)
+	}
+	if err != nil {
+		return fail("wintun", err)
+	}
+	// Creating the adapter is the longest step of a first start and needs none of the work below.
+	tun.PrepareAdapter(adapter, share.WindowsAdapterDescription)
+	if held.load(request) != nil {
+		return fail("assets", nil)
+	}
+	filesystem.NewFileReader = func(string) (io.ReadCloser, error) { return nil, errors.New("file_access_denied") }
 	if err := xray.ValidatePolicySpecs(request.PolicyManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": tunnelConfigErrorCode(err)})
 		return 1, false, false
@@ -1269,25 +1288,8 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		writeFrame(pipe, map[string]any{"ready": false, "error": tunnelConfigErrorCode(err)})
 		return 1, false, false
 	}
-	// Claimed before any route or adapter exists, so another user's live helper
-	// keeps the machine untouched; held until the guard has been released.
-	err = guard.claim()
-	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		writeFrame(pipe, map[string]any{"ready": false, "error": "vpn_guard_busy"})
-		return 1, false, false
-	}
-	if err != nil {
-		return fail("dns", err)
-	}
 	if err = bindPhysicalRoutes(); err != nil {
 		return fail("routes", err)
-	}
-	wintun, err := bundledWintun()
-	if err == nil {
-		err = loadPinnedWintun(wintun)
-	}
-	if err != nil {
-		return fail("wintun", err)
 	}
 	if request.LogLevel != "" && xray.SetLogLevel(request.LogLevel) != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": "invalid_vpn_config"})

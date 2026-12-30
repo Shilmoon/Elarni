@@ -561,7 +561,8 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/vpn_windows.go`: the elevated process that owns the tunnel checks each request
   again. The adapter's name and GUID are fixed for each Windows session: Windows keeps a network
   profile for every adapter it sees, and another user's helper needs an adapter of its own. The
-  geodata it holds is released from memory when a stopped VPN is not started again. Before it ends
+  geodata it holds is released from memory when a stopped VPN is not started again. It has the
+  adapter created while it checks the geodata and loads the core. Before it ends
   because the core no longer runs or its adapter is down, it sends the core's pending log lines.
   Test: `cmd/elarni-core/vpn_windows_test.go`.
 - `cmd/elarni-core/{dns_guard,dns_windows}.go`: WFP filters stop DNS and the protected routes from
