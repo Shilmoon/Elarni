@@ -761,7 +761,8 @@ void main() {
             };
         }
         return {'success': true, 'data': <String, Object?>{}};
-      }),
+        // On Windows the core that holds the lease answers the storage requests too.
+      }, keepOpen: (request) => Platform.isWindows && '${request['method']}'.endsWith('Catalog')),
     );
     addTearDown(proxy.dispose);
     await proxy.request('selectNode', {'id': 'node-2'});
