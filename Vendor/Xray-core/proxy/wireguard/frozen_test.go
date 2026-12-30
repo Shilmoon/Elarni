@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"encoding/hex"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -41,6 +42,22 @@ func TestWireGuardLeavesAFrozenPort(t *testing.T) {
 			t.Errorf("%d handshakes, want none but the first: the keys go on from another port", n)
 		}
 	})
+}
+
+// Once its keys have expired a tunnel sends nothing but handshakes. With a large S4 they are smaller than a keepalive.
+func TestAmneziaWGWithALargeS4LeavesAFrozenPortWithoutKeys(t *testing.T) {
+	shortenFrozen(t, 300*time.Millisecond)
+	s := newRestoreSceneWith(t, sceneOptions{amnezia: true, settings: map[string]string{"s4": "140", "rekey_timeout": "1"}})
+	s.opens.Store(0)
+	s.dropFrom.Store(s.port())
+	var peer [32]byte
+	if _, err := hex.Decode(peer[:], []byte(s.handler.conf.Peers[0].PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	s.handler.dev.ExpireKeys([][32]byte{peer})
+	if !s.flow.echoes(echoTimeout) {
+		t.Errorf("the held flow stays dead, %d sockets opened", s.opens.Load())
+	}
 }
 
 // AmneziaWG can pad a keepalive as it pads data. It is owed no answer all the same: an idle tunnel to a healthy
@@ -96,7 +113,7 @@ func TestABindIsOwedAnswersToWhatThePeerReactsTo(t *testing.T) {
 	}
 	defer peer.Close()
 	var unanswered atomic.Int32
-	b := &bind{keepalive: 32, unanswered: func() { unanswered.Add(1) }, listenFunc: func() (net.PacketConn, bool, error) {
+	b := &bind{keepalive: [2]int{32, 32}, unanswered: func() { unanswered.Add(1) }, listenFunc: func() (net.PacketConn, bool, error) {
 		c, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		return c, false, err
 	}}

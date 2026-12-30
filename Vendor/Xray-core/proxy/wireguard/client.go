@@ -368,9 +368,9 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 		dev = wireguardDevice{device.NewDevice(h.tun, bind, logger)}
 	}
 	bind.downFunc = h.socketClosed
-	bind.unanswered, bind.keepalive = h.unanswered, device.MessageKeepaliveSize
+	bind.unanswered, bind.keepalive = h.unanswered, [2]int{device.MessageKeepaliveSize, device.MessageKeepaliveSize}
 	if h.conf.Amnezia {
-		bind.keepalive = amneziaKeepaliveSize(h.conf.AmneziaSettings)
+		bind.keepalive = amneziaKeepaliveSizes(h.conf.AmneziaSettings)
 	}
 	h.bind = bind
 	// Elarni: after a sleep the server may have dropped the keys the engine still thinks fresh.
@@ -389,17 +389,19 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 	return dev
 }
 
-// amneziaKeepaliveSize is the size of the largest keepalive the engine sends with settings: it pads a keepalive as it
-// pads data, by content_padding_addition or else, with random_trailers, up to the size of any datagram.
-func amneziaKeepaliveSize(settings map[string]string) int {
+// amneziaKeepaliveSizes are the least and the largest size of a keepalive the engine sends with settings: it pads a
+// keepalive as it pads data, by content_padding_addition, of which it leaves out what makes a datagram larger than
+// DefaultUdpWindow, or else, with random_trailers, up to the size of any datagram.
+func amneziaKeepaliveSizes(settings map[string]string) [2]int {
 	s4, _ := strconv.Atoi(settings["s4"])
 	var padding awg.UintRange
 	_ = padding.FromString(settings["content_padding_addition"])
 	trailers, _ := strconv.ParseBool(settings["random_trailers"])
+	bare := awg.MessageKeepaliveSize + s4
 	if padding.IsZero() && trailers {
-		return awg.MaxMessageSize
+		return [2]int{bare, awg.MaxMessageSize}
 	}
-	return awg.MessageKeepaliveSize + s4 + int(min(padding.Hi(), awg.MaxMessageSize))
+	return [2]int{max(bare, min(bare+int(min(padding.Lo(), awg.MaxMessageSize)), awg.DefaultUdpWindow)), bare + int(min(padding.Hi(), awg.MaxMessageSize))}
 }
 
 // pathChanged reopens dev's socket after a network change. Elarni: a device that a change or a
