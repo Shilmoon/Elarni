@@ -1280,14 +1280,12 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	// Creating the adapter is the longest step of a first start and needs none of the work below.
 	takeBack := prepareAdapter(adapter, share.WindowsAdapterDescription)
 	// A start that fails before its core takes the adapter leaves none. This runs after the core's stop
-	// and before the caller gives up the guard, whose claim covers every change to the machine.
+	// and before the caller gives up the guard, whose claim covers every change to the machine, however long
+	// Wintun takes: it bounds its own waits, and the failed start is answered already. After a fatal end the
+	// process goes, and its adapter with it.
 	defer func() {
-		done := make(chan struct{})
-		go func() { takeBack(); close(done) }()
-		select {
-		case <-done:
-		case <-awakeAfter(6 * time.Second): // as for the core's stop below
-			fatal = true
+		if !fatal {
+			takeBack()
 		}
 	}()
 	if held.load(request) != nil {
