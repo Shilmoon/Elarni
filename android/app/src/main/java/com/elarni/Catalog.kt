@@ -125,10 +125,17 @@ class Catalog(
     }
     fun copy() = Catalog(withinMemory { data.copySharingConfigs() }, domain = domain).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
-    fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
+    private val nodeIndex get() = once("nodeIndex") { nodes.associateBy { it.string("id") } }
+    private val sourceIndex get() = once("sourceIndex") { HashMap<String, JSONObject>().apply { sources.forEach { source -> source.objects("nodes").forEach { putIfAbsent(it.string("id"), source) } } } }
+    /** This catalog with [settings], to be read only: a test of one server needs its own port and nothing else changed. A
+     *  [snapshot]'s lists and indexes are read once for all of these. */
+    internal fun withSettings(settings: JSONObject) = Catalog(JSONObject().merge(data).put("settings", settings), snapshot, domain).also { next ->
+        if (next.read != null) next.read.putAll(mapOf("sources" to sources, "nodes" to nodes, "nodeIndex" to nodeIndex, "sourceIndex" to sourceIndex, "routes" to routes))
+    }
+    fun nodeOrNull(id: String): JSONObject? = if (read != null) nodeIndex[id] else nodes.firstOrNull { it.string("id") == id }
     fun node(id: String) = nodeOrNull(id) ?: throw AppFailure("not_found")
     fun route(id: String) = routes.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
-    fun sourceFor(id: String) = sources.firstOrNull { it.objects("nodes").any { node -> node.string("id") == id } } ?: throw AppFailure("not_found")
+    fun sourceFor(id: String) = (if (read != null) sourceIndex[id] else sources.firstOrNull { it.objects("nodes").any { node -> node.string("id") == id } }) ?: throw AppFailure("not_found")
     fun routeFor(id: String): JSONObject? {
         val routeId = assignments.string(sourceFor(id).string("id"))
         return routes.firstOrNull { it.string("id") == routeId && it.optBoolean("enabled", true) }

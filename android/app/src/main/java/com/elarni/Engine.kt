@@ -1454,8 +1454,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 } else {
                     val port = reserveProbePort().also { reserved = it }
                     // Only settings change; 32 workers each copying a 4,096-server catalog ran out of memory.
-                    val probe = Catalog(JSONObject().merge(catalog.data))
-                    probe.data.put("settings", probe.settings.put("socksPort", port).put("httpInboundEnabled", false).put("xrayTunEnabled", false).put("perAppMode", "off").put("allowLAN", false).put("inboundAuthEnabled", false))
+                    val probe = catalog.withSettings(JSONObject().merge(catalog.settings).put("socksPort", port).put("httpInboundEnabled", false).put("xrayTunEnabled", false).put("perAppMode", "off").put("allowLAN", false).put("inboundAuthEnabled", false))
                     // Other apps, including ones the VPN excludes, must not borrow this listener.
                     val auth = sessionCredentials()
                     request.put("configJSON", prepare(probe, id, auth, bulk = true, allowPolicy = false).toString()).put("proxy", "socks5://${auth.getString("username")}:${auth.getString("password")}@127.0.0.1:$port")

@@ -2209,6 +2209,7 @@ class Repository(private val app: ElarniApplication) {
                 // or a server address at a time, and starts on either are at least 500 ms apart.
                 val scoped = scope.associateBy { it.getString("id") }
                 val epoch = edits
+                val held = Catalog(catalog.data, snapshot = true)
                 val handshake = probing.string("protocol") !in setOf("tcp", "icmp")
                 val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it), handshake) }.toMutableMap(), probeStarts)
                 val keys = mutableMapOf<String, Set<String>>()
@@ -2220,11 +2221,11 @@ class Repository(private val app: ElarniApplication) {
                         keys[nodeID] = used; running++
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
-                            val result = try { engine.probe(catalog, nodeID, options, epoch) }
+                            val result = try { engine.probe(held, nodeID, options, epoch) }
                                 catch (error: Exception) { pingFailure(nodeID, error, now()) }
                             // The revision the check measured: through the running core, the one it started with ([Engine.checkedRevision]).
                             result.put("protocol", options.string("protocol", "proxy"))
-                                .put("configurationRevision", engine.checkedRevision(catalog, nodeID, options.string("protocol", "proxy")) ?: throw AppFailure("not_found"))
+                                .put("configurationRevision", engine.checkedRevision(held, nodeID, options.string("protocol", "proxy")) ?: throw AppFailure("not_found"))
                         })
                         return true
                     }
