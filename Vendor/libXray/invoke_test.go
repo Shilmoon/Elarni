@@ -1037,6 +1037,35 @@ func TestProbeScheduleAndRequestLimitContract(t *testing.T) {
 	}
 }
 
+// Server tests on phones start up to 96 probes at once, and nothing registers more.
+func TestPrepareProbeAdmitsNoMoreThanItsBound(t *testing.T) {
+	call := func(method LibXrayMethod, i int) invokeResponse {
+		payload, _ := json.Marshal(map[string]any{"operationId": fmt.Sprintf("00000000-0000-4000-8000-%012d", i), "timeout": 5})
+		var resp invokeResponse
+		if err := json.Unmarshal([]byte(invokeProbeOperation(method, payload)), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	t.Cleanup(func() {
+		for i := range 98 {
+			call(LibXrayMethodReleaseProbe, i)
+		}
+	})
+	for i := range 96 {
+		if resp := call(LibXrayMethodPrepareProbe, i); !resp.Success {
+			t.Fatalf("probe %d refused: %s", i, resp.Err)
+		}
+	}
+	if resp := call(LibXrayMethodPrepareProbe, 96); resp.Success || resp.Err != "probe_admission_failed" {
+		t.Fatalf("probe 97: success=%v err=%q", resp.Success, resp.Err)
+	}
+	call(LibXrayMethodReleaseProbe, 0)
+	if resp := call(LibXrayMethodPrepareProbe, 97); !resp.Success {
+		t.Fatalf("a released place stayed taken: %s", resp.Err)
+	}
+}
+
 func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T) {
 	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })

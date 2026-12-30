@@ -357,7 +357,9 @@ and a path that ends with `/` for the whole folder.
   matchers once instead of once for each server while the timeouts run. Routes with equal geofiles
   share them. Test: `probe_assets_android_test.go`.
 - `invoke.go`, `invoke_model.go`: probes are registered before they are dispatched, so a cancel
-  cannot race a future start, and an enclosing deadline bounds each one. Test: `invoke_test.go`.
+  cannot race a future start, and an enclosing deadline bounds each one. At most 96 are registered at
+  a time: 32 that hold a place of a server test, and those still waiting for a server that does not
+  answer. Test: `invoke_test.go`.
 - `xray/ping.go`, `nodep/measure.go`: probes go through the running core's routing or the active
   packet path, the way app traffic goes, and expect an exact HTTP response. A failed DNS lookup on
   the packet path is an error of its own. Test: `nodep/measure_test.go`, `invoke_test.go`.

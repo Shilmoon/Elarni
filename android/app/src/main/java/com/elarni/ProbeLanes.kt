@@ -139,6 +139,28 @@ internal suspend fun <T> spacedProbeAttempt(
     return ProbeAttempt(null, cut = cut)
 }
 
+/**
+ * Who may start in a test of many servers: [places] tests hold a place. One that has run for [holdMs] gives its place to the next
+ * and goes on to its own timeout, so servers that never answer do not keep the others waiting. At most [most] run at once.
+ */
+internal class ProbePlaces(private val places: Int = 32, private val most: Int = MOST, private val holdMs: Long = 1_000) {
+    private val started = LinkedHashMap<String, Long>()
+    private fun holding(now: Long) = started.values.filter { now - it < holdMs }
+
+    fun free(now: Long) = started.size < most && holding(now).size < places
+    /** How long until a test gives its place away: 0 when one is free, null when one has to end first. */
+    fun freeIn(now: Long): Long? = when {
+        started.size >= most -> null
+        else -> holding(now).let { if (it.size < places) 0L else it.sorted()[it.size - places] + holdMs - now }
+    }
+    fun started(id: String, now: Long) { started[id] = now }
+    fun ended(id: String) { started.remove(id) }
+    companion object {
+        /** libXray admits no more probes at once (`maxConcurrentProbes`), and a name of a tested server needs a thread to look it up. */
+        const val MOST = 96
+    }
+}
+
 internal class ProbeLanes(private val queue: MutableMap<String, Set<String>>, private val starts: ProbeStarts) {
     private val busy = mutableMapOf<String, Int>()
 
@@ -158,4 +180,26 @@ internal class ProbeLanes(private val queue: MutableMap<String, Set<String>>, pr
     }
 
     private fun canRun(keys: Set<String>): Boolean = keys.all { busy.getOrDefault(it, 0) < 2 }
+
+    companion object {
+        /**
+         * The parts a test of [ids] runs in while connected, in order. A part holds the lock until its last test ends, so it has at
+         * most [size] servers, and at most [together] that wait for each other, as they share a name or an address, directly or
+         * through others: a part then takes no longer than one of [together] servers would.
+         */
+        fun parts(ids: List<String>, size: Int, together: Int, keys: (String) -> Set<String>): List<List<String>> {
+            val parts = mutableListOf<MutableList<String>>()
+            // The groups of the last part: their keys, and how many servers have them.
+            var groups = listOf<Pair<Set<String>, Int>>()
+            for (id in ids) {
+                val own = keys(id)
+                val (linked, apart) = groups.partition { (shared, _) -> own.any(shared::contains) }
+                val count = linked.sumOf { it.second } + 1
+                if (parts.isEmpty() || parts.last().size == size || count > together) { parts += mutableListOf(id); groups = listOf(own to 1); continue }
+                parts.last() += id
+                groups = apart + (linked.flatMap { it.first }.toSet() + own to count)
+            }
+            return parts
+        }
+    }
 }

@@ -76,6 +76,41 @@ class ProbeLanesTest {
         assertFalse(failed.refused)
     }
 
+    // Servers that never answer held every place for their whole timeout, and those that answer waited behind them.
+    @Test fun aTestThatRunsLongGivesItsPlaceToTheNext() {
+        val places = ProbePlaces(places = 2, most = 5, holdMs = 1_000)
+        assertEquals(0L, places.freeIn(0))
+        places.started("a", 0); places.started("b", 400)
+        assertFalse(places.free(999)); assertEquals(1L, places.freeIn(999))
+        assertTrue(places.free(1_000)); assertEquals(0L, places.freeIn(1_000))
+        places.started("c", 1_000)
+        assertFalse(places.free(1_000)); assertEquals("b's second", 400L, places.freeIn(1_000))
+        // One that ends early makes room at once; one past its second held no place, but still runs.
+        places.ended("c"); assertTrue(places.free(1_000))
+        places.started("c", 1_000); places.ended("a")
+        assertFalse(places.free(1_000))
+        // No more than [most] run, however long they have.
+        places.started("d", 1_400); places.started("e", 2_000); places.started("f", 2_400)
+        assertFalse(places.free(9_000)); assertNull(places.freeIn(9_000))
+        places.ended("b"); assertTrue(places.free(9_000))
+    }
+
+    @Test fun aPartOfAConnectedTestIsBoundedAlsoWhereServersShareAName() {
+        val ids = (1..60).map { "n$it" }
+        assertEquals(listOf(24, 24, 12), ProbeLanes.parts(ids, 24, 8) { setOf(it) }.map { it.size })
+        // Two of one name run at a time: more than eight in a part would hold the lock for more than four timeouts.
+        assertEquals(listOf(8, 8, 8, 8, 8, 8, 8, 4), ProbeLanes.parts(ids, 24, 8) { setOf("one") }.map { it.size })
+        val mixed = ProbeLanes.parts(ids, 24, 8) { id -> setOf(id, if (id.drop(1).toInt() % 2 == 0) "even" else id) }
+        assertEquals(ids, mixed.flatten())
+        assertTrue(mixed.all { part -> part.count { it.drop(1).toInt() % 2 == 0 } <= 8 })
+        // Each shares a name with the one before and an address with the next: all of them wait for each other.
+        assertTrue(ProbeLanes.parts(ids, 24, 8) { id -> id.drop(1).toInt().let { setOf("${it - 1}", "$it") } }.all { it.size <= 8 })
+        // Two groups that a server joins count as one.
+        assertEquals(listOf(8, 3), ProbeLanes.parts((1..11).map { "n$it" }, 24, 8) { id ->
+            when (val i = id.drop(1).toInt()) { in 1..4 -> setOf("a"); in 5..8 -> setOf("b"); 9 -> setOf("a", "b"); else -> setOf("$i") } }.map { it.size })
+        assertEquals(emptyList<List<String>>(), ProbeLanes.parts(emptyList(), 24, 8) { emptySet() })
+    }
+
     private fun loadFixture() = fixture("probe_schedule.json").also { assertEquals(1, it.getInt("schemaVersion")) }
 
     @Test fun replaysSharedScheduleContractFixture() = runBlocking {

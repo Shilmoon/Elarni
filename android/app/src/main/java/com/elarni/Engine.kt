@@ -1531,8 +1531,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 }
 
 /** Separates connection-critical DNS lookups (startup, handover, start-retry) from bulk probe lookups so
- *  uninterruptible native `getAllByName()` calls on a dead network during a 32-worker server-test batch
- *  cannot starve tunnel startup or path moves, while keeping full 32-worker concurrency for failover batches. */
+ *  uninterruptible native `getAllByName()` calls on a dead network during a server-test batch
+ *  cannot starve tunnel startup or path moves, while each test that runs has a thread for its name. */
 internal class DnsPools(
     private val critical: ExecutorService = boundedPool(CRITICAL_THREADS, "elarni-dns-critical"),
     private val probe: ExecutorService = boundedPool(PROBE_THREADS, "elarni-dns-probe"),
@@ -1544,7 +1544,7 @@ internal class DnsPools(
     fun shutdownNow() { critical.shutdownNow(); probe.shutdownNow() }
     companion object {
         const val CRITICAL_THREADS = 32
-        const val PROBE_THREADS = 32
+        const val PROBE_THREADS = ProbePlaces.MOST
         private fun boundedPool(threads: Int, prefix: String): ExecutorService =
             ThreadPoolExecutor(threads, threads, 60L, TimeUnit.SECONDS, LinkedBlockingQueue(), namedDaemon(prefix))
                 .apply { allowCoreThreadTimeOut(true) }

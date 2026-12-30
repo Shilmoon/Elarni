@@ -511,7 +511,8 @@ type probeOperation struct {
 	started bool
 }
 
-const maxConcurrentProbes = 32
+// A server test keeps 32 places; one that has waited a second for its server gives its place to the next and goes on.
+const maxConcurrentProbes = 96
 
 var probeOperations = struct {
 	sync.Mutex

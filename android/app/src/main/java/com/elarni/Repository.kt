@@ -171,8 +171,9 @@ internal fun waitStrip(waiting: Flow<Boolean>, runs: Flow<Boolean>, after: Long 
     }
 }.distinctUntilChanged()
 
-// Up to two probes share an SNI, so a part takes at most four probe timeouts.
-private const val CONNECTED_TEST_BATCH = 8
+// Up to two probes share an SNI, so 8 servers that share one take at most four probe timeouts.
+private const val CONNECTED_TEST_BATCH = 24
+private const val CONNECTED_TEST_SHARED = 8
 private const val CRASH_RESTORE_MS = 10 * 60_000L
 
 class Repository(private val app: ElarniApplication) {
@@ -2031,9 +2032,11 @@ class Repository(private val app: ElarniApplication) {
      *  at a time with a health check between parts: a long batch can't hold failover back. */
     suspend fun ping(args: JSONObject): JSONObject {
         val ids = args.strings("ids")
-        if (!engine.running || ids.size <= CONNECTED_TEST_BATCH) return execute("ping", args)
+        if (!engine.running || ids.size <= CONNECTED_TEST_SHARED) return execute("ping", args)
         val results = JSONArray()
-        for (part in ids.chunked(CONNECTED_TEST_BATCH)) {
+        val published = Catalog(mutable.value.catalog, snapshot = true)
+        val parts = withContext(Dispatchers.IO) { ProbeLanes.parts(ids, CONNECTED_TEST_BATCH, CONNECTED_TEST_SHARED) { id -> published.nodeOrNull(id)?.let(Catalog::probeKeys).orEmpty() } }
+        for (part in parts) {
             val done = execute("ping", args.copy().put("ids", JSONArray(part))).getJSONArray("results")
             for (i in 0 until done.length()) results.put(done.get(i))
             tick()
@@ -2200,7 +2203,8 @@ class Repository(private val app: ElarniApplication) {
                 // Each check keeps its options until it ends, without the list of every server tested.
                 val each = JSONObject().merge(probing).apply { remove("ids") }
                 if (trace) mutable.update { it.copy(exits = it.exits + ids.associateWith { nodeID -> obj("nodeId" to nodeID, "status" to "pending") }) }
-                val workers = Executors.newFixedThreadPool(minOf(32, ids.size))
+                // [places] bounds it.
+                val workers = Executors.newCachedThreadPool()
                 val completed = ExecutorCompletionService<JSONObject>(workers)
                 // The actor holds the catalog read-only until all workers join;
                 // Engine copies disposable proxy configurations. Submit one round
@@ -2213,12 +2217,14 @@ class Repository(private val app: ElarniApplication) {
                 val handshake = probing.string("protocol") !in setOf("tcp", "icmp")
                 val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it), handshake) }.toMutableMap(), probeStarts)
                 val keys = mutableMapOf<String, Set<String>>()
-                var running = 0
+                val places = ProbePlaces()
                 try {
                     fun submitNext(): Boolean {
-                        val (nodeID, used) = lanes.next(android.os.SystemClock.elapsedRealtime()) ?: return false
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (!places.free(now)) return false
+                        val (nodeID, used) = lanes.next(now) ?: return false
                         val options = each.copy()
-                        keys[nodeID] = used; running++
+                        keys[nodeID] = used; places.started(nodeID, now)
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
                             val result = try { engine.probe(held, nodeID, options, epoch) }
@@ -2233,14 +2239,15 @@ class Repository(private val app: ElarniApplication) {
                     // started since. The wait also ends when a held start may go.
                     while (results.size < ids.size) {
                         check(generation)
-                        while (running < 32 && submitNext()) { }
-                        val untilReady = if (running < 32) lanes.nextDelay(android.os.SystemClock.elapsedRealtime()) else null
+                        while (submitNext()) { }
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val untilReady = if (places.free(now)) lanes.nextDelay(now) else places.freeIn(now)
                         val completion = completed.poll(untilReady?.coerceIn(1, 250) ?: 250, TimeUnit.MILLISECONDS) ?: continue
                         val result = completion.get()
                         check(generation); results.add(result)
                         val nodeID = result.getString("nodeId")
                         mutable.update { if (trace) it.copy(exits = it.exits + (nodeID to result)) else it.copy(pings = it.pings + (nodeID to result)) }
-                        lanes.finish(keys.remove(nodeID).orEmpty()); running--
+                        lanes.finish(keys.remove(nodeID).orEmpty()); places.ended(nodeID)
                     }
                 } finally {
                     workers.shutdownNow()
