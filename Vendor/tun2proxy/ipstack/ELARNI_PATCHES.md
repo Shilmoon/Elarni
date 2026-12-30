@@ -95,9 +95,9 @@ Local device repair (`src/lib.rs`, test in `src/stream/tcp_tests.rs`): packets g
 to the device from their own task over `tokio::io::split`, so a device write
 waiting for room (the packet bridge's full output queue) no longer stops the
 stack reading its input, which the bridge then dropped. While that write waits, UDP and
-ICMP packets beyond 1024 queued are dropped like a full TUN queue drops them,
-since their senders never wait and a tunnel that stopped reading grew the queue
-without bound; TCP packets stay queued, bounded by each connection's window.
+ICMP packets beyond 1024 queued, or 1,536,000 bytes of them, are dropped like a full
+TUN queue drops them, since their senders never wait and a tunnel that stopped reading
+grew the queue without bound; TCP packets stay queued, bounded by each connection's window.
 A device read that reaches EOF or fails ends the stack, so `accept` returns
 `AcceptError` and its user learns the device is gone; EOF used to be parsed as an
 empty packet on every turn of the loop, and a read error only skipped reads until
