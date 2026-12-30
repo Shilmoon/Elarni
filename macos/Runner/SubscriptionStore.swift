@@ -689,12 +689,19 @@ final class SubscriptionStore {
     if index == nil && nodes.count == imported.nodes.count { return try registerSource(data, local: true) }
     // The refresh reads every server back as a restore does; one it would refuse must not cost the group its
     // current source, which the join replaces.
-    for result in try await parseBackupNodes(nodes) { _ = try result.get() }
+    let groupCap = trustedPolicyGroupImportVersion
+    let read = try await parseBackupNodes(nodes).map { try $0.get() }
     guard transaction == nil, !runtimeReconciliationRequired, catalogRevision == revision else {
       throw SubscriptionError.invalidState
     }
-    return try joinSource(nodes, imported: imported, into: index)
+    let id = try joinSource(nodes, imported: imported, into: index)
+    joined = catalog.subscriptions.first { $0.id == id }.map { ($0.sourceRef, groupCap, read) }
+    return id
   }
+
+  /// The servers of the last join, as the core read them: the refresh that publishes its source, which no other join
+  /// writes under the same `ref`, does not have them read a second time.
+  private var joined: (ref: String, groupCap: Int, nodes: [ParsedNode])?
 
   private func joinSource(_ nodes: [[String: Any]], imported: ParsedImport, into index: Int?) throws -> String {
     let source = try JSONSerialization.data(withJSONObject: ["elarniLocalNodes": nodes,
@@ -879,7 +886,10 @@ final class SubscriptionStore {
          let container = try? JSONSerialization.jsonObject(with: fetched.data) as? [String: Any],
          let nodes = container["elarniLocalNodes"] as? [[String: Any]] {
         // shortcut: a joined local import forgets the provider DNS notice; carry it in the container if local groups need it.
-        imported = ImportedFeed(nodes: try await parseBackupNodes(nodes).map { try $0.get() },
+        let read = joined
+        joined = nil
+        let kept = read?.ref == catalog.subscriptions[fetchedIndex].sourceRef && read?.groupCap == trustedPolicyGroupImportVersion
+        imported = ImportedFeed(nodes: try kept ? read!.nodes : await parseBackupNodes(nodes).map { try $0.get() },
           directives: container["elarniDirectives"] as? [String] ?? [],
           importSkippedCount: container["elarniSkippedCount"] as? Int ?? 0,
           importSkippedKinds: (container["elarniSkippedKinds"] as? String ?? "").components(separatedBy: ", ").filter { !$0.isEmpty })

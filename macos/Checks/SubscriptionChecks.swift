@@ -3199,11 +3199,14 @@ struct SubscriptionChecks {
     _ = try await store.refresh(id: first.value)
     let id = first.value
     let join = try await measured("join 60 into 60") { try await store.registerProfiles(links(20060..<20120)) }
+    let published = try await measured("publish the join") { try await store.refresh(id: id) }
     let refresh = try await measured("refresh 120") { try await store.refresh(id: id) }
     try expect(join.value == id && names(id) == expected(20000..<20120), "120 servers did not join one group in order")
-    // One launch reads the import, one checks the whole joined group; a refresh reads the group in one.
+    // One launch reads the import, one checks the whole joined group, which its refresh takes as it was read; a later
+    // refresh reads the group in one.
     try expect(first.launches == 1 && join.launches == 2 && refresh.launches == 1,
       "a 120-server join or refresh started a helper per server: \(join.launches), \(refresh.launches)")
+    try expect(published.launches == 0, "the refresh after a join read the joined servers a second time")
     try expect(join.turns > 0 && refresh.turns > 0, "the main actor waited for the core during a join or refresh")
     print("PASS joining and refreshing 120 servers start one helper per step, and the main actor runs meanwhile")
 

@@ -34,6 +34,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone: "Test visible servers" with TCP tests no longer waits for servers that do not answer: the others are tested meanwhile, and
   each server still gets its full time.
 - iPhone and Mac: updating a subscription with hundreds of servers no longer stops the window for a moment.
+- iPhone and Mac: adding servers to a group with hundreds of them is faster.
 
 ### Fixed
 
