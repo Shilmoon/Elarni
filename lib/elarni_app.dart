@@ -518,7 +518,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   PerAppRoutingDraft? _perAppDraft;
   // The settings and paused mode [_perAppSettings] was built from, and it.
   (TunnelSettings, String, TunnelSettings)? _perAppShown;
-  Map<String, Object?> _metrics = const <String, Object?>{};
+  // Only Home's monitoring lines listen, so new counters do not rebuild it.
+  final _metrics = ValueNotifier<Map<String, Object?>>(const {});
   bool _metricsLoading = false;
   Map<String, Object?> _systemInfo = const <String, Object?>{};
   String? _systemError;
@@ -829,6 +830,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     }
     _lifecycle?.dispose();
     _trafficRate.dispose();
+    _metrics.dispose();
     _pingSaveTimer?.cancel();
     _editorSaving.dispose();
     _nodeSearch.dispose();
@@ -968,28 +970,6 @@ class _ElarniHomeState extends State<ElarniHome> {
       // Every change of the connection state rebuilds; the counter reads follow it.
       _followMonitoring();
     });
-    final counters = Map<String, Object?>.from(
-      _metrics['counters'] as Map? ?? const <String, Object?>{},
-    );
-    String megabytes(Object? value) =>
-        (((value as num?)?.toDouble() ?? 0) / (1024 * 1024)).toStringAsFixed(1);
-    final xrayMetrics = {'xrayTun', 'xrayProxy'}.contains(_metrics['backend']);
-    final memoryLimit = _settings.memoryLimitMB == 0
-        ? l10n.memoryLimitAutomatic
-        : l10n.megabytesValue(megabytes(counters['memoryLimitBytes']));
-    final extensionMemory = l10n.extensionMemory(
-      megabytes(_metrics['extensionMemoryBytes']),
-    );
-    final memorySummary = xrayMetrics
-        ? '${l10n.xrayHeap(megabytes(counters['heapAllocBytes']), memoryLimit)}${widget.desktopCore ? ' ${l10n.softLimit}' : ' · $extensionMemory'}'
-        : extensionMemory;
-    final sessions = l10n.sessionsSummary(
-      counters['activeTcpSessions'] ?? 0,
-      counters['activeUdpSessions'] ?? 0,
-    );
-    final activitySummary = xrayMetrics
-        ? '${l10n.trafficSummary(counters['uplinkBytes'] ?? 0, counters['downlinkBytes'] ?? 0)} · $sessions'
-        : '${l10n.packetsSummary(counters['packetsIn'] ?? 0, counters['packetsOut'] ?? 0)} · $sessions';
     final perAppSettings = _perAppSettings;
     if (_page == DesktopPage.routing) {
       _perAppDraft ??= PerAppRoutingDraft(perAppSettings);
@@ -1579,10 +1559,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                             )
                           : null,
                     ),
-                    DesktopPage.home => _homeContent(
-                      memorySummary,
-                      activitySummary,
-                    ),
+                    DesktopPage.home => _homeContent(),
                   };
                 },
               ),
