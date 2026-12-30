@@ -111,6 +111,121 @@ func TestWindowsTunUnparkReusesTheParkedAdapter(t *testing.T) {
 	}
 }
 
+// The first start waits for the adapter that is being prepared: it neither opens a second one nor
+// goes on without it. A failure is that start's, and the next one tries again.
+func TestWindowsTunTakesThePreparedAdapter(t *testing.T) {
+	made := &wintun.Adapter{}
+	refused := go_errors.New("refused")
+	for _, test := range []struct {
+		name    string
+		adapter *wintun.Adapter
+		err     error
+	}{{"opened", made, nil}, {"refused", nil, refused}} {
+		t.Run(test.name, func(t *testing.T) {
+			var opened atomic.Int32
+			release := make(chan struct{})
+			openAdapter = func(name, desc, id string) (*wintun.Adapter, error) {
+				if opened.Add(1) == 1 {
+					<-release
+					return test.adapter, test.err
+				}
+				return made, nil
+			}
+			t.Cleanup(func() { openAdapter, parked.name, parked.adapter, parked.err = open, "", nil, nil })
+			PrepareAdapter("elarni-test", "Elarni")
+			type result struct {
+				adapter *wintun.Adapter
+				err     error
+			}
+			taken := make(chan result, 1)
+			go func() {
+				adapter, _, err := unpark("elarni-test", "Elarni", "")
+				taken <- result{adapter, err}
+			}()
+			select {
+			case got := <-taken:
+				t.Fatalf("unpark = %v before the adapter was ready", got)
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+			if got := <-taken; got.adapter != test.adapter || got.err != test.err || opened.Load() != 1 {
+				t.Fatalf("unpark = %v after %d opens, want %v, %v after 1", got, opened.Load(), test.adapter, test.err)
+			}
+			if adapter, _, err := unpark("elarni-test", "Elarni", ""); adapter != made || err != nil || opened.Load() != 2 {
+				t.Fatalf("the next unpark = %p, %v after %d opens, want a new adapter", adapter, err, opened.Load())
+			}
+		})
+	}
+}
+
+// A start that ends before its core took the adapter leaves none behind, also when Wintun is still
+// creating it. An adapter that a runtime used, now or before, stays parked for the next one.
+func TestWindowsTunTakesBackOnlyAnUnusedPreparedAdapter(t *testing.T) {
+	made, kept := &wintun.Adapter{}, &wintun.Adapter{}
+	for _, test := range []struct {
+		name         string
+		parkedBefore *wintun.Adapter
+		used         bool
+		want         *wintun.Adapter // still parked at the end
+	}{{"never used", nil, false, nil}, {"used and parked", nil, true, made}, {"parked before", kept, false, kept}} {
+		t.Run(test.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var closed atomic.Pointer[wintun.Adapter]
+			openAdapter = func(string, string, string) (*wintun.Adapter, error) { <-release; return made, nil }
+			closeAdapter = func(adapter *wintun.Adapter) error { closed.Store(adapter); return nil }
+			t.Cleanup(func() {
+				openAdapter, closeAdapter = open, (*wintun.Adapter).Close
+				parked.name, parked.adapter, parked.err, parked.unused = "", nil, nil, false
+			})
+			parked.name, parked.adapter = "elarni-test", test.parkedBefore
+			takeBack := PrepareAdapter("elarni-test", "Elarni")
+			if test.used {
+				close(release)
+				adapter, _, err := unpark("elarni-test", "Elarni", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				device := &WindowsTun{options: &Config{Name: "elarni-test"}, adapter: adapter}
+				if err := device.park(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan struct{})
+			go func() { takeBack(); close(done) }()
+			if test.want == nil {
+				select {
+				case <-done:
+					t.Fatal("it did not wait for the adapter that is being created")
+				case <-time.After(50 * time.Millisecond):
+				}
+				close(release)
+			}
+			<-done
+			if parked.adapter != test.want {
+				t.Fatalf("parked %p, want %p", parked.adapter, test.want)
+			}
+			if got := closed.Load(); (got == made) != (test.want == nil) || got == kept {
+				t.Fatalf("closed %p", got)
+			}
+		})
+	}
+}
+
+// An adapter parked by the last runtime is kept: nothing is opened for a reconnect.
+func TestWindowsTunPreparesNothingOverAParkedAdapter(t *testing.T) {
+	kept := &wintun.Adapter{}
+	parked.name, parked.adapter = "elarni-test", kept
+	openAdapter = func(string, string, string) (*wintun.Adapter, error) {
+		t.Error("an adapter was opened")
+		return nil, windows.ERROR_ALREADY_EXISTS
+	}
+	t.Cleanup(func() { openAdapter, parked.name, parked.adapter, parked.err = open, "", nil, nil })
+	PrepareAdapter("elarni-test", "Elarni")
+	if adapter, reused, err := unpark("elarni-test", "Elarni", ""); adapter != kept || !reused || err != nil {
+		t.Fatalf("unpark = %p, %v, %v; want the parked adapter", adapter, reused, err)
+	}
+}
+
 func TestWindowsTunClosedOperationsDoNotUseNativeSession(t *testing.T) {
 	device := &WindowsTun{closed: true}
 	// the stack reads on after an error that does not say the tun is closed

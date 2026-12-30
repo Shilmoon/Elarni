@@ -1580,6 +1580,8 @@ extension _ProxyRuntime on DesktopProxy {
         ? _lease!
         : reused
         ? _vpnSession!
+        : runtime
+        ? _takeSpare() ?? _startProcess(corePath)
         : _startProcess(corePath);
     if (session) _vpnSession = launch;
     if (runtime) _process = launch;
@@ -1738,6 +1740,29 @@ extension _ProxyRuntime on DesktopProxy {
         if (_vpnSession == launch) _vpnSession = null;
       }
     }
+  }
+
+  // The first connect after the app's start finds its core running, with its own
+  // program hashed (whileIdle in the core). It runs with the user's own rights and
+  // does nothing until it gets a request. One that ended is not used.
+  void _keepSpare() {
+    final launch = _spare = _startProcess(corePath);
+    void forget() {
+      if (_spare == launch) _spare = null;
+    }
+
+    unawaited(
+      launch.then<void>((process) async {
+        await process.exitCode;
+        forget();
+      }).catchError((Object _) => forget()),
+    );
+  }
+
+  Future<Process>? _takeSpare() {
+    final spare = _spare;
+    _spare = null;
+    return spare;
   }
 
   void _detachLease(Future<Process> launch) {

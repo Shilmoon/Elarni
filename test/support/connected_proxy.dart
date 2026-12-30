@@ -54,6 +54,10 @@ connectedProxy({
   // The core is given backups behind node-a and moves among them by itself.
   void Function(String method)? onRuntimeCommand,
   bool coreFailover = false,
+  // Keeps a core running for the first connect, as on Windows.
+  bool spareCore = false,
+  // Sees each core as it starts.
+  void Function(FakeSessionProcess core)? onStart,
   List<String> nodes = const ['node-a', 'node-b'],
   // What the running core names itself; its probe scheduler then grants each
   // check outside it (reserveProbeStart, in [onCore]).
@@ -92,7 +96,7 @@ connectedProxy({
   final proxy = DesktopProxy(
     corePath: 'unused-core', domainPath: 'unused-domain',
     replyTimeout: replyTimeout, helperExitGrace: const Duration(milliseconds: 100),
-    coreFailover: coreFailover, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
+    coreFailover: coreFailover, spareCore: spareCore, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
     transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
     automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
     systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? liveDomain, refreshInterval: refreshInterval, clock: clock,
@@ -156,7 +160,7 @@ connectedProxy({
     },
     startProcess: (_) async {
       late final FakeSessionProcess proc;
-      return proc = FakeSessionProcess((request) async {
+      proc = FakeSessionProcess((request) async {
         final method = request['method'] as String;
         if (method == 'runVPN' || method == 'stopVPN') onRuntimeCommand?.call(method);
         if (method == 'runXrayFromJson' || method == 'runVPN') {
@@ -179,6 +183,8 @@ connectedProxy({
         if (method == 'validateConfig') return {'success': true, 'data': {'valid': true}};
         return onCore(request, proc);
       }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN', 'reserveProbeStart', 'releaseProbeStart'}.contains(r['method']));
+      onStart?.call(proc);
+      return proc;
     },
   );
   // dispose waits for the system proxy's restore only as long as for a helper; the restore still reads its backup.

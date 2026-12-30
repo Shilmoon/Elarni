@@ -195,13 +195,47 @@ var parked struct {
 	sync.Mutex
 	name    string
 	adapter *wintun.Adapter
+	err     error // why PrepareAdapter opened none, for the NewTun it was opened for
+	unused  bool  // PrepareAdapter's, and no NewTun has taken it yet
+}
+
+// openAdapter and closeAdapter are Wintun's unless a test replaces them.
+var openAdapter, closeAdapter = open, (*wintun.Adapter).Close
+
+// PrepareAdapter starts opening the adapter that the next NewTun asks for by name, unless one is
+// parked, and returns at once. Wintun takes about 0.3 s to create one, and an embedder has other work
+// to do until its core gets there. NewTun waits for the rest and reports a failure. takeBack is for the
+// embedder's end: it waits too, and closes the adapter if no NewTun took it (Elarni).
+func PrepareAdapter(name, desc string) (takeBack func()) {
+	parked.Lock()
+	if parked.adapter != nil {
+		parked.Unlock()
+		return func() {}
+	}
+	go func() {
+		defer parked.Unlock()
+		parked.name, parked.unused = name, true
+		parked.adapter, parked.err = openAdapter(name, desc, "")
+	}()
+	return func() {
+		parked.Lock()
+		defer parked.Unlock()
+		if !parked.unused {
+			return
+		}
+		if parked.adapter != nil {
+			_ = closeAdapter(parked.adapter)
+		}
+		parked.adapter, parked.err, parked.unused = nil, nil, false
+	}
 }
 
 // unpark takes the adapter parked under name, or opens one; reused reports the parked one.
 func unpark(name, desc, id string) (adapter *wintun.Adapter, reused bool, err error) {
 	parked.Lock()
 	adapter, same := parked.adapter, parked.name == name
-	parked.adapter = nil
+	failed := parked.err
+	parked.adapter, parked.err, parked.unused = nil, nil, false
 	parked.Unlock()
 	if adapter != nil {
 		if same {
@@ -209,7 +243,10 @@ func unpark(name, desc, id string) (adapter *wintun.Adapter, reused bool, err er
 		}
 		_ = adapter.Close()
 	}
-	adapter, err = open(name, desc, id)
+	if failed != nil && same {
+		return nil, false, failed
+	}
+	adapter, err = openAdapter(name, desc, id)
 	return adapter, false, err
 }
 

@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -198,6 +199,29 @@ func openSwapTestHandle(path string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), path), nil
 }
 
+// A reconnect after the helper ended hashes nothing again; a failed look at the file is not kept.
+func TestOwnDigestIsComputedOnce(t *testing.T) {
+	var known knownDigest
+	calls := 0
+	compute := func() (string, error) {
+		if calls++; calls == 1 {
+			return "", errors.New("sharing violation")
+		}
+		return "digest", nil
+	}
+	if digest, err := known.get(compute); err == nil {
+		t.Fatalf("a failed computation gave %q", digest)
+	}
+	for range 2 {
+		if digest, err := known.get(compute); digest != "digest" || err != nil {
+			t.Fatalf("get = %q, %v", digest, err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("computed %d times, want 2", calls)
+	}
+}
+
 func TestOpenRunningWindowsImageMatchesLiveExecutable(t *testing.T) {
 	image, path, err := openRunningWindowsImage()
 	if err != nil {
@@ -357,4 +381,26 @@ func shortPath(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return windows.UTF16ToString(buffer[:n])
+}
+
+// The elevated helper serves only a broker of its own build: it hashes both programs, and one it cannot
+// read or that differs in a single byte is refused.
+func TestHelperServesOnlyItsOwnBuild(t *testing.T) {
+	directory := t.TempDir()
+	write := func(name string, last byte) string {
+		path := filepath.Join(directory, name)
+		if err := os.WriteFile(path, append(bytes.Repeat([]byte("elarni"), 1<<19), last), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	helper, same, other, missing := write("helper", 1), write("same", 1), write("other", 2), filepath.Join(directory, "missing")
+	if !sameProgram(helper, same) {
+		t.Error("the same build was refused")
+	}
+	for _, pair := range [][2]string{{helper, other}, {other, helper}, {helper, missing}, {missing, helper}, {missing, missing}} {
+		if sameProgram(pair[0], pair[1]) {
+			t.Errorf("%s was taken for %s", pair[1], pair[0])
+		}
+	}
 }

@@ -253,6 +253,35 @@ func TestQuitReleasesTheVPNBeforeItsStop(t *testing.T) {
 	}
 }
 
+// A core that the app keeps for its first connect gets ready meanwhile; one that has a request does not
+// spend the processor on it.
+func TestServeGetsReadyOnlyWhileIdle(t *testing.T) {
+	previousWait, previous := idleWait, whileIdle
+	t.Cleanup(func() { idleWait, whileIdle = previousWait, previous })
+	for name, test := range map[string]struct {
+		wait time.Duration
+		idle bool
+	}{"idle": {time.Millisecond, true}, "asked at once": {time.Hour, false}} {
+		t.Run(name, func(t *testing.T) {
+			ready := make(chan struct{}, 1)
+			idleWait, whileIdle = test.wait, func() { ready <- struct{}{} }
+			input, parent, _, _ := corePipes(t)
+			done := make(chan int, 1)
+			go func() {
+				done <- serve(input, io.Discard, func(string) response { return response{text: `{"success":true}`} },
+					func() error { return nil }, func() bool { return false }, func() bool { return false })
+			}()
+			if test.idle {
+				<-ready
+			}
+			_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"version"}`+"\n")
+			if code := <-done; code != 0 || len(ready) != 0 {
+				t.Fatalf("code %d, ready %d times more", code, len(ready))
+			}
+		})
+	}
+}
+
 // The core as the app starts it, for the test below.
 func TestCoreProcess(t *testing.T) {
 	if os.Getenv("ELARNI_CORE_FIXTURE") != "" {
