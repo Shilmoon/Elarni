@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/elarni_app.dart';
+import 'package:elarni/tunnel_channel.dart';
 
+import 'elarni_app_test.dart' show desktopPreferences, reveal;
 import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 
@@ -23,23 +27,34 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   // A disconnected controller. [answer] gives the reply of a test, in a pool or alone. With
-  // [ready] false a process takes the request to hold many tests and never answers it.
+  // [ready] false a process takes the request to hold many tests and never answers it. With
+  // [geofiles] each server has geofiles of its own; [compile] is how long its config takes.
   ({DesktopProxy proxy, List<_Core> cores}) build(
     Future<Map<String, Object?>> Function(_Core core, String node) answer, {
     bool pools = true,
     bool ready = true,
+    int servers = 40,
+    bool geofiles = false,
+    Duration? compile,
   }) {
     final cores = <_Core>[];
     final catalog = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, liveDomain);
-    catalog.putSource({
-      'id': 'source', 'name': 'Provider', 'format': 'source', 'status': 'ready',
+    for (var source = 0; source < (geofiles ? servers : 1); source++) catalog.putSource({
+      'id': 'source-$source', 'name': 'Provider $source', 'format': 'source', 'status': 'ready',
       'nodes': [
-        for (var i = 0; i < 40; i++)
+        for (var i = geofiles ? source : 0; i < (geofiles ? source + 1 : servers); i++)
           {'id': 'node-$i', 'name': 'node-$i', 'format': 'xrayProfile', 'configurationRevision': 'rev-$i', 'config': {
             'outbounds': [{'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '192.0.2.$i', 'port': 1080}]}}],
           }},
       ],
     });
+    if (geofiles) for (var i = 0; i < servers; i++) {
+      catalog.putRoute({
+        'id': 'route-$i', 'name': 'Routes $i', 'enabled': true, 'assetRevision': '$i' * 64, 'profile': <String, Object?>{},
+        'routeModel': {'rules': <Object?>[], 'dnsServers': ['1.1.1.1'], 'staticHosts': <String, Object?>{}, 'fallbackAction': 'proxy'},
+      });
+      catalog.data['assignments'] = {...catalog.assignments, 'source-$i': 'route-$i'};
+    }
     var revision = 1, committed = copyCatalog(catalog.data);
     final proxy = DesktopProxy(
       corePath: 'unused-core', domainPath: liveDomainPath, domainSync: liveDomain, livenessTargets: const [],
@@ -49,6 +64,11 @@ void main() {
         return {'revision': '${++revision}'};
       },
       platformIO: (_, _) async => {},
+      domainIO: compile == null ? null : (operation, payload) async {
+        if (operation != 'compileProfile') return liveDomain(operation, payload);
+        await Future<void>.delayed(compile);
+        return {'configUtf8': jsonEncode(catalog.node(payload['nodeId']! as String)['config'])};
+      },
       startProcess: (_) async {
         final core = _Core();
         return core.process = FakeSessionProcess((request) async {
@@ -76,8 +96,9 @@ void main() {
     return (proxy: proxy, cores: cores);
   }
 
-  Future<CatalogMap> ping(DesktopProxy proxy, int node, {int timeout = 5}) => proxy.request('pingNode', {
+  Future<CatalogMap> ping(DesktopProxy proxy, int node, {int timeout = 5, bool bulk = false}) => proxy.request('pingNode', {
     'nodeId': 'node-$node', 'protocol': 'proxy', 'method': 'GET', 'mode': 'default', 'timeout': timeout, 'url': 'http://page.test/',
+    if (bulk) 'bulk': true,
   });
   Matcher failsWith(String code) => throwsA(isA<PlatformException>().having((error) => error.code, 'code', code));
   const passed = {'success': true, 'data': {'delay': 5}};
@@ -146,13 +167,13 @@ void main() {
       return failed;
     });
     // The window starts each again, with its whole time and at its turn.
-    await Future.wait([for (var i = 0; i < 4; i++) expectLater(ping(lab.proxy, i), failsWith('cancelled'))]);
+    await Future.wait([for (var i = 0; i < 4; i++) expectLater(ping(lab.proxy, i, bulk: true), failsWith('cancelled'))]);
     expect(lab.cores, hasLength(1));
     await Future.wait([
       for (var i = 0; i < 4; i++)
         i == 2
-            ? expectLater(ping(lab.proxy, i), failsWith('ping_failed'))
-            : ping(lab.proxy, i).then((result) => expect(result['status'], 'success')),
+            ? expectLater(ping(lab.proxy, i, bulk: true), failsWith('ping_failed'))
+            : ping(lab.proxy, i, bulk: true).then((result) => expect(result['status'], 'success')),
     ]);
     // Each ran again alone.
     expect([for (final core in lab.cores) core.pool], [true, false, false, false, false]);
@@ -177,10 +198,10 @@ void main() {
     await Future.wait([
       for (var i = 0; i < 3; i++)
         i == 1
-            ? expectLater(ping(lab.proxy, i), failsWith('cancelled'))
-            : ping(lab.proxy, i).then((result) => expect(result['status'], 'success')),
+            ? expectLater(ping(lab.proxy, i, bulk: true), failsWith('cancelled'))
+            : ping(lab.proxy, i, bulk: true).then((result) => expect(result['status'], 'success')),
     ]);
-    expect(await ping(lab.proxy, 1), containsPair('status', 'success'));
+    expect(await ping(lab.proxy, 1, bulk: true), containsPair('status', 'success'));
     expect(lab.cores.where((core) => !core.pool), hasLength(1));
   });
 
@@ -202,9 +223,9 @@ void main() {
 
   test('a process that never gets ready is ended, and says nothing of the servers', () async {
     final lab = build((_, _) async => passed, ready: false);
-    await Future.wait([for (var i = 0; i < 3; i++) expectLater(ping(lab.proxy, i, timeout: 1), failsWith('cancelled'))]);
+    await Future.wait([for (var i = 0; i < 3; i++) expectLater(ping(lab.proxy, i, bulk: true), failsWith('cancelled'))]);
     await lab.cores.single.process.exitCode.timeout(const Duration(seconds: 1));
-    expect(await Future.wait([for (var i = 0; i < 3; i++) ping(lab.proxy, i)]), everyElement(containsPair('status', 'success')));
+    expect(await Future.wait([for (var i = 0; i < 3; i++) ping(lab.proxy, i, bulk: true)]), everyElement(containsPair('status', 'success')));
     expect([for (final core in lab.cores) core.pool], [true, false, false, false]);
   });
 
@@ -249,5 +270,65 @@ void main() {
     expect(lab.cores.single.cancelled, isEmpty);
     await lab.proxy.request('updateTunnelSettings', {...catalogMap(await lab.proxy.request('tunnelSettings')), 'fragmentationEnabled': true});
     await Future.wait(ended);
+  });
+
+  // Tests every server in the window, over the real controller and within the window's own deadline.
+  Future<void> testAll(WidgetTester tester, DesktopProxy proxy) async {
+    desktopPreferences(tester, jsonEncode({'pingProtocol': 'proxy'}));
+    await tester.binding.setSurfaceSize(const Size(1200, 1100));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var launched = false;
+    await tester.pumpWidget(ElarniApp(
+      tunnelControl: NativeTunnelControl(
+        // The run that the window starts by itself does not count.
+        invoke: (method, arguments) async => method == 'pingNode' && !launched
+            ? throw PlatformException(code: 'ping_failed')
+            : await proxy.request(method, arguments ?? {}),
+        macOS: false,
+      ),
+      windows: true,
+    ));
+    // The controller works in real time, and the window's clock follows it.
+    Future<void> until(bool Function() done, int seconds) async {
+      final clock = Stopwatch()..start();
+      var shown = Duration.zero;
+      while (!done() && clock.elapsed < Duration(seconds: seconds)) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        final now = clock.elapsed;
+        await tester.pump(now - shown);
+        shown = now;
+      }
+    }
+
+    await until(() => false, 1);
+    await reveal(tester, find.byKey(const Key('ping-all')));
+    launched = true;
+    await tester.tap(find.byKey(const Key('ping-all')));
+    final tested = find.textContaining(RegExp(r'^Tested \d'));
+    await until(() => tested.evaluate().isNotEmpty, 20);
+    final shown = [for (final text in tester.widgetList<Text>(tested)) text.data];
+    await tester.pumpWidget(const SizedBox());
+    // It started in the test's clock, so it ends there too.
+    var disposed = false;
+    unawaited(proxy.dispose().then((_) => disposed = true));
+    await until(() => disposed, 5);
+    await tester.pump(const Duration(seconds: 9));
+    expect(shown, ['Tested 2 of 2 nodes.']);
+  }
+
+  testWidgets('servers with geofiles of their own are tested again when their processes are lost', (tester) async {
+    final lab = build(servers: 2, geofiles: true, (core, _) async {
+      await Future<void>.delayed(Duration(seconds: core.pool ? 3 : 5));
+      if (core.pool) core.process.kill();
+      return passed;
+    });
+    await testAll(tester, lab.proxy);
+    expect([for (final core in lab.cores) core.pool], [true, true, false, false]);
+  });
+
+  testWidgets('a process that never gets ready leaves the window time to test again', (tester) async {
+    final lab = build(servers: 2, ready: false, compile: const Duration(seconds: 1), (_, _) async => passed);
+    await testAll(tester, lab.proxy);
+    expect([for (final core in lab.cores) core.pool], [true, false, false]);
   });
 }

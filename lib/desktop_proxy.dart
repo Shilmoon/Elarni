@@ -447,7 +447,7 @@ final class DesktopProxy {
   final Set<Process> _workers = {};
   // By the revision of the geofiles their tests read.
   final Map<String, _PingPool> _pingPools = {};
-  // The servers whose test lost its process beside others: the next runs alone.
+  // The servers whose bulk test lost its process: their next one runs alone.
   final Set<String> _lostTests = {};
   int _pingSeq = 0;
   int _lonePings = 0;

@@ -370,6 +370,7 @@ extension _ProxyProbes on DesktopProxy {
                 payload,
                 limit + const Duration(milliseconds: 250),
                 manualProbe,
+                bulk: args['bulk'] == true,
               )
             : await _native(
                 'ping',

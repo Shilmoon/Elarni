@@ -401,6 +401,7 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     int expectedStatus = 204,
     String expectedBody = '',
     bool trace = false,
+    bool bulk = false,
   }) {
     pingCalls.add((
       nodeId: nodeId,

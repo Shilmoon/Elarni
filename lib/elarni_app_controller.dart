@@ -848,7 +848,11 @@ extension _HomeController on _ElarniHomeState {
     return status != null && status >= 200 && status <= 299 ? status : 204;
   }
 
-  Future<PingResult> _measureNode(String nodeId, {int? timeout}) async {
+  Future<PingResult> _measureNode(
+    String nodeId, {
+    int? timeout,
+    bool bulk = false,
+  }) async {
     final node = _findNode(nodeId);
     if (node == null) throw PlatformException(code: 'stale_probe');
     final protocol = _pingProtocol;
@@ -862,6 +866,7 @@ extension _HomeController on _ElarniHomeState {
       url: _pingURL.text.trim(),
       expectedStatus: _expectedStatus,
       expectedBody: _pingExpectedBody.text,
+      bulk: bulk && (widget.windows || widget.linux),
     );
     if (path != _probePathFor(nodeId) ||
         _findNode(nodeId)?.revision != node.revision ||
@@ -1009,6 +1014,7 @@ extension _HomeController on _ElarniHomeState {
         final result = await _measureNode(
           nodeId,
           timeout: bound,
+          bulk: true,
         ).timeout(bulkTimeout);
         if (mounted && run == _pingRun) {
           _set(() {
