@@ -911,6 +911,10 @@ and a path that ends with `/` for the whole folder.
   flows (`carrier_doubt.go`) instead of taking them until TCP gives up after 16 minutes. The question
   is a health check, asked only after a silence, because a server closes a connection that pings
   often. Test: `transport/internet/grpc/frozen_test.go`.
+- `transport/internet/grpc/{crowded,dial}.go`: once every connection to a server carries two flows that
+  have downloaded for 3 s, another one is dialed for the flows to come, up to three. All flows shared
+  one congestion window before. Pages open none, and a flow never moves. Test:
+  `transport/internet/grpc/crowded_test.go`.
 - `transport/internet/httpupgrade/dialer.go`, `transport/internet/raw/dialer.go`: the TLS and
   upgrade handshakes have a time limit and release their socket on failure, since a handshake that a
   censor swallows waits for the kernel to give up. HTTPUpgrade keeps the bytes that came with the

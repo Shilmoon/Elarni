@@ -33,16 +33,19 @@ type dialer struct {
 	mu      sync.Mutex
 	closed  bool
 	clients map[net.Destination]*client
-	retired map[*client]struct{} // these close once their flows end: left at a socket path change or frozen, or a probe's
+	more    map[net.Destination][]*client // beside those, for downloads (see leastLoaded)
+	retired map[*client]struct{}          // these close once their flows end: left at a socket path change or frozen, or a probe's
 	unwatch func()
 
 	replacements map[net.Destination]*internet.CarrierReplacement // of pooled connections that stopped passing packets
+	widenings    map[net.Destination]*internet.CarrierReplacement // spaces the dials of more
 }
 
 // client is a gRPC connection of a dialer.
 type client struct {
 	*grpc.ClientConn
 	dialer  *dialer
+	dest    net.Destination
 	streams atomic.Int32 // flows on it
 	retired atomic.Bool  // set after a socket path change: it closes once its flows end
 
@@ -50,6 +53,9 @@ type client struct {
 	received  atomic.Uint64          // reads that brought something, over every connection the client dialed
 	roundTrip atomic.Int64           // how long its latest TCP dial took
 	asking    atomic.Bool            // the doubt's health check waits for its answer
+
+	flowsMu sync.Mutex
+	flows   map[*bulkFlow]struct{}
 }
 
 // heardConn counts what arrives for the doubt of its client.
@@ -91,10 +97,20 @@ func (c *client) Close() error {
 	return c.ClientConn.Close()
 }
 
-// doubtedTun and doubtedMultiTun are flows that tell the doubt of their client what they send.
+// doubtedTun and doubtedMultiTun are flows that tell the doubt of their client what they send, and count what they
+// receive.
 type doubtedTun struct {
 	encoding.GRPCService_TunClient
 	doubt *internet.CarrierDoubt
+	flow  *bulkFlow
+}
+
+func (t *doubtedTun) Recv() (*encoding.Hunk, error) {
+	hunk, err := t.GRPCService_TunClient.Recv()
+	if err == nil {
+		t.flow.received(len(hunk.Data), time.Now())
+	}
+	return hunk, err
 }
 
 func (t *doubtedTun) Send(hunk *encoding.Hunk) error {
@@ -105,6 +121,19 @@ func (t *doubtedTun) Send(hunk *encoding.Hunk) error {
 type doubtedMultiTun struct {
 	encoding.GRPCService_TunMultiClient
 	doubt *internet.CarrierDoubt
+	flow  *bulkFlow
+}
+
+func (t *doubtedMultiTun) Recv() (*encoding.MultiHunk, error) {
+	hunk, err := t.GRPCService_TunMultiClient.Recv()
+	if err == nil {
+		n := 0
+		for _, data := range hunk.Data {
+			n += len(data)
+		}
+		t.flow.received(n, time.Now())
+	}
+	return hunk, err
 }
 
 func (t *doubtedMultiTun) Send(hunk *encoding.MultiHunk) error {
@@ -120,9 +149,11 @@ func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig)
 		ctx:      ctx,
 		settings: streamSettings,
 		clients:  make(map[net.Destination]*client),
+		more:     make(map[net.Destination][]*client),
 		retired:  make(map[*client]struct{}),
 
 		replacements: make(map[net.Destination]*internet.CarrierReplacement),
+		widenings:    make(map[net.Destination]*internet.CarrierReplacement),
 	}, nil
 }
 
@@ -130,8 +161,8 @@ func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig)
 func (d *dialer) Close() error {
 	d.mu.Lock()
 	d.closed = true
-	clients, retired, unwatch := d.clients, d.retired, d.unwatch
-	d.clients, d.retired, d.unwatch = nil, nil, nil
+	clients, more, retired, unwatch := d.clients, d.more, d.retired, d.unwatch
+	d.clients, d.more, d.retired, d.unwatch = nil, nil, nil, nil
 	d.mu.Unlock()
 	if unwatch != nil {
 		unwatch()
@@ -141,6 +172,13 @@ func (d *dialer) Close() error {
 	for _, conn := range clients {
 		if err := conn.Close(); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	for _, conns := range more {
+		for _, conn := range conns {
+			if err := conn.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	for conn := range retired {
@@ -177,11 +215,13 @@ func (c *client) answers(bound time.Duration) bool {
 func (d *dialer) moved() {
 	d.mu.Lock()
 	retired := make([]*client, 0, len(d.clients))
-	for dest, c := range d.clients {
+	for dest := range d.clients {
+		for _, c := range d.pool(dest) {
+			d.retireLocked(c)
+			retired = append(retired, c)
+		}
 		delete(d.clients, dest)
-		c.retired.Store(true)
-		d.retired[c] = struct{}{}
-		retired = append(retired, c)
+		delete(d.more, dest)
 	}
 	d.mu.Unlock()
 	for _, c := range retired {
@@ -193,51 +233,48 @@ func (d *dialer) moved() {
 	}
 }
 
-// replaceFrozen has the pooled connection for dest replaced if it stopped passing packets, and waits for that no
-// longer than it makes sense (see internet.CarrierReplacement).
+// replaceFrozen has the first connection for dest replaced if it stopped passing packets: by another one of the pool,
+// or else it waits for a new one no longer than it makes sense (see internet.CarrierReplacement).
 func (d *dialer) replaceFrozen(ctx context.Context, dest net.Destination) {
 	d.mu.Lock()
 	c, replacement := d.clients[dest], d.replacements[dest]
 	d.mu.Unlock()
-	if c != nil && c.doubt.Frozen() {
-		replacement.Do(ctx, c.doubt, func() error { return d.replace(ctx, dest, c) })
+	if c == nil || !c.doubt.Frozen() {
+		return
 	}
+	d.mu.Lock()
+	var spare *client
+	if d.clients[dest] == c {
+		if spare = d.spareLocked(dest); spare != nil {
+			d.clients[dest] = spare
+			d.retireLocked(c)
+		}
+	}
+	d.mu.Unlock()
+	if spare != nil {
+		c.closeIdle()
+		return
+	}
+	replacement.Do(ctx, c.doubt, func() error { return d.replace(ctx, dest, c) })
 }
 
 // replace dials the connection that takes over from frozen, which keeps its flows, unchecked: they go on if it is
 // heard again, else TCP ends them.
 func (d *dialer) replace(ctx context.Context, dest net.Destination, frozen *client) error {
-	fresh, err := d.newClient(ctx, dest, false, nil)
-	if err != nil {
-		return err
+	replaced := false
+	err := d.connect(ctx, dest, func(fresh *client) bool {
+		if d.clients[dest] != frozen {
+			return false
+		}
+		d.clients[dest] = fresh
+		d.retireLocked(frozen)
+		replaced = true
+		return true
+	})
+	if replaced {
+		frozen.closeIdle()
 	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return fresh.Close()
-	}
-	d.retired[fresh] = struct{}{} // until it is up: Close finds it there
-	d.mu.Unlock()
-	if !fresh.connected(d.ctx, replaceBound) {
-		fresh.closeAndForget()
-		return errors.New("no answer to a new gRPC connection")
-	}
-	d.mu.Lock()
-	if d.closed || d.clients[dest] != frozen {
-		d.mu.Unlock()
-		fresh.closeAndForget()
-		return nil
-	}
-	delete(d.retired, fresh)
-	d.clients[dest] = fresh
-	frozen.retired.Store(true)
-	d.retired[frozen] = struct{}{}
-	d.mu.Unlock()
-	frozen.doubt.Stop()
-	if frozen.streams.Load() == 0 {
-		frozen.closeAndForget()
-	}
-	return nil
+	return err
 }
 
 // replaceBound is how long the first dial of a replacement may take.
@@ -278,7 +315,8 @@ func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn, 
 	if err != nil {
 		return nil, errors.New("Cannot dial gRPC").Base(err)
 	}
-	release := sync.OnceFunc(conn.release)
+	flow, end := conn.newFlow()
+	release := sync.OnceFunc(end)
 	conn.doubt.Sent()
 	client := encoding.NewGRPCServiceClient(conn.ClientConn)
 	if grpcSettings.MultiMode {
@@ -288,7 +326,7 @@ func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn, 
 			release()
 			return nil, errors.New("Cannot dial gRPC").Base(err)
 		}
-		return encoding.NewMultiHunkConn(&doubtedMultiTun{grpcService, conn.doubt}, release, nil), nil
+		return encoding.NewMultiHunkConn(&doubtedMultiTun{grpcService, conn.doubt, flow}, release, nil), nil
 	}
 
 	errors.LogDebug(ctx, "using gRPC tun mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunStreamName()+"`")
@@ -298,7 +336,7 @@ func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn, 
 		return nil, errors.New("Cannot dial gRPC").Base(err)
 	}
 
-	return encoding.NewHunkConn(&doubtedTun{grpcService, conn.doubt}, release, nil), nil
+	return encoding.NewHunkConn(&doubtedTun{grpcService, conn.doubt, flow}, release, nil), nil
 }
 
 // getGrpcClient returns the pooled connection for dest, counting the caller's flow on it.
@@ -312,6 +350,12 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*clie
 		d.replaceFrozen(ctx, dest)
 	}
 
+	var removed []*client
+	defer func() {
+		for _, c := range removed {
+			c.closeIdle()
+		}
+	}()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -324,6 +368,7 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*clie
 
 	if !unshared {
 		if client, found := d.clients[dest]; found && client.GetState() != connectivity.Shutdown {
+			client, removed = d.leastLoaded(ctx, dest, client)
 			client.streams.Add(1)
 			return client, nil
 		}
@@ -344,6 +389,7 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*clie
 	d.clients[dest] = c
 	if d.replacements[dest] == nil {
 		d.replacements[dest] = &internet.CarrierReplacement{}
+		d.widenings[dest] = &internet.CarrierReplacement{}
 	}
 	return c, nil
 }
@@ -354,7 +400,7 @@ func (d *dialer) newClient(ctx context.Context, dest net.Destination, isProbe bo
 	tlsConfig := tls.ConfigFromStreamSettings(d.settings)
 	realityConfig := reality.ConfigFromStreamSettings(d.settings)
 	grpcSettings := d.settings.ProtocolSettings.(*Config)
-	made := &client{dialer: d}
+	made := &client{dialer: d, dest: dest}
 
 	// Reconnects need the dial metadata, not the first stream's context.
 	id := c.IDFromContext(ctx)
