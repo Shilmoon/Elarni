@@ -2,6 +2,7 @@ package outboundtest
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,5 +158,24 @@ func (a *Account) SeesADial(t *testing.T) {
 	a.Handler.Health().CloseStalledOlderThanForOwner(routing.FlowOwnerKey{}, time.Now().Add(time.Second), 0, false)
 	if _, ended := dialing.answered(accountWait); !ended {
 		t.Fatal("the flow that waited in vain goes on")
+	}
+}
+
+// HearsAProbe checks that a probe's flow tells whether the server was heard: a dead one is not.
+func (a *Account) HearsAProbe(t *testing.T) {
+	t.Helper()
+	var heard atomic.Bool
+	ctx := session.ContextWithProbeHeard(session.ContextWithProbe(context.Background()), &heard)
+	probe := a.open(t, ctx)
+	probe.ask(t)
+	if ok, _ := probe.answered(accountWait); !ok || !heard.Load() {
+		t.Fatalf("the server answered %v, and was heard %v", ok, heard.Load())
+	}
+	a.Silence()
+	heard.Store(false)
+	silenced := a.open(t, ctx)
+	silenced.ask(t)
+	if ok, _ := silenced.answered(300 * time.Millisecond); ok || heard.Load() {
+		t.Fatalf("a dead server answered %v, and was heard %v", ok, heard.Load())
 	}
 }

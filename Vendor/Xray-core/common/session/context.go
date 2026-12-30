@@ -22,6 +22,7 @@ const (
 
 	probeKey             ctx.SessionKey = 14 // Elarni: failover probe marker
 	probeDialObserverKey ctx.SessionKey = 15 // Elarni: probe physical dial observer
+	probeHeardKey        ctx.SessionKey = 17 // Elarni: whether a probe's server said anything
 	udpFlowKey           ctx.SessionKey = 16 // Elarni: which flow of its app socket a UDP flow is
 )
 
@@ -202,6 +203,19 @@ func ContextWithProbeDialObserver(ctx context.Context, obs ProbeDialObserver) co
 func ProbeDialObserverFromContext(ctx context.Context) ProbeDialObserver {
 	obs, _ := ctx.Value(probeDialObserverKey).(ProbeDialObserver)
 	return obs
+}
+
+// ContextWithProbeHeard has heard set when the server of a probe dialed with ctx is heard, though the probe's page may
+// not answer in time.
+func ContextWithProbeHeard(ctx context.Context, heard *atomic.Bool) context.Context {
+	return context.WithValue(ctx, probeHeardKey, heard)
+}
+
+// ProbeHeard notes that the server of the probe that dialed with ctx, if one did, was heard.
+func ProbeHeard(ctx context.Context) {
+	if heard, _ := ctx.Value(probeHeardKey).(*atomic.Bool); heard != nil {
+		heard.Store(true)
+	}
 }
 
 // UDPFlow tells a UDP flow from the others of the same source, which the inbound serves at the same time.

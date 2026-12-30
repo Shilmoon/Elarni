@@ -349,6 +349,10 @@ and a path that ends with `/` for the whole folder.
   30 s, noticed a dead server. They now report each flow's dial (`WatchDial`) and bytes
   (`WatchFlow`). Test: `proxy/{tuic,shadowquic,wireguard}/account_test.go` with
   `internal/outboundtest/account.go`.
+- `common/session/context.go`, `app/proxyman/outbound/handler.go`: a probe's context can carry a flag
+  (`ContextWithProbeHeard`) that is set when the server itself was heard: its TLS or REALITY
+  handshake over raw TCP ended, or a site took a connection through WireGuard. Test:
+  `proxy/wireguard/account_test.go`, `Vendor/libXray/xray/failover_slow_line_test.go`.
 - `app/observatory/burst/{ping,healthping}.go`, `app/observatory/observer.go`: sample counts,
   intervals and the number of checks in one round are bounded (256, 24 h and 1,024), and a round
   continues where the last one stopped. The observer waits at least 10 s between rounds. A direct

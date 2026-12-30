@@ -227,6 +227,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) (processErr error
 			}
 			return errors.New("failed to create TCP connection").Base(err)
 		}
+		session.ProbeHeard(ctx) // the site took the connection through the tunnel
 		if flightrecorder.Enabled() {
 			conn = flightrecorder.TrackConn(conn, flightrecorder.Connection(diagnosticCtx), uint32(xctx.IDFromContext(diagnosticCtx)), "wg_tcp")
 		}

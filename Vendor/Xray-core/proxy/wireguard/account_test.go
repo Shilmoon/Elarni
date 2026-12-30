@@ -42,26 +42,31 @@ func accountOf(t *testing.T, target func(xnet.Address, xnet.Port) xnet.Destinati
 	return &outboundtest.Account{Handler: f.outbound(t), Echo: target(xnet.ParseAddress("10.29.0.1"), 5320), Silence: func() { silent.Store(true) }}, f
 }
 
+// echoTCP has the site echo what its TCP connections get.
+func echoTCP(t *testing.T, f *tunnelFixture) {
+	at, _ := convertToFullAddr(netip.AddrPortFrom(netip.MustParseAddr("10.29.0.1"), 5320))
+	listener, err := gonet.ListenTCP(f.serverStack, at, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer conn.Close(); io.Copy(conn, conn) }()
+		}
+	}()
+}
+
 // The outbound opens the socket to its server itself, and what waited on it was in no account: only the
 // selector's own probe, every 30 s, told that the server had died.
 func TestTheAccountSeesTheFlows(t *testing.T) {
 	t.Run("tcp", func(t *testing.T) {
 		account, f := accountOf(t, xnet.TCPDestination)
-		at, _ := convertToFullAddr(netip.AddrPortFrom(netip.MustParseAddr("10.29.0.1"), 5320))
-		listener, err := gonet.ListenTCP(f.serverStack, at, ipv4.ProtocolNumber)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer listener.Close()
-		go func() {
-			for {
-				conn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				go func() { defer conn.Close(); io.Copy(conn, conn) }()
-			}
-		}()
+		echoTCP(t, f)
 		account.SeesItsFlows(t)
 	})
 	t.Run("udp", func(t *testing.T) {
@@ -77,4 +82,11 @@ func TestTheAccountSeesAFlowThatWaitsForItsConnection(t *testing.T) {
 	account, _ := accountOf(t, xnet.TCPDestination)
 	account.Silence()
 	account.SeesADial(t)
+}
+
+// A site that takes a probe's connection shows that the server lives, though the probe's page comes too late.
+func TestAProbeThatConnectsHeardTheServer(t *testing.T) {
+	account, f := accountOf(t, xnet.TCPDestination)
+	echoTCP(t, f)
+	account.HearsAProbe(t)
 }

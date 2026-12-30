@@ -283,6 +283,10 @@ and a path that ends with `/` for the whole folder.
   lately still wait until every server before them failed. Where the scheduler has no room, first
   pages go before second ones, and every other server begins with another page. Test:
   `xray/failover_round_test.go`.
+- `xray/failover.go`: a server in use whose confirming probe failed, but that was heard meanwhile
+  (`session.ProbeHeard`), is asked once more before a round. On a slow line that loses packets one
+  probe may miss its limit, and a round now finds a backup in 2 s. Test:
+  `xray/failover_slow_line_test.go`.
 - `xray/failover.go`: while no server answers, a retry that has no other server to ask asks one
   backup that only failed a probe, the one asked longest ago. A failed early request keeps the time
   of the backup's failure, and so its next regular turn. Test: `xray/failover_test.go`.

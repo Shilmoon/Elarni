@@ -432,6 +432,11 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		release()
 	}
 	if err == nil && probe {
+		// Elarni: a TCP connection alone may be a censor's or a hung program's; this transport ends its dial with
+		// the server's part of the TLS or REALITY handshake.
+		if h.StreamSettings != nil && h.StreamSettings.ProtocolName == "raw" && h.StreamSettings.SecuritySettings != nil {
+			session.ProbeHeard(ctx)
+		}
 		raw := conn
 		release := context.AfterFunc(ctx, func() { _ = raw.Close() })
 		conn = &stat.CounterConnection{

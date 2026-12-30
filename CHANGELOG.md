@@ -33,7 +33,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - Automatic server switching finds a working server sooner when several backups are down too: it no longer waits out each dead backup
-  before it asks the next one. With seven dead backups the traffic goes on after 14 seconds instead of 37.
+  before it asks the next one. With seven dead backups the traffic goes on after 14 seconds instead of 37. A server that still
+  answers, but too late, as over a slow line that loses packets, is asked once more before the traffic leaves it.
 - Automatic server switching leaves a dead TUIC, ShadowQUIC or WireGuard server about as soon as any other one. It noticed only
   with its own check, up to 30 seconds later.
 - WireGuard and AmneziaWG: a connection whose traffic a provider or a router froze comes back on its own. It stayed dead until the

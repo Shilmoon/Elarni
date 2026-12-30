@@ -257,6 +257,8 @@ type failoverMember struct {
 	missing bool
 	// Under a reserve policy its checks download its transfer pages in turn: the next one first.
 	download int
+	// The server itself was heard in its last check, whether its page answered in time or not.
+	spoke atomic.Bool
 }
 
 type failover struct {
@@ -927,7 +929,7 @@ func (f *failover) client(check context.Context, member *failoverMember, heard *
 		if dialObs != nil {
 			dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
 		}
-		return session.ContextWithProbe(dialCtx), nil
+		return session.ContextWithProbeHeard(session.ContextWithProbe(dialCtx), &member.spoke), nil
 	})
 	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: failoverRoots}
 	return client
@@ -1212,9 +1214,21 @@ func (f *failover) transfer(parent context.Context, member *failoverMember, prio
 // check probes the server in use: loosely, as its own traffic is the first evidence, unless
 // strict, which qualifies it.
 func (f *failover) check(ctx context.Context, priority ProbePriority, strict bool) ProbeOutcome {
+	f.members[f.active].spoke.Store(false)
 	outcome := f.probe(ctx, f.members[f.active], priority, strict)
 	if outcome == ProbeOutcomeSuccess || outcome.IsFailureEvidence() {
 		f.checks++
+	}
+	return outcome
+}
+
+// confirm probes the server in use because its traffic waits. A server that is gone says nothing at all; one that was
+// heard while the probe's page came too late, as over a slow line that loses packets, is asked once more: a round
+// would leave it for a backup on the same line, and end what waits on it.
+func (f *failover) confirm(ctx context.Context) ProbeOutcome {
+	outcome := f.check(ctx, ProbePriorityOutage, false)
+	if outcome.IsFailureEvidence() && f.members[f.active].spoke.Load() {
+		outcome = f.check(ctx, ProbePriorityOutage, false)
 	}
 	return outcome
 }
@@ -1828,7 +1842,7 @@ func (f *failover) run(ctx context.Context) {
 				continue
 			}
 			generation, probed := coreGeneration.Load(), f.now()
-			outcome := f.check(ctx, ProbePriorityOutage, false)
+			outcome := f.confirm(ctx)
 			if !outcome.IsFailureEvidence() && outcome != ProbeOutcomeSuccess {
 				continue
 			}

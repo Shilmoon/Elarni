@@ -948,6 +948,7 @@
         "Vendor/libXray/xray/failover_reserve_proxy_test.go",
         "Vendor/libXray/xray/failover_reserve_test.go",
         "Vendor/libXray/xray/failover_round_test.go",
+        "Vendor/libXray/xray/failover_slow_line_test.go",
         "Vendor/libXray/xray/failover_test.go",
         "Vendor/libXray/xray/listener.go",
         "Vendor/libXray/xray/listener_test.go",
