@@ -20,7 +20,7 @@ public final class TrafficActivity extends Activity {
         String mode = getIntent().getStringExtra("mode");
         if ("vpn".equals(mode) || "consent".equals(mode)) {
             // Consent comes from appops; prepare() then makes this app the current VPN, also without a tunnel.
-            if (android.net.VpnService.prepare(this) == null && "vpn".equals(mode)) startService(new android.content.Intent(this, TrafficVpnService.class));
+            if (android.net.VpnService.prepare(this) == null && "vpn".equals(mode)) startService(new android.content.Intent(this, TrafficVpnService.class).putExtras(getIntent()));
             finish();
             return;
         }
