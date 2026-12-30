@@ -225,6 +225,21 @@ void main() {
     );
   });
 
+  test('a refresh that fails asks the library about no server again', () async {
+    final bench = _Bench();
+    await bench.start();
+    await expectLater(
+      bench.proxy.request('refreshSubscription', {'id': 'source'}),
+      throwsA(isA<PlatformException>()),
+    );
+    expect(
+      catalogList(bench.saved['subscriptions']).single['refreshError'],
+      'native_unavailable',
+    );
+    expect(bench.asked['profileEndpoints'], isNull);
+    expect(bench.asked['serverLocation'], isNull);
+  });
+
   test('no edit writes into a config the catalog before it has', () async {
     final frozen = catalogMap(_frozen(_stored()));
     final before = DesktopCatalog(

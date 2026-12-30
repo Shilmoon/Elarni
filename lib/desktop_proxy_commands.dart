@@ -847,7 +847,7 @@ extension _ProxyCommands on DesktopProxy {
           explicit = explicit || challenge.explicitImport;
         }
         if (!automatic) _replaceDownload('source', id);
-        final beforeRefresh = copyCatalog(candidate.data);
+        final beforeRefresh = DesktopCatalog.copyData(candidate.data);
         final startGeneration = _generation;
         selectedBeforeRefresh = candidate.selected;
         try {
@@ -911,7 +911,7 @@ extension _ProxyCommands on DesktopProxy {
             if (refused.isNotEmpty) {
               candidate.data
                 ..clear()
-                ..addAll(copyCatalog(beforeRefresh));
+                ..addAll(DesktopCatalog.copyData(beforeRefresh));
               ended = candidate.applyFeed(
                 id,
                 fetched,

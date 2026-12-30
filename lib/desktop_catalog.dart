@@ -291,7 +291,7 @@ final class DesktopCatalog {
   /// A copy that shares its servers, the bulk of a catalog, with this one: for
   /// work that changes none of them.
   DesktopCatalog draft() => _with({
-    ...copyCatalog({...data}..remove('subscriptions')),
+    ...copyData({...data}..remove('subscriptions')),
     'subscriptions': sources,
   }, facts: _facts, locations: _locations);
 

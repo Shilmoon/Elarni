@@ -259,7 +259,7 @@ extension _ProxyAutomation on DesktopProxy {
         await _mutate(
           (candidate) async {
             await candidate.refreshManaged(id, fetch: download.reply);
-            return candidate.routingSnapshot();
+            return {};
           },
           automatic: true,
           download: download,
