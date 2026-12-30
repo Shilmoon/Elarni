@@ -487,7 +487,8 @@ void main() {
       };
     expect(payload['revision'], '$storageRevision');
     final document = catalogMap(payload['catalog']);
-    // The core refuses a catalog document over 12 MiB.
+    // The core takes 32 MiB; the largest catalog here is 8 MiB, and a document
+    // holds it once.
     if (utf8.encode(jsonEncode(document)).length > 12 * 1024 * 1024)
       throw desktopError('invalid_catalog');
     if (document['pending'] == null && rejectNextCommit) {
@@ -10094,9 +10095,9 @@ $bindInbounds
   );
 
   // A route keeps its profile, original and route model, so 40,000 sites make
-  // an 8 MiB catalog. Saving an edit of it must stay under the 12 MiB limit.
+  // an 8 MiB catalog. A save holds it once, so it stays under 12 MiB.
   test(
-    'a catalog over half the save limit still saves edits',
+    'an 8 MiB catalog still saves edits',
     () async {
       final routeId = (await backend.control.importRouting(
         jsonEncode({

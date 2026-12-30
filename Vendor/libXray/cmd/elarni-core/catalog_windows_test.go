@@ -7,8 +7,22 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+// 16,384 servers take about 25 MiB, more than any other message may.
+func TestLargeCatalogIsSavedAndLoaded(t *testing.T) {
+	root := t.TempDir()
+	catalog := `{"pad":"` + strings.Repeat("x", 26<<20) + `"}`
+	if _, err := catalogOperation(root, "saveCatalog", []byte(`{"revision":"","catalog":`+catalog+`}`)); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := catalogOperation(root, "loadCatalog", nil)
+	if err != nil || string(loaded.(catalogEnvelope).Catalog) != catalog {
+		t.Fatal("the catalog came back changed", err)
+	}
+}
 
 // Proves the Windows trust boundary: encrypted disk data, atomic publication,
 // stale-writer rejection and preservation of unreadable user data.

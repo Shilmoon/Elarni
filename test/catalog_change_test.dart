@@ -497,6 +497,49 @@ void main() {
     });
   });
 
+  test('an account over 16 MiB is read and saved, and its limit has its own words', () async {
+    final stored = _stored();
+    ((catalogList(stored['subscriptions']).single['nodes'] as List)[9]
+        as Map)['note'] = 'x' * (17 * 1024 * 1024);
+    CatalogMap disk = {'version': 1, 'committed': stored};
+    var full = false;
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      domainSync: liveDomain,
+      domainIO: (_, payload) async => {
+        for (final id in (payload['nodeIds'] as List).cast<String>()) id: id,
+      },
+      platformIO: (_, _) async => {},
+      startProcess: (_) async => FakeSessionProcess((request) async {
+        switch (request['method']) {
+          case 'loadCatalog':
+            return {
+              'success': true,
+              'data': {'revision': '1', 'catalog': disk},
+            };
+          case 'saveCatalog' when full:
+            return {'success': false, 'error': 'catalog_limit'};
+          case 'saveCatalog':
+            disk = catalogMap(catalogMap(request['payload'])['catalog']);
+            return {
+              'success': true,
+              'data': {'revision': '1'},
+            };
+        }
+        return {'success': true, 'data': <String, Object?>{}};
+      }),
+    );
+    addTearDown(proxy.dispose);
+    await proxy.request('selectNode', {'id': 'node-2'});
+    expect(catalogMap(disk['committed'])['selectedNodeId'], 'node-2');
+    full = true;
+    await expectLater(
+      proxy.request('selectNode', {'id': 'node-3'}),
+      _failsWith('catalog_limit'),
+    );
+  });
+
   group('saves', () {
     test('a change with the tunnel down is one save, without a journal', () async {
       final bench = _Bench();

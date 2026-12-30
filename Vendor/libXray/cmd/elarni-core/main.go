@@ -65,7 +65,7 @@ func dispatch(raw string) (result response) {
 		}
 	}()
 	var request libxray.LibXrayInvokeRequest
-	if len(raw) > maxMessage || json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 {
+	if oversized([]byte(raw)) || json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 {
 		return
 	}
 	diagnosticsRequest(string(request.Method), request.Payload)
@@ -79,7 +79,11 @@ func dispatch(raw string) (result response) {
 		return
 	}
 	if data, err, handled := platformRequest(string(request.Method), request.Payload); handled {
-		result.text = nativeResponse(data, err)
+		limit := maxMessage
+		if request.Method == "loadCatalog" {
+			limit = maxCatalogMessage
+		}
+		result.text = nativeResponseWithin(data, err, limit)
 		result.hold = string(request.Method) == "acquireCatalog" && err == nil
 		result.run = string(request.Method) == "runVPN" && err == nil
 		if string(request.Method) == "runVPN" {
@@ -244,6 +248,10 @@ func attachReplyID(text, id string) string {
 }
 
 func nativeResponse(data any, err error) string {
+	return nativeResponseWithin(data, err, maxMessage)
+}
+
+func nativeResponseWithin(data any, err error, limit int) string {
 	if err != nil {
 		// Native operations return fixed error codes, never OS/path diagnostics.
 		response := map[string]any{"success": false, "error": err.Error()}
@@ -254,10 +262,21 @@ func nativeResponse(data any, err error) string {
 		return string(encoded)
 	}
 	encoded, err := json.Marshal(map[string]any{"success": true, "data": data})
-	if err != nil || len(encoded) > maxMessage {
+	if err != nil || len(encoded) > limit {
 		return `{"success":false,"error":"response_too_large"}`
 	}
 	return string(encoded)
+}
+
+// oversized reports whether raw is longer than its method may be: only a whole catalog may pass maxMessage.
+func oversized(raw []byte) bool {
+	if len(raw) <= maxMessage {
+		return false
+	}
+	var request struct {
+		Method string `json:"method"`
+	}
+	return len(raw) > maxCatalogMessage || json.Unmarshal(raw, &request) != nil || request.Method != "saveCatalog"
 }
 
 // releaseWait bounds how long the end of serve waits for a quit's release to reach the VPN helper, so that
@@ -284,14 +303,16 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}
 	go func() {
 		scanner := bufio.NewScanner(input)
-		scanner.Buffer(make([]byte, 64*1024), maxMessage+1)
-		if scanner.Scan() {
+		scanner.Buffer(make([]byte, 64*1024), maxCatalogMessage+1)
+		// A line over its limit ends the input, as one the scanner cannot hold does.
+		scan := func() bool { return scanner.Scan() && !oversized(scanner.Bytes()) }
+		if scan() {
 			raw := scanner.Text()
 			_ = json.Unmarshal([]byte(raw), &request)
 			requests <- raw
 			if request.Method == "runVPN" && request.Payload.ReuseSession ||
 				request.Method == "acquireCatalog" {
-				for scanner.Scan() {
+				for scan() {
 					raw := scanner.Text()
 					released.Store(releasesVPN(raw))
 					select {
@@ -304,7 +325,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			} else if request.Method == string(libxray.LibXrayMethodRunXrayFromJson) {
 				// A running local proxy core accepts both fire-and-forget reserve restores
 				// (xray.RestoreFailover) and session-scoped control/reload commands.
-				for scanner.Scan() {
+				for scan() {
 					line := scanner.Text()
 					var next struct {
 						Method string `json:"method"`
