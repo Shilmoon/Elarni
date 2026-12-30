@@ -50,7 +50,7 @@ fn watched(answers: bool, rtt: Duration) -> (Arc<Fake>, Doubt<Connection>) {
 const RTT: Duration = Duration::from_millis(100);
 
 fn send(doubt: &Doubt<Connection>) {
-    doubt.sent(doubt.received());
+    doubt.sent();
 }
 
 async fn frozen_after(doubt: &Doubt<Connection>) -> Duration {
@@ -124,6 +124,29 @@ async fn an_answer_counts_although_a_send_follows_it() {
     // What follows it is a debt of its own.
     let after = frozen_after(&doubt).await;
     assert!(after < Duration::from_millis(2700), "{after:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_reported_late_does_not_hide_a_newer_one() {
+    let (fake, doubt) = watched(false, RTT);
+    // Sent before the answer, but its note comes after that of the next send.
+    fake.received.fetch_add(1, SeqCst);
+    send(&doubt);
+    send(&doubt);
+    frozen_after(&doubt).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_right_after_a_frozen_connection_is_heard_is_a_debt() {
+    let (fake, doubt) = watched(false, RTT);
+    send(&doubt);
+    frozen_after(&doubt).await;
+    // The watch looks for the answer only at the end of its question.
+    fake.received.fetch_add(1, SeqCst);
+    send(&doubt);
+    assert!(!doubt.is_frozen());
+    let after = frozen_after(&doubt).await;
+    assert!(after < Duration::from_secs(5), "{after:?}");
 }
 
 #[tokio::test(start_paused = true)]

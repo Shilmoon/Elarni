@@ -257,3 +257,45 @@ fn an_outage_ends_no_open_request() {
     assert_eq!(&answer[..5], b"waits");
     echo(&mut held, b"after").unwrap();
 }
+
+/// A request that has to wait for another one to end is a debt too: a healthy server answers the
+/// question, so the full connection stays, and one that is dead is replaced.
+#[test]
+fn a_request_that_waits_for_a_stream_finds_a_dead_connection() {
+    let server = Server::limited(&[("TEST_STREAMS", "1")]);
+    let tcp = tcp_echo();
+    let (relay, client) = start(&server, false);
+    let mut held = open(&client, tcp);
+    echo(&mut held, b"held").unwrap();
+    let mut waiting = open(&client, tcp);
+    waiting.write_all(b"waits").unwrap();
+    std::thread::sleep(3 * (SILENCE + PATIENCE));
+    assert_eq!(relay.ports().len(), 1, "a full connection was replaced");
+    drop(held);
+    let mut answer = [0; 5];
+    waiting.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"waits");
+
+    // The one that waited holds the stream now, and everything sent is acknowledged.
+    std::thread::sleep(2 * SILENCE);
+    relay.freeze(true);
+    new_request_works(&client, tcp);
+    assert_eq!(relay.ports().len(), 2);
+}
+
+/// The same with a request whose first bytes wait for the server to read those of another one.
+#[test]
+fn a_request_that_waits_to_send_finds_a_dead_connection() {
+    let server = Server::limited(&[("TEST_WINDOW", "65536")]);
+    let unread = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (relay, client) = start(&server, false);
+    let mut upload = open(&client, unread.local_addr().unwrap().port());
+    upload.set_write_timeout(Some(3 * SILENCE)).unwrap();
+    while upload.write(&[0; 65536]).is_ok() {}
+    std::thread::sleep(3 * (SILENCE + PATIENCE));
+    assert_eq!(relay.ports().len(), 1, "a full connection was replaced");
+
+    relay.freeze(true);
+    new_request_works(&client, tcp_echo());
+    assert_eq!(relay.ports().len(), 2);
+}

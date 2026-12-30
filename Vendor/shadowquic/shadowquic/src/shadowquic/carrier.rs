@@ -3,9 +3,10 @@
 //! over while this one carries the requests it has to their end.
 
 use std::{
+    future::poll_fn,
     io,
     net::SocketAddr,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll},
     time::Duration,
@@ -157,6 +158,8 @@ impl Drop for Request {
 pub struct SendStream {
     inner: quinn::SendStream,
     doubt: Doubt<Watched>,
+    /// The latest write waits for the server's leave to send.
+    waits: bool,
 }
 
 impl AsyncWrite for SendStream {
@@ -165,10 +168,10 @@ impl AsyncWrite for SendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let received = self.doubt.received();
         let written = AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, buf);
-        if matches!(written, Poll::Ready(Ok(length)) if length > 0) {
-            self.doubt.sent(received);
+        let waited = std::mem::replace(&mut self.waits, written.is_pending());
+        if matches!(written, Poll::Ready(Ok(length)) if length > 0) || self.waits && !waited {
+            self.doubt.sent();
         }
         written
     }
@@ -188,7 +191,7 @@ impl QuicConnection for ClientConnection {
     type RecvStream = quinn::RecvStream;
 
     async fn open_bi(&self) -> Result<(Self::SendStream, Self::RecvStream, u64), QuicErrorRepr> {
-        let (send, recv, id) = QuicConnection::open_bi(&self.0.conn).await?;
+        let (send, recv, id) = self.opened(QuicConnection::open_bi(&self.0.conn)).await?;
         Ok((self.watch(send), recv, id))
     }
 
@@ -198,7 +201,7 @@ impl QuicConnection for ClientConnection {
     }
 
     async fn open_uni(&self) -> Result<(Self::SendStream, u64), QuicErrorRepr> {
-        let (send, id) = QuicConnection::open_uni(&self.0.conn).await?;
+        let (send, id) = self.opened(QuicConnection::open_uni(&self.0.conn)).await?;
         Ok((self.watch(send), id))
     }
 
@@ -211,9 +214,8 @@ impl QuicConnection for ClientConnection {
     }
 
     async fn send_datagram(&self, bytes: Bytes) -> Result<(), QuicErrorRepr> {
-        let received = self.0.doubt.received();
         QuicConnection::send_datagram(&self.0.conn, bytes).await?;
-        self.0.doubt.sent(received);
+        self.0.doubt.sent();
         Ok(())
     }
 
@@ -247,6 +249,19 @@ impl ClientConnection {
         SendStream {
             inner,
             doubt: self.0.doubt.clone(),
+            waits: false,
+        }
+    }
+
+    /// Opens a stream. One that has to wait until the server allows another tells the watch.
+    async fn opened<T>(&self, open: impl Future<Output = T>) -> T {
+        let mut open = pin!(open);
+        match poll_fn(|cx| Poll::Ready(open.as_mut().poll(cx))).await {
+            Poll::Ready(opened) => opened,
+            Poll::Pending => {
+                self.0.doubt.sent();
+                open.await
+            }
         }
     }
 }

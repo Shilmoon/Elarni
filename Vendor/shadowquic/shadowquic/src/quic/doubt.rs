@@ -46,7 +46,7 @@ pub trait Carrier: Send + Sync + 'static {
 }
 
 struct State {
-    /// What had arrived at the latest send.
+    /// What had arrived at the latest send that followed an arrival.
     mark: u64,
     /// When the first send after that arrival was.
     since: Instant,
@@ -88,15 +88,13 @@ impl<C: Carrier> Doubt<C> {
         }))
     }
 
-    /// Notes that something the server must react to was sent. `received` is what
-    /// [`Carrier::received`] said just before. A connection that heard nothing yet is still in its
-    /// handshake, which has a limit of its own.
-    pub fn sent(&self, received: u64) {
-        if received == 0 {
-            return;
-        }
+    /// Notes that something the server must react to was sent, or waits for the server's leave to
+    /// be. An answer that comes before this note costs one question. A connection that heard
+    /// nothing yet is still in its handshake, which has a limit of its own.
+    pub fn sent(&self) {
         let mut state = self.state();
-        if state.silent.is_some() || state.armed && state.mark == received {
+        let received = self.received(); // under the lock, so that the mark only grows
+        if received == 0 || state.armed && state.mark == received {
             return;
         }
         state.mark = received;
@@ -107,7 +105,7 @@ impl<C: Carrier> Doubt<C> {
         }
     }
 
-    pub fn received(&self) -> u64 {
+    fn received(&self) -> u64 {
         self.0.carrier.received()
     }
 
@@ -157,11 +155,9 @@ impl<C: Carrier> Doubt<C> {
             // New requests go elsewhere, so without questions the open ones would learn only from a late
             // retransmission that the path is back. The idle timeout ends this.
             while self.ask(received).await == Verdict::Silent {}
-            let mut state = self.state();
-            state.silent = None;
-            state.armed = false;
+            self.state().silent = None;
             self.0.frozen.send_replace(false);
-            return;
+            // Something may have been sent since it was heard.
         }
     }
 

@@ -15,7 +15,13 @@ pub struct Server {
 
 impl Server {
     pub fn start() -> Self {
+        Self::limited(&[])
+    }
+
+    /// With the limits of a connection that the example reads from its environment.
+    pub fn limited(limits: &[(&str, &str)]) -> Self {
         let mut child = Command::new(example_path("shadowquic-test-server"))
+            .envs(limits.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

@@ -44,7 +44,8 @@ client or server works with a stock v0.4.12 peer.
 - The client limits the DNS lookup and the handshake together to 30 s, the transport's
   default idle window. Requests share one attempt (`src/shadowquic/outbound.rs`, with its test).
 - A connection that silently stops passing packets takes no new requests any more. When nothing
-  arrived for 2 s after a send, it is asked, and with no answer for 2 s more (both longer on a
+  arrived for 2 s after a send, or after a request began to wait for the server's stream limit or
+  send credit, it is asked, and with no answer for 2 s more (both longer on a
   long round trip) another connection takes over (`src/quic/doubt.rs`, the same rule and times as
   `carrier_doubt.go` in the Xray core). The old one is not closed: its requests go on when the
   path is back, and it closes after the last of them (`src/shadowquic/carrier.rs`,

@@ -4,7 +4,8 @@
 //! out), prints `{"port":N}` and serves the user `user` / `pass` under the server name
 //! `localhost` until standard input ends. Requests leave directly, so a test reaches its
 //! own loopback targets through it; with SOCKS they leave through that SOCKS5 server, where
-//! a tunnel check decides where its made-up destinations lead.
+//! a tunnel check decides where its made-up destinations lead. The environment variables
+//! TEST_STREAMS and TEST_WINDOW limit the requests and the unread bytes of a connection.
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -32,7 +33,10 @@ async fn main() {
         }
         None => Arc::new(DirectOut::default()),
     };
+    let limit = |name| std::env::var(name).ok().map(|value| value.parse().unwrap());
     let config = |address: SocketAddr| ShadowQuicServerCfg {
+        max_concurrent_bidi_streams: limit("TEST_STREAMS").unwrap_or(1000),
+        receive_window: limit("TEST_WINDOW").map(u64::from),
         tag: "inbound".into(),
         bind_addr: address,
         users: vec![AuthUser {
