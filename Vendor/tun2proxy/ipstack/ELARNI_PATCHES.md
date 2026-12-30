@@ -122,3 +122,8 @@ the stream closes, so empty keepalives are relayed instead of ending the stream.
 
 `Cargo.toml` asks for etherparse 0.20.4 or newer, the first release with the fix
 for RUSTSEC-2026-0596, so a regenerated or updated lockfile cannot pick 0.20.3.
+
+`Tcb::collect_timed_out_inflight_packets` (`src/stream/tcb.rs`, test
+`one_clock_reading_decides_for_all_packets_in_flight` there) takes the time from
+its caller, which reads the clock once per received segment, and not at all when
+nothing is in flight; it read it again for every packet in flight.
