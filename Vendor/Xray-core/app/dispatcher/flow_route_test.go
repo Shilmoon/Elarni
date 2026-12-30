@@ -29,12 +29,15 @@ func forName(t *testing.T, inbound, name, outboundTag string) *router.RoutingRul
 }
 
 // openFlow opens a UDP flow from the app's socket at port, as the TUN does, and returns where its
-// route is noted once its outbound holds it.
-func (f *openFixture) openFlow(t *testing.T, port net.Port) *routing.FlowRoute {
+// route is noted once its outbound holds it. Its inbound sniffs as content says, when there is one.
+func (f *openFixture) openFlow(t *testing.T, port net.Port, content ...*session.Content) *routing.FlowRoute {
 	t.Helper()
 	flow := routing.NewFlowRoute()
 	ctx := routing.ContextWithFlowRoute(context.Background(), flow)
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, port)})
+	for _, content := range content {
+		ctx = session.ContextWithContent(ctx, content)
+	}
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	returned := make(chan struct{})
