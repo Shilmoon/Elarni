@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math';
+import 'package:crypto/crypto.dart' show sha256;
 
 import 'connection_diagnostics.dart' show wintunFailure;
 import 'desktop_automation.dart';
@@ -1975,6 +1976,15 @@ final class DesktopCatalog {
   static String configText(Object? config) => config is Map
       ? _configTexts[config] ??= jsonEncode(config)
       : jsonEncode(config);
+
+  static final _configDigests = Expando<String>();
+
+  /// The SHA-256 of [configText], kept as long.
+  static String configDigest(Object? config) => config is Map
+      ? _configDigests[config] ??= sha256
+            .convert(utf8.encode(configText(config)))
+            .toString()
+      : sha256.convert(utf8.encode(configText(config))).toString();
 
   // [next], or the config a server [had] when it reads the same: what is known
   // of that one then holds.

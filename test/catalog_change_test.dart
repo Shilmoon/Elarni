@@ -1,6 +1,7 @@
 // A change of one server costs that server, not the account: what is known of the other servers is kept, the window is
 // told once, and a change that leaves the tunnel alone is one save.
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +9,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 
 import 'support/connected_proxy.dart' hide failsWith;
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 
 const _count = 40;
@@ -73,42 +75,71 @@ CatalogMap _stored() {
 }
 
 final class _Bench {
-  _Bench({CatalogMap? stored}) : disk = {'version': 1, 'committed': stored ?? _stored()} {
+  // [programs]: a folder with a core and a library, for the store's stamp.
+  _Bench({
+    CatalogMap? stored,
+    CatalogMap? disk,
+    Directory? programs,
+    String appVersion = '1.0.0',
+    this.fresh = false,
+  }) : disk = disk ?? {'version': 1, 'committed': stored ?? _stored()} {
     proxy = DesktopProxy(
-      corePath: 'unused-core',
-      domainPath: 'unused-domain',
+      corePath: '${programs?.path ?? 'unused'}/core',
+      domainPath: '${programs?.path ?? 'unused'}/domain',
+      appVersion: appVersion,
       domainSync: (operation, payload) {
         asked.update(operation, (n) => n + 1, ifAbsent: () => 1);
         return liveDomain(operation, payload);
       },
-      domainIO: (operation, payload) async => operation == 'digests'
-          ? {
-              for (final id in (payload['nodeIds'] as List).cast<String>())
-                id: 'digest-$id',
-            }
-          : {},
+      domainIO: (operation, payload) async {
+        if (operation != 'digests') return {};
+        final ids = (payload['nodeIds'] as List).cast<String>();
+        compiled.addAll(ids);
+        if (refuses != null && ids.contains(refuses))
+          throw desktopError('unsupported_profile');
+        final port = ((payload['catalog'] as Map)['settings'] as Map)['socksPort'];
+        final catalog = catalogList(
+          (payload['catalog'] as Map)['subscriptions'],
+        );
+        return {
+          for (final source in catalog)
+            for (final node in catalogList(source['nodes']))
+              if (ids.contains(node['id']))
+                node['id']! as String:
+                    'digest-${node['id']}-$port-${node['ipPreference']}',
+        };
+      },
       platformIO: (_, _) async => {},
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') {
           if (failLoad) throw desktopError('storage_unavailable');
-          return {'revision': '$revision', 'catalog': copyCatalog(disk)};
+          return fresh
+              ? {'revision': '', 'catalog': null}
+              : {'revision': '$revision', 'catalog': copyCatalog(this.disk)};
         }
         if (method != 'saveCatalog') return {};
         final document = copyCatalog(catalogMap(payload['catalog']));
         documents.add(document);
         if (await onSave?.call(document) case final fail? when fail)
           throw desktopError('storage_unavailable');
-        if (payload['revision'] != '$revision')
+        if (!fresh && payload['revision'] != '$revision')
           throw desktopError('storage_conflict');
-        disk = document;
+        this.disk = document;
         return {'revision': '${++revision}'};
       },
-      startProcess: (_) => throw StateError('no core here'),
+      startProcess: (_) async => FakeSessionProcess(
+        (_) async => {'success': false, 'error': 'fetch_failed'},
+      ),
     );
   }
   CatalogMap disk;
+  // The store has nothing yet.
+  final bool fresh;
   final documents = <CatalogMap>[];
   final asked = <String, int>{};
+  // The servers a worker compiled, and one that the compiler refuses.
+  final compiled = <String>[];
+  String? refuses;
   var revision = 1, failLoad = false;
   Future<bool> Function(CatalogMap document)? onSave;
   late final DesktopProxy proxy;
@@ -116,7 +147,6 @@ final class _Bench {
   Future<void> start() async {
     addTearDown(proxy.dispose);
     await proxy.request('subscriptions');
-    // The first change compiles every server.
     await proxy.request('selectNode', {'id': 'node-1'});
     reset();
   }
@@ -124,7 +154,15 @@ final class _Bench {
   void reset() {
     documents.clear();
     asked.clear();
+    compiled.clear();
   }
+
+  Map<String, Object?> get revisions => {
+    for (final node in catalogList(
+      catalogList(saved['subscriptions']).single['nodes'],
+    ))
+      node['id']! as String: node['configurationRevision'],
+  };
 
   CatalogMap get saved => catalogMap(disk['committed']);
 }
@@ -234,7 +272,7 @@ void main() {
     );
     expect(
       catalogList(bench.saved['subscriptions']).single['refreshError'],
-      'native_unavailable',
+      'fetch_failed',
     );
     expect(bench.asked['profileEndpoints'], isNull);
     expect(bench.asked['serverLocation'], isNull);
@@ -288,6 +326,175 @@ void main() {
     ((copy.data['policyGroups']! as List).single as Map)['id'] = 'other';
     expect(((data['policyGroups']! as List).single as Map)['id'], 'g');
     expect((data['settings']! as Map)['socksPort'], isNot(1));
+  });
+
+  group('the first change after a launch', () {
+    late Directory programs;
+    setUp(() {
+      programs = Directory.systemTemp.createTempSync('elarni-change-');
+      for (final name in ['core', 'domain'])
+        File('${programs.path}/$name').writeAsStringSync(name);
+    });
+    tearDown(() => programs.deleteSync(recursive: true));
+
+    // What a run that made one change leaves in the store.
+    Future<CatalogMap> used() async {
+      final bench = _Bench(programs: programs);
+      addTearDown(bench.proxy.dispose);
+      await bench.proxy.request('selectNode', {'id': 'node-1'});
+      // Each server, before the change and after it, is one compile.
+      expect(bench.compiled.toSet(), hasLength(_count));
+      expect(bench.disk['compiled'], isA<String>());
+      return bench.disk;
+    }
+
+    Future<_Bench> next(
+      CatalogMap disk, {
+      String appVersion = '1.0.0',
+    }) async {
+      final bench = _Bench(
+        disk: disk,
+        programs: programs,
+        appVersion: appVersion,
+      );
+      addTearDown(bench.proxy.dispose);
+      await bench.proxy.request('subscriptions');
+      return bench;
+    }
+
+    test('compiles no server it leaves as it is', () async {
+      final disk = await used();
+      for (final (method, args) in <(String, CatalogMap)>[
+        ('selectNode', {'id': 'node-2'}),
+        ('renameNode', {'nodeId': 'node-3', 'name': 'Mine'}),
+        ('setNodeFavorite', {'nodeId': 'node-4', 'favorite': true}),
+        ('deleteNode', {'nodeId': 'node-5'}),
+      ]) {
+        final bench = await next(copyCatalog(disk));
+        final revisions = bench.revisions;
+        await bench.proxy.request(method, args);
+        expect(bench.compiled, isEmpty, reason: method);
+        if (method == 'deleteNode') revisions.remove('node-5');
+        expect(bench.revisions, revisions, reason: method);
+        // And the run after it knows them too.
+        final after = await next(copyCatalog(bench.disk));
+        await after.proxy.request('selectNode', {'id': 'node-9'});
+        expect(after.compiled, isEmpty, reason: method);
+      }
+    });
+
+    test('the first run after an install leaves a stamp too', () async {
+      final bench = _Bench(programs: programs, fresh: true);
+      addTearDown(bench.proxy.dispose);
+      final settings = catalogMap(await bench.proxy.request('tunnelSettings'));
+      await bench.proxy.request('updateTunnelSettings', {
+        ...settings,
+        'disconnectOnSleep': settings['disconnectOnSleep'] != true,
+      });
+      expect(bench.disk['compiled'], isA<String>());
+    });
+
+    test('compiles the server it changes, and no other', () async {
+      final bench = await next(await used());
+      final revisions = bench.revisions;
+      await bench.proxy.request('setNodeIPPreference', {
+        'nodeId': 'node-7',
+        'preference': 'ipv6',
+      });
+      expect(bench.compiled, ['node-7', 'node-7']);
+      final now = bench.revisions;
+      expect(now.remove('node-7'), isNot(revisions.remove('node-7')));
+      expect(now, revisions);
+    });
+
+    test('a setting of every configuration gives each a new revision', () async {
+      final bench = await next(await used());
+      final revisions = bench.revisions;
+      await bench.proxy.request('updateTunnelSettings', {'socksPort': 23456});
+      expect(bench.compiled, hasLength(_count * 2));
+      final now = bench.revisions;
+      expect(now.keys, revisions.keys);
+      for (final id in revisions.keys) expect(now[id], isNot(revisions[id]));
+    });
+
+    for (final (what, change) in <(String, Future<_Bench> Function(CatalogMap))>[
+      ('without a stamp, as an older app leaves it', (disk) => next(disk..remove('compiled'))),
+      ('with another stamp', (disk) => next(disk..['compiled'] = 'a' * 64)),
+      ('with a damaged stamp', (disk) => next(disk..['compiled'] = 1)),
+      ('of another app version', (disk) => next(disk, appVersion: '1.0.1')),
+      ('of another core', (disk) {
+        File('${programs.path}/core').writeAsStringSync('another');
+        return next(disk);
+      }),
+      ('of another library of the same size', (disk) {
+        File('${programs.path}/domain').setLastModifiedSync(DateTime(2026));
+        return next(disk);
+      }),
+      ('with another setting', (disk) {
+        ((disk['committed']! as Map)['settings'] as Map)['socksPort'] = 23456;
+        return next(disk);
+      }),
+      ('with another server', (disk) {
+        final nodes =
+            ((disk['committed']! as Map)['subscriptions'] as List).single['nodes']
+                as List;
+        nodes[7] = {
+          ...nodes[7] as Map,
+          'config': _server(7, host: '203.0.113.7')['config'],
+        };
+        return next(disk);
+      }),
+    ])
+      test('a store $what is compiled again', () async {
+        final bench = await change(copyCatalog(await used()));
+        bench.refuses = 'node-7';
+        await expectLater(
+          bench.proxy.request('selectNode', {'id': 'node-2'}),
+          _failsWith('unsupported_profile'),
+        );
+        expect(bench.documents, isEmpty);
+        // Nor does the failure count as a check.
+        bench
+          ..refuses = null
+          ..compiled.clear();
+        await bench.proxy.request('selectNode', {'id': 'node-2'});
+        expect(bench.compiled.toSet(), hasLength(_count));
+      });
+
+    test('a change that fails leaves the stamp of what is stored', () async {
+      final bench = await next(await used());
+      final stamp = bench.disk['compiled'];
+      bench.onSave = (_) async {
+        bench.onSave = null;
+        await bench.proxy.handleSleep(true);
+        return false;
+      };
+      await expectLater(
+        bench.proxy.request('setNodeIPPreference', {
+          'nodeId': 'node-7',
+          'preference': 'ipv6',
+        }),
+        _failsWith('cancelled'),
+      );
+      expect(bench.documents.first['compiled'], isNot(stamp));
+      expect(bench.disk['compiled'], stamp);
+      final after = await next(copyCatalog(bench.disk));
+      await after.proxy.request('selectNode', {'id': 'node-9'});
+      expect(after.compiled, isEmpty);
+    });
+
+    test('a changed server that the compiler refuses fails it', () async {
+      final bench = await next(await used())
+        ..refuses = 'node-7';
+      await expectLater(
+        bench.proxy.request('setNodeIPPreference', {
+          'nodeId': 'node-7',
+          'preference': 'ipv6',
+        }),
+        _failsWith('unsupported_profile'),
+      );
+      expect(bench.documents, isEmpty);
+    });
   });
 
   group('saves', () {

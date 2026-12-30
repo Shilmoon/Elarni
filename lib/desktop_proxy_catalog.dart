@@ -914,7 +914,6 @@ extension _ProxyCatalog on DesktopProxy {
           before.selected != null &&
           killSwitchActive)
         throw desktopError('protected_restart_forbidden');
-      final beforeSemantics = await _semantics(before);
       final selectedMissingGeo = wasConnected || forceRestart
           ? _ProxyRuntime._missingGeofiles(candidate)
           : null;
@@ -934,7 +933,21 @@ extension _ProxyCatalog on DesktopProxy {
       candidate.validate();
       _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
-      final candidateSemantics = await _semantics(candidate);
+      final (
+        :beforeSemantics,
+        :candidateSemantics,
+        :stamp,
+      ) = await _semantics(
+        before,
+        candidate,
+        // Two servers may compile to the same config.
+        checked: {
+          if (wasConnected && candidate.selected != before.selected) ...[
+            ?before.selected,
+            ?candidate.selected,
+          ],
+        },
+      );
       final revised = <String, CatalogMap>{};
       for (final MapEntry(key: id, value: node) in candidateSemantics.entries) {
         final old = beforeSemantics[id];
@@ -978,8 +991,10 @@ extension _ProxyCatalog on DesktopProxy {
           _coreNodes.values.any(
             (id) =>
                 id != candidate.selected &&
-                beforeSemantics[id]?.compiled !=
-                    candidateSemantics[id]?.compiled,
+                (beforeSemantics.containsKey(id) !=
+                        candidateSemantics.containsKey(id) ||
+                    beforeSemantics[id]?.compiled !=
+                        candidateSemantics[id]?.compiled),
           );
       var restart =
           (wasConnected || forceRestart) &&
@@ -1255,15 +1270,17 @@ extension _ProxyCatalog on DesktopProxy {
         _runningPolicyRevision = candidate.revision;
         _runningSnapshotDiverged = false;
       }
-      await _save({
-        'version': 1,
-        'committed': candidate.data,
-      }, unsettled: () => checkpoint = true);
+      await _save(
+        {'version': 1, 'committed': candidate.data},
+        stamp: stamp,
+        unsettled: () => checkpoint = true,
+      );
       // A sleep or a Disconnect meanwhile cancels the change: the store then
       // gets back what the app goes on with.
       checkpoint = true;
       _checkGeneration(generation);
       _catalog = candidate;
+      _compiledStamp = stamp;
       // A server that left may come back under another route or DNS, with the
       // revision it had: a test must not dial what it dialed before.
       _probeTargets.removeWhere((id, _) => !candidateSemantics.containsKey(id));
@@ -1421,15 +1438,86 @@ extension _ProxyCatalog on DesktopProxy {
     }
   }
 
-  // By server ID. Compiles, on a worker, only what no earlier pass compiled
-  // from the same inputs.
-  Future<Map<String, _Semantics>> _semantics(DesktopCatalog catalog) async {
+  // What the servers of [before], the catalog in use, and [candidate] compile
+  // to, by server ID. A worker compiles those that are new or whose inputs
+  // changed, and those in [checked], unless an earlier pass had the same
+  // inputs. The others were compiled when they came: by this run, or by an
+  // earlier one of the same app when the store's stamp says so. Without that
+  // the first pass compiles them all, so a stored server that this app refuses
+  // still fails it. [_Semantics.compiled] of one left out is null in both, as
+  // the same inputs compile to the same config. The new stamp is [candidate]'s.
+  Future<
+    ({
+      Map<String, _Semantics> beforeSemantics,
+      Map<String, _Semantics> candidateSemantics,
+      String? stamp,
+    })
+  >
+  _semantics(
+    DesktopCatalog before,
+    DesktopCatalog candidate, {
+    Set<String> checked = const {},
+  }) async {
     final pass = ++_semanticsPass;
-    final shared = Map<CatalogMap, String>.identity();
-    final nodes = <String, _Semantics>{}, missing = <String>{};
+    final was = _compileTexts(before, pass),
+        now = _compileTexts(candidate, pass);
+    final known =
+        _allCompiled ||
+        _compiledStamp != null && _compiledStamp == _stampOf(was);
+    final changed = {
+      for (final MapEntry(key: id, value: node) in now.entries)
+        if (!node.reads(was[id])) id,
+    };
+    await _digest(before, was, known ? changed : {...was.keys}, pass);
+    await _digest(
+      candidate,
+      now,
+      known ? changed.union(checked) : {...now.keys},
+      pass,
+    );
+    _allCompiled = true;
+    if (known)
+      for (final id in checked.difference(changed))
+        was[id]?.compiled = now[id]?.compiled;
+    // An edit compares the catalog before it with the one after it.
+    _compiledMemo.removeWhere((_, entries) {
+      entries.removeWhere((_, entry) => entry.pass < pass - 1);
+      return entries.isEmpty;
+    });
+    return (
+      beforeSemantics: was,
+      candidateSemantics: now,
+      stamp: changed.isEmpty && was.length == now.length && known
+          ? _compiledStamp ?? _stampOf(now)
+          : _stampOf(now),
+    );
+  }
+
+  // One digest of everything the servers in [nodes] compile from and of the
+  // programs that compile them; null when those cannot be told apart.
+  String? _stampOf(Map<String, _Semantics> nodes) {
+    final compiler = _compiler;
+    if (compiler == null) return null;
+    final shared = <String, String>{};
+    final text = StringBuffer(jsonEncode(compiler));
+    for (final node in nodes.values)
+      text
+        ..write('\n')
+        ..write(DesktopCatalog.configDigest(node.config))
+        ..write(
+          shared[node.memo] ??= sha256.convert(utf8.encode(node.memo)).toString(),
+        )
+        ..write(jsonEncode(node.assetRevision))
+        // What kept it from compiling.
+        ..write(node.shared.isEmpty ? node.compiled : '');
+    return sha256.convert(utf8.encode('$text')).toString();
+  }
+
+  Map<String, _Semantics> _compileTexts(DesktopCatalog catalog, int pass) {
+    final nodes = <String, _Semantics>{};
+    final shared = Map<Object, String>.identity();
     for (final input in DesktopProxy._compileInputs(catalog)) {
-      final id = input.node['id']! as String;
-      final node = nodes[id] = _Semantics(
+      final node = nodes[input.node['id']! as String] = _Semantics(
         input.node['config'],
         DesktopCatalog.configText(input.node['config']),
         input.context == null
@@ -1439,41 +1527,45 @@ extension _ProxyCatalog on DesktopProxy {
         dependencyKey: input.dependencyKey,
       )..compiled = input.error;
       if (input.context == null) continue;
-      final memoShared = node.dependencyKey.isEmpty
-          ? node.shared
-          : '${node.shared}\n${node.dependencyKey}';
-      final known = (_compiledMemo[memoShared] ??= {})[node.key];
+      final known = _compiledMemo[node.memo]?[node.key];
       known?.pass = pass;
       node.compiled = known?.digest;
-      if (known == null) missing.add(id);
     }
-    if (missing.isNotEmpty) {
-      final digests = _domainIO != null
-          ? Map<String, String>.from(
-              await _domainIO('digests', {
-                'catalog': catalog.data,
-                'nodeIds': missing.toList(),
-              }),
-            )
-          : await DesktopProxy._digestsOff(
-              domainPath,
-              catalog.compileSource,
-              missing,
-            );
-      for (final MapEntry(key: id, value: digest) in digests.entries) {
-        final node = nodes[id]!..compiled = digest;
-        final memoShared = node.dependencyKey.isEmpty
-            ? node.shared
-            : '${node.shared}\n${node.dependencyKey}';
-        (_compiledMemo[memoShared] ??= {})[node.key] = _Compiled(digest, pass);
-      }
-    }
-    // An edit compares the catalog before it with the one after it.
-    _compiledMemo.removeWhere((_, entries) {
-      entries.removeWhere((_, entry) => entry.pass < pass - 1);
-      return entries.isEmpty;
-    });
     return nodes;
+  }
+
+  Future<void> _digest(
+    DesktopCatalog catalog,
+    Map<String, _Semantics> nodes,
+    Set<String> ids,
+    int pass,
+  ) async {
+    final missing = <String>{};
+    for (final id in ids) {
+      final node = nodes[id];
+      if (node == null || node.compiled != null || node.shared.isEmpty)
+        continue;
+      // The pass over the other catalog may have it by now.
+      node.compiled = _compiledMemo[node.memo]?[node.key]?.digest;
+      if (node.compiled == null) missing.add(id);
+    }
+    if (missing.isEmpty) return;
+    final digests = _domainIO != null
+        ? Map<String, String>.from(
+            await _domainIO('digests', {
+              'catalog': catalog.data,
+              'nodeIds': missing.toList(),
+            }),
+          )
+        : await DesktopProxy._digestsOff(
+            domainPath,
+            catalog.compileSource,
+            missing,
+          );
+    for (final MapEntry(key: id, value: digest) in digests.entries) {
+      final node = nodes[id]!..compiled = digest;
+      (_compiledMemo[node.memo] ??= {})[node.key] = _Compiled(digest, pass);
+    }
   }
 
   // Whether the selected server now compiles to another config. A digest

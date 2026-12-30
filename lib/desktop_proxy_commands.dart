@@ -793,6 +793,15 @@ extension _ProxyCommands on DesktopProxy {
     String? published;
     var intentEnded = false;
     var refreshedSubscription = method == 'refreshSubscription';
+    // Compiles what [candidate] changes, and [ids] whether changed or not.
+    Future<Map<String, _Semantics>> compile(
+      DesktopCatalog candidate,
+      Set<String> ids,
+    ) async => (await _semantics(
+      _catalog!,
+      candidate,
+      checked: ids,
+    )).candidateSemantics;
     final publication = _mutate((candidate) async {
       CatalogMap? warning;
       String addSource(CatalogMap input) {
@@ -882,7 +891,10 @@ extension _ProxyCommands on DesktopProxy {
             ];
             Set<String> refused;
             try {
-              final semantics = await _semantics(candidate);
+              final semantics = await compile(candidate, {
+                for (final node in catalogList(source['nodes']))
+                  node['id']! as String,
+              });
               // The publication compiles neither hidden servers nor those
               // whose per-app server is gone; they are checked here.
               final visible = {
@@ -923,7 +935,7 @@ extension _ProxyCommands on DesktopProxy {
                 expectedRevision: startGeneration,
                 currentRevision: _generation,
               );
-              await _semantics(candidate);
+              await compile(candidate, const {});
             }
             // No server is left to take the selected one's place: the
             // connection intent ends with this publication (D-5), even with
@@ -1025,7 +1037,7 @@ extension _ProxyCommands on DesktopProxy {
               for (final node in local.added) node['id']! as String,
             };
             try {
-              final semantics = await _semantics(candidate);
+              final semantics = await compile(candidate, added);
               // The publication does not compile a server whose per-app
               // server is gone; it is checked here.
               final unchecked = {
@@ -1059,7 +1071,7 @@ extension _ProxyCommands on DesktopProxy {
               );
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;
-              await _semantics(candidate);
+              await compile(candidate, const {});
             }
             // Pasting a server is the user's import (D-6).
             candidate.selectImported(added);
