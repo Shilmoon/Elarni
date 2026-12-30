@@ -821,8 +821,9 @@ and a path that ends with `/` for the whole folder.
   path that gains little, and a call beside downloads waits longer. A stream on its own takes the
   warm connection and none is dialed ahead for it: that one closed unused after 2 s. A connection
   that does not come up is tried once a minute, also one opened because the warm one is busy, on any
-  path: flows take the warm one meanwhile. The round trip is that of the TCP dial or the least one of
-  QUIC. Test: `transport/internet/splithttp/{mux,rotation,path_change}_test.go`.
+  path: flows take the warm one meanwhile. One dialed with 0-RTT has come up once its server answered.
+  The round trip is that of the TCP dial or the least one of QUIC. Test:
+  `transport/internet/splithttp/{mux,rotation,path_change}_test.go`.
 - `transport/internet/splithttp/dialer.go`: a handshake that may end in HTTP/2, by configuration or
   by the server's ALPN, is hedged with a second one after 1 s, as all requests of a client wait for
   the same connection attempt.

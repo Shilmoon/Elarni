@@ -73,6 +73,15 @@ func (c *DefaultDialerClient) warm() bool {
 	return c.open.Load() > 0 || c.preconnect != nil && c.preconnect.waiting()
 }
 
+// answered is warm without a 0-RTT connection whose server has not answered yet, which may never come up.
+func (c *DefaultDialerClient) answered() bool {
+	if c.preconnect != nil {
+		return c.warm()
+	}
+	conn := c.quicConn.Load()
+	return conn != nil && conn.Context().Err() == nil
+}
+
 // roundTrip returns the round trip to the server, 0 if it is not known.
 func (c *DefaultDialerClient) roundTrip() time.Duration {
 	if conn := c.quicConn.Load(); conn != nil {

@@ -416,8 +416,8 @@ func TestXmuxTriesAConnectionThatDoesNotComeUpOnceAMinute(t *testing.T) {
 			t.Errorf("%d of 8 flows tried again after a minute, want 1", n)
 		}
 	})
-	for _, closed := range []bool{true, false} {
-		t.Run(map[bool]string{true: "beside a busy one, closed", false: "beside a busy one, still dialing"}[closed], func(t *testing.T) {
+	for _, state := range []string{"closed", "still dialing", "early, not answered"} {
+		t.Run("beside a busy one, "+state, func(t *testing.T) {
 			onFakeClock(t, func(t *testing.T) {
 				var conns []*freezingConn
 				m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: 3, To: 3}}, func() XmuxConn {
@@ -434,8 +434,8 @@ func TestXmuxTriesAConnectionThatDoesNotComeUpOnceAMinute(t *testing.T) {
 				if second == busy || len(conns) != 2 {
 					t.Fatal("no second connection beside a busy one")
 				}
-				conns[1].closed = closed
-				if !closed && flow() != second {
+				conns[1].closed, conns[1].early = state == "closed", state == "early, not answered"
+				if state != "closed" && flow() != second {
 					t.Error("a flow did not wait for the handshake beside a busy connection")
 				}
 				time.Sleep(openBound)
@@ -448,6 +448,10 @@ func TestXmuxTriesAConnectionThatDoesNotComeUpOnceAMinute(t *testing.T) {
 				if flow() == busy {
 					t.Error("no flow tried again after a minute")
 				}
+				time.Sleep(openBound)
+				if flow() != busy {
+					t.Error("the next try started no new pause")
+				}
 				// Up now, it takes the flows. Once it closed the next one is opened at once: handshakes work.
 				last := conns[len(conns)-1]
 				last.up = true
@@ -455,7 +459,7 @@ func TestXmuxTriesAConnectionThatDoesNotComeUpOnceAMinute(t *testing.T) {
 				if third == busy {
 					t.Error("a flow joined the busy connection although another one is up")
 				}
-				last.up, last.closed = false, true
+				last.up, last.early, last.closed = false, false, true
 				if flow() == busy {
 					t.Error("no connection was opened after one that had come up closed")
 				}
@@ -504,10 +508,11 @@ func TestXmuxCapsSessionsPerHTTP3Connection(t *testing.T) {
 	}
 }
 
-type freezingConn struct{ up, stuck, persistent, closed bool }
+type freezingConn struct{ up, early, stuck, persistent, closed bool }
 
 func (c *freezingConn) IsClosed() bool { return c.closed }
-func (c *freezingConn) warm() bool     { return c.up }
+func (c *freezingConn) warm() bool     { return c.up || c.early }
+func (c *freezingConn) answered() bool { return c.up }
 func (c *freezingConn) frozen() bool   { return c.stuck }
 func (c *freezingConn) persist()       { c.persistent = true }
 

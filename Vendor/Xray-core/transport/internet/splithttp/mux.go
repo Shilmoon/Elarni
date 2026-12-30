@@ -57,6 +57,14 @@ func (c *XmuxClient) warm() bool {
 	return !ok || w.warm()
 }
 
+// answered is warm, but for a connection dialed with 0-RTT only once its server answered.
+func (c *XmuxClient) answered() bool {
+	if a, ok := c.XmuxConn.(interface{ answered() bool }); ok {
+		return a.answered()
+	}
+	return c.warm()
+}
+
 // roundTrip returns the round trip to the server, 0 where the transport does not know it.
 func (c *XmuxClient) roundTrip() time.Duration {
 	r, ok := c.XmuxConn.(interface{ roundTrip() time.Duration })
@@ -373,14 +381,21 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 
 	// Elarni: beside is whether another connection is up, busy or not. While the one opened last does not come up,
 	// flows take that.
-	standing := preferred(xmuxClients, (*XmuxClient).warm)
-	beside := !replacing && connections > 0 && len(standing) > 0 && standing[0].warm()
-	if m.opening != nil && (m.opening.warm() || m.opening.windowStart.Load() > m.openedAt.UnixNano()) {
+	standing := preferred(xmuxClients, (*XmuxClient).answered)
+	beside := !replacing && connections > 0 && len(standing) > 0 && standing[0].answered()
+	if m.opening != nil && (m.opening.answered() || m.opening.windowStart.Load() > m.openedAt.UnixNano()) {
 		m.opening = nil
 	}
 	waited := now.Sub(m.openedAt)
 	if beside && m.opening != nil && waited < openPause && (waited >= openBound || m.opening.XmuxConn.IsClosed()) {
 		return pick(preferred(standing, quiet), now), removed
+	}
+	take := func(from []*XmuxClient) (*XmuxClient, []*XmuxClient) {
+		picked := pick(from, now)
+		if beside && !picked.answered() && (m.opening == nil || waited >= openPause) {
+			m.opening, m.openedAt = picked, now
+		}
+		return picked, removed
 	}
 
 	// Elarni: a flow takes a warm connection, if one is free. Of several that start together the second one opens
@@ -389,7 +404,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 		cold := slices.IndexFunc(candidates, func(c *XmuxClient) bool { return !c.warm() })
 		if !create || (cold < 0 && !room) || !m.longPath() || (m.opening != nil && waited < openPause) ||
 			slices.ContainsFunc(up, func(c *XmuxClient) bool { return now.Sub(c.taken) >= together }) {
-			return pick(up, now), removed
+			return take(up)
 		}
 		if cold < 0 {
 			errors.LogDebug(ctx, "XMUX: creating xmuxClient for flows that start together, xmuxClients = ", len(pool), ", realtime = ", realtime)
@@ -421,11 +436,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = ", len(pool), ", realtime = ", realtime)
 		return add(realtime), removed
 	}
-	picked := pick(up, now)
-	if beside && !picked.warm() && (m.opening == nil || waited >= openPause) {
-		m.opening, m.openedAt = picked, now
-	}
-	return picked, removed
+	return take(up)
 }
 
 // longPath reports whether another connection is worth its cost (see internet.AnotherCarrierRoundTrip). The shortest

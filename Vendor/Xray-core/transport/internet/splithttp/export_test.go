@@ -85,6 +85,17 @@ func XmuxRoundTrip(client internet.Dialer) time.Duration {
 	return 0
 }
 
+// XmuxAnswered reports whether the connection of client takes requests, and whether its server answered.
+func XmuxAnswered(client internet.Dialer) (warm, answered bool) {
+	d := client.(*dialer)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, manager := range d.xmux { // the only one
+		return manager.xmuxClients[0].warm(), manager.xmuxClients[0].answered()
+	}
+	return false, false
+}
+
 // PathCheckState returns the state of the check of the open XHTTP/2 or XHTTP/3 connection to remote, and
 // whether one is open.
 func PathCheckState(remote string) (internet.CarrierState, bool) {
