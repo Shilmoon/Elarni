@@ -117,7 +117,7 @@ func writeLinuxProbe(writer io.Writer, request linuxProbeRequest) error {
 	}
 	return nil
 }
-func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
+func callLinuxProbe(ctx context.Context, method string, payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
 	conn, err := net.DialTimeout("unix", linuxProbePath(os.Getuid()), time.Second)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
@@ -126,6 +126,8 @@ func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]
 		return nil, errors.New("ping_failed"), true
 	}
 	defer conn.Close()
+	// A closed connection ends the probe in the service too.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	socket, _, _ := linuxProbeDeadlines(payload)
 	_ = conn.SetDeadline(time.Now().Add(socket))
 	// A service that denies the probe answers without reading it, so the write can fail then.
@@ -155,11 +157,11 @@ func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]
 	}
 	return data, nil, true
 }
-func linuxPhysicalProbe(payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
-	return callLinuxProbe("ping", payload, assets)
+func linuxPhysicalProbe(ctx context.Context, payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
+	return callLinuxProbe(ctx, "ping", payload, assets)
 }
 func linuxPingEndpoint(payload json.RawMessage) (any, error) {
-	if data, err, handled := callLinuxProbe("pingEndpoint", payload, nil); handled {
+	if data, err, handled := callLinuxProbe(context.Background(), "pingEndpoint", payload, nil); handled {
 		return data, err
 	}
 	return linuxTCPProbe(context.Background(), payload, 0)

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -522,7 +523,7 @@ func TestLinuxProbeTooLargeFailsWithoutWaitingForAnAnswer(t *testing.T) {
 	}
 	answered := make(chan answer, 1)
 	go func() {
-		_, err, handled := callLinuxProbe("ping", payload, nil)
+		_, err, handled := callLinuxProbe(context.Background(), "ping", payload, nil)
 		answered <- answer{err, handled}
 	}()
 	select {

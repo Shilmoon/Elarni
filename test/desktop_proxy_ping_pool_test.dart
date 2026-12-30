@@ -1,0 +1,170 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_proxy.dart';
+
+import 'support/fake_core.dart';
+import 'support/live_domain.dart';
+
+/// One started core process: what it was asked, and which server each test is of.
+class _Core {
+  late final FakeSessionProcess process;
+  final asked = <String>[];
+  final tests = <String, String>{};
+  final cancelled = <String>[];
+  bool get pool => asked.first == 'servePings';
+  bool get alone => asked.first == 'ping';
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  // A disconnected controller. [answer] gives the reply of a test, in a pool or alone.
+  ({DesktopProxy proxy, List<_Core> cores}) build(
+    Future<Map<String, Object?>> Function(_Core core, String node) answer, {
+    bool pools = true,
+  }) {
+    final cores = <_Core>[];
+    final catalog = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, liveDomain);
+    catalog.putSource({
+      'id': 'source', 'name': 'Provider', 'format': 'source', 'status': 'ready',
+      'nodes': [
+        for (var i = 0; i < 40; i++)
+          {'id': 'node-$i', 'name': 'node-$i', 'format': 'xrayProfile', 'configurationRevision': 'rev-$i', 'config': {
+            'outbounds': [{'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '192.0.2.$i', 'port': 1080}]}}],
+          }},
+      ],
+    });
+    var revision = 1, committed = copyCatalog(catalog.data);
+    final proxy = DesktopProxy(
+      corePath: 'unused-core', domainPath: liveDomainPath, domainSync: liveDomain, livenessTargets: const [],
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
+        if (method == 'saveCatalog') committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
+        return {'revision': '${++revision}'};
+      },
+      platformIO: (_, _) async => {},
+      startProcess: (_) async {
+        final core = _Core();
+        return core.process = FakeSessionProcess((request) async {
+          final method = request['method']! as String;
+          if (!const {'servePings', 'ping', 'cancelPing'}.contains(method)) return {'success': true, 'data': <String, Object?>{}};
+          if (core.asked.isEmpty) cores.add(core);
+          core.asked.add(method);
+          if (method == 'servePings') return {'success': true, 'data': <String, Object?>{}};
+          final id = request['id'] as String?;
+          // The cancelled test itself replies.
+          if (method == 'cancelPing') {
+            core.cancelled.add(core.tests[id]!);
+            return Completer<Map<String, Object?>>().future;
+          }
+          final config = catalogMap(jsonDecode(catalogMap(request['payload'])['configJSON']! as String));
+          final server = catalogList(config['outbounds']).firstWhere((outbound) => outbound['tag'] == 'proxy');
+          final address = catalogList(catalogMap(server['settings'])['servers']).single['address']! as String;
+          final node = 'node-${address.split('.').last}';
+          if (id != null) core.tests[id] = node;
+          return {...await answer(core, node), 'id': ?id};
+        }, keepOpen: (request) => request['id'] != null || pools && request['method'] == 'servePings');
+      },
+    );
+    addTearDown(proxy.dispose);
+    return (proxy: proxy, cores: cores);
+  }
+
+  Future<CatalogMap> ping(DesktopProxy proxy, int node, {int timeout = 5}) => proxy.request('pingNode', {
+    'nodeId': 'node-$node', 'protocol': 'proxy', 'method': 'GET', 'mode': 'default', 'timeout': timeout, 'url': 'http://page.test/',
+  });
+  Matcher failsWith(String code) => throwsA(isA<PlatformException>().having((error) => error.code, 'code', code));
+  const passed = {'success': true, 'data': {'delay': 5}};
+  const failed = {'success': false, 'error': 'ping_failed'};
+
+  test('the tests of many servers share one process, and each keeps its own verdict', () async {
+    final all = Completer<void>();
+    final waiting = <String>{};
+    final lab = build((core, node) async {
+      // Every test is in the process before the first one ends.
+      waiting.add(node);
+      if (waiting.length == 40 && !all.isCompleted) all.complete();
+      await all.future;
+      return node.endsWith('3') ? failed : passed;
+    });
+    await Future.wait([
+      for (var i = 0; i < 40; i++)
+        i % 10 == 3
+            ? expectLater(ping(lab.proxy, i), failsWith('ping_failed'))
+            : ping(lab.proxy, i).then((result) => expect((result['nodeId'], result['status']), ('node-$i', 'success'))),
+    ]);
+    expect(lab.cores, hasLength(1));
+    // Without a test it does not stay.
+    await lab.cores.single.process.exitCode.timeout(const Duration(seconds: 3));
+    await ping(lab.proxy, 0);
+    expect(lab.cores, hasLength(2));
+  });
+
+  test('a test that runs out of time leaves the others alone', () async {
+    final late = Completer<void>();
+    final lab = build((core, node) async {
+      if (node == 'node-1') {
+        while (!core.cancelled.contains(node)) await Future<void>.delayed(const Duration(milliseconds: 10));
+        return failed;
+      }
+      await late.future;
+      return passed;
+    });
+    final other = ping(lab.proxy, 0);
+    await expectLater(ping(lab.proxy, 1, timeout: 1), failsWith('ping_failed'));
+    late.complete();
+    expect(await other, containsPair('status', 'success'));
+    expect(lab.cores.single.cancelled, ['node-1']);
+    expect(lab.cores.single.pool, isTrue);
+  });
+
+  test('a cancel ends every test at once, also in a process that does not answer', () async {
+    final lab = build((_, _) => Completer<Map<String, Object?>>().future);
+    final ended = [for (var i = 0; i < 5; i++) expectLater(ping(lab.proxy, i, timeout: 15), failsWith('cancelled'))];
+    while (lab.cores.isEmpty || lab.cores.single.tests.length < 5) await Future<void>.delayed(const Duration(milliseconds: 10));
+    final clock = Stopwatch()..start();
+    await lab.proxy.handleSleep(true);
+    await Future.wait(ended);
+    expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
+    while (lab.cores.single.cancelled.length < 5) await Future<void>.delayed(const Duration(milliseconds: 10));
+    // It never ended them: the process goes instead, with their listeners.
+    await lab.cores.single.process.exitCode.timeout(const Duration(seconds: 8));
+  });
+
+  test('a process lost in the middle takes no verdict with it', () async {
+    final lab = build((core, node) async {
+      if (!core.pool) return node == 'node-2' ? failed : passed;
+      if (core.tests.length < 4) return Completer<Map<String, Object?>>().future;
+      // The last test ends the process, as a config that crashes the core does.
+      core.process.kill();
+      return failed;
+    });
+    await Future.wait([
+      for (var i = 0; i < 4; i++)
+        i == 2
+            ? expectLater(ping(lab.proxy, i), failsWith('ping_failed'))
+            : ping(lab.proxy, i).then((result) => expect(result['status'], 'success')),
+    ]);
+    // Each ran again alone.
+    expect([for (final core in lab.cores) core.pool], [true, false, false, false, false]);
+  });
+
+  test('a test the process has no room for runs in its own', () async {
+    final lab = build((core, node) async => core.pool && node == 'node-1'
+        ? {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'code': 'probe_busy'}}}
+        : passed);
+    expect(await Future.wait([for (var i = 0; i < 3; i++) ping(lab.proxy, i)]), everyElement(containsPair('status', 'success')));
+    expect(lab.cores.where((core) => !core.pool), hasLength(1));
+  });
+
+  test('a core that cannot hold many tests gets a process for each', () async {
+    final lab = build((_, _) async => passed, pools: false);
+    expect(await Future.wait([for (var i = 0; i < 3; i++) ping(lab.proxy, i)]), everyElement(containsPair('status', 'success')));
+    expect(lab.cores, hasLength(3));
+    expect(lab.cores, everyElement(isA<_Core>().having((core) => core.alone, 'alone', isTrue)));
+  });
+}

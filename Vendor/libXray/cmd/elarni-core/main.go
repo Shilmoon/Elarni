@@ -55,6 +55,7 @@ type response struct {
 	run     bool
 	hold    bool // A storage lease lives until the parent's pipe closes.
 	session bool // Windows may reuse its elevated owner until parent EOF.
+	pings   pingServer
 }
 
 func dispatch(raw string) (result response) {
@@ -79,6 +80,9 @@ func dispatch(raw string) (result response) {
 		return
 	}
 	if data, err, handled := platformRequest(string(request.Method), request.Payload); handled {
+		if pings, ok := data.(pingServer); ok {
+			return response{text: nativeResponse(map[string]any{}, nil), pings: pings}
+		}
 		result.text = nativeResponse(data, err)
 		result.hold = string(request.Method) == "acquireCatalog" && err == nil
 		result.run = string(request.Method) == "runVPN" && err == nil
@@ -176,15 +180,8 @@ func dispatch(raw string) (result response) {
 			}
 		}
 		if request.Method == libxray.LibXrayMethodPing {
-			// Probe diagnostics contain typed codes and stages, never endpoints.
-			var parsed struct {
-				Data *libxray.PingResponse `json:"data"`
-			}
-			if json.Unmarshal([]byte(result.text), &parsed) == nil && parsed.Data != nil {
-				encoded, _ := json.Marshal(map[string]any{"success": false, "error": code, "data": parsed.Data})
-				result.text = string(encoded)
-				return
-			}
+			result.text = pingReply(result.text)
+			return
 		}
 		if request.Method == libxray.LibXrayMethodRunXrayFromJson {
 			if mapped := policyErrorFromText(reply.Error); mapped != "" {
@@ -323,6 +320,10 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 						return
 					}
 				}
+			} else if request.Method == "servePings" {
+				for scanner.Scan() {
+					requests <- scanner.Text()
+				}
 			} else {
 				scanner.Scan() // A second one-shot command is a protocol violation.
 			}
@@ -374,6 +375,9 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}
 	if result.session && (result.run || running()) {
 		return serveVPNSession(requests, closed, output, invoke, running, up, result.run, request.Payload.StreamMetrics, logCursor)
+	}
+	if result.pings != nil {
+		return servePings(requests, closed, output, result.pings)
 	}
 	if result.hold {
 		return serveCatalogLease(requests, closed, output, invoke)

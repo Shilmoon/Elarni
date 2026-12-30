@@ -26,6 +26,7 @@ import 'headless_transport.dart' show windowsPowerShell;
 
 part 'desktop_proxy_commands.dart';
 part 'desktop_proxy_probes.dart';
+part 'desktop_proxy_ping_pool.dart';
 part 'desktop_proxy_catalog.dart';
 part 'desktop_proxy_runtime.dart';
 part 'desktop_proxy_automation.dart';
@@ -444,6 +445,11 @@ final class DesktopProxy {
   void Function(CatalogMap data)? _vpnSwitched;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
+  // By the revision of the geofiles their tests read.
+  final Map<String, _PingPool> _pingPools = {};
+  int _pingSeq = 0;
+  int _lonePings = 0;
+  final List<Completer<void>> _lonePingQueue = [];
   final Set<void Function()> _manualProbeCancels = {};
   Completer<void>? _operation;
   Completer<void>? _manualProbesDone;

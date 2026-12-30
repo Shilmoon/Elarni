@@ -553,7 +553,22 @@ func invokeProbeOperation(method LibXrayMethod, payload json.RawMessage) string 
 	return encodeInvokeResponse(map[string]bool{"accepted": true}, nil)
 }
 
+// InvokePing runs a "ping" request as InvokeRequest does, and ends it when parent ends.
+func InvokePing(parent context.Context, payload json.RawMessage) (response string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("libXray.InvokePing", recovered)
+			response = internalErrorResponse
+		}
+	}()
+	return pingUntil(parent, payload)
+}
+
 func invokePing(payload json.RawMessage) string {
+	return pingUntil(context.Background(), payload)
+}
+
+func pingUntil(parent context.Context, payload json.RawMessage) string {
 	request, err := decodePayload[PingRequest](payload)
 	if err != nil {
 		return encodeInvokeResponse(nil, err)
@@ -608,9 +623,9 @@ func invokePing(payload json.RawMessage) string {
 	if request.RunningCore {
 		// Running-core probes run through coreProbeScheduler, which separates admission wait from
 		// the per-request network timeout / transfer limits started strictly after admission.
-		ctx, cancel = context.WithCancel(context.Background())
+		ctx, cancel = context.WithCancel(parent)
 	} else {
-		ctx, cancel = context.WithTimeout(context.Background(), limit)
+		ctx, cancel = context.WithTimeout(parent, limit)
 	}
 	defer cancel()
 	if request.OperationID != "" {

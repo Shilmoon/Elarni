@@ -370,15 +370,21 @@ extension _ProxyProbes on DesktopProxy {
         // them itself; the margin only bounds a hung core. Manual ping
         // subprocesses start Go's ProbeLimit at dispatch, so give them the
         // full limit plus a short flush grace.
-        final response = await _native(
-          'ping',
-          payload,
-          timeout: automatic
-              ? limit + const Duration(seconds: 5)
-              : limit + const Duration(milliseconds: 250),
-          manualProbe: manualProbe,
-          interrupt: interrupt?.future,
-        );
+        final response = manualProbe != null && !transfer && reserved != null
+            ? await _pooledPing(
+                payload,
+                limit + const Duration(milliseconds: 250),
+                manualProbe,
+              )
+            : await _native(
+                'ping',
+                payload,
+                timeout: automatic
+                    ? limit + const Duration(seconds: 5)
+                    : limit + const Duration(milliseconds: 250),
+                manualProbe: manualProbe,
+                interrupt: interrupt?.future,
+              );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');
         exit = response['exit'];
