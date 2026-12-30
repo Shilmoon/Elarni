@@ -259,8 +259,10 @@ fn new_bridge(
     let worker = thread::Builder::new()
         .name("elarni-packet-bridge".to_owned())
         .spawn(move || {
+            // One worker carries the packets of every connection, so none may block it. A second one took a quarter
+            // more processor time, since the two kept waking each other for small pieces of work.
             let runtime = match Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(1)
                 .enable_all()
                 .build()
             {

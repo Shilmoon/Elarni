@@ -1024,7 +1024,7 @@
         "Vendor/tun2proxy/ipstack/src/stream/tcp_tests.rs",
         "Vendor/tun2proxy/ipstack/src/stream/udp.rs"
       ],
-      "purpose": "Elarni fork of narrowlink/ipstack v1.0.1 listed in Vendor/tun2proxy/ipstack/ELARNI_PATCHES.md: preserves UDP datagrams with MTU-aware IP fragmentation and bounded reassembly (64 entries, 60 s); TCP SYN-ACK MSS/window-scale negotiation, 128 KiB send / 64 KiB receive caps, backpressure-aware window updates, delayed ACK and duplicate-ACK signaling, RTO retransmission with backoff, proper FIN/RST/CLOSE_WAIT/LAST_ACK handling, batched reads and non-blocking stream drop; dedicated device-writer task with bounded UDP/ICMP queue (1024) and EOF/error shutdown; IpStackUdpReplier for multi-destination SOCKS5 UDP reply delivery and zero-length datagrams; etherparse >= 0.20.4 pin for RUSTSEC-2026-0596; upstream example programs and benchmarks removed"
+      "purpose": "Elarni fork of narrowlink/ipstack v1.0.1 listed in Vendor/tun2proxy/ipstack/ELARNI_PATCHES.md: preserves UDP datagrams with MTU-aware IP fragmentation and bounded reassembly (64 entries, 60 s); TCP SYN-ACK MSS/window-scale negotiation, 128 KiB send / 64 KiB receive caps, backpressure-aware window updates, delayed ACK and duplicate-ACK signaling, RTO retransmission with backoff, proper FIN/RST/CLOSE_WAIT/LAST_ACK handling, batched reads and non-blocking stream drop; dedicated device-writer task with bounded UDP/ICMP queue (1024 packets, 1,536,000 bytes) and EOF/error shutdown; IpStackUdpReplier for multi-destination SOCKS5 UDP reply delivery and zero-length datagrams; etherparse >= 0.20.4 pin for RUSTSEC-2026-0596; upstream example programs and benchmarks removed"
     },
     {
       "name": "quic-go",

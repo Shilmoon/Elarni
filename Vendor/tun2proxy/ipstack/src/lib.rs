@@ -338,9 +338,9 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // Elarni: writes run in their own task, so a device waiting for room does not stop reads.
     let (mut reader, mut writer) = tokio::io::split(device);
     let upstream = tokio::spawn(async move {
-        let mut queue = VecDeque::new();
+        let mut queue = UpstreamQueue::default();
         loop {
-            let packet = match queue.pop_front() {
+            let packet = match queue.pop() {
                 Some(packet) => packet,
                 None => match up_pkt_receiver.recv().await {
                     Some(packet) => packet,
@@ -357,7 +357,7 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             loop {
                 select! {
                     result = &mut write => break result?,
-                    Some(packet) = up_pkt_receiver.recv() => enqueue_upstream(&mut queue, packet),
+                    Some(packet) = up_pkt_receiver.recv() => queue.push(packet),
                 }
             }
         }
@@ -406,10 +406,36 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 /// tunnel that stopped reading grew the queue without bound; past this many packets they are dropped
 /// like a full TUN queue drops them. TCP packets stay, bounded by each connection's window.
 const UPSTREAM_BACKLOG: usize = 1024;
+/// And past this many bytes of them: as many as that many packets of 1,500 bytes hold, whatever the MTU.
+const UPSTREAM_BACKLOG_BYTES: usize = UPSTREAM_BACKLOG * 1500;
 
-fn enqueue_upstream(queue: &mut VecDeque<NetworkPacket>, packet: NetworkPacket) {
-    if queue.len() < UPSTREAM_BACKLOG || matches!(packet.transport, TransportHeader::Tcp(_)) {
-        queue.push_back(packet);
+#[derive(Default)]
+struct UpstreamQueue {
+    packets: VecDeque<NetworkPacket>,
+    /// The payload of the packets that are not TCP.
+    bytes: usize,
+}
+
+impl UpstreamQueue {
+    /// The bytes of `packet` that count, `None` for TCP.
+    fn counted(packet: &NetworkPacket) -> Option<usize> {
+        (!matches!(packet.transport, TransportHeader::Tcp(_))).then(|| packet.payload.as_ref().map_or(0, Vec::len))
+    }
+
+    fn push(&mut self, packet: NetworkPacket) {
+        if let Some(size) = Self::counted(&packet) {
+            if self.packets.len() >= UPSTREAM_BACKLOG || self.bytes + size > UPSTREAM_BACKLOG_BYTES {
+                return;
+            }
+            self.bytes += size;
+        }
+        self.packets.push_back(packet);
+    }
+
+    fn pop(&mut self) -> Option<NetworkPacket> {
+        let packet = self.packets.pop_front()?;
+        self.bytes -= Self::counted(&packet).unwrap_or(0);
+        Some(packet)
     }
 }
 

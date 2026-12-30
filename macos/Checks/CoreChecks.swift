@@ -1943,6 +1943,20 @@ struct CoreChecks {
       }
     }
 
+    try check("a new plan takes the largest MTU, a running tunnel keeps its own") {
+      func running(_ mtu: Any) -> Data { try! JSONSerialization.data(withJSONObject: ["mtu": mtu]) }
+      try expect(TunnelPlan.mtu(running: nil) == 4064, "new tunnel")
+      for kept in [1280, 1500, 4064] {
+        try expect(TunnelPlan.mtu(running: running(kept)) == UInt16(kept), "running tunnel with \(kept)")
+      }
+      // Not values a tunnel can run with: an unreadable plan, and one its interface would refuse.
+      for unusable in [Data(), Data("{}".utf8), running(1279), running(9000), running("1500")] {
+        try expect(TunnelPlan.mtu(running: unusable) == 4064, "unusable plan \(String(decoding: unusable, as: UTF8.self))")
+      }
+      let settings = try TunnelSettingsFactory.make(plan: try plan(["mtu": 4064]), excludedEndpointAddresses: ["203.0.113.1"])
+      try expect(settings.mtu == 4064, "the interface gets the plan's MTU")
+    }
+
     try check("network settings retain IPv4 IPv6 endpoint exclusions and DNS") {
       let value = try plan(settings: ["preferredIP": "automatic", "includedRoutes": ["0.0.0.0/0", "2001:db8::/32"], "excludedRoutes": ["192.0.2.0/24", "2001:db8:1::/48"]])
       let settings = try TunnelSettingsFactory.make(plan: value, excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"])

@@ -1943,7 +1943,8 @@ final class IOSAppModel {
                       preference: preference, port: effectiveSettings.socksPort, settings: effectiveSettings)
     }
     let choices = try store.choices(nodeID: nodeID)
-    let plan = TunnelPlan(schemaVersion: policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion, secretRef: ref, socksPort: UInt16(effectiveSettings.socksPort), mtu: 1500,
+    let plan = TunnelPlan(schemaVersion: policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion, secretRef: ref, socksPort: UInt16(effectiveSettings.socksPort),
+      mtu: TunnelPlan.mtu(running: vpn.active ? vpn.savedPlan : nil),
       dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: effectiveSettings.includedRoutes, excludedRoutes: effectiveSettings.effectiveExcludedRoutes), controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: policy?.routes.name ?? routes?.name, routingDigest: policy?.routes.digest ?? routes?.digest,

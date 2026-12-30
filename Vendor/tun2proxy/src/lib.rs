@@ -135,6 +135,9 @@ where
     ipstack_config.mtu(mtu)?;
     let mut tcp_cfg = ipstack::TcpConfig::default();
     tcp_cfg.timeout = std::time::Duration::from_secs(args.tcp_timeout);
+    // Elarni: what the stack holds of a connection until the proxy takes it. Large packets fill the default of 64 KiB,
+    // which grew a burst of 200 uploads by 5 MB; an iOS extension may use 52 MB in all.
+    tcp_cfg.read_buffer_size = 32 * 1024;
     ipstack_config.with_tcp_config(tcp_cfg);
     ipstack_config.udp_timeout(std::time::Duration::from_secs(args.udp_timeout));
 
@@ -179,7 +182,7 @@ where
                 let proxy_handler = mgr.new_proxy_handler(info, false).await?;
                 session_tasks.spawn(async move {
                     let _session = guard;
-                    if let Err(err) = handle_tcp_session(tcp, proxy_handler).await {
+                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, mtu).await {
                         log::error!("{info} error \"{err}\"");
                     }
                 });
@@ -302,14 +305,24 @@ fn datagram_buffer() -> Vec<u8> {
     Vec::with_capacity(u16::MAX as usize)
 }
 
+/// What one read of a TCP relay takes.
+const COPY_BUFFER: usize = 8192;
+
+/// Elarni: the reply direction reads whole segments of the app's connection. Each read becomes packets of its own,
+/// so what 8 KiB leaves past the last full segment went out as a small packet, one in three at an MTU of 4,064.
+fn reply_buffer(mtu: u16, app: IpAddr) -> usize {
+    let segment = usize::from(mtu) - if app.is_ipv4() { 40 } else { 60 };
+    (COPY_BUFFER / segment).max(1) * segment.min(COPY_BUFFER)
+}
+
 /// Unlike `tokio::io::copy`, which reads on while a write waits and drops what it holds when that read fails,
 /// this passes on every byte it read before a cut.
-async fn copy<R, W>(reader: &mut R, writer: &mut W) -> tokio::io::Result<u64>
+async fn copy<R, W>(reader: &mut R, writer: &mut W, size: usize) -> tokio::io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin + ?Sized,
     W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    let mut buf = vec![0; 8192];
+    let mut buf = vec![0; size];
     let mut total = 0;
     loop {
         match reader.read(&mut buf).await? {
@@ -323,7 +336,7 @@ where
     Ok(total)
 }
 
-async fn handle_tcp_session(mut tcp_stack: IpStackTcpStream, proxy_handler: Arc<Mutex<dyn ProxyHandler>>) -> crate::Result<()> {
+async fn handle_tcp_session(mut tcp_stack: IpStackTcpStream, proxy_handler: Arc<Mutex<dyn ProxyHandler>>, mtu: u16) -> crate::Result<()> {
     let (session_info, server_addr) = {
         let handler = proxy_handler.lock().await;
 
@@ -349,7 +362,7 @@ async fn handle_tcp_session(mut tcp_stack: IpStackTcpStream, proxy_handler: Arc<
 
     let (t_rx, t_tx) = tokio::io::split(tcp_stack);
     let (s_rx, s_tx) = tokio::io::split(server);
-    let res = relay(t_rx, t_tx, s_rx, s_tx).await;
+    let res = relay(t_rx, t_tx, s_rx, s_tx, reply_buffer(mtu, session_info.src.ip())).await;
     log::info!("Ending {session_info} with {res:?}");
 
     Ok(())
@@ -365,6 +378,7 @@ async fn relay<TR, TW, SR, SW>(
     mut t_tx: TW,
     mut s_rx: SR,
     mut s_tx: SW,
+    reply_buffer: usize,
 ) -> (Option<std::io::Result<u64>>, std::io::Result<u64>)
 where
     TR: tokio::io::AsyncRead + Unpin,
@@ -373,14 +387,14 @@ where
     SW: tokio::io::AsyncWrite + Unpin,
 {
     let upload = async {
-        let r = copy(&mut t_rx, &mut s_tx).await;
+        let r = copy(&mut t_rx, &mut s_tx, COPY_BUFFER).await;
         if let Err(err) = s_tx.shutdown().await {
             log::trace!("s_tx shutdown error {err}");
         }
         r
     };
     let reply = async {
-        let r = copy(&mut s_rx, &mut t_tx).await;
+        let r = copy(&mut s_rx, &mut t_tx, reply_buffer).await;
         if r.is_ok()
             && let Err(err) = t_tx.shutdown().await
         {
@@ -586,7 +600,7 @@ mod tests {
             shut: shut.clone(),
         };
         let (s_rx, s_tx) = server.into_split();
-        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx));
+        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx, super::COPY_BUFFER));
         let mut proxy = proxy;
         proxy.write_all(b"part").await.unwrap();
         let mut part = [0_u8; 4];
@@ -624,6 +638,49 @@ mod tests {
         assert!(ended && closed, "ended {ended}, closed {closed}");
     }
 
+    /// The app's side of a relay, noting the size of each write, which becomes packets of its own.
+    struct WriteSizes(Arc<std::sync::Mutex<Vec<usize>>>);
+
+    impl AsyncWrite for WriteSizes {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // Elarni: 8 KiB at a time left a small packet behind every two full ones at the Apple tunnels' MTU of 4,064.
+    #[tokio::test]
+    async fn a_waiting_reply_goes_on_in_full_segments() {
+        for (mtu, app, segment) in [
+            (4064, "10.0.0.2", 4024),
+            (4064, "2001:db8::2", 4004),
+            (1500, "10.0.0.2", 1460),
+            (1280, "2001:db8::2", 1220),
+        ] {
+            let (s_rx, mut proxy) = tokio::io::duplex(1 << 17);
+            proxy.write_all(&vec![1; 100_000]).await.unwrap();
+            drop(proxy);
+            let sizes = Arc::default();
+            let size = super::reply_buffer(mtu, app.parse().unwrap());
+            let (_, sent) = super::relay(tokio::io::empty(), WriteSizes(Arc::clone(&sizes)), s_rx, tokio::io::sink(), size).await;
+            assert_eq!(sent.unwrap(), 100_000);
+            let sizes = sizes.lock().unwrap();
+            let (last, full) = sizes.split_last().unwrap();
+            assert!(
+                *last <= 8192 && full.iter().all(|size| size % segment == 0 && *size > 8192 - segment),
+                "MTU {mtu}, app {app}: {sizes:?}"
+            );
+        }
+        // A segment larger than the buffer does not make the buffer larger: each session holds one.
+        assert_eq!(super::reply_buffer(9000, "10.0.0.2".parse().unwrap()), super::COPY_BUFFER);
+    }
+
     // Elarni: when the proxy answers early (e.g. HTTP 413) and sends a FIN (CloseWrite) while the app
     // is still uploading a large body, the bridge delivers the full reply and shuts down the app side
     // with a FIN instead of resetting it.
@@ -640,7 +697,7 @@ mod tests {
             shut: shut.clone(),
         };
         let (s_rx, s_tx) = server.into_split();
-        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx));
+        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx, super::COPY_BUFFER));
 
         let body = vec![b'x'; 32 * 1024];
         app.write_all(&body).await.unwrap();

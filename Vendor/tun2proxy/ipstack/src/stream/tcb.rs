@@ -412,12 +412,12 @@ impl Tcb {
     }
 
     #[must_use]
-    pub(crate) fn collect_timed_out_inflight_packets(&mut self) -> Vec<InflightPacket> {
+    pub(crate) fn collect_timed_out_inflight_packets(&mut self, now: std::time::Instant) -> Vec<InflightPacket> {
         let mut retransmit_list = Vec::new();
 
         let mut exhausted = false;
         self.inflight_packets.retain(|_, packet| {
-            if packet.is_timed_out() {
+            if packet.is_timed_out(now) {
                 if packet.retransmit_count >= self.max_retransmit_count {
                     log::warn!("Packet with seq {:?} reached max retransmit count, dropping packet", packet.seq);
                     exhausted = true;
@@ -425,7 +425,7 @@ impl Tcb {
                 }
                 packet.retransmit_count += 1;
                 packet.retransmit_timeout *= 2; // increase timeout exponentially
-                packet.send_time = std::time::Instant::now();
+                packet.send_time = now;
                 retransmit_list.push(packet.clone());
             }
             true // keep the packet in the inflight_packets
@@ -468,8 +468,9 @@ impl InflightPacket {
     pub(crate) fn contains_seq_num(&self, seq: SeqNum) -> bool {
         self.seq <= seq && seq < self.seq + self.payload.len() as u32
     }
-    pub(crate) fn is_timed_out(&self) -> bool {
-        self.send_time.elapsed() >= self.retransmit_timeout
+    /// The caller reads the clock once for all packets in flight: this runs for each of them on every segment.
+    pub(crate) fn is_timed_out(&self, now: std::time::Instant) -> bool {
+        now.duration_since(self.send_time) >= self.retransmit_timeout
     }
 }
 
@@ -640,7 +641,7 @@ mod tests {
             println!("timeout: {timeout:?}");
             std::thread::sleep(timeout);
 
-            let packets = tcb.collect_timed_out_inflight_packets();
+            let packets = tcb.collect_timed_out_inflight_packets(std::time::Instant::now());
             assert_eq!(packets.len(), 1);
             let packet = &packets[0];
             assert_eq!(packet.retransmit_count, i + 1);
@@ -648,11 +649,42 @@ mod tests {
         }
 
         // The last retransmission has its timeout too.
-        assert!(tcb.collect_timed_out_inflight_packets().is_empty());
+        assert!(tcb.collect_timed_out_inflight_packets(std::time::Instant::now()).is_empty());
         assert!(!tcb.is_retransmit_exhausted() && tcb.inflight_packets.len() == 1);
         std::thread::sleep(tcb.inflight_packets.values().next().unwrap().retransmit_timeout);
 
-        assert!(tcb.collect_timed_out_inflight_packets().is_empty());
+        assert!(tcb.collect_timed_out_inflight_packets(std::time::Instant::now()).is_empty());
         assert!(tcb.is_retransmit_exhausted() && tcb.inflight_packets.is_empty());
+    }
+
+    // Every segment checks all packets in flight, up to 128 KiB of them; each used to read the clock for itself.
+    #[test]
+    fn one_clock_reading_decides_for_all_packets_in_flight() {
+        let mut tcb = Tcb::new(
+            SeqNum(1000),
+            1500,
+            MAX_UNACK,
+            READ_BUFFER_SIZE,
+            MAX_COUNT_FOR_DUP_ACK,
+            RTO,
+            MAX_RETRANSMIT_COUNT,
+        );
+        for _ in 0..3 {
+            tcb.add_inflight_packet(vec![1; 500]).unwrap();
+        }
+        let last = tcb.inflight_packets.values().map(|p| p.send_time).max().unwrap();
+        let first = tcb.inflight_packets.values().map(|p| p.send_time).min().unwrap();
+
+        assert!(
+            tcb.collect_timed_out_inflight_packets(first + RTO - Duration::from_nanos(1))
+                .is_empty()
+        );
+        let now = last + RTO;
+        let resent = tcb.collect_timed_out_inflight_packets(now);
+        assert_eq!(resent.len(), 3);
+        assert!(resent.iter().all(|p| p.send_time == now && p.retransmit_count == 1));
+        assert_eq!(tcb.next_retransmit_deadline(), Some(now + 2 * RTO));
+        // A clock read before a packet was sent is no timeout.
+        assert!(tcb.collect_timed_out_inflight_packets(first).is_empty());
     }
 }

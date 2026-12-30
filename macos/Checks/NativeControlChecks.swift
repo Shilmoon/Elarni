@@ -830,6 +830,7 @@ struct NativeControlChecks {
     await record("protectionLevelSettingsCheck") { try await protectionLevelSettingsCheck(defaults: defaults) }
     await record("protectionLevelPolicyOnlyCheck") { try await protectionLevelPolicyOnlyCheck(defaults: defaults) }
     await record("protectionLevelStandardGuardsCheck") { try await protectionLevelStandardGuardsCheck(defaults: defaults) }
+    await record("tunnelMTUCheck") { try await tunnelMTUCheck(defaults: defaults) }
     await record("protectionLevelAutomaticReconnectCheck") { try await protectionLevelAutomaticReconnectCheck(defaults: defaults) }
     await record("protectionLevelRecoveryMatrixCheck") { try await protectionLevelRecoveryMatrixCheck(defaults: defaults) }
     await record("protectionAndWifiContractCheck") { try await protectionAndWifiContractCheck(defaults: defaults) }
@@ -8619,6 +8620,34 @@ struct NativeControlChecks {
     guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
     print("PASS Off <-> Standard while connected, reconnecting or connecting changes only the Connect rule, keeps the " +
       "plan and digest, and a failed preference save restores the previous rule")
+  }
+
+  // A tunnel started before the MTU grew keeps 1500 while it runs, so an automatic change of server stays live;
+  // one that is off starts with the largest.
+  static func tunnelMTUCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-tunnel-mtu-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let controller = TunnelMethodChannel(messenger: ControlMessenger(), defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    func plan(_ node: String) throws -> [String: Any] {
+      try JSONSerialization.jsonObject(with: controller.makePlan(secretRef: store.outboundRef(nodeID: node))) as! [String: Any]
+    }
+    var running = try plan(selected.node)
+    guard running["mtu"] as? Int == 4064 else { throw Failure(message: "a new plan has MTU \(running["mtu"] ?? "none")") }
+    running["mtu"] = 1500
+    let saved = try JSONSerialization.data(withJSONObject: running)
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": saved]
+    _ = try await controller.loadManager()
+    for (status, mtu) in [(NEVPNStatus.connected, 1500), (.reasserting, 1500), (.disconnected, 4064)] {
+      manager.fixtureSession.fixtureStatus = status
+      let next = try plan(other.node)
+      guard next["mtu"] as? Int == mtu, TunnelMethodChannel.canSwitchLive(from: saved, to: next) == (mtu == 1500) else {
+        throw Failure(message: "a plan beside a tunnel of 1500 with status \(status.rawValue) has MTU \(next["mtu"] ?? "none")")
+      }
+    }
   }
 
   // Standard installed, so the system's Include all networks is off: the ICMP test still refuses to stop the

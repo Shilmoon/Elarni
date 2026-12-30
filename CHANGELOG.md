@@ -51,6 +51,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Mac: while no server changed, the open window no longer reads the whole server list again every five seconds.
 - Connecting, changing rules while connected and proxy tests are faster with routing rules, most of all with many separate IP rules: with
   2,000 of them a connection starts in less than 0.1 s instead of 4 s and more, and a changed rule applies as fast.
+- iPhone, iPad and Mac: downloads and uploads through the VPN take less processor time, since the tunnel now carries packets of up to
+  4,064 bytes instead of 1,500. A VPN that was connected during the update changes over at its next connect.
 
 ### Fixed
 

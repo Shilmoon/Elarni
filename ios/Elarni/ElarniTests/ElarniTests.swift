@@ -2399,6 +2399,42 @@ final class ElarniTests: XCTestCase {
     try await model.delete(group)
   }
 
+  // A tunnel started before the MTU grew keeps 1500 while it runs: a plan with another MTU is not
+  // live-switchable, and the kill switch refuses an automatic change that needs a restart.
+  func testIOSPlanTakesTheLargestMTUAndARunningTunnelKeepsItsOwn() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#MTU%20A\nsocks://127.0.0.1:1081#MTU%20B")
+    let first = try XCTUnwrap(group.nodes.first)
+    let second = try XCTUnwrap(group.nodes.last)
+    try await model.select(first)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      model.reload()
+      for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
+    }
+    func mtu(_ plan: Data) throws -> UInt16 { try JSONDecoder().decode(TunnelPlan.self, from: plan).mtu }
+
+    let tunnel = try await fixtureTunnel(model, on: first)
+    let started = try XCTUnwrap(model.vpn.savedPlan)
+    XCTAssertEqual(try mtu(started), 4064)
+
+    var old = try XCTUnwrap(JSONSerialization.jsonObject(with: started) as? [String: Any])
+    old["mtu"] = 1500
+    tunnel.setPlan(try JSONSerialization.data(withJSONObject: old))
+    try await model.vpn.refreshProvider()
+    let next = try await model.makePlan(nodeID: second.id)
+    XCTAssertEqual(try mtu(next), 1500)
+    XCTAssertTrue(IOSVPNController.canSwitchLive(from: model.vpn.savedPlan, to: next))
+
+    tunnel.session.fixtureStatus = .disconnected
+    try await model.vpn.refreshProvider()
+    let restarted = try await model.makePlan(nodeID: second.id)
+    XCTAssertEqual(try mtu(restarted), 4064, "a tunnel that is off keeps no old MTU")
+  }
+
   // P0-5.2: Automatic recovery must never call disconnect() on an active kill-switch-protected
   // tunnel — it must build the plan first and recover via live switch, keeping protection intact
   // on failed switch, bridge loss, non-live plan mismatch, or plan-build failure.
@@ -2476,7 +2512,7 @@ final class ElarniTests: XCTestCase {
     tunnel.session.providerState = "protectedFailure"
     let basePlan = try await model.makePlan(nodeID: node.id)
     var nonLive = try XCTUnwrap(JSONSerialization.jsonObject(with: basePlan) as? [String: Any])
-    nonLive["mtu"] = 1400
+    nonLive["socksPort"] = 10_891
     tunnel.setPlan(try JSONSerialization.data(withJSONObject: nonLive))
     (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
     try await model.vpn.refreshProvider()

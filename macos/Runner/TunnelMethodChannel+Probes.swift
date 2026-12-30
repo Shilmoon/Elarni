@@ -338,7 +338,7 @@ extension TunnelMethodChannel {
     if packetBackend == nil { runtime["perAppMode"] = "off" } // HTTP probes own only a SOCKS listener.
     var payload: [String: Any] = [profile ? "profile" : "outbound": outbound,
       "socksPort": socksPort, "runtime": runtime]
-    if let packetBackend { payload["packetBackend"] = packetBackend; payload["tunMtu"] = 1500 }
+    if let packetBackend { payload["packetBackend"] = packetBackend; payload["tunMtu"] = TunnelPlan.largestMTU }
     if let routes { payload["routes"] = routes }
     else if !profile {
       payload["routes"] = ["rules": [], "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"]
