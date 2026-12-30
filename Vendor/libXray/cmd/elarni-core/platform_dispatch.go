@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/netip"
 	"time"
 
+	libxray "github.com/xtls/libxray"
 	"github.com/xtls/libxray/geo"
 )
 
@@ -60,7 +62,7 @@ type desktopPlatform struct {
 	setVPNService    func(json.RawMessage) (any, error)
 	pingEndpoint     func(json.RawMessage) (any, error)
 	pingICMP         func(json.RawMessage) (any, error)
-	onPingLoaded     func(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool)
+	onPingLoaded     func(ctx context.Context, payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool)
 	acquireCatalog   func(root string) error
 	catalogOperation func(root, method string, payload json.RawMessage) (any, error)
 }
@@ -176,11 +178,36 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		// readAssets verified the files in this process.
 		useAssets(assets)
 		if method == "ping" && p.onPingLoaded != nil {
-			if data, err, handled := p.onPingLoaded(payload, request.PacketPath, assets); handled {
+			if data, err, handled := p.onPingLoaded(context.Background(), payload, request.PacketPath, assets); handled {
 				return data, err, true
 			}
 		}
 		return nil, nil, false
+	case "servePings":
+		var request struct {
+			AssetRevision string `json:"assetRevision"`
+		}
+		if json.Unmarshal(payload, &request) != nil {
+			return nil, errors.New("invalid_assets"), true
+		}
+		root, err := p.resolveAssetRoot()
+		if err != nil {
+			return nil, err, true
+		}
+		assets, err := readAssets(root, request.AssetRevision)
+		if err != nil {
+			return nil, err, true
+		}
+		// Every test of this process reads the files of one revision: the reader is the process's own.
+		useAssets(assets)
+		return pingServer(func(ctx context.Context, payload json.RawMessage) string {
+			if p.onPingLoaded != nil {
+				if data, err, handled := p.onPingLoaded(ctx, payload, false, assets); handled {
+					return nativeResponse(data, err)
+				}
+			}
+			return pingReply(libxray.InvokePing(ctx, payload))
+		}), nil, true
 	case "acquireCatalog":
 		root, err := p.resolveCatalogRoot()
 		if err != nil {

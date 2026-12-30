@@ -519,6 +519,9 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/platform_dispatch.go`: Windows and Linux share the dispatch of VPN, service,
   probe and catalog requests, the checks of `pingEndpoint` and the routing asset requests. Test:
   `cmd/elarni-core/platform_dispatch_test.go`.
+- `cmd/elarni-core/ping_pool.go`, `invoke.go`: `servePings` runs up to 96 tests of servers in one
+  process, a core each, until the input closes. Each `ping` has an ID, by which `cancelPing` ends it.
+  Test: `cmd/elarni-core/ping_pool_test.go`.
 - `cmd/elarni-core/vpn_ipc.go`: Windows and Linux share the framing and the messages between the
   app's process and the privileged one. Test: `cmd/elarni-core/vpn_ipc_test.go`.
 - `cmd/elarni-core/data.go`: answers requests that need no running core, such as a configuration
@@ -696,6 +699,7 @@ or owns a tunnel through a privileged copy of itself.
   bypass the tunnel, with limits on their number and memory. It serves only the cores of the app
   that started the supervisor, known by their parent process, its start time and their program; any
   other program is denied and probes by itself. Its deadlines grow with the samples of a probe.
+  It tests the server that the compiler's rule for the test's listener names, not always the first.
   Test: `cmd/elarni-core/{probe_linux,probe_caller_linux,probe_deadlines}_test.go`.
 - `cmd/elarni-core/platform_linux.go`: the encrypted catalog on Linux, recording directories and the
   lookup of system tools in fixed root-owned places, never through PATH. Test:

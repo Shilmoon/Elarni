@@ -588,7 +588,7 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<bool> _saveInboundCredentials(String username, String password) async {
-    _set(() => _busy = true);
+    _set(() => _beginEdit());
     try {
       final settings = await widget.tunnelControl.updateInboundCredentials(
         username,
@@ -1027,7 +1027,7 @@ extension _HomeEditors on _ElarniHomeState {
   /// Shows the share link of a subscription, or of one server, as a QR code
   /// to scan and text to copy.
   Future<void> _shareSubscription(String id, {bool subscription = true}) async {
-    _set(() => _busy = true);
+    _set(() => _beginEdit());
     final String text;
     final Uint8List? png;
     try {
@@ -1895,7 +1895,7 @@ extension _HomeEditors on _ElarniHomeState {
   ) async {
     final String config;
     _set(() {
-      _busy = true;
+      _beginEdit();
       _message = null;
     });
     try {
@@ -2033,7 +2033,7 @@ extension _HomeEditors on _ElarniHomeState {
   ) async {
     final rules = _perAppRulesThrough(ids);
     _set(() {
-      _busy = true;
+      _beginEdit();
       _message = null;
     });
     try {
@@ -2301,7 +2301,7 @@ extension _HomeEditors on _ElarniHomeState {
     ];
     if (ids.isEmpty || _busy) return;
     _set(() {
-      _busy = true;
+      _beginEdit();
       _message = null;
     });
     final String text;
@@ -3004,7 +3004,7 @@ extension _HomeEditors on _ElarniHomeState {
         }
         if (_busy) return false;
         _set(() {
-          _busy = true;
+          _beginEdit();
           _message = null;
         });
         try {
@@ -3037,7 +3037,7 @@ extension _HomeEditors on _ElarniHomeState {
           (_routing.catalogVersion >= 2 || openedRevision > 0)) {
         if (_busy) return false;
         _set(() {
-          _busy = true;
+          _beginEdit();
           _message = null;
         });
         try {
@@ -3066,7 +3066,7 @@ extension _HomeEditors on _ElarniHomeState {
     }
     if (_busy) return false;
     _set(() {
-      _busy = true;
+      _beginEdit();
       _message = null;
     });
     try {

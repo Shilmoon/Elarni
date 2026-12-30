@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -247,7 +248,7 @@ func TestDispatchDesktopRequestInvalidJSONAndUnavailableRoots(t *testing.T) {
 			rootCalled = true
 			return "", errors.New("os specific secret path /var/cache")
 		},
-		onPingLoaded: func(json.RawMessage, bool, map[string][]byte) (any, error, bool) {
+		onPingLoaded: func(context.Context, json.RawMessage, bool, map[string][]byte) (any, error, bool) {
 			pingHookCalled = true
 			return nil, nil, false
 		},
@@ -348,7 +349,7 @@ func TestDispatchDesktopRequestAssetLoadingAndPingHooks(t *testing.T) {
 
 	p := desktopPlatform{
 		assetRoot: func() (string, error) { return root, nil },
-		onPingLoaded: func(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool) {
+		onPingLoaded: func(_ context.Context, payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool) {
 			hookCalls++
 			gotPayload = payload
 			gotPacketPath = packetPath

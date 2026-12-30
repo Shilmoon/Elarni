@@ -1199,7 +1199,7 @@ class Catalog(
         Automation.assetsStale(sources, routes, assignments, id, domain = domain, policyGroups = policyGroups)
     /** [compile] for the tunnel of server [id] whose core may move to [backups], returning the full [CompiledTunnel]
      *  including exact `configUtf8`, validated `policyManifest` (with recomputed digest over final Android-tuned bytes),
-     *  and [PolicyRouting.PolicySlotMap] when policy-active. */
+     *  and [PolicyRouting.PolicySlotMap] when policy-active. A [probe]'s goes to the server past every rule. */
     internal fun compileTunnelWithPolicy(
         id: String,
         backups: List<String>,
@@ -1207,6 +1207,7 @@ class Catalog(
         inboundAuth: JSONObject? = null,
         revisionOverride: Long? = null,
         allowPolicy: Boolean = true,
+        probe: Boolean = false,
         settingsOverride: JSONObject? = null,
         link: () -> ResolverLink? = { context?.let(::defaultLink) },
         domain: (String, JSONObject) -> JSONObject = Native::domain,
@@ -1218,6 +1219,7 @@ class Catalog(
             node, routeFor(id), setting, context, setting.getBoolean("xrayTunEnabled"),
             inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy, link = link,
         )
+        if (probe) request.getJSONObject("runtime").put("probe", true)
         // What the user chose themselves, for the compiler to tell from what the server's configuration does. The routing
         // profile is the user's when they assigned it, and it is not the provider's or they edited it: a refresh rewrites
         // the provider's own.

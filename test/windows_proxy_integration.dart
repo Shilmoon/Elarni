@@ -5473,8 +5473,18 @@ if tunnel: note('closed')
       await requests.first.response.close();
       await Future.any(probes);
       final settings = await backend.control.tunnelSettings();
+      var ended = false;
+      unawaited(results.whenComplete(() => ended = true));
       await backend.control
           .updateTunnelSettings(settings)
+          .timeout(const Duration(seconds: 3));
+      expect(ended, isFalse, reason: 'the settings of the tests did not change');
+      await backend.control
+          .updateTunnelSettings(
+            settings.copyWith(
+              fragmentationEnabled: !settings.fragmentationEnabled,
+            ),
+          )
           .timeout(const Duration(seconds: 3));
       final outcomes = await results;
       expect(outcomes.where((value) => value == 'success'), hasLength(1));

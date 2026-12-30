@@ -46,8 +46,9 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   @override
   Future<SubscriptionSnapshot> renameNode(String nodeId, String name) async {
     renamedNodes.add((nodeId, name));
-    return snapshot;
+    return onRename?.call() ?? snapshot;
   }
+  Future<SubscriptionSnapshot> Function()? onRename;
 
   @override
   Future<SubscriptionSnapshot> deleteNode(String nodeId) async {
@@ -400,6 +401,7 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     int expectedStatus = 204,
     String expectedBody = '',
     bool trace = false,
+    bool bulk = false,
   }) {
     pingCalls.add((
       nodeId: nodeId,

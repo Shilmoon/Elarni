@@ -27,6 +27,7 @@ import 'headless_transport.dart' show windowsPowerShell;
 
 part 'desktop_proxy_commands.dart';
 part 'desktop_proxy_probes.dart';
+part 'desktop_proxy_ping_pool.dart';
 part 'desktop_proxy_catalog.dart';
 part 'desktop_proxy_runtime.dart';
 part 'desktop_proxy_automation.dart';
@@ -479,11 +480,21 @@ final class DesktopProxy {
   void Function(CatalogMap data)? _vpnSwitched;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
-  final Set<void Function()> _manualProbeCancels = {};
+  // By the revision of the geofiles their tests read.
+  final Map<String, _PingPool> _pingPools = {};
+  // The servers whose bulk test lost its process: their next one runs alone.
+  final Set<String> _lostTests = {};
+  int _pingSeq = 0;
+  int _lonePings = 0;
+  final List<Completer<void>> _lonePingQueue = [];
+  // Each running test of the user, and the server it tests: one that is
+  // cancelled leaves at once. What ends its work stands under its number.
+  final Map<int, Object?> _manualTests = {};
+  final Map<void Function(), int?> _manualProbeCancels = {};
   Completer<void>? _operation;
   Completer<void>? _manualProbesDone;
   int _manualProbes = 0;
-  int _manualProbeGeneration = 0;
+  int _manualProbeSeq = 0;
   int _interruptingProbes = 0;
   late final _systemInfo = DesktopSystemInfo(
     native: _native,
@@ -1288,6 +1299,7 @@ final class DesktopProxy {
     CompileSource source,
     String nodeId,
     List<String> backups,
+    bool probe,
   ) => Isolate.run(
     () => _withDomain(path, (request) {
       final catalog = _workerCatalog(source, request);
@@ -1296,6 +1308,7 @@ final class DesktopProxy {
         catalog,
         catalog.node(nodeId),
         backups: backups,
+        probe: probe,
       );
     }),
   );
@@ -1400,6 +1413,7 @@ final class DesktopProxy {
     DesktopCatalog catalog,
     CatalogMap node, {
     List<String> backups = const [],
+    bool probe = false,
   }) {
     final source = catalog.sources.firstWhere(
       (source) =>
@@ -1413,6 +1427,7 @@ final class DesktopProxy {
       catalog.settings,
       nodeIpPreference: node['ipPreference'] as String?,
       backups: backups,
+      probe: probe,
     );
     // Whose choice it is when the tunnel sends everything Direct: a tunnel
     // is asked for `serverUse`. The routing profile is the user's when they
@@ -1554,6 +1569,7 @@ final class DesktopProxy {
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
     List<String> backups = const [],
+    bool probe = false,
   }) {
     final settings = nodeSettings.listeners;
     final plan = settingsPlanRequest(catalog.domain, {
@@ -1605,6 +1621,7 @@ final class DesktopProxy {
           ...catalogMap(plan['compilerRuntime']),
           if (settings.inboundAuthEnabled)
             'inboundAuth': catalog.data['inboundCredentials'],
+          if (probe) 'probe': true,
           'perAppMode': settings.perAppMode,
           'perAppProcesses': settings.perAppProcesses,
           'perAppTargets': catalog.perAppTargets(settings),
@@ -1668,13 +1685,13 @@ final class DesktopProxy {
   }
 
   bool _stale(int generation, [int? manualProbe]) =>
-      _disposed || generation != _generation || manualProbe != null && manualProbe != _manualProbeGeneration;
+      _disposed || generation != _generation || manualProbe != null && !_manualTests.containsKey(manualProbe);
   void _checkGeneration(int generation, [int? manualProbe]) {
     if (_stale(generation, manualProbe)) throw desktopError('cancelled');
   }
   void _killWorkers() {
     for (final worker in _workers.toList()) worker.kill();
-    for (final cancel in _manualProbeCancels.toList()) cancel();
+    for (final cancel in _manualProbeCancels.keys.toList()) cancel();
   }
 
   Future<void> handleSleep(bool sleeping) async {

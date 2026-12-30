@@ -195,6 +195,8 @@ extension TunnelMethodChannel {
         assetDirectory = snapshot.assetDirectory
       }
       if let nodePreference { runtime["preferredIp"] = nodePreference }
+      // To the server under test, whatever the rules say.
+      runtime["probe"] = true
       let probeRoutes = routes
       let probeRuntime = runtime
       let probeAssets = assetDirectory

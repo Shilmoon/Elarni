@@ -84,7 +84,7 @@ func linuxAssetRoot() (string, error) {
 	return filepath.Join(root, "Elarni", "assets"), nil
 }
 
-func linuxOnPingLoaded(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool) {
+func linuxOnPingLoaded(ctx context.Context, payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool) {
 	if packetPath {
 		return nil, nil, false
 	}
@@ -102,7 +102,7 @@ func linuxOnPingLoaded(payload json.RawMessage, packetPath bool, assets map[stri
 	}
 	_ = json.Unmarshal([]byte(request.ConfigJSON), &config)
 	if request.Proxy == "" || len(config.Inbounds) > 0 {
-		return linuxPhysicalProbe(payload, assets)
+		return linuxPhysicalProbe(ctx, payload, assets)
 	}
 	return nil, nil, false
 }

@@ -753,6 +753,8 @@
         "Vendor/libXray/cmd/elarni-core/path_watch_linux.go",
         "Vendor/libXray/cmd/elarni-core/path_watch_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/path_watch_windows.go",
+        "Vendor/libXray/cmd/elarni-core/ping_pool.go",
+        "Vendor/libXray/cmd/elarni-core/ping_pool_test.go",
         "Vendor/libXray/cmd/elarni-core/platform_darwin_test.go",
         "Vendor/libXray/cmd/elarni-core/platform_dispatch.go",
         "Vendor/libXray/cmd/elarni-core/platform_dispatch_test.go",

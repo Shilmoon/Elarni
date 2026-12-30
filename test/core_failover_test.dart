@@ -1779,7 +1779,7 @@ void main() {
               default:
                 return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'}),
+          }, keepAliveOn: const {'runXrayFromJson', 'servePings'}),
       );
       addTearDown(() async {
         if (!pingGate1.isCompleted) pingGate1.complete();

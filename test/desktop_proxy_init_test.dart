@@ -120,6 +120,8 @@ final class _ReserveGroup {
   // answer (null: they pass).
   Future<void> Function()? saving;
   Future<String?> Function()? ping;
+  // Called at each compile of one server.
+  Future<void> Function()? compiling;
   CatalogMap? tracePayload;
   Future<void>? reloadReply;
   bool perApp = false, third = false;
@@ -340,6 +342,7 @@ final class _ReserveGroup {
       domainIO: (operation, payload) async {
         switch (operation) {
           case 'compileProfile':
+            await compiling?.call();
             // The logins of the tunnel's preparations only.
             final catalog = payload['catalog'] as Map;
             if ((catalog['settings'] as Map)['inboundAuthEnabled'] == true)
@@ -2318,6 +2321,59 @@ void main() {
     await group.until(() => group.started.length == 2);
     expect((group.prepared.last['resolved'] as Map).values, isNot(contains('192.0.2.10')));
     expect(catalogMap(group.started.last['failover'])['missing'], ['proxy']);
+  });
+
+  test('a change of the rules of the running tunnel leaves the tests alone', () async {
+    final group = _ReserveGroup();
+    await group.open();
+    await group.proxy.request('connect');
+    final answer = Completer<String?>();
+    var pings = 0;
+    group.ping = () {
+      pings++;
+      return answer.future;
+    };
+    final test = group.proxy.control.pingNode(
+      'node-b',
+      protocol: 'proxy',
+      method: 'GET',
+      mode: 'default',
+      timeout: 5,
+      url: 'http://page.test/',
+    );
+    await group.until(() => pings == 1);
+    await group.proxy.control.updateTunnelSettings(
+      TunnelSettings.fromMap(
+        catalogMap(group.committed['settings']! as Map),
+      ).copyWith(perAppMode: 'bypass', perAppProcesses: ['app.exe']),
+    );
+    expect(group.reloads, hasLength(1));
+    expect(group.started, hasLength(1));
+    answer.complete(null);
+    expect((await test).status, 'success');
+  });
+
+  test('a Disconnect while a change is compared with the running tunnel holds', () async {
+    final group = _ReserveGroup();
+    await group.open();
+    await group.proxy.request('connect');
+    Future<Object?>? stopping;
+    group.compiling = () async {
+      // The two compiles differ, so the change needs another start.
+      if (stopping != null) {
+        group.pool = '198.18.0.0/15';
+        return;
+      }
+      stopping = group.proxy.control.disconnect();
+      await group.until(() => group.stops.isNotEmpty);
+    };
+    await expectLater(
+      group.proxy.request('setNodeIPPreference', {'nodeId': 'node-a', 'preference': 'ipv6'}),
+      throwsA(isA<PlatformException>().having((error) => error.code, 'code', 'cancelled')),
+    );
+    expect(await stopping, 'disconnected');
+    expect(group.started, hasLength(1));
+    expect(group.switches, isEmpty);
   });
 
   test('a change waits while the core takes back a server', () async {

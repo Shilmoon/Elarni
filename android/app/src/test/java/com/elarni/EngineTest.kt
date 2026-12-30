@@ -387,6 +387,14 @@ class EngineTest {
         assertEquals(expectedDigest, compiled.policyManifest!!.getString("configDigest"))
         assertFalse(compiled.config.objects("inbounds").single().getJSONObject("settings").has("autoSystemRoutingTable"))
 
+        // A test's core goes to the server past every rule, a tunnel's never.
+        assertFalse(req.getJSONObject("runtime").has("probe"))
+        expectFailureCode("asked") {
+            cat.compileTunnelWithPolicy("n1", emptyList(), null, allowPolicy = false, probe = true, settingsOverride = testSettings) { _, asked ->
+                assertTrue(asked.getJSONObject("runtime").getBoolean("probe")); throw AppFailure("asked")
+            }
+        }
+
         // Missing policyVersion or manifest in compiler response fails closed.
         expectFailureCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
             cat.compileTunnelWithPolicy("n1", emptyList(), null, settingsOverride = testSettings) { _, _ -> obj("configUtf8" to "{}") }

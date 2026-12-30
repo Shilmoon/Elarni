@@ -1446,6 +1446,17 @@ fn compile_owned_config_internal(
             "outboundTag": "elarni-dns"
         }),
     );
+    if runtime.probe {
+        routing_rules.insert(
+            0,
+            json!({
+                "type": "field",
+                "network": "tcp,udp",
+                "inboundTag": ["elarni-socks", "elarni-http", "elarni-tun"],
+                "outboundTag": "elarni-proxy"
+            }),
+        );
+    }
     let mut config = json!({
         "log": {
             "access": "none",

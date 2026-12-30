@@ -17,6 +17,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   servers with one name are tested in seconds instead of two and a half minutes, also at launch. Tests of one address, and all
   proxy tests, stay 0.5 s apart. iPhone and Mac: a server saved before needs one refresh of its subscription first.
 - Windows: the first VPN connection after the app starts is ready about a third sooner, also right after the computer started.
+- Windows and Linux: a proxy test of many servers starts one core process for all of them instead of one for each server.
+- Windows, macOS and Linux: renaming a server, or another change that leaves the servers under test as they are, no longer ends a
+  running test of many servers. A server the change does alter is tested again.
+- Windows, macOS and Linux: testing many servers no longer waits long for dead ones. A server that has not answered after a second gives its
+  place to the next one and still gets its whole time. On a Mac this holds for Direct TCP tests.
 - Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
   copy of all the others.
 - A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is
@@ -68,6 +73,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   TUIC, WireGuard and AmneziaWG servers, and servers with port hopping or XDNS. They stayed dead until the next connect.
 - WireGuard and AmneziaWG: a connection whose traffic a provider or a router froze comes back on its own. It stayed dead until the
   network changed.
+- Testing servers with a proxy test, on every platform: a routing profile that sends unlisted sites directly, or lists the address of the
+  test page as direct, no longer makes dead servers pass. The test goes through the server it tests. Only the test of the server you
+  are connected to still goes through the connection and its rules.
 - Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
   other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
 - Windows, Linux, Android, iPhone, iPad: Connect, choosing a server and every other change no longer wait while the app updates a

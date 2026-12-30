@@ -548,6 +548,26 @@ final class ElarniTests: XCTestCase {
     XCTAssertThrowsError(try settings.validate())
   }
 
+  func testAServerTestGoesToItsServerPastEveryRule() throws {
+    let model = IOSAppModel()
+    let server: [String: Any] = ["tag": "proxy", "protocol": "socks", "settings": ["servers": [["address": "192.0.2.1", "port": 1080]]]]
+    let direct: [String: Any] = ["type": "field", "network": "tcp,udp", "outboundTag": "direct"]
+    let profile: [String: Any] = ["outbounds": [server, ["tag": "direct", "protocol": "freedom"]], "routing": ["rules": [direct]]]
+    let routes: [String: Any] = ["rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "direct"]
+    for (config, tag) in [(profile, "proxy"), (server, "elarni-proxy")] {
+      for routes in [nil, routes] {
+        let compiled = try model.compile(config, routes: routes, preference: nil, port: 10890, probe: true)
+        // The tunnel's own addresses stay blocked ahead of it.
+        let first = try XCTUnwrap(((compiled["routing"] as? [String: Any])?["rules"] as? [[String: Any]])?
+          .first { $0["outboundTag"] as? String != "elarni-block" })
+        XCTAssertEqual(first["outboundTag"] as? String, tag)
+        XCTAssertEqual(first["network"] as? String, "tcp,udp")
+        XCTAssertNil(first["port"])
+        XCTAssertNil(first["ip"])
+      }
+    }
+  }
+
   // Exercise the iOS adapter against the actual Rust ABI. Provider traffic
   // cannot establish that preflight uses the same IP and DNS settings.
   func testCompilerPreservesNodeIPAndRoutingDNS() throws {

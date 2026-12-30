@@ -351,6 +351,10 @@ abstract interface class TunnelControl implements RoutingExplain {
 
     /// Reads Cloudflare's /cdn-cgi/trace at [url] to name the server's exit.
     bool trace = false,
+
+    /// One of a run of many, on Windows and Linux: the caller starts it again
+    /// when it ends as `cancelled`.
+    bool bulk = false,
   });
   Future<Map<String, Object?>> runtimeMetrics();
 
@@ -1333,6 +1337,7 @@ final class NativeTunnelControl
     int expectedStatus = 204,
     String expectedBody = '',
     bool trace = false,
+    bool bulk = false,
   }) async {
     if (nodeId.isEmpty ||
         !const <String>{
@@ -1368,6 +1373,7 @@ final class NativeTunnelControl
         'expectedStatus': expectedStatus,
         'expectedBody': expectedBody,
         if (trace) 'trace': true,
+        if (bulk) 'bulk': true,
       }),
     );
   }

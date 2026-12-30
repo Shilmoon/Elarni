@@ -8271,6 +8271,31 @@ mod policy_fixed_server_tests {
     }
 
     #[test]
+    fn probe_goes_to_the_server_past_the_policy_rules() {
+        let routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:a.test"],
+                &[],
+            )],
+            Some(RouteAction::Direct),
+            None,
+        );
+        let target = vless_node("a", "a.test", "00000000-0000-4000-8000-000000000010", None);
+        let mut runtime = policy_runtime(
+            DeviceClass::Desktop,
+            vec![server_target(0, target, None, BTreeMap::new())],
+        );
+        runtime.probe = true;
+        let profile = json!({"outbounds": [node("proxy", "primary.test")]});
+        let backend = PacketBackend::NativeTun2Proxy;
+        let compiled = compile_v2_with(backend, profile, &routes, &runtime).unwrap();
+        let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+        assert_eq!(probe_target(&config), "proxy");
+    }
+
+    #[test]
     fn fixed_target_rejects_chained_nested_dependencies_ambiguous_unsupported_and_budget() {
         let primary = json!({
             "outbounds": [vless_node("proxy", "primary.test", "00000000-0000-4000-8000-000000000001", None)]
@@ -10919,6 +10944,7 @@ mod endpoint_ownership_readiness_tests {
     use super::{
         compile_tun, compile_v2_with, compile_with,
         policy_group_manifest_tests::{routes as routes_v2, vless},
+        probe_target,
     };
     use crate::catalog::sha256_hex;
     use crate::compiler::CompileError;
@@ -13142,6 +13168,16 @@ mod endpoint_ownership_readiness_tests {
         assert_eq!(manifest.groups[1].strategy, PolicyGroupStrategy::Fallback);
         assert_eq!(manifest.groups[1].interval_seconds, Some(90));
         assert_eq!(manifest.groups[1].tolerance_ms, None);
+
+        // A test of the server goes to the group its other traffic takes, listed names included.
+        let rt_probe = RuntimeOptions {
+            probe: true,
+            ..rt_v1.clone()
+        };
+        let probe = compile_with(profile.clone(), None, &rt_probe).unwrap();
+        let probe: Value = serde_json::from_slice(&probe.config).unwrap();
+        assert_eq!(probe_target(&probe), manifest.groups[0].balancer.as_str());
+
         for g in &manifest.groups {
             for m in &g.members {
                 assert!(
@@ -14300,4 +14336,238 @@ fn only_listed_needs_the_server_its_apps_follow_the_rules_to() {
         assert!(start(json!(["-1"]), own, None, false), "{target}");
     }
     assert!(!start(json!(["-1"]), json!([]), None, false));
+}
+
+/// The compiled configuration of a test of the server that [profile] is.
+fn compile_probe(profile: Value, routes: Option<&RouteModel>) -> Value {
+    let runtime = RuntimeOptions {
+        probe: true,
+        ..RuntimeOptions::default()
+    };
+    serde_json::from_slice(&compile_with(profile, routes, &runtime).unwrap().config).unwrap()
+}
+
+/// Where a request that enters the listener of [config] goes, whatever its address.
+fn probe_target(config: &Value) -> Value {
+    // Only the addresses of the tunnel itself stay blocked ahead of it.
+    let guard = &config["routing"]["rules"][0];
+    assert_eq!(guard["ip"], json!(["192.0.2.0/30", "2001:db8::/126"]));
+    let rule = &config["routing"]["rules"][1];
+    assert_eq!(rule["inboundTag"], json!(["elarni-socks"]), "{rule}");
+    assert_eq!(rule["network"], "tcp,udp");
+    for (key, _) in rule.as_object().unwrap() {
+        assert!(
+            [
+                "type",
+                "network",
+                "inboundTag",
+                "outboundTag",
+                "balancerTag"
+            ]
+            .contains(&key.as_str()),
+            "{rule}"
+        );
+    }
+    rule.get("outboundTag")
+        .or(rule.get("balancerTag"))
+        .unwrap()
+        .clone()
+}
+
+fn direct() -> Value {
+    json!({"tag": "direct", "protocol": "freedom"})
+}
+
+#[test]
+fn probe_goes_to_the_server_whatever_the_routing_profile_says() {
+    let routings = [
+        json!({"rules": [], "fallbackAction": "direct", "dnsServers": ["1.1.1.1"]}),
+        json!({"rules": [], "fallbackAction": "block", "dnsServers": ["1.1.1.1"]}),
+        json!({"rules": [{"action": "direct", "ips": ["192.0.2.0/24"], "domains": ["domain:test.example"]}],
+               "dnsServers": ["1.1.1.1"]}),
+    ];
+    for routes in routings {
+        let routes: RouteModel = serde_json::from_value(routes).unwrap();
+        let profile = json!({"outbounds": [node("proxy", "one.example.com"), direct()]});
+        assert_eq!(
+            probe_target(&compile_probe(profile, Some(&routes))),
+            "proxy"
+        );
+        let runtime = RuntimeOptions {
+            probe: true,
+            ..RuntimeOptions::default()
+        };
+        let alone =
+            compile_outbound_with(node("elarni-proxy", "one.example.com"), &routes, &runtime)
+                .unwrap();
+        let alone: Value = serde_json::from_slice(&alone).unwrap();
+        let rules = &alone["routing"]["rules"];
+        assert_eq!(rules[0]["ip"], json!(["192.0.2.0/30", "2001:db8::/126"]));
+        let rule = &rules[1];
+        assert_eq!(rule["outboundTag"], "elarni-proxy");
+        assert!(
+            rule["inboundTag"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("elarni-socks"))
+        );
+        assert!(rule.get("ip").is_none() && rule.get("port").is_none());
+    }
+}
+
+#[test]
+fn probe_goes_where_the_servers_own_configuration_sends_its_traffic() {
+    let two = || {
+        json!([
+            node("one", "one.example.com"),
+            node("two", "two.example.com"),
+            direct()
+        ])
+    };
+    let cases = [
+        ("no rules", two(), json!([]), "one"),
+        (
+            "a list to direct",
+            two(),
+            json!([{"type": "field", "domain": ["domain:example"], "outboundTag": "direct"}]),
+            "one",
+        ),
+        (
+            "another server",
+            two(),
+            json!([{"type": "field", "network": "tcp,udp", "outboundTag": "two"}]),
+            "two",
+        ),
+        (
+            "another server for tcp",
+            two(),
+            json!([{"type": "field", "network": "tcp", "outboundTag": "two"},
+            {"type": "field", "network": "udp", "outboundTag": "direct"}]),
+            "two",
+        ),
+        (
+            "direct for the rest",
+            two(),
+            json!([{"type": "field", "domain": ["domain:example"], "outboundTag": "two"},
+            {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]),
+            "one",
+        ),
+        (
+            "direct first",
+            json!([direct(), node("two", "two.example.com")]),
+            json!([]),
+            "two",
+        ),
+        (
+            "the listener's rule",
+            two(),
+            json!([{"type": "field", "inboundTag": ["in"], "outboundTag": "two"}]),
+            "two",
+        ),
+        (
+            "a loopback",
+            json!([node("one", "one.example.com"), node("two", "two.example.com"),
+            {"tag": "again", "protocol": "loopback", "settings": {"inboundTag": "second"}}]),
+            json!([{"type": "field", "inboundTag": ["second"], "outboundTag": "two"},
+            {"type": "field", "network": "tcp,udp", "outboundTag": "again"}]),
+            "two",
+        ),
+    ];
+    for (name, outbounds, rules, expected) in cases {
+        let profile = json!({"inbounds": [{"tag": "in", "protocol": "socks", "port": 1}],
+            "outbounds": outbounds, "routing": {"rules": rules}});
+        assert_eq!(
+            probe_target(&compile_probe(profile, None)),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn probe_keeps_the_chain_and_the_hosts_of_the_server() {
+    let mut chained = node("proxy", "one.example.com");
+    chained["streamSettings"]["sockopt"] = json!({"dialerProxy": "hop"});
+    let profile = json!({"outbounds": [chained, node("hop", "hop.example.com"), direct()],
+        "dns": {"servers": ["1.1.1.1"], "hosts": {"one.example.com": "192.0.2.7"}}});
+    let config = compile_probe(profile, None);
+    assert_eq!(probe_target(&config), "proxy");
+    assert_eq!(
+        config["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"],
+        "hop"
+    );
+    assert_eq!(config["dns"]["hosts"]["one.example.com"], "192.0.2.7");
+}
+
+#[test]
+fn probe_of_a_balancer_never_takes_a_member_or_a_fallback_that_is_no_server() {
+    let profile = json!({
+        "outbounds": [node("one", "one.example.com"), node("two", "two.example.com"), direct()],
+        "routing": {"balancers": [{"tag": "pool", "selector": ["one", "two", "direct"], "fallbackTag": "direct",
+            "strategy": {"type": "leastPing"}}],
+            "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "pool"}]},
+        "observatory": {"subjectSelector": ["one", "two"], "probeURL": "http://192.0.2.1/", "probeInterval": "1m"}
+    });
+    let config = compile_probe(profile, None);
+    assert_eq!(probe_target(&config), "pool");
+    let pool = &config["routing"]["balancers"][0];
+    assert_eq!(
+        pool["selector"],
+        json!(["elarni-exact:one", "elarni-exact:two"])
+    );
+    assert_eq!(pool["fallbackTag"], "one");
+    assert!(config["observatory"].is_object());
+}
+
+#[test]
+fn probe_of_a_balancer_that_has_measured_nothing_goes_to_a_server() {
+    for (strategy, fallback) in [
+        (json!({"type": "leastPing"}), json!("one")),
+        (json!({"type": "leastLoad"}), json!("one")),
+        // A fallback would make these two ask for an observatory.
+        (json!({"type": "random"}), Value::Null),
+        (json!({"type": "roundRobin"}), Value::Null),
+        (Value::Null, Value::Null),
+    ] {
+        let mut profile = json!({
+            "outbounds": [direct(), node("one", "one.example.com"), node("two", "two.example.com")],
+            "routing": {"balancers": [{"tag": "pool", "selector": ["one", "two"], "strategy": strategy}],
+                "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "pool"}]},
+            "observatory": {"subjectSelector": ["one", "two"], "probeURL": "http://192.0.2.1/", "probeInterval": "1m"}
+        });
+        if strategy.is_null() {
+            let balancer = &mut profile["routing"]["balancers"][0];
+            balancer.as_object_mut().unwrap().remove("strategy");
+        }
+        let config = compile_probe(profile, None);
+        assert_eq!(probe_target(&config), "pool");
+        let pool = &config["routing"]["balancers"][0];
+        assert_eq!(pool["fallbackTag"], fallback, "{strategy}");
+    }
+}
+
+#[test]
+fn probe_goes_to_the_fallback_of_a_balancer_whose_members_are_no_servers() {
+    let profile = json!({
+        "outbounds": [direct(), node("one", "one.example.com"), node("two", "two.example.com")],
+        "routing": {"balancers": [{"tag": "pool", "selector": ["direct"], "fallbackTag": "two"}],
+            "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "pool"}]}
+    });
+    assert_eq!(probe_target(&compile_probe(profile, None)), "two");
+}
+
+#[test]
+fn probe_of_a_configuration_without_a_server_keeps_its_rules() {
+    let profile = json!({"outbounds": [direct()]});
+    let config = compile_probe(profile.clone(), None);
+    assert_eq!(config, compile(profile.clone(), None));
+    // Those of the routing profile assigned to it too.
+    let routes: RouteModel = serde_json::from_value(
+        json!({"rules": [], "fallbackAction": "block", "dnsServers": ["1.1.1.1"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        compile_probe(profile.clone(), Some(&routes)),
+        compile(profile, Some(&routes))
+    );
 }
