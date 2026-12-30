@@ -277,6 +277,12 @@ and a path that ends with `/` for the whole folder.
   selector judges a server by its own traffic, confirms with a probe, and finds servers that freeze
   larger downloads with a transfer check. Test: `xray/failover_test.go`,
   `cmd/elarni-core/failover_test.go`.
+- `xray/failover.go`: a round asks the next backup when the last one asked has not answered for
+  0.7 s, and lets the probes under way go on: each dead backup cost a whole probe, 4 s. The probe
+  scheduler's limits and spacing hold. Metered reserves, XDNS servers and the servers that failed
+  lately still wait until every server before them failed. Where the scheduler has no room, first
+  pages go before second ones, and every other server begins with another page. Test:
+  `xray/failover_round_test.go`.
 - `xray/failover.go`: while no server answers, a retry that has no other server to ask asks one
   backup that only failed a probe, the one asked longest ago. A failed early request keeps the time
   of the backup's failure, and so its next regular turn. Test: `xray/failover_test.go`.
