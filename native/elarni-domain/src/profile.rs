@@ -2420,7 +2420,8 @@ fn compile_tunnel_internal(
         policy_reachable_groups = layer.reachable_groups;
         policy_max_members_per_group = layer.max_members_per_group;
     } else if let Some(routes) = routes
-        && !runtime.probe
+        // A test of a server is led past them below; without one they hold.
+        && !(runtime.probe && dns_proxy.is_some())
     {
         let mut overlay = compile_routes(&routes.rules, routes.fallback_action)?;
         if routes.fallback_action.is_none() {
@@ -5782,24 +5783,47 @@ fn lead_probe_to_server(
         }
         _ => None,
     };
-    let Some((key, tag)) = own.or(match dns_proxy {
-        Some(DnsProxyTarget::Outbound { tag, .. }) => Some(("outboundTag", tag.as_str())),
-        Some(DnsProxyTarget::Balancer { tag, .. }) => Some(("balancerTag", tag.as_str())),
-        None => None,
-    }) else {
+    let fallback = |tag: &str| {
+        json_array(routing.get("balancers").unwrap_or(&Value::Null))
+            .iter()
+            .find(|balancer| balancer["tag"] == tag)
+            .and_then(|balancer| nonempty_tag(balancer.get("fallbackTag")))
+            .filter(|tag| to_server(tag))
+            .map(str::to_owned)
+    };
+    let Some((key, tag)) =
+        own.map(|(key, tag)| (key, tag.to_owned()))
+            .or_else(|| match dns_proxy? {
+                DnsProxyTarget::Outbound { tag, .. } => Some(("outboundTag", tag.clone())),
+                // The only server of a balancer may be its fallback.
+                DnsProxyTarget::Balancer { tag, .. } => Some(
+                    match fallback(tag).filter(|_| balancer_member(tag).is_none()) {
+                        Some(server) => ("outboundTag", server),
+                        None => ("balancerTag", tag.clone()),
+                    },
+                ),
+            })
+    else {
         return;
     };
     let mut rule = json!({"type": "field", "network": "tcp,udp", "inboundTag": ingress});
     rule[key] = json!(tag);
     if key == "balancerTag"
-        && let Some(first) = balancer_member(tag)
+        && let Some(first) = balancer_member(&tag)
         && let Some(balancer) = routing
             .get_mut("balancers")
             .and_then(Value::as_array_mut)
             .and_then(|all| all.iter_mut().find(|balancer| balancer["tag"] == tag))
     {
-        // A balancer that has measured nothing yet, as in every new core, picks its fallback.
-        if nonempty_tag(balancer.get("fallbackTag")).is_some_and(|tag| !to_server(tag)) {
+        // A balancer that has measured nothing yet, as in every new core, picks its fallback; one
+        // that measures and has none picks nothing. The others would need an observatory for one.
+        let measures = balancer
+            .pointer("/strategy/type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("leastPing") || kind.eq_ignore_ascii_case("leastLoad")
+            });
+        if nonempty_tag(balancer.get("fallbackTag")).map_or(measures, |tag| !to_server(tag)) {
             balancer["fallbackTag"] = json!(first);
         }
         if let Some(selectors) = balancer["selector"].as_array_mut() {

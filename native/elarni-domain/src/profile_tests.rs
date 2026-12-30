@@ -14520,8 +14520,54 @@ fn probe_of_a_balancer_never_takes_a_member_or_a_fallback_that_is_no_server() {
 }
 
 #[test]
+fn probe_of_a_balancer_that_has_measured_nothing_goes_to_a_server() {
+    for (strategy, fallback) in [
+        (json!({"type": "leastPing"}), json!("one")),
+        (json!({"type": "leastLoad"}), json!("one")),
+        // A fallback would make these two ask for an observatory.
+        (json!({"type": "random"}), Value::Null),
+        (json!({"type": "roundRobin"}), Value::Null),
+        (Value::Null, Value::Null),
+    ] {
+        let mut profile = json!({
+            "outbounds": [direct(), node("one", "one.example.com"), node("two", "two.example.com")],
+            "routing": {"balancers": [{"tag": "pool", "selector": ["one", "two"], "strategy": strategy}],
+                "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "pool"}]},
+            "observatory": {"subjectSelector": ["one", "two"], "probeURL": "http://192.0.2.1/", "probeInterval": "1m"}
+        });
+        if strategy.is_null() {
+            let balancer = &mut profile["routing"]["balancers"][0];
+            balancer.as_object_mut().unwrap().remove("strategy");
+        }
+        let config = compile_probe(profile, None);
+        assert_eq!(probe_target(&config), "pool");
+        let pool = &config["routing"]["balancers"][0];
+        assert_eq!(pool["fallbackTag"], fallback, "{strategy}");
+    }
+}
+
+#[test]
+fn probe_goes_to_the_fallback_of_a_balancer_whose_members_are_no_servers() {
+    let profile = json!({
+        "outbounds": [direct(), node("one", "one.example.com"), node("two", "two.example.com")],
+        "routing": {"balancers": [{"tag": "pool", "selector": ["direct"], "fallbackTag": "two"}],
+            "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "pool"}]}
+    });
+    assert_eq!(probe_target(&compile_probe(profile, None)), "two");
+}
+
+#[test]
 fn probe_of_a_configuration_without_a_server_keeps_its_rules() {
     let profile = json!({"outbounds": [direct()]});
     let config = compile_probe(profile.clone(), None);
-    assert_eq!(config, compile(profile, None));
+    assert_eq!(config, compile(profile.clone(), None));
+    // Those of the routing profile assigned to it too.
+    let routes: RouteModel = serde_json::from_value(
+        json!({"rules": [], "fallbackAction": "block", "dnsServers": ["1.1.1.1"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        compile_probe(profile.clone(), Some(&routes)),
+        compile(profile, Some(&routes))
+    );
 }
