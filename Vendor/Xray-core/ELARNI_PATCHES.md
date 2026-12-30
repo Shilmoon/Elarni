@@ -155,6 +155,11 @@ and a path that ends with `/` for the whole folder.
   alters a route it ends the connections where a per-app rule gave the old route or gives the new
   one, also a connection routed by the old rules that the change missed before it was listed: a rule
   generation is checked after the insert. Test: `app/dispatcher/open_connections_test.go`.
+- `app/dispatcher/{idlest,open_connections}.go`, `common/signal/timer.go`: `CloseIdlest` ends the open
+  connections of apps that had no traffic for the longest time, but no DNS, no health check and none
+  whose traffic it does not know, for the iOS extension that runs out of memory (libXray's
+  `memory/pressure.go`). The activity timer of the outbound tells when the last traffic was, and
+  `OnOpen` tells of each new connection. Test: `app/dispatcher/idlest_test.go`.
 - `app/dispatcher/{open_connections,flow_route}.go`, `app/router/dns_context.go`,
   `app/router/session/context.go`, `app/routing/flow_route.go`: `CloseMovedConnections`, for a live
   change of the ordinary rules, ends every open connection that the new rules send elsewhere or

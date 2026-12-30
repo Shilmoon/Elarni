@@ -3,6 +3,7 @@ package signal
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -116,9 +117,35 @@ func (t *ActivityTimer) replace(timeout time.Duration) {
 	t.timer = time.AfterFunc(timeout, func() { t.check(generation) })
 }
 
+// Activity tells when a connection last had traffic: by the ActivityTimer that its outbound made last (Elarni).
+type Activity struct {
+	timer atomic.Pointer[ActivityTimer]
+}
+
+type activityKey struct{}
+
+// ContextWithActivity returns the context of a connection whose traffic a is to know.
+func ContextWithActivity(ctx context.Context, a *Activity) context.Context {
+	return context.WithValue(ctx, activityKey{}, a)
+}
+
+// Last returns the time of the last traffic. It is not known before the outbound has a timer.
+func (a *Activity) Last() (last time.Time, known bool) {
+	timer := a.timer.Load()
+	if timer == nil {
+		return time.Time{}, false
+	}
+	timer.mu.Lock()
+	defer timer.mu.Unlock()
+	return timer.updatedAt, true
+}
+
 func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) *ActivityTimer {
 	timer := &ActivityTimer{
 		onTimeout: cancel,
+	}
+	if a, _ := ctx.Value(activityKey{}).(*Activity); a != nil {
+		a.timer.Store(timer)
 	}
 	timer.SetTimeout(timeout)
 	return timer

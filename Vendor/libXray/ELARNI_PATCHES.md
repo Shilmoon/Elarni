@@ -483,6 +483,13 @@ and a path that ends with `/` for the whole folder.
   idle, after a burst or when connections close, instead of on a timer. iOS forced a release every
   second under load, which only cost CPU, because its memory limit already returns memory. Test:
   `memory/idle_release_test.go`.
+- `memory/{pressure,available_ios}.go`, `xray/{pressure,pressure_ios}.go`: iOS ends an extension that
+  takes more than 50 MiB, and all its connections with it. While less than 8 MiB are left, the core
+  collects its garbage and then ends the connections of apps that had no traffic for the longest
+  time, at least a minute. One with traffic in the last minute goes only when less than 4 MiB are
+  left and no other remains. It looks when a connection opens and when the idle check above runs, so
+  it wakes the phone for nothing else. Other platforms do not run it. Test:
+  `memory/pressure_test.go`, `xray/pressure_test.go`.
 
 ## elarni-core, all platforms
 

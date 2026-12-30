@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/signal"
 )
 
 // Elarni: a change of per-app routing while connected replaces the router's rules in the running
@@ -48,6 +49,8 @@ type openConnection struct {
 	again []routedAgain
 	// What else may ride it, for a UDP flow of an inbound that notes that; nil for others.
 	flow *routing.FlowRoute
+	// When it last had traffic, for CloseIdlest.
+	activity signal.Activity
 	// Closed once its outbound is done with it.
 	gone chan struct{}
 	// Immutable dispatch-time logical ownership of the first decision and, after loopback
@@ -170,7 +173,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 			common.Interrupt(writer)
 		},
 	}
-	ctx = context.WithValue(ctx, openKey{}, open)
+	ctx = signal.ContextWithActivity(context.WithValue(ctx, openKey{}, open), &open.activity)
 	d.open.Lock()
 	if d.open.entries == nil {
 		d.open.entries = map[*openConnection]struct{}{}
@@ -206,6 +209,9 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	}
 	if !isLoopback {
 		finishInFlight()
+	}
+	if opened := OnOpen.Load(); opened != nil {
+		(*opened)()
 	}
 	handler.Dispatch(ctx, link)
 	// A slow app may still be reading the end of a reply that the outbound is done with (proxy/tun's TCPWriter).
@@ -302,16 +308,19 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int { return len(d.clo
 // from the app before. Call wait without the locks that an outbound may take as it ends.
 func (d *DefaultDispatcher) CloseMovedConnections() (ended int, wait func()) {
 	moved := d.closeMoved(true)
-	return len(moved), func() {
-		// Cut on the app's side already, so an outbound that takes longer has nothing new to send.
-		timeout := time.NewTimer(movedOutboundWait)
-		defer timeout.Stop()
-		for _, connection := range moved {
-			select {
-			case <-connection.gone:
-			case <-timeout.C:
-				return
-			}
+	return len(moved), func() { waitGone(moved) }
+}
+
+// waitGone returns when the outbounds of ended connections are done with them. They are cut on the app's side
+// already, so an outbound that takes longer has nothing new to send.
+func waitGone(ended []*openConnection) {
+	timeout := time.NewTimer(movedOutboundWait)
+	defer timeout.Stop()
+	for _, connection := range ended {
+		select {
+		case <-connection.gone:
+		case <-timeout.C:
+			return
 		}
 	}
 }

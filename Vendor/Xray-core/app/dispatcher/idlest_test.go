@@ -1,0 +1,96 @@
+package dispatcher
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/signal"
+)
+
+// iOS ends the extension with all its connections when its memory runs out, so the connections that waited longest
+// go first. A wrong choice cuts a download, the health check or a name lookup.
+func TestCloseIdlestEndsWhatWaitedLongest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newOpenFixture(t, fromInbound("app", "elarni-socks", "elarni-direct"), fromInbound("check", "elarni-check", "elarni-direct"))
+		opens := 0
+		onOpen := func() { opens++ }
+		OnOpen.Store(&onOpen)
+		defer OnOpen.Store(nil)
+		type held struct {
+			ctx      context.Context
+			timer    *signal.ActivityTimer
+			returned chan struct{}
+		}
+		open := func(inbound string, target net.Destination) *held {
+			ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: inbound, Source: net.TCPDestination(net.LocalHostIP, 1000)})
+			reader, app := pipe.New(pipe.WithoutSizeLimit())
+			replies, writer := pipe.New(pipe.WithoutSizeLimit())
+			h := &held{returned: make(chan struct{})}
+			go func() {
+				defer close(h.returned)
+				_ = f.d.DispatchLink(ctx, target, &buf.Link{Reader: reader, Writer: writer})
+			}()
+			h.ctx = (<-f.opened).ctx
+			t.Cleanup(func() {
+				common.Interrupt(app)
+				common.Interrupt(replies)
+				<-h.returned
+			})
+			return h
+		}
+		withTimer := func(h *held) *held {
+			h.timer = signal.CancelAfterInactivity(h.ctx, func() {}, time.Hour)
+			t.Cleanup(func() { h.timer.SetTimeout(0) })
+			return h
+		}
+		unknown := open("elarni-socks", openTarget)
+		dns := withTimer(open("elarni-socks", net.TCPDestination(net.ParseAddress("192.0.2.1"), 53)))
+		dot := withTimer(open("elarni-socks", net.TCPDestination(net.ParseAddress("192.0.2.1"), 853)))
+		check := withTimer(open("elarni-check", openTarget))
+		busy := withTimer(open("elarni-socks", openTarget))
+		oldest := withTimer(open("elarni-socks", openTarget))
+		time.Sleep(5 * time.Minute)
+		older := withTimer(open("elarni-socks", openTarget))
+		time.Sleep(2 * time.Minute)
+		busy.timer.Update() // opened first, and has traffic
+		time.Sleep(30 * time.Second)
+		if opens != 7 {
+			t.Errorf("told of %d connections, want 7", opens)
+		}
+
+		expect := func(when string, n int, idleFor time.Duration, want ...*held) {
+			t.Helper()
+			before := map[*held]bool{}
+			all := map[string]*held{"unknown": unknown, "dns": dns, "dot": dot, "check": check, "busy": busy, "oldest": oldest, "older": older}
+			for _, h := range all {
+				before[h] = h.ctx.Err() == nil
+			}
+			ended, wait := f.d.CloseIdlest(n, idleFor, "elarni-socks", "elarni-tun")
+			wait()
+			if ended != len(want) {
+				t.Errorf("%s: %d ended, want %d", when, ended, len(want))
+			}
+			for name, h := range all {
+				wanted := false
+				for _, w := range want {
+					wanted = wanted || w == h
+				}
+				if gone := before[h] && h.ctx.Err() != nil; gone != wanted {
+					t.Errorf("%s: %s ended: %v, want %v", when, name, gone, wanted)
+				}
+			}
+		}
+		expect("none is that old", 10, 10*time.Minute)
+		expect("one of the idle", 1, time.Minute, oldest)
+		expect("all idle for a minute", 10, time.Minute, older)
+		expect("nothing idle is left", 10, time.Minute)
+		expect("any", 10, 0, busy)
+	})
+}

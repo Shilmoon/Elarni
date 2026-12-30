@@ -33,6 +33,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   less too.
 - Long lists of domains written into routing rules take a third of the memory they took, most noticeably on iPhone and Android, where
   such a list left less room for open connections. The VPN also starts sooner with them.
+- iPhone: when the VPN is about to run out of the memory iOS allows it, it closes the connections that apps have not used for the
+  longest time. iOS used to end the VPN and every connection with it.
 
 ### Fixed
 
