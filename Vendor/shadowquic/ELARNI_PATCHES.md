@@ -43,6 +43,20 @@ client or server works with a stock v0.4.12 peer.
   `native/elarni-shadowquic/tests/device_bind.rs`.
 - The client limits the DNS lookup and the handshake together to 30 s, the transport's
   default idle window. Requests share one attempt (`src/shadowquic/outbound.rs`, with its test).
+- A connection that silently stops passing packets takes no new requests any more. When nothing
+  arrived for 2 s after a send, it is asked, and with no answer for 2 s more (both longer on a
+  long round trip) another connection takes over (`src/quic/doubt.rs`, the same rule and times as
+  `carrier_doubt.go` in the Xray core). The old one is not closed: its requests go on when the
+  path is back, and it closes after the last of them (`src/shadowquic/carrier.rs`,
+  `src/shadowquic/outbound.rs`). Only decrypted packets count as heard, because a restarted server
+  answers with resets that the client cannot check. Quinn has no call for a PING, so the question
+  is a MAX_DATA frame that leaves the window as it was. Tests: `native/elarni-shadowquic/tests/frozen.rs`
+  and `doubt.rs`.
+- After a timeout, a failed attempt or a frozen connection, the next connection gets a new UDP
+  socket (`ClientEndpoint::leave_socket` in `src/quic/mod.rs`): upstream connects again from the same
+  port, and a path that drops the packets of that port drops the new connection too. All sockets of
+  a client share its session tickets (`EndClient::with_quinn_config`), so 0-RTT still works.
+  Tests: `frozen.rs` as above and `src/quic/endpoint_test.rs`.
 - `ShadowQuicClientCfg` has one more option, `datagram-receive-buffer-size`, which bounds the
   datagrams held for a slow reader (`src/config/shadowquic.rs`).
 - `src/direct/udp_failure_tests.rs` reads the ID stores through the standard library's lock,

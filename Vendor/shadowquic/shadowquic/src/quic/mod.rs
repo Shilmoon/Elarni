@@ -1,10 +1,20 @@
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+};
 
 use crate::{Stoppable, error::SResult, msgs::squic::ConnStats, utils::socket_opt::SocketFactory};
 use async_trait::async_trait;
 use bytes::Bytes;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+pub mod doubt;
 
 // 4 times larger than quinn default value
 // Better decrease the size for portable device
@@ -84,11 +94,25 @@ impl Reach {
 /// for every connection, and the answer may no longer hold an address that the
 /// endpoint's socket can reach; the endpoint is then replaced by a new one
 /// that reaches one.
-pub struct ClientEndpoint<E>(tokio::sync::Mutex<Option<Arc<E>>>);
+pub struct ClientEndpoint<E> {
+    current: tokio::sync::Mutex<Option<Arc<E>>>,
+    leave: AtomicBool,
+}
 
 impl<E> Default for ClientEndpoint<E> {
     fn default() -> Self {
-        Self(Default::default())
+        Self {
+            current: Default::default(),
+            leave: Default::default(),
+        }
+    }
+}
+
+impl<E> ClientEndpoint<E> {
+    /// Elarni: the next connection gets a socket of its own, on another port. Whatever dropped
+    /// the packets of the last one may know them by the port, and would drop the new ones too.
+    pub fn leave_socket(&self) {
+        self.leave.store(true, Relaxed);
     }
 }
 
@@ -105,20 +129,31 @@ impl<E: QuicClient> ClientEndpoint<E> {
         F: Future<Output = SResult<E>>,
     {
         let (endpoint, addr) = {
-            let mut current = self.0.lock().await;
+            let mut current = self.current.lock().await;
             let reachable =
                 |endpoint: &E| addrs.iter().copied().find(|addr| endpoint.can_reach(addr));
             let mut addr = match &*current {
                 Some(endpoint) => reachable(endpoint),
                 None => None,
             };
-            if addr.is_none() {
-                let endpoint = create().await?;
-                addr = reachable(&endpoint);
-                // An endpoint that reaches none of them either is of no more
-                // use than the one in use, which holds the session tickets.
-                if addr.is_some() || current.is_none() {
-                    *current = Some(Arc::new(endpoint));
+            let usable = addr.is_some();
+            if !usable || self.leave.load(Relaxed) {
+                match create().await {
+                    Ok(endpoint) => {
+                        let reached = reachable(&endpoint);
+                        // An endpoint that reaches none of them either is of no more
+                        // use than the one in use, which holds the session tickets.
+                        if reached.is_some() || current.is_none() {
+                            addr = reached;
+                            *current = Some(Arc::new(endpoint));
+                            self.leave.store(false, Relaxed);
+                        }
+                    }
+                    // The old socket may still do.
+                    Err(error) if usable => {
+                        tracing::warn!(event = "quic:socket_kept", %error, "no new socket, keeping the old one");
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             let endpoint = current.as_ref().unwrap().clone();
