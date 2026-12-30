@@ -575,7 +575,8 @@ and a path that ends with `/` for the whole folder.
   replaced by a fresh one, a device left disabled under the adapter's GUID is removed on a second
   attempt, and the start waits up to 3 s until an orphaned adapter is gone. `AdapterGUID` tells the
   embedder the GUID that a name stands for. `PrepareAdapter` opens the adapter while the embedder
-  still prepares its core; `NewTun` waits for it. Test: `proxy/tun/tun_windows_test.go`.
+  still prepares its core; `NewTun` waits for it, and an embedder whose core never took it closes it
+  again. Test: `proxy/tun/tun_windows_test.go`.
 - `proxy/tun/tun_windows.go`: `Close` does not end a Wintun session that the driver has ended
   because its adapter was disabled or removed: the driver has then closed the session's handle in
   this process, and closing the number again could hit another handle and crash the helper. The

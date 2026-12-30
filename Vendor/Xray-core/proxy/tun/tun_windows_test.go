@@ -158,6 +158,59 @@ func TestWindowsTunTakesThePreparedAdapter(t *testing.T) {
 	}
 }
 
+// A start that ends before its core took the adapter leaves none behind, also when Wintun is still
+// creating it. An adapter that a runtime used, now or before, stays parked for the next one.
+func TestWindowsTunTakesBackOnlyAnUnusedPreparedAdapter(t *testing.T) {
+	made, kept := &wintun.Adapter{}, &wintun.Adapter{}
+	for _, test := range []struct {
+		name         string
+		parkedBefore *wintun.Adapter
+		used         bool
+		want         *wintun.Adapter // still parked at the end
+	}{{"never used", nil, false, nil}, {"used and parked", nil, true, made}, {"parked before", kept, false, kept}} {
+		t.Run(test.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var closed atomic.Pointer[wintun.Adapter]
+			openAdapter = func(string, string, string) (*wintun.Adapter, error) { <-release; return made, nil }
+			closeAdapter = func(adapter *wintun.Adapter) error { closed.Store(adapter); return nil }
+			t.Cleanup(func() {
+				openAdapter, closeAdapter = open, (*wintun.Adapter).Close
+				parked.name, parked.adapter, parked.err, parked.unused = "", nil, nil, false
+			})
+			parked.name, parked.adapter = "elarni-test", test.parkedBefore
+			takeBack := PrepareAdapter("elarni-test", "Elarni")
+			if test.used {
+				close(release)
+				adapter, _, err := unpark("elarni-test", "Elarni", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				device := &WindowsTun{options: &Config{Name: "elarni-test"}, adapter: adapter}
+				if err := device.park(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan struct{})
+			go func() { takeBack(); close(done) }()
+			if test.want == nil {
+				select {
+				case <-done:
+					t.Fatal("it did not wait for the adapter that is being created")
+				case <-time.After(50 * time.Millisecond):
+				}
+				close(release)
+			}
+			<-done
+			if parked.adapter != test.want {
+				t.Fatalf("parked %p, want %p", parked.adapter, test.want)
+			}
+			if got := closed.Load(); (got == made) != (test.want == nil) || got == kept {
+				t.Fatalf("closed %p", got)
+			}
+		})
+	}
+}
+
 // An adapter parked by the last runtime is kept: nothing is opened for a reconnect.
 func TestWindowsTunPreparesNothingOverAParkedAdapter(t *testing.T) {
 	kept := &wintun.Adapter{}

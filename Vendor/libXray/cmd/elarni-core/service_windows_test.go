@@ -236,6 +236,26 @@ func TestVPNServiceStartsNothingBeforeItKnowsItsOwnBuild(t *testing.T) {
 	}
 }
 
+// On a slow disk the service hashes itself for longer than it waits for a silent broker. The answer
+// still arrives: without it the broker would ask for consent.
+func TestVPNServiceAnswersAfterASlowDigest(t *testing.T) {
+	previous := serviceClientWait
+	t.Cleanup(func() { serviceClientWait = previous })
+	serviceClientWait = 300 * time.Millisecond
+	digest := ownDigest(t)
+	fixture := startServiceFixtureHashing(t, []string{currentUserSID(t)}, func() (string, error) {
+		time.Sleep(3 * serviceClientWait)
+		return digest, nil
+	}, func() (windows.Handle, error) {
+		return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, windows.GetCurrentProcessId())
+	})
+	reply, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "start", Pipe: testVPNPipe})
+	if err != nil {
+		t.Fatal("the answer was lost:", err)
+	}
+	windows.CloseHandle(windows.Handle(reply.Handle))
+}
+
 // The helper's arguments come only from a pipe name of the broker's own form.
 func TestVPNServiceRejectsOtherPipeNames(t *testing.T) {
 	fixture := startServiceFixture(t, []string{currentUserSID(t)}, ownDigest(t))

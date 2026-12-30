@@ -408,6 +408,9 @@ func rejectBusyServiceClient(handle windows.Handle, track func(*os.File) (func()
 	}
 }
 
+// serviceClientWait bounds each side of the talk with a broker, not the work in between.
+var serviceClientWait = 5 * time.Second
+
 func answerServiceClient(handle windows.Handle, users []string, hooks vpnServiceHooks, limiter *serviceLimiter, track func(*os.File) (func(), bool)) {
 	pipe := os.NewFile(uintptr(handle), "elarni-vpn-service")
 	defer pipe.Close()
@@ -417,7 +420,7 @@ func answerServiceClient(handle windows.Handle, users []string, hooks vpnService
 	}
 	defer untrack()
 	// A stalled broker holds up its worker slot only briefly.
-	if pipe.SetDeadline(time.Now().Add(5*time.Second)) != nil {
+	if pipe.SetDeadline(time.Now().Add(serviceClientWait)) != nil {
 		return
 	}
 	var request serviceRequest
@@ -428,7 +431,8 @@ func answerServiceClient(handle windows.Handle, users []string, hooks vpnService
 	if child != 0 {
 		defer windows.CloseHandle(child)
 	}
-	if writeFrame(pipe, reply) != nil {
+	// On a slow disk the digests alone can take the first wait; the broker waits 15 s.
+	if pipe.SetDeadline(time.Now().Add(serviceClientWait)) != nil || writeFrame(pipe, reply) != nil {
 		if child != 0 {
 			windows.TerminateProcess(child, 1)
 		}

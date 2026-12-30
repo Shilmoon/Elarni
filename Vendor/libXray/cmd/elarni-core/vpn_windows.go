@@ -1218,6 +1218,12 @@ func (p *preStartGuard) finish() (installed bool, dnsErr error) {
 	return installed, dnsErr
 }
 
+// Tests replace these: they have no Wintun.
+var (
+	loadTunnelWintun = loadPinnedWintun
+	prepareAdapter   = tun.PrepareAdapter
+)
+
 // runVPNTunnel runs one tunnel. code 0 is a requested stop; ready says the tunnel
 // was up; fatal says this process cannot run another one.
 func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, commands <-chan vpnCommand, closed <-chan struct{}, guard *childGuard, held *heldAssets) (code int, ready, fatal bool) {
@@ -1266,13 +1272,24 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	wintun, err := bundledWintun()
 	if err == nil {
-		err = loadPinnedWintun(wintun)
+		err = loadTunnelWintun(wintun)
 	}
 	if err != nil {
 		return fail("wintun", err)
 	}
 	// Creating the adapter is the longest step of a first start and needs none of the work below.
-	tun.PrepareAdapter(adapter, share.WindowsAdapterDescription)
+	takeBack := prepareAdapter(adapter, share.WindowsAdapterDescription)
+	// A start that fails before its core takes the adapter leaves none. This runs after the core's stop
+	// and before the caller gives up the guard, whose claim covers every change to the machine.
+	defer func() {
+		done := make(chan struct{})
+		go func() { takeBack(); close(done) }()
+		select {
+		case <-done:
+		case <-awakeAfter(6 * time.Second): // as for the core's stop below
+			fatal = true
+		}
+	}()
 	if held.load(request) != nil {
 		return fail("assets", nil)
 	}

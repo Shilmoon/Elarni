@@ -1198,3 +1198,37 @@ func TestVPNSwitchWithAnUnwrittenFrameEndsTheTunnel(t *testing.T) {
 		}
 	}
 }
+
+// A start that fails while Wintun still creates the adapter waits for it and takes it back: only until
+// then does this helper hold the guard's claim.
+func TestFailedStartTakesTheAdapterBack(t *testing.T) {
+	previousLoad, previousPrepare := loadTunnelWintun, prepareAdapter
+	t.Cleanup(func() { loadTunnelWintun, prepareAdapter = previousLoad, previousPrepare })
+	loadTunnelWintun = func(string) error { return nil }
+	created, takenBack := make(chan struct{}), false
+	prepareAdapter = func(string, string) func() {
+		return func() { <-created; takenBack = true }
+	}
+	claim, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(claim)
+	// Geofiles this helper does not hold fail the start right after the adapter's creation began.
+	request := vpnCommand{vpnHandshake: vpnHandshake{AssetRevision: strings.Repeat("ab", 32), ReuseAssets: true}}
+	var answer bytes.Buffer
+	returned := make(chan bool, 1)
+	go func() {
+		_, _, fatal := runVPNTunnel(&answer, windows.CurrentProcess(), request, nil, nil, &childGuard{owner: claim}, &heldAssets{})
+		returned <- fatal
+	}()
+	select {
+	case <-returned:
+		t.Fatal("the start ended while its adapter was being created")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(created)
+	if fatal := <-returned; fatal || !takenBack || !strings.Contains(answer.String(), "vpn_assets_failed") {
+		t.Fatalf("fatal %v, taken back %v, answer %q", fatal, takenBack, answer.String())
+	}
+}

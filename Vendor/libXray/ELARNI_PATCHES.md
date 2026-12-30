@@ -566,7 +566,8 @@ or owns a tunnel through a privileged copy of itself.
   again. The adapter's name and GUID are fixed for each Windows session: Windows keeps a network
   profile for every adapter it sees, and another user's helper needs an adapter of its own. The
   geodata it holds is released from memory when a stopped VPN is not started again. It has the
-  adapter created while it checks the geodata and loads the core. Before it ends
+  adapter created while it checks the geodata and loads the core; a start that fails before the core
+  took it closes it before the guard's claim ends. Before it ends
   because the core no longer runs or its adapter is down, it sends the core's pending log lines.
   Test: `cmd/elarni-core/vpn_windows_test.go`.
 - `cmd/elarni-core/{dns_guard,dns_windows}.go`: WFP filters stop DNS and the protected routes from
@@ -600,7 +601,8 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/service_windows.go`: the ElarniVPN service starts this build's helper without a
   consent prompt for the accounts an administrator allowed. It serves only brokers of the same
   build. Its pipe refuses other accounts. It lets a broker in while it still hashes its own program,
-  and starts nothing before both digests are known and equal. Test:
+  and starts nothing before both digests are known and equal. A slow digest does not use up the time
+  to answer. Test:
   `cmd/elarni-core/service_windows_test.go`.
 - `cmd/elarni-core/recording_windows.go`: the VPN process may run as SYSTEM or another
   administrator, so it records into a folder in the helper's directory that only the user's account
