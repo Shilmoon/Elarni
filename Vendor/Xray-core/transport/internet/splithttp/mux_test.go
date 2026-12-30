@@ -175,7 +175,7 @@ func testDialReportsDownload(t *testing.T, mode string) {
 // Another dial can retire a connection before the session that got it starts running.
 func TestRetiredClientStaysUsableForTheSessionThatGotIt(t *testing.T) {
 	m := NewXmuxManager(&XmuxConfig{CMaxReuseTimes: &RangeConfig{From: 1, To: 1}}, func() XmuxConn {
-		return &DefaultDialerClient{client: &http.Client{}, dialUploadConn: func(context.Context) (gonet.Conn, error) {
+		return &DefaultDialerClient{client: &http.Client{}, open: new(atomic.Int32), dialUploadConn: func(context.Context) (gonet.Conn, error) {
 			ours, _ := gonet.Pipe()
 			return ours, nil
 		}}
@@ -272,34 +272,90 @@ func dialingManager() (*XmuxManager, *[]*atomic.Bool, *int) {
 	return m, &ups, &dials
 }
 
-// After a retirement the flow that found a connection missing paid for its handshake,
-// although a warm connection was free.
-func TestXmuxGivesNewFlowsAWarmConnectionWhileTheNextOneDials(t *testing.T) {
-	m, ups, dials := dialingManager()
-	warm := m.GetXmuxClient(context.Background())
-	(*ups)[0].Store(true)
-	if got := m.GetXmuxClient(context.Background()); got != warm || *dials != 1 {
-		t.Fatalf("the second flow got a cold connection (%d pre-dials)", *dials)
-	}
-	for range 10 {
-		if m.GetXmuxClient(context.Background()) != warm {
-			t.Fatal("a flow got the connection still doing its handshake")
+// A flow on its own takes the warm connection, as if the pool had no room: a connection dialed ahead for the next one
+// closed again when none came in time.
+func TestXmuxGivesAFlowOnItsOwnTheWarmConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, ups, dials := dialingManager()
+		warm := m.GetXmuxClient(context.Background())
+		(*ups)[0].Store(true)
+		for range 10 {
+			time.Sleep(together)
+			if m.GetXmuxClient(context.Background()) != warm {
+				t.Fatal("a flow on its own did not get the warm connection")
+			}
 		}
-	}
-	(*ups)[1].Store(true)
-	used := map[*XmuxClient]bool{}
-	for range 64 {
-		used[m.GetXmuxClient(context.Background())] = true
-	}
-	if len(used) != 2 || *dials != 1 {
-		t.Fatalf("flows used %d connections after %d pre-dials, want 2 after 1", len(used), *dials)
-	}
-	(*ups)[1].Store(false) // the early connection expired unused
-	for range 10 {
-		if m.GetXmuxClient(context.Background()) != warm {
-			t.Fatal("a flow got a connection that lost its early handshake while a warm one was free")
+		if len(*ups) != 1 || *dials != 0 {
+			t.Errorf("%d connections and %d dialed ahead, want 1 and 0", len(*ups), *dials)
 		}
-	}
+	})
+}
+
+// Eight downloads that started together all went to the one warm connection, and shared its congestion window. Only
+// one waits for the handshake of another: the files of a page start together too.
+func TestXmuxOpensAnotherConnectionForFlowsThatStartTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, ups, dials := dialingManager()
+		warm := m.GetXmuxClient(context.Background())
+		(*ups)[0].Store(true)
+		time.Sleep(time.Second)
+		for i := range 8 {
+			if other := m.GetXmuxClient(context.Background()) != warm; other != (i == 1) {
+				t.Errorf("flow %d waits for a handshake: %v", i, other)
+			}
+		}
+		(*ups)[1].Store(true)
+		used := map[*XmuxClient]bool{}
+		for range 64 {
+			used[m.GetXmuxClient(context.Background())] = true
+		}
+		if len(used) != 2 || len(*ups) != 2 || *dials != 0 {
+			t.Errorf("flows use %d of %d connections, %d dialed ahead, want 2, 2 and 0", len(used), len(*ups), *dials)
+		}
+		// Idle, the second connection closed. The next flows that start together open it again.
+		(*ups)[1].Store(false)
+		time.Sleep(time.Second)
+		others := 0
+		for range 8 {
+			if m.GetXmuxClient(context.Background()) != warm {
+				others++
+			}
+		}
+		if others != 1 || len(*ups) != 2 {
+			t.Errorf("%d of 8 flows opened the closed connection again, %d connections, want 1 and 2", others, len(*ups))
+		}
+	})
+}
+
+// A censor may block new connections and leave the open ones: not one flow of every page may hang.
+func TestXmuxTriesAConnectionThatDoesNotComeUpOnceAMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, ups, _ := dialingManager()
+		warm := m.GetXmuxClient(context.Background())
+		(*ups)[0].Store(true)
+		others := func() (n int) {
+			for range 8 {
+				if m.GetXmuxClient(context.Background()) != warm {
+					n++
+				}
+			}
+			return n
+		}
+		time.Sleep(time.Second)
+		if n := others(); n != 1 {
+			t.Fatalf("%d of 8 flows tried a second connection, want 1", n)
+		}
+		for range 59 {
+			time.Sleep(time.Second)
+			if n := others(); n != 0 {
+				t.Fatalf("%d of 8 flows got the connection that did not come up", n)
+			}
+		}
+		time.Sleep(time.Second)
+		if n := others(); n != 1 {
+			t.Errorf("%d of 8 flows tried again after a minute, want 1", n)
+		}
+	})
 }
 
 // A new connection is quicker than a warm one queued behind a download, and a connection

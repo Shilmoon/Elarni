@@ -815,6 +815,11 @@ and a path that ends with `/` for the whole folder.
   window, queued at the server in front of a call or game, would delay it by seconds. The test runs
   on an emulated line of 20 Mbps and 50 ms, whose emulator the latency harness shares. Test:
   `transport/internet/splithttp/{realtime,line}_test.go`.
+- `transport/internet/splithttp/mux.go`: of several streams that start within 250 ms of each other the
+  second one opens another connection, as far as `maxConnections` allows, instead of all sharing the
+  congestion window of the warm one. A stream on its own takes the warm connection and none is dialed
+  ahead for it: that one closed unused after 2 s. A connection that does not come up is tried once a
+  minute. Test: `transport/internet/splithttp/{mux,rotation}_test.go`.
 - `transport/internet/splithttp/dialer.go`: a handshake that may end in HTTP/2, by configuration or
   by the server's ALPN, is hedged with a second one after 1 s, as all requests of a client wait for
   the same connection attempt.
