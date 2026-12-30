@@ -8182,6 +8182,164 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
   }
 
+  /// A proxy test of many servers saves its answers together, not the whole catalog for each: what was measured is still
+  /// saved a second later when the app is ended, and at once when it leaves the screen or the test is cancelled.
+  func testServerTestSavesItsAnswersTogether() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    try await model.importInput((0..<40).map { "socks://s\($0).example.com:1080#Batch%20\($0)" }.joined(separator: "\n"))
+    let store = try XCTUnwrap(model.store)
+    func saved() throws -> Int {
+      let root = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(fixture.dir.appendingPathComponent("subscriptions-v1.json"))) as? [String: Any])
+      return (root["subscriptions"] as? [[String: Any]] ?? []).flatMap { $0["nodes"] as? [[String: Any]] ?? [] }.filter { $0["lastSuccessAt"] != nil }.count
+    }
+    var asked = 0, answered = 30
+    model.probeReplyOverride = { _ in
+      asked += 1
+      let place = asked
+      while place > answered { try await Task.sleep(for: .milliseconds(5)) }
+      return ["delay": 10]
+    }
+    func wait(_ what: String, until done: () throws -> Bool) async throws {
+      let started = ProcessInfo.processInfo.systemUptime
+      while try !done() {
+        guard ProcessInfo.processInfo.systemUptime - started < 5 else { return XCTFail(what) }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+    }
+    let before = store.catalogRevision
+    model.testServers(model.nodes)
+    try await wait("the first answers did not come") { model.probes.count == 30 }
+    XCTAssertLessThanOrEqual(store.catalogRevision - before, 3, "each answer saved the catalog")
+    try await wait("an ended app loses its answers") { try saved() == 30 }
+    XCTAssertEqual(model.testingIDs.count, 10)
+    answered = 35
+    try await wait("the next answers did not come") { model.probes.count == 35 }
+    model.setForeground(false)
+    XCTAssertEqual(try saved(), 35, "leaving the screen lost answers")
+    try await wait("the test did not end") { !model.busy && model.testingIDs.isEmpty }
+    asked = 0; answered = 5
+    model.testServers(Array(model.nodes.suffix(5)))
+    try await wait("the last answers did not come") { model.probes.count == 40 && !model.busy && model.testingIDs.isEmpty }
+    XCTAssertEqual(try saved(), 40, "a finished test left answers unsaved")
+    XCTAssertEqual(model.nodes.filter { $0.lastSuccess != nil && $0.successCurrent }.count, 40, "the list does not show them")
+  }
+
+  /// An answer whose save failed waits for the next save, which must not put it over a newer one saved meanwhile.
+  func testALateSaveKeepsANewerAnswer() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    try await model.importInput("socks://late.example.com:1080#Late")
+    let node = try XCTUnwrap(model.nodes.first)
+    model.probeReplyOverride = { _ in ["delay": 10, "exit": ["ip": "192.0.2.1", "country": "NL"]] }
+    func wait(_ what: String, until done: () -> Bool) async throws {
+      let started = ProcessInfo.processInfo.systemUptime
+      while !done() {
+        guard ProcessInfo.processInfo.systemUptime - started < 5 else { return XCTFail(what) }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+    }
+    func allowWrites(_ allowed: Bool) throws {
+      try FileManager.default.setAttributes([.posixPermissions: allowed ? 0o755 : 0o555], ofItemAtPath: fixture.dir.path)
+    }
+    defer { try? allowWrites(true) }
+    try allowWrites(false)
+    model.testServers([node])
+    try await wait("the test did not end") { model.probes.count == 1 && !model.busy && model.testingIDs.isEmpty }
+    try allowWrites(true)
+    model.reload()
+    XCTAssertNil(model.nodes.first?.lastSuccess, "the save did not fail")
+    try await Task.sleep(for: .milliseconds(20))
+    let newer = Date()
+    model.checkExit(node)
+    try await wait("the single check did not end") { model.exits[node.id] != nil && !model.busy }
+    model.setForeground(false)
+    model.reload()
+    XCTAssertGreaterThanOrEqual(try XCTUnwrap(model.nodes.first?.lastSuccess), newer, "an older answer replaced a newer one")
+  }
+
+  /// Servers that do not answer a TCP test hold their places for a second, not for the whole timeout: the others are tested
+  /// meanwhile, never more than 96 at once, and the dead ones still get their full time.
+  func testDeadServersGiveTheirPlacesAway() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    var sockets: [Int32] = []; defer { sockets.forEach { Darwin.close($0) } }
+    func listener(_ backlog: Int32) throws -> UInt16 {
+      let fd = socket(AF_INET, SOCK_STREAM, 0); sockets.append(fd)
+      var address = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+      address.sin_len = UInt8(length); address.sin_family = sa_family_t(AF_INET); address.sin_addr.s_addr = inet_addr("127.0.0.1")
+      let bound = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0 }
+      }
+      guard bound, listen(fd, backlog) == 0 else { throw DarwinNetworkProbe.Failure.socketFailed }
+      return UInt16(bigEndian: address.sin_port)
+    }
+    // A full backlog answers no further connection.
+    let alive = try listener(128), dead = try listener(1)
+    for _ in 0..<4 {
+      let fd = socket(AF_INET, SOCK_STREAM, 0); sockets.append(fd)
+      _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+      var address = sockaddr_in(); address.sin_len = 16; address.sin_family = sa_family_t(AF_INET)
+      address.sin_port = dead.bigEndian; address.sin_addr.s_addr = inet_addr("127.0.0.1")
+      _ = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, 16) } }
+    }
+    // 60 dead, 60 alive, 40 dead and a last one alive, which has to wait: 96 dead ones are being tested.
+    let ports = Array(repeating: dead, count: 60) + Array(repeating: alive, count: 60) + Array(repeating: dead, count: 40) + [alive]
+    try await model.importInput(ports.enumerated().map {
+      String(format: "vless://11111111-1111-1111-1111-%012x@127.0.0.1:%d?security=tls&sni=p%d.example.com#Place%%20%d", $0, Int($1), $0, $0)
+    }.joined(separator: "\n"))
+    var preferences = model.preferences
+    preferences.probeMode = "tcp"; preferences.probeTimeout = 4
+    try model.savePreferences(preferences)
+    // The simulator has one loopback address, so each server gets a key of its own in its place.
+    let servers = model.nodes.enumerated().map { index, node in
+      var raw = node.raw
+      raw["probeKeys"] = ["address-\(index)"]; raw["probeAddressKeys"] = ["address-\(index)"]
+      return ServerNode(raw: raw, subscriptionID: node.subscriptionID)
+    }
+    XCTAssertEqual(servers.count, 161)
+    func measured() -> Int { model.probes.values.filter { $0.milliseconds != nil }.count }
+    let started = ProcessInfo.processInfo.systemUptime
+    model.testServers(servers)
+    var before = 0
+    while model.probes.count == measured(), ProcessInfo.processInfo.systemUptime - started < 10 {
+      before = measured()
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - started, 3.9, "a dead server was given up before its time")
+    XCTAssertEqual(before, 60, "servers measured while the first dead ones had their time")
+    while model.busy || !model.testingIDs.isEmpty, ProcessInfo.processInfo.systemUptime - started < 20 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(measured(), 61)
+    XCTAssertEqual(model.probes.values.filter { $0.serverFailure }.count, 100)
+  }
+
+  /// The core refuses a 33rd proxy test at once, which would show a working server as failed.
+  func testProxyTestsStayWithinTheCoresLimit() async throws {
+    let prepared = (0..<33).map { _ in UUID().uuidString.lowercased() }
+    let admitted = prepared.filter { (try? NativeAPI.invoke("prepareProbe", ["operationId": $0, "timeout": 5])) != nil }
+    for id in admitted { _ = try NativeAPI.invoke("releaseProbe", ["operationId": id]) }
+    XCTAssertEqual(admitted.count, 32)
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    try await model.importInput((0..<40).map { "socks://p\($0).example.com:1080#Place%20\($0)" }.joined(separator: "\n"))
+    var running = 0, most = 0
+    model.probeReplyOverride = { _ in
+      running += 1; most = max(most, running)
+      defer { running -= 1 }
+      try await Task.sleep(for: .milliseconds(1500))
+      return ["delay": 10]
+    }
+    model.testServers(model.nodes)
+    let started = ProcessInfo.processInfo.systemUptime
+    while model.probes.count < 40, ProcessInfo.processInfo.systemUptime - started < 15 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(most, 32)
+    XCTAssertEqual(model.probes.values.filter { $0.milliseconds != nil }.count, 40)
+  }
+
   /// TCP tests send no TLS name, so servers of one name are tested together; proxy tests of them stay 0.5 s apart.
   func testTCPTestsOfOneNameStartTogether() async throws {
     let model = IOSAppModel()
@@ -10564,6 +10722,25 @@ final class ElarniTests: XCTestCase {
     }
     tunnel.session.livePolicyHandler = { core.reply($0) }
     await model.readLivePolicy()
+
+    // The same answer, or the same failure, every two seconds redraws no screen that shows the groups; another does.
+    let reads: [(name: String, handler: ([String: Any]) -> [String: Any]?, redraws: Bool)] = [
+      ("the same groups", { core.reply($0) }, false),
+      ("groups that cannot be read", { _ in malformed }, true),
+      ("the same failure", { _ in malformed }, false),
+      ("the groups again", { core.reply($0) }, true),
+      ("another server", { core.groups[0].active = 1; core.sequence += 1; return core.reply($0) }, true),
+      ("the first server", { core.groups[0].active = 0; core.sequence += 1; return core.reply($0) }, true),
+    ]
+    for (name, handler, redraws) in reads {
+      let redrawn = expectation(description: "\(name): a view of the groups is redrawn")
+      redrawn.isInverted = !redraws
+      withObservationTracking { _ = model.livePolicy } onChange: { redrawn.fulfill() }
+      tunnel.session.livePolicyHandler = handler
+      await model.readLivePolicy()
+      await fulfillment(of: [redrawn], timeout: 0.05)
+    }
+    tunnel.session.livePolicyHandler = { core.reply($0) }
 
     // 2. Live selectPolicyMember: zero tunnel switches/restarts, repeated request, conflict, lost reply, compensation.
     try await select("m-b", generation: 1, requestID: "ios-req-1")

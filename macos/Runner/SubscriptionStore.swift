@@ -288,14 +288,20 @@ struct SubscriptionSecretAccess {
 @MainActor
 final class SubscriptionStore {
   private static let service = SubscriptionSecretAccess.service
-  private static let maxFeedBytes = 4 * 1024 * 1024
+  private nonisolated static let maxFeedBytes = 4 * 1024 * 1024
   /// The refusals of shareLinks, which the macOS window recognises to word them in its language.
   static let sharingDisabledMessage = "This provider has disabled sharing."
   static let noShareLinkSuffix = " has no share link. Share it from its own page."
 
-  private var catalog: SubscriptionCatalog
+  private var catalog: SubscriptionCatalog { didSet { shownChanges &+= 1 } }
+  /// Moves with everything of this store that `snapshot()` shows.
+  private var shownChanges: UInt64 = 0
+  private let instance = UUID().uuidString
+  /// Names what `snapshot()` shows: while it stays, so does the snapshot. Take it before the snapshot it is sent with: a
+  /// Keychain that could not be read meanwhile moves it, so that the next one is asked for again.
+  var snapshotKey: String { "\(instance) \(shownChanges) \(routing.changes) \(autoUpdateInterval()) \(previewContext())" }
   // A join or restore must not replace edits saved while the helper was running.
-  private var catalogRevision: UInt64 = 0
+  private(set) var catalogRevision: UInt64 = 0
   // Tracks durable catalog edits that can invalidate an in-flight refresh candidate
   // (excluding concurrent selection/metadata updates explicitly merged at publication): those of
   // the whole catalog, and those of one subscription, which leave the others' candidates valid.
@@ -306,6 +312,8 @@ final class SubscriptionStore {
   private let catalogURL: URL
   private var refreshTasks: [String: [(id: UUID, scheduled: Bool, task: Task<SubscriptionOperationResult, Error>)]] = [:]
   private var refreshGenerations: [String: UUID] = [:]
+  // Refreshes that merged the stored links and wait to publish: an account page teaches these subscriptions no links.
+  private var mergedRefreshes: [String: UUID] = [:]
   private let transactionURL: URL
   private var transaction: RefreshTransaction?
   /// The last restore's shown server IDs, from the backup's to the new ones, and from each server of the
@@ -579,6 +587,7 @@ final class SubscriptionStore {
       }
     }
     needsServerRoutingBackfill = pending
+    if pending { shownChanges &+= 1 }
     if changed {
       try? saveCatalog(affectsRefreshMerge: false)
     }
@@ -643,7 +652,7 @@ final class SubscriptionStore {
       // The core reads the servers of a text that is no subscription or routing profile.
       let envelope = try await coreReplies([importRequest(Data(text.utf8))])[0]
       guard let envelope, envelope["success"] as? Bool == true, let imported = envelope["data"] as? [String: Any] else {
-        _ = try Self.unwrapCapabilityRefusal { try importedFeed(envelope) }
+        _ = try Self.unwrapCapabilityRefusal { try importedFeed(envelope, groupCap: trustedPolicyGroupImportVersion) }
         throw SubscriptionError.invalidFeed
       }
       payload["profiles"] = imported["profiles"]
@@ -689,12 +698,19 @@ final class SubscriptionStore {
     if index == nil && nodes.count == imported.nodes.count { return try registerSource(data, local: true) }
     // The refresh reads every server back as a restore does; one it would refuse must not cost the group its
     // current source, which the join replaces.
-    for result in try await parseBackupNodes(nodes) { _ = try result.get() }
+    let groupCap = trustedPolicyGroupImportVersion
+    let read = try await parseBackupNodes(nodes).map { try $0.get() }
     guard transaction == nil, !runtimeReconciliationRequired, catalogRevision == revision else {
       throw SubscriptionError.invalidState
     }
-    return try joinSource(nodes, imported: imported, into: index)
+    let id = try joinSource(nodes, imported: imported, into: index)
+    joined = catalog.subscriptions.first { $0.id == id }.map { ($0.sourceRef, groupCap, read) }
+    return id
   }
+
+  /// The servers of the last join, as the core read them: the refresh that publishes its source, which no other join
+  /// writes under the same `ref`, does not have them read a second time.
+  private var joined: (ref: String, groupCap: Int, nodes: [ParsedNode])?
 
   private func joinSource(_ nodes: [[String: Any]], imported: ParsedImport, into index: Int?) throws -> String {
     let source = try JSONSerialization.data(withJSONObject: ["elarniLocalNodes": nodes,
@@ -879,7 +895,10 @@ final class SubscriptionStore {
          let container = try? JSONSerialization.jsonObject(with: fetched.data) as? [String: Any],
          let nodes = container["elarniLocalNodes"] as? [[String: Any]] {
         // shortcut: a joined local import forgets the provider DNS notice; carry it in the container if local groups need it.
-        imported = ImportedFeed(nodes: try await parseBackupNodes(nodes).map { try $0.get() },
+        let read = joined
+        joined = nil
+        let kept = read?.ref == catalog.subscriptions[fetchedIndex].sourceRef && read?.groupCap == trustedPolicyGroupImportVersion
+        imported = ImportedFeed(nodes: try kept ? read!.nodes : await parseBackupNodes(nodes).map { try $0.get() },
           directives: container["elarniDirectives"] as? [String] ?? [],
           importSkippedCount: container["elarniSkippedCount"] as? Int ?? 0,
           importSkippedKinds: (container["elarniSkippedKinds"] as? String ?? "").components(separatedBy: ", ").filter { !$0.isEmpty })
@@ -892,9 +911,7 @@ final class SubscriptionStore {
         try saveCatalog(affectsRefreshMerge: false, bumpCoordinated: false)
       }
       // The core's work suspended the refresh; it goes on only while it is still the current one.
-      let index = try requireRefresh(id, generation)
-      let expectedRevision = editRevision(subscriptionID: id)
-      let old = catalog.subscriptions[index]
+      _ = try requireRefresh(id, generation)
       var metadata: ProviderMetadata
       if let provider = imported.provider {
         metadata = ProviderMetadata(provider: provider)
@@ -910,24 +927,8 @@ final class SubscriptionStore {
       if imported.nodes.isEmpty && imported.refused.isEmpty && imported.notices.isEmpty {
         throw SubscriptionError.noSupportedNodes
       }
-      let stored = providerLinks(old)
-      var links = ProviderLinks()
-      if old.isLocal != true { links.urls["source"] = fetched.finalURL.absoluteString }
-      for key in ["support", "account", "banner"] {
-        if let link = (imported.provider?["links"] as? [String: Any])?[key] as? String { links.urls[key] = link }
-      }
-      var approvedChain = fetched.unsafeTargetChain
-      if let migrated = imported.newSourceURL {
-        // A moved subscription names its own formats again.
-        links.urls["refresh"] = migrated
-        approvedChain = []
-      } else if let current = stored.urls["refresh"] {
-        links.urls["refresh"] = current
-      }
-      // Kept with the other provider URLs in the links secret: it carries the subscription token.
-      if let fallback = (requestedFormat == "source" ? imported.fallbackURL : nil) ?? stored.urls["fallback"] {
-        links.urls["fallback"] = fallback
-      }
+      // A moved subscription names its own formats again.
+      let approvedChain = imported.newSourceURL == nil ? fetched.unsafeTargetChain : []
       let providerRouting = selectedRoutingContent(imported.provider.map { $0["routing"] as? [String] ?? [] }
         ?? Self.containerRouting(imported.directives))
       if providerRouting.refused, metadata.directiveNotice == nil {
@@ -936,15 +937,46 @@ final class SubscriptionStore {
       let routingContent = providerRouting.content
       if let routingContent { _ = try routing.stageProvider(routingContent, subscriptionID: id) }
       let reads = SecretReads()
-      var replacement = try buildReplacement(old: old, parsed: imported.nodes, metadata: metadata, links: links, reads: reads,
+      var old: SubscriptionRecord, stored: ProviderLinks, expectedRevision: UInt64, merged: MergedFeed
+      // The merge runs off the main actor; servers that were edited meanwhile are merged again.
+      repeat {
+        let index = try requireRefresh(id, generation)
+        expectedRevision = editRevision(subscriptionID: id)
+        old = catalog.subscriptions[index]
+        stored = providerLinks(old)
+        var links = ProviderLinks()
+        if old.isLocal != true { links.urls["source"] = fetched.finalURL.absoluteString }
+        for key in ["support", "account", "banner"] {
+          if let link = (imported.provider?["links"] as? [String: Any])?[key] as? String { links.urls[key] = link }
+        }
+        if let current = imported.newSourceURL ?? stored.urls["refresh"] { links.urls["refresh"] = current }
+        // Kept with the other provider URLs in the links secret: it carries the subscription token.
+        if let fallback = (requestedFormat == "source" ? imported.fallbackURL : nil) ?? stored.urls["fallback"] {
+          links.urls["fallback"] = fallback
+        }
+        let work = try await mergeWork(old: old, parsed: imported.nodes, metadata: metadata, links: links, notices: imported.notices,
+          merge: MergeInput(refused: imported.refused, skippedCount: imported.importSkippedCount,
+            skippedKinds: imported.importSkippedKinds, explicitImport: explicit, reserve: imported.reserve,
+            providerHideURL: metadata.hideURL == true, previousHideURL: old.metadata?.hideURL == true,
+            previousFormatLinks: stored.urls, feedFormatLinks: fetched.formatLinks, migratedURL: imported.newSourceURL), reads: reads)
+        merged = try await away { try self.merged(work) }
+        _ = try requireRefresh(id, generation)
+      } while editRevision(subscriptionID: id) != expectedRevision
+      mergedRefreshes[id] = generation
+      defer { if mergedRefreshes[id] == generation { mergedRefreshes.removeValue(forKey: id) } }
+      for (ref, secret) in merged.secrets {
+        try storeSecret(secret, ref: ref)
+        newRefs.append(ref)
+        reads.secrets[ref] = secret
+        await Task.yield()
+        _ = try requireRefresh(id, generation)
+      }
+      let index = try requireRefresh(id, generation)
+      var replacement = try buildReplacement(old: old, parsed: imported.nodes, metadata: metadata, links: merged.links,
         title: old.isLocal == true ? "Local profiles" : imported.provider?["title"] as? String,
         // A source that never refreshed has a placeholder, not a provider's title.
         previousTitle: old.lastSuccessfulFetch == nil ? nil : old.providerName,
-        finalURL: fetched.finalURL, notices: imported.notices,
-        merge: MergeInput(refused: imported.refused, skippedCount: imported.importSkippedCount,
-          skippedKinds: imported.importSkippedKinds, explicitImport: explicit, reserve: imported.reserve,
-          providerHideURL: metadata.hideURL == true, previousHideURL: old.metadata?.hideURL == true,
-          previousFormatLinks: stored.urls, feedFormatLinks: fetched.formatLinks, migratedURL: imported.newSourceURL))
+        finalURL: fetched.finalURL, notices: imported.notices, merged: merged)
       replacement.record.preferredFormat = imported.newSourceURL == nil ? requestedFormat : "source"
       if let migrated = imported.newSourceURL, let left = try? validatedURL(stored.urls["refresh"] ?? sourceText),
          let moved = try? RoutingDomainDecoder.request("subscriptionMove", payload: [
@@ -954,7 +986,7 @@ final class SubscriptionStore {
       }
       replacement.record.perApp = ProviderPerApp(imported.provider?["perApp"])
       replacement.record.isLocal = old.isLocal
-      newRefs = replacement.newSecretRefs
+      newRefs += replacement.newSecretRefs
       let succeededAt = now()
       let succeeded = try scheduleReply("success", replacement.record, ["jitter": min(1, max(0, jitter()))], at: succeededAt)
       replacement.record.refreshSchedule = refreshSchedule(succeeded, category: nil, at: succeededAt)
@@ -1020,11 +1052,15 @@ final class SubscriptionStore {
         warning: warning
       )
     } catch {
-      // If rollback is incomplete, retain candidate secrets for conservative recovery.
-      if transaction == nil {
-        let retained = Set(catalog.subscriptions.flatMap {
+      // An open journal keeps what it names: this refresh's own after an incomplete rollback, or, from another change,
+      // the catalog its rollback brings back.
+      let journal = try? transaction.map {
+        (refs: $0.candidateSecretRefs, prior: try JSONDecoder().decode(SubscriptionCatalog.self, from: $0.subscriptions))
+      }
+      if transaction == nil || journal != nil {
+        let retained = Set((catalog.subscriptions + (journal?.prior.subscriptions ?? [])).flatMap {
           $0.allNodes.map(\.outboundRef) + ($0.retiredSecretRefs ?? []) + [$0.finalURLRef].compactMap { $0 }
-        }).union(activeSnapshotSecretRefs())
+        }).union(activeSnapshotSecretRefs()).union(journal?.refs ?? [])
         newRefs.filter { !retained.contains($0) }.forEach(deleteSecret)
       }
       if error is CancellationError { throw error }
@@ -1997,7 +2033,8 @@ final class SubscriptionStore {
 
   /// Keeps what `page` taught its subscription (D-4, D-9b): the format links it names replace the stored ones (N-1),
   /// and a URL it hides stays hidden. Never the account's status, last visit or usage. Nothing when the subscription
-  /// moved to another source since, a publication is open, or nothing is new; true when the catalog changed.
+  /// moved to another source since, a publication is open, or nothing is new; true when the catalog changed. A refresh
+  /// about to publish keeps its own links: the page teaches them the next time.
   func learn(from page: SubscriptionAccountPage) throws -> Bool {
     guard let update = accountPageUpdate(page) else { return false }
     let previous = catalog
@@ -2019,6 +2056,8 @@ final class SubscriptionStore {
       if let newRef { deleteSecret(newRef) }
       throw error
     }
+    // A refresh in flight merges again: it would put the old links back.
+    if newRef != nil { subscriptionEditRevisions[page.subscriptionID, default: 0] &+= 1 }
     // No journal names the old links: a refresh in flight retires them again, which deletes nothing.
     if newRef != nil, let old = previous.subscriptions[update.index].finalURLRef { deleteSecret(old) }
     return true
@@ -2032,7 +2071,7 @@ final class SubscriptionStore {
     let record = catalog.subscriptions[index]
     let stored = providerLinks(record)
     var links = stored
-    if let formats = page.info["formatLinks"] as? [String: String], !formats.isEmpty {
+    if mergedRefreshes[page.subscriptionID] == nil, let formats = page.info["formatLinks"] as? [String: String], !formats.isEmpty {
       let activeFormat = record.preferredFormat ?? "source"
       for format in ["raw", "json", "clash"] {
         if let link = formats[format] { links.urls[format] = link }
@@ -2057,12 +2096,12 @@ final class SubscriptionStore {
   }
 
   func configurationRevision(nodeID: String) throws -> String {
-    guard let node = catalog.subscriptions.flatMap(\.nodes).first(where: { $0.id == nodeID }) else { throw SubscriptionError.notFound }
-    return try nodeRevision(node)
-  }
-
-  private func nodeRevision(_ node: SubscriptionNode) throws -> String {
-    try nodeRevision(node, scope: revisionScope(subscriptionID: subscriptionID(nodeID: node.id), context: previewContext()))
+    // A server test asks this several times for each server: nothing here copies the servers.
+    for record in catalog.subscriptions {
+      guard let index = record.nodes.firstIndex(where: { $0.id == nodeID }) else { continue }
+      return try nodeRevision(record.nodes[index], scope: revisionScope(subscriptionID: record.id, context: previewContext()))
+    }
+    throw SubscriptionError.notFound
   }
 
   /// What a server's revision covers besides the server, the same for every server of a subscription:
@@ -2125,9 +2164,9 @@ final class SubscriptionStore {
   }
   private var revisions: [String: (key: String, value: String)] = [:]
   /// Facts of servers whose record holds none, by secret: a changed config always gets a new one.
-  private var olderNodeFacts: [String: PolicyNodeFacts] = [:]
+  private var olderNodeFacts: [String: PolicyNodeFacts] = [:] { didSet { shownChanges &+= 1 } }
   /// Secrets the Keychain was found to have lost, so that a snapshot names their servers without asking it.
-  private var lostSecrets: Set<String> = []
+  private var lostSecrets: Set<String> = [] { didSet { shownChanges &+= 1 } }
 
   func recordSuccess(nodeID: String, revision: String, session: String? = nil) throws {
     guard try configurationRevision(nodeID: nodeID) == revision else { return }
@@ -2137,6 +2176,32 @@ final class SubscriptionStore {
       $0.lastSuccessRevision = revision
       $0.lastSuccessSession = session
     }
+  }
+
+  /// `recordSuccess` for the answers of a test of many servers, in one save of the catalog.
+  func recordSuccesses(_ answers: [(nodeID: String, revision: String, at: Date)]) throws {
+    var places: [String: (subscription: Int, node: Int)] = [:]
+    for (index, record) in catalog.subscriptions.enumerated() {
+      for (position, node) in record.nodes.enumerated() { places[node.id] = (index, position) }
+    }
+    let previous = catalog, context = previewContext()
+    var scopes: [Int: RevisionScope] = [:], changed = Set<Int>()
+    for answer in answers {
+      guard let place = places[answer.nodeID] else { continue }
+      let node = catalog.subscriptions[place.subscription].nodes[place.node]
+      let scope = try scopes[place.subscription]
+        ?? revisionScope(subscriptionID: catalog.subscriptions[place.subscription].id, context: context)
+      scopes[place.subscription] = scope
+      guard try nodeRevision(node, scope: scope) == answer.revision else { continue }
+      catalog.subscriptions[place.subscription].nodes[place.node].lastSuccessAt = answer.at
+      catalog.subscriptions[place.subscription].nodes[place.node].lastSuccessRevision = answer.revision
+      catalog.subscriptions[place.subscription].nodes[place.node].lastSuccessSession = nil
+      changed.insert(place.subscription)
+    }
+    guard !changed.isEmpty else { return }
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
+    // A refresh under way of another subscription goes on.
+    for index in changed { subscriptionEditRevisions[catalog.subscriptions[index].id, default: 0] &+= 1 }
   }
 
   /// The compile of a stored server, nil for a Telegram proxy, which has none.
@@ -2653,7 +2718,7 @@ final class SubscriptionStore {
       switch answer.item {
       case .failure(let error): throw error
       case .telegram(let value):
-        telegram[index] = try checkedTelegramURL(value, Self.unwrapCapabilityRefusal { try summary(importedFeed(answer.reply)) }.nodes).absoluteString
+        telegram[index] = try checkedTelegramURL(value, Self.unwrapCapabilityRefusal { try summary(importedFeed(answer.reply, groupCap: trustedPolicyGroupImportVersion)) }.nodes).absoluteString
       case .convert, .refuse: continue
       }
     }
@@ -2790,33 +2855,39 @@ final class SubscriptionStore {
   /// Backup-shaped servers read back as a restore reads them, each result at its server's place. The core reads them
   /// all together, so a group of hundreds starts one helper on the Mac.
   private func parseBackupNodes(_ nodes: [[String: Any]]) async throws -> [Result<ParsedNode, Error>] {
-    var requests: [SubscriptionFeedFetcher.CoreRequest] = []
-    let prepared: [Result<(name: String, choices: [String: String]), Error>] = nodes.map { node in
-      Result {
-        guard let config = node["config"] as? [String: Any], let format = node["format"] as? String,
-              let name = node["name"] as? String else { throw SubscriptionError.invalidFeed }
-        let content = format == "telegram" ? Data((config["url"] as? String ?? "").utf8) :
-          try JSONSerialization.data(withJSONObject: config)
-        requests.append(try importRequest(content))
-        return (name, node["groupOverrides"] as? [String: String] ?? [:])
+    let groupCap = trustedPolicyGroupImportVersion
+    let (prepared, requests) = try await away {
+      var requests: [SubscriptionFeedFetcher.CoreRequest] = []
+      let prepared: [Result<(name: String, choices: [String: String]), Error>] = nodes.map { node in
+        Result {
+          guard let config = node["config"] as? [String: Any], let format = node["format"] as? String,
+                let name = node["name"] as? String else { throw SubscriptionError.invalidFeed }
+          let content = format == "telegram" ? Data((config["url"] as? String ?? "").utf8) :
+            try JSONSerialization.data(withJSONObject: config)
+          requests.append(try self.importRequest(content, groupCap: groupCap))
+          return (name, node["groupOverrides"] as? [String: String] ?? [:])
+        }
       }
+      return (prepared, requests)
     }
     var replies: [[String: Any]?] = []
     if !requests.isEmpty { replies = try await coreReplies(requests) }
-    var next = replies.makeIterator()
-    return prepared.map { item in
-      Result {
-        let (name, choices) = try item.get()
-        let parsed = try Self.unwrapCapabilityRefusal { try summary(importedFeed(next.next() ?? nil)) }.nodes
-        guard parsed.count == 1 else { throw SubscriptionError.invalidFeed }
-        var result = ParsedNode(name: try storedName(name), protocolName: parsed[0].protocolName,
-          transport: parsed[0].transport, security: parsed[0].security, outbound: parsed[0].outbound,
-          format: parsed[0].format, groups: parsed[0].groups, serverRouting: parsed[0].serverRouting)
-        guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
-          throw SubscriptionError.invalidFeed
+    return try await away {
+      var next = replies.makeIterator()
+      return prepared.map { item in
+        Result {
+          let (name, choices) = try item.get()
+          let parsed = try Self.unwrapCapabilityRefusal { try self.summary(self.importedFeed(next.next() ?? nil, groupCap: groupCap)) }.nodes
+          guard parsed.count == 1 else { throw SubscriptionError.invalidFeed }
+          var result = ParsedNode(name: try self.storedName(name), protocolName: parsed[0].protocolName,
+            transport: parsed[0].transport, security: parsed[0].security, outbound: parsed[0].outbound,
+            format: parsed[0].format, groups: parsed[0].groups, serverRouting: parsed[0].serverRouting)
+          guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
+            throw SubscriptionError.invalidFeed
+          }
+          if !choices.isEmpty { result = try self.applyingGroups(result, selections: choices, groupCap: groupCap) }
+          return result
         }
-        if !choices.isEmpty { result = try applyingGroups(result, selections: choices) }
-        return result
       }
     }
   }
@@ -3315,250 +3386,279 @@ final class SubscriptionStore {
     try? saveCatalog(bumpCoordinated: false)
   }
 
-  /// The record a refresh (`merge` set) or a group choice (`merge` nil, every server keeps its place and ID)
-  /// publishes. A refresh pairs its servers through `subscriptionMerge` and plans user-field preservation,
-  /// revision retention, provider metadata, format links, and selection handover through `catalogMutation` (`refreshPlan`).
+  /// What a refresh's merge needs, read on the main actor. `secrets` lacks those the Keychain no longer has.
+  private struct MergeWork {
+    let old: SubscriptionRecord, parsed: [ParsedNode], metadata: ProviderMetadata, links: ProviderLinks, notices: [String]
+    let merge: MergeInput, secrets: [String: Data], recovery: (enabled: Bool, nodeIDs: [String]), eligible: [String]
+    let anchor, selected: String?
+    let revision, groupCap: Int, now: Date
+  }
+
+  /// A merged feed. Its new `secrets` are not stored yet.
+  private struct MergedFeed {
+    var nodes: [SubscriptionNode] = [], hidden: [SubscriptionNode] = [], secrets: [(ref: String, data: Data)] = []
+    var metadata: ProviderMetadata, links: ProviderLinks, decision: MergeDecision? = nil
+    var positionIDs: [String], reserve: [String: [Int]]? = nil
+  }
+
+  private func mergeWork(old: SubscriptionRecord, parsed: [ParsedNode], metadata: ProviderMetadata, links: ProviderLinks,
+                         notices: [String], merge: MergeInput, reads: SecretReads) async throws -> MergeWork {
+    // The window goes on between two servers.
+    for node in old.allNodes where reads.secrets[node.outboundRef] == nil {
+      reads.secrets[node.outboundRef] = try storedSecret(ref: node.outboundRef)
+      await Task.yield()
+    }
+    let recovery = recovery()
+    let elsewhere = Set(catalog.subscriptions.filter { $0.id != old.id }
+      .flatMap { $0.nodes.filter { $0.format != "telegram" }.map(\.id) })
+    // A server whose secret is missing (a restored catalog's, from another device) cannot take over. The recovery
+    // list is short, so asking the Keychain for each costs little.
+    let eligible = recovery.nodeIDs.filter { id in
+      guard elsewhere.contains(id), let ref = try? outboundRef(nodeID: id),
+            let stored = (try? storedSecret(ref: ref)) ?? nil else { return false }
+      reads.secrets[ref] = stored
+      return true
+    }
+    let anchor = old.reserve?.primary.first.flatMap { providerGroup(nodeID: $0)?.subscriptionID == old.id ? $0 : nil }
+    return MergeWork(old: old, parsed: parsed, metadata: metadata, links: links, notices: notices, merge: merge,
+      secrets: reads.secrets, recovery: recovery, eligible: eligible, anchor: anchor, selected: catalog.selectedNodeID,
+      revision: Int(durableEditRevision), groupCap: trustedPolicyGroupImportVersion, now: now())
+  }
+
+  /// A refresh pairs its servers through `subscriptionMerge` and plans user-field preservation, revision retention, provider
+  /// metadata, format links, and selection handover through `catalogMutation` (`refreshPlan`).
+  private nonisolated func merged(_ work: MergeWork) throws -> MergedFeed {
+    let (old, parsed, merge) = (work.old, work.parsed, work.merge)
+    var feed = MergedFeed(metadata: work.metadata, links: work.links, positionIDs: Array(repeating: "", count: work.parsed.count))
+    var evidenceByNodeID: [String: MergeNodeEvidenceRecord] = [:]
+    var previous: [[String: Any]] = []
+    var previousPlanNodes: [[String: Any]] = []
+    let hiddenOld = Set((old.hiddenNodes ?? []).map(\.id))
+    // Hidden servers are matched too, so that a refresh keeps them out.
+    for node in old.allNodes {
+      // A missing Keychain item leaves an empty config. Ordinary servers can still pair by name.
+      // The stored XDNS flag prevents restoring consent by name alone. An unreadable Keychain fails the refresh.
+      var config: [String: Any] = [:]
+      let stored = work.secrets[node.outboundRef]
+      if let stored {
+        guard let decoded = try JSONSerialization.jsonObject(with: stored) as? [String: Any] else { throw SubscriptionError.invalidFeed }
+        config = decoded
+      }
+      let isHidden = hiddenOld.contains(node.id)
+      var entry: [String: Any] = ["id": node.id, "format": node.format ?? "", "config": config, "name": node.name,
+        "hidden": isHidden, "groupOverrides": node.groupOverrides ?? [:]]
+      if stored == nil, node.xdns == true { entry["xdns"] = true }
+      if let index = node.feedIndex { entry["feedIndex"] = index }
+      if let last = node.lastSuccessAt { entry["lastSuccessAt"] = last.timeIntervalSince1970 }
+      previous.append(entry)
+      var planPrev: [String: Any] = [
+        "id": node.id,
+        "format": node.format ?? "",
+        "hidden": isHidden,
+        "favorite": node.favorite == true,
+        "providerName": node.name,
+      ]
+      if let overrides = node.groupOverrides { planPrev["groupOverrides"] = overrides }
+      if let ip = node.ipPreference { planPrev["ipPreference"] = ip }
+      if let manual = node.manualName { planPrev["manualName"] = manual }
+      if let last = node.lastSuccessAt { planPrev["lastSuccessAt"] = last.timeIntervalSince1970 }
+      if let rev = node.lastSuccessRevision { planPrev["lastSuccessRevision"] = rev }
+      if let sess = node.lastSuccessSession { planPrev["lastSuccessSession"] = sess }
+      previousPlanNodes.append(planPrev)
+    }
+    var imported: [[String: Any]] = try parsed.map {
+      ["format": $0.format, "config": try JSONSerialization.jsonObject(with: $0.outbound), "name": $0.name, "refused": false]
+    }
+    // Refused servers leave before matching, so their place among the others does not matter (N-7).
+    imported += merge.refused.map { ["format": "xrayProfile", "config": $0.config, "name": $0.name, "refused": true] }
+    var request: [String: Any] = ["previous": previous, "imported": imported,
+      "importSkipped": ["count": merge.skippedCount, "kinds": merge.skippedKinds],
+      "automation": ["enabled": work.recovery.enabled, "nodeIDs": work.recovery.nodeIDs, "eligibleElsewhere": work.eligible],
+      "explicitImport": merge.explicitImport, "now": work.now.timeIntervalSince1970,
+      "policyVersion": 1, "policyGroupImportVersion": work.groupCap]
+    // The feed's reserve policy, and the automatic entry of the last one.
+    if let reserve = merge.reserve { request["reserve"] = reserve }
+    if let anchor = work.anchor { request["previousAnchor"] = anchor }
+    let reply = try MergeDecision.merge(request, selected: work.selected)
+    // Every server refused is a failed refresh, not an empty subscription (M-13).
+    if ["policy_strategy_unsupported", "policy_runtime_unsupported"].contains(reply.response?["code"] as? String) {
+      throw Self.capabilityRefusal()
+    }
+    if reply.status == ELARNI_STATUS_COMPILE_ERROR {
+      throw merge.refused.isEmpty ? SubscriptionError.invalidFeed : SubscriptionError.incompatibleProfile(
+        "The profile contains an invalid or unsupported routing graph, dependency, or endpoint. The entire import was rejected.")
+    }
+    guard reply.status == ELARNI_STATUS_OK, let response = reply.response,
+          response["policyVersion"] as? Int == 1,
+          let merged = response["nodes"] as? [[String: Any]], merged.count == parsed.count else { throw SubscriptionError.invalidFeed }
+    var configByPosition: [Int: Data] = [:]
+    var mergeMetaByPosition: [Int: (previousID: String?, matchQuality: String?, ambiguous: Bool, unchanged: Bool,
+                                    facts: PolicyNodeFacts?)] = [:]
+    var mergedPlanNodes: [[String: Any]] = []
+    var newNodeIDs: [String] = []
+    for node in merged {
+      guard let position = node["position"] as? Int, parsed.indices.contains(position) else { throw SubscriptionError.invalidFeed }
+      if let config = node["config"] as? [String: Any] {
+        configByPosition[position] = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+      }
+      let prevID = node["previousId"] as? String
+      if prevID == nil { newNodeIDs.append(UUID().uuidString.lowercased()) }
+      let unchanged = node["unchanged"] as? Bool == true
+      mergeMetaByPosition[position] = (
+        prevID,
+        node["matchQuality"] as? String,
+        node["ambiguous"] as? Bool == true,
+        unchanged,
+        PolicyNodeFacts(node)
+      )
+      mergedPlanNodes.append([
+        "position": position,
+        "previousId": prevID ?? NSNull(),
+        "hidden": node["hidden"] as? Bool == true,
+        "unchanged": unchanged,
+        "format": parsed[position].format,
+        "name": parsed[position].name,
+      ])
+    }
+    let skipped = response["skipped"] as? [String: Any] ?? [:]
+    feed.reserve = response["reserve"] as? [String: [Int]]
+    let mergeSelection = response["selection"] as? [String: Any] ?? ["action": "keep", "candidates": [] as [[String: Any]]]
+    let plan = try Self.catalogMutation([
+      "op": "refreshPlan",
+      "outcome": "feed",
+      "expectedRevision": work.revision,
+      "currentRevision": work.revision,
+      "feed": [
+        "importedCount": parsed.count + merge.refused.count,
+        "notices": work.notices,
+        "previousNodes": previousPlanNodes,
+        "mergedNodes": mergedPlanNodes,
+        "newNodeIds": newNodeIDs,
+        "mergeSelection": mergeSelection,
+        "selectionAtMerge": work.selected ?? NSNull(),
+        "currentSelected": work.selected ?? NSNull(),
+        "recovery": ["enabled": work.recovery.enabled, "nodeIds": work.recovery.nodeIDs, "eligibleElsewhere": work.eligible],
+        "skipped": ["count": (skipped["count"] as? Int) ?? 0, "kinds": (skipped["kinds"] as? [String]) ?? []],
+        "providerHideURL": merge.providerHideURL,
+        "previousHideURL": merge.previousHideURL,
+        "previousFormatLinks": merge.previousFormatLinks.filter { ["raw", "json", "clash"].contains($0.key) },
+        "feedFormatLinks": merge.feedFormatLinks.filter { ["raw", "json", "clash"].contains($0.key) },
+        "migratedUrl": merge.migratedURL ?? NSNull(),
+      ] as [String: Any],
+    ])
+    guard plan["apply"] as? Bool == true, let nodePlans = plan["nodePlans"] as? [[String: Any]] else {
+      switch plan["action"] as? String {
+      case "rejectAllRefused":
+        throw merge.refused.isEmpty ? SubscriptionError.invalidFeed : SubscriptionError.incompatibleProfile(
+          "The profile contains an invalid or unsupported routing graph, dependency, or endpoint. The entire import was rejected.")
+      case "rejectEmpty": throw SubscriptionError.noSupportedNodes
+      default: throw SubscriptionError.invalidFeed
+      }
+    }
+    feed.metadata.hideURL = plan["hideURL"] as? Bool == true
+    if let count = plan["skippedServers"] as? Int, count > 0 {
+      feed.metadata.skippedServers = count
+      feed.metadata.skippedKinds = plan["skippedKinds"] as? String ?? ""
+    }
+    if let formatLinks = plan["formatLinks"] as? [String: String] {
+      for format in ["raw", "json", "clash"] {
+        if let link = formatLinks[format] { feed.links.urls[format] = link }
+      }
+    }
+    let previousByID = Dictionary(uniqueKeysWithValues: old.allNodes.map { ($0.id, $0) })
+    for nodePlan in nodePlans {
+      guard let position = nodePlan["position"] as? Int, parsed.indices.contains(position),
+            let nodeID = nodePlan["id"] as? String,
+            let feedIndex = nodePlan["feedIndex"] as? Int,
+            let providerName = nodePlan["providerName"] as? String else { throw SubscriptionError.invalidFeed }
+      feed.positionIDs[position] = nodeID
+      var parsedNode = parsed[position]
+      // The merge's config: a group choice applied again, or REALITY values kept (M-6).
+      if let config = configByPosition[position] { parsedNode.outbound = config }
+      let previous = (nodePlan["previousId"] as? String).flatMap { previousByID[$0] }
+      let keepRevision = nodePlan["keepRevision"] as? Bool == true
+      let ref: String
+      if keepRevision, let previous {
+        ref = previous.outboundRef
+      } else {
+        ref = "subscription.\(old.id).node.\(UUID().uuidString.lowercased())"
+        feed.secrets.append((ref, parsedNode.outbound))
+      }
+      let planFavorite = nodePlan["favorite"] as? Bool == true
+      let lastSuccessAt: Date? = (nodePlan["lastSuccessAt"] as? Double).map {
+        previous?.lastSuccessAt ?? Date(timeIntervalSince1970: $0)
+      }
+      let decodedObj = parsedNode.format == "telegram" ? nil : (try? JSONSerialization.jsonObject(with: parsedNode.outbound) as? [String: Any])
+      let meta = mergeMetaByPosition[position]
+      if let quality = meta?.matchQuality {
+        evidenceByNodeID[nodeID] = MergeNodeEvidenceRecord(
+          previousNodeID: meta?.previousID,
+          matchQuality: quality,
+          ambiguous: meta?.ambiguous == true,
+          unchanged: meta?.unchanged == true
+        )
+      }
+      let facts = storedEndpointFacts(outbound: parsedNode.outbound)
+      let node = SubscriptionNode(
+        id: nodeID,
+        name: providerName,
+        protocolName: parsedNode.protocolName,
+        transport: parsedNode.transport,
+        security: parsedNode.security,
+        outboundRef: ref,
+        format: parsedNode.format,
+        groups: try parsedNode.format == "xrayProfile"
+          ? decodedObj.flatMap(profileGroups) : parsedNode.groups,
+        groupOverrides: nodePlan["groupOverrides"] as? [String: String],
+        ipPreference: nodePlan["ipPreference"] as? String,
+        favorite: planFavorite ? true : previous?.favorite,
+        manualName: nodePlan["manualName"] as? String,
+        lastSuccessAt: lastSuccessAt,
+        lastSuccessRevision: nodePlan["lastSuccessRevision"] as? String,
+        lastSuccessSession: nodePlan["lastSuccessSession"] as? String,
+        probeKeys: facts.probeKeys.sorted(),
+        probeAddressKeys: facts.addressKeys.sorted(),
+        xdns: facts.xdns ? true : nil,
+        feedIndex: feedIndex,
+        serverRouting: parsedNode.serverRouting,
+        policyFacts: meta?.facts
+      )
+      if nodePlan["hidden"] as? Bool == true { feed.hidden.append(node) } else { feed.nodes.append(node) }
+    }
+    let mergeDecision = MergeDecision(selected: work.selected)
+    if let actionRaw = plan["selectedAction"] as? String,
+       let action = RefreshSelection.Action(rawValue: actionRaw) {
+      let candidates = plan["replacementCandidates"] as? [String] ?? []
+      mergeDecision.selection = RefreshSelection(action: action, candidates: candidates)
+    }
+    feed.decision = mergeDecision
+    mergeDecision.nodeEvidence = evidenceByNodeID
+    return feed
+  }
+
+  /// The record a refresh (`merged` set) or a group choice (`merged` nil, every server keeps its place and ID) publishes.
   private func buildReplacement(
     old: SubscriptionRecord,
     parsed: [ParsedNode],
     metadata: ProviderMetadata?,
     links: ProviderLinks,
-    reads: SecretReads? = nil,
     title: String?,
     previousTitle: String? = nil,
     finalURL: URL,
     notices: [String] = [],
-    merge: MergeInput?
+    merged: MergedFeed?
   ) throws -> (record: SubscriptionRecord, newSecretRefs: [String], merge: MergeDecision?) {
     var oldConfigurations: [String: Data] = [:]
     var decision: MergeDecision?
     var metadata = metadata
     var links = links
-    var positionIDs = Array(repeating: "", count: parsed.count)
-    var reserveAnswer: [String: [Int]]?
     var refs: [String] = []
     var nodes: [SubscriptionNode] = []
     var hidden: [SubscriptionNode] = []
-    var evidenceByNodeID: [String: MergeNodeEvidenceRecord] = [:]
-    let groupCap = trustedPolicyGroupImportVersion
     do {
-      if let merge {
-        var previous: [[String: Any]] = []
-        var previousPlanNodes: [[String: Any]] = []
-        let hiddenOld = Set((old.hiddenNodes ?? []).map(\.id))
-        // Hidden servers are matched too, so that a refresh keeps them out.
-        for node in old.allNodes {
-          // A missing Keychain item leaves an empty config. Ordinary servers can still pair by name.
-          // The stored XDNS flag prevents restoring consent by name alone. An unreadable Keychain fails the refresh.
-          var config: [String: Any] = [:]
-          let stored = try storedSecret(ref: node.outboundRef)
-          if let stored {
-            reads?.secrets[node.outboundRef] = stored
-            guard let decoded = try JSONSerialization.jsonObject(with: stored) as? [String: Any] else { throw SubscriptionError.invalidFeed }
-            config = decoded
-          }
-          let isHidden = hiddenOld.contains(node.id)
-          var entry: [String: Any] = ["id": node.id, "format": node.format ?? "", "config": config, "name": node.name,
-            "hidden": isHidden, "groupOverrides": node.groupOverrides ?? [:]]
-          if stored == nil, node.xdns == true { entry["xdns"] = true }
-          if let index = node.feedIndex { entry["feedIndex"] = index }
-          if let last = node.lastSuccessAt { entry["lastSuccessAt"] = last.timeIntervalSince1970 }
-          previous.append(entry)
-          var planPrev: [String: Any] = [
-            "id": node.id,
-            "format": node.format ?? "",
-            "hidden": isHidden,
-            "favorite": node.favorite == true,
-            "providerName": node.name,
-          ]
-          if let overrides = node.groupOverrides { planPrev["groupOverrides"] = overrides }
-          if let ip = node.ipPreference { planPrev["ipPreference"] = ip }
-          if let manual = node.manualName { planPrev["manualName"] = manual }
-          if let last = node.lastSuccessAt { planPrev["lastSuccessAt"] = last.timeIntervalSince1970 }
-          if let rev = node.lastSuccessRevision { planPrev["lastSuccessRevision"] = rev }
-          if let sess = node.lastSuccessSession { planPrev["lastSuccessSession"] = sess }
-          previousPlanNodes.append(planPrev)
-        }
-        var imported: [[String: Any]] = try parsed.map {
-          ["format": $0.format, "config": try JSONSerialization.jsonObject(with: $0.outbound), "name": $0.name, "refused": false]
-        }
-        // Refused servers leave before matching, so their place among the others does not matter (N-7).
-        imported += merge.refused.map { ["format": "xrayProfile", "config": $0.config, "name": $0.name, "refused": true] }
-        let recovery = recovery()
-        let elsewhere = Set(catalog.subscriptions.filter { $0.id != old.id }
-          .flatMap { $0.nodes.filter { $0.format != "telegram" }.map(\.id) })
-        // A server whose secret is missing (a restored catalog's, from another device) cannot take over. The recovery
-        // list is short, so asking the Keychain for each costs little.
-        let eligible = recovery.nodeIDs.filter { id in
-          guard elsewhere.contains(id), let ref = try? outboundRef(nodeID: id),
-                let stored = (try? storedSecret(ref: ref)) ?? nil else { return false }
-          reads?.secrets[ref] = stored
-          return true
-        }
-        var request: [String: Any] = ["previous": previous, "imported": imported,
-          "importSkipped": ["count": merge.skippedCount, "kinds": merge.skippedKinds],
-          "automation": ["enabled": recovery.enabled, "nodeIDs": recovery.nodeIDs, "eligibleElsewhere": eligible],
-          "explicitImport": merge.explicitImport, "now": now().timeIntervalSince1970,
-          "policyVersion": 1, "policyGroupImportVersion": groupCap]
-        // The feed's reserve policy, and the automatic entry of the last one.
-        if let reserve = merge.reserve { request["reserve"] = reserve }
-        if let anchor = old.reserve?.primary.first, providerGroup(nodeID: anchor)?.subscriptionID == old.id {
-          request["previousAnchor"] = anchor
-        }
-        let reply = try MergeDecision.merge(request, selected: catalog.selectedNodeID)
-        // Every server refused is a failed refresh, not an empty subscription (M-13).
-        if ["policy_strategy_unsupported", "policy_runtime_unsupported"].contains(reply.response?["code"] as? String) {
-          throw Self.capabilityRefusal()
-        }
-        if reply.status == ELARNI_STATUS_COMPILE_ERROR {
-          throw merge.refused.isEmpty ? SubscriptionError.invalidFeed : SubscriptionError.incompatibleProfile(
-            "The profile contains an invalid or unsupported routing graph, dependency, or endpoint. The entire import was rejected.")
-        }
-        guard reply.status == ELARNI_STATUS_OK, let response = reply.response,
-              response["policyVersion"] as? Int == 1,
-              let merged = response["nodes"] as? [[String: Any]], merged.count == parsed.count else { throw SubscriptionError.invalidFeed }
-        var configByPosition: [Int: Data] = [:]
-        var mergeMetaByPosition: [Int: (previousID: String?, matchQuality: String?, ambiguous: Bool, unchanged: Bool,
-                                        facts: PolicyNodeFacts?)] = [:]
-        var mergedPlanNodes: [[String: Any]] = []
-        var newNodeIDs: [String] = []
-        for node in merged {
-          guard let position = node["position"] as? Int, parsed.indices.contains(position) else { throw SubscriptionError.invalidFeed }
-          if let config = node["config"] as? [String: Any] {
-            configByPosition[position] = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
-          }
-          let prevID = node["previousId"] as? String
-          if prevID == nil { newNodeIDs.append(UUID().uuidString.lowercased()) }
-          let unchanged = node["unchanged"] as? Bool == true
-          mergeMetaByPosition[position] = (
-            prevID,
-            node["matchQuality"] as? String,
-            node["ambiguous"] as? Bool == true,
-            unchanged,
-            PolicyNodeFacts(node)
-          )
-          mergedPlanNodes.append([
-            "position": position,
-            "previousId": prevID ?? NSNull(),
-            "hidden": node["hidden"] as? Bool == true,
-            "unchanged": unchanged,
-            "format": parsed[position].format,
-            "name": parsed[position].name,
-          ])
-        }
-        let skipped = response["skipped"] as? [String: Any] ?? [:]
-        reserveAnswer = response["reserve"] as? [String: [Int]]
-        let mergeSelection = response["selection"] as? [String: Any] ?? ["action": "keep", "candidates": [] as [[String: Any]]]
-        let plan = try Self.catalogMutation([
-          "op": "refreshPlan",
-          "outcome": "feed",
-          "expectedRevision": Int(durableEditRevision),
-          "currentRevision": Int(durableEditRevision),
-          "feed": [
-            "importedCount": parsed.count + merge.refused.count,
-            "notices": notices,
-            "previousNodes": previousPlanNodes,
-            "mergedNodes": mergedPlanNodes,
-            "newNodeIds": newNodeIDs,
-            "mergeSelection": mergeSelection,
-            "selectionAtMerge": catalog.selectedNodeID ?? NSNull(),
-            "currentSelected": catalog.selectedNodeID ?? NSNull(),
-            "recovery": ["enabled": recovery.enabled, "nodeIds": recovery.nodeIDs, "eligibleElsewhere": eligible],
-            "skipped": ["count": (skipped["count"] as? Int) ?? 0, "kinds": (skipped["kinds"] as? [String]) ?? []],
-            "providerHideURL": merge.providerHideURL,
-            "previousHideURL": merge.previousHideURL,
-            "previousFormatLinks": merge.previousFormatLinks.filter { ["raw", "json", "clash"].contains($0.key) },
-            "feedFormatLinks": merge.feedFormatLinks.filter { ["raw", "json", "clash"].contains($0.key) },
-            "migratedUrl": merge.migratedURL ?? NSNull(),
-          ] as [String: Any],
-        ])
-        guard plan["apply"] as? Bool == true, let nodePlans = plan["nodePlans"] as? [[String: Any]] else {
-          switch plan["action"] as? String {
-          case "rejectAllRefused":
-            throw merge.refused.isEmpty ? SubscriptionError.invalidFeed : SubscriptionError.incompatibleProfile(
-              "The profile contains an invalid or unsupported routing graph, dependency, or endpoint. The entire import was rejected.")
-          case "rejectEmpty": throw SubscriptionError.noSupportedNodes
-          default: throw SubscriptionError.invalidFeed
-          }
-        }
-        metadata?.hideURL = plan["hideURL"] as? Bool == true
-        if let count = plan["skippedServers"] as? Int, count > 0 {
-          metadata?.skippedServers = count
-          metadata?.skippedKinds = plan["skippedKinds"] as? String ?? ""
-        }
-        if let formatLinks = plan["formatLinks"] as? [String: String] {
-          for format in ["raw", "json", "clash"] {
-            if let link = formatLinks[format] { links.urls[format] = link }
-          }
-        }
-        let previousByID = Dictionary(uniqueKeysWithValues: old.allNodes.map { ($0.id, $0) })
-        for nodePlan in nodePlans {
-          guard let position = nodePlan["position"] as? Int, parsed.indices.contains(position),
-                let nodeID = nodePlan["id"] as? String,
-                let feedIndex = nodePlan["feedIndex"] as? Int,
-                let providerName = nodePlan["providerName"] as? String else { throw SubscriptionError.invalidFeed }
-          positionIDs[position] = nodeID
-          var parsedNode = parsed[position]
-          // The merge's config: a group choice applied again, or REALITY values kept (M-6).
-          if let config = configByPosition[position] { parsedNode.outbound = config }
-          let previous = (nodePlan["previousId"] as? String).flatMap { previousByID[$0] }
-          let keepRevision = nodePlan["keepRevision"] as? Bool == true
-          let ref: String
-          if keepRevision, let previous {
-            ref = previous.outboundRef
-          } else {
-            ref = "subscription.\(old.id).node.\(UUID().uuidString.lowercased())"
-            try storeSecret(parsedNode.outbound, ref: ref)
-            refs.append(ref)
-          }
-          let planFavorite = nodePlan["favorite"] as? Bool == true
-          let lastSuccessAt: Date? = (nodePlan["lastSuccessAt"] as? Double).map {
-            previous?.lastSuccessAt ?? Date(timeIntervalSince1970: $0)
-          }
-          let decodedObj = parsedNode.format == "telegram" ? nil : (try? JSONSerialization.jsonObject(with: parsedNode.outbound) as? [String: Any])
-          let meta = mergeMetaByPosition[position]
-          if let quality = meta?.matchQuality {
-            evidenceByNodeID[nodeID] = MergeNodeEvidenceRecord(
-              previousNodeID: meta?.previousID,
-              matchQuality: quality,
-              ambiguous: meta?.ambiguous == true,
-              unchanged: meta?.unchanged == true
-            )
-          }
-          let facts = storedEndpointFacts(outbound: parsedNode.outbound)
-          let node = SubscriptionNode(
-            id: nodeID,
-            name: providerName,
-            protocolName: parsedNode.protocolName,
-            transport: parsedNode.transport,
-            security: parsedNode.security,
-            outboundRef: ref,
-            format: parsedNode.format,
-            groups: try parsedNode.format == "xrayProfile"
-              ? decodedObj.flatMap(profileGroups) : parsedNode.groups,
-            groupOverrides: nodePlan["groupOverrides"] as? [String: String],
-            ipPreference: nodePlan["ipPreference"] as? String,
-            favorite: planFavorite ? true : previous?.favorite,
-            manualName: nodePlan["manualName"] as? String,
-            lastSuccessAt: lastSuccessAt,
-            lastSuccessRevision: nodePlan["lastSuccessRevision"] as? String,
-            lastSuccessSession: nodePlan["lastSuccessSession"] as? String,
-            probeKeys: facts.probeKeys.sorted(),
-            probeAddressKeys: facts.addressKeys.sorted(),
-            xdns: facts.xdns ? true : nil,
-            feedIndex: feedIndex,
-            serverRouting: parsedNode.serverRouting,
-            policyFacts: meta?.facts
-          )
-          if nodePlan["hidden"] as? Bool == true { hidden.append(node) } else { nodes.append(node) }
-        }
-        let mergeDecision = MergeDecision(selected: catalog.selectedNodeID)
-        if let actionRaw = plan["selectedAction"] as? String,
-           let action = RefreshSelection.Action(rawValue: actionRaw) {
-          let candidates = plan["replacementCandidates"] as? [String] ?? []
-          mergeDecision.selection = RefreshSelection(action: action, candidates: candidates)
-        }
-        decision = mergeDecision
+      if let merged {
+        nodes = merged.nodes; hidden = merged.hidden; metadata = merged.metadata; links = merged.links
+        decision = merged.decision
       } else {
         guard old.nodes.count == parsed.count else { throw SubscriptionError.invalidState }
         for node in old.nodes { oldConfigurations[node.id] = try runtimeConfiguration(readSecret(ref: node.outboundRef)) }
@@ -3575,12 +3675,6 @@ final class SubscriptionStore {
             refs.append(ref)
           }
           let decodedObj = parsedNode.format == "telegram" ? nil : (try? JSONSerialization.jsonObject(with: parsedNode.outbound) as? [String: Any])
-          evidenceByNodeID[previous.id] = MergeNodeEvidenceRecord(
-            previousNodeID: previous.id,
-            matchQuality: "exact",
-            ambiguous: false,
-            unchanged: ref == previous.outboundRef
-          )
           let facts = storedEndpointFacts(outbound: parsedNode.outbound)
           nodes.append(SubscriptionNode(
             id: previous.id,
@@ -3608,7 +3702,6 @@ final class SubscriptionStore {
           ))
         }
       }
-      if let decision { decision.nodeEvidence = evidenceByNodeID }
       guard !nodes.isEmpty || !hidden.isEmpty || !notices.isEmpty else { throw SubscriptionError.noSupportedNodes }
       let finalRef = "subscription.\(old.id).final.\(UUID().uuidString.lowercased())"
       try storeSecret(JSONEncoder().encode(links), ref: finalRef)
@@ -3622,11 +3715,11 @@ final class SubscriptionStore {
         existingID: old.id
       )
       // A group choice keeps the hidden servers as they are.
-      let hiddenNodes = merge == nil ? old.hiddenNodes ?? [] : hidden
+      let hiddenNodes = merged == nil ? old.hiddenNodes ?? [] : hidden
       // The provider's reserve policy, by server; each refresh replaces it, and a group choice keeps it.
-      let reserve = merge == nil ? old.reserve : reserveAnswer.flatMap { answer -> ProviderReserve? in
+      let reserve = merged == nil ? old.reserve : merged?.reserve.flatMap { answer -> ProviderReserve? in
         func ids(_ key: String) -> [String]? {
-          let places = answer[key] ?? []
+          let places = answer[key] ?? [], positionIDs = merged?.positionIDs ?? []
           let found = places.compactMap { positionIDs.indices.contains($0) && !positionIDs[$0].isEmpty ? positionIDs[$0] : nil }
           return found.count == places.count && !found.isEmpty ? found : nil
         }
@@ -3695,7 +3788,7 @@ final class SubscriptionStore {
   /// link pasted by hand, has none. Servers the compiler refuses are left out and counted with the importer's own.
   func parseImport(_ data: Data, sourceURL: String? = nil) throws -> ParsedImport {
     try Self.unwrapCapabilityRefusal {
-      try summary(importedFeed(importRequest(data, sourceURL: sourceURL).envelopeNow()))
+      try summary(importedFeed(importRequest(data, sourceURL: sourceURL).envelopeNow(), groupCap: trustedPolicyGroupImportVersion))
     }
   }
 
@@ -3705,7 +3798,7 @@ final class SubscriptionStore {
     return try summary(feed)
   }
 
-  private func summary(_ imported: ImportedFeed) throws -> ParsedImport {
+  private nonisolated func summary(_ imported: ImportedFeed) throws -> ParsedImport {
     // With nothing left the import fails, for the reason the members were refused.
     if imported.nodes.isEmpty, let refusal = imported.refusal { throw refusal }
     var kinds: [String] = []
@@ -3716,12 +3809,20 @@ final class SubscriptionStore {
       imported.fallbackURL, imported.importSkippedCount + imported.refused.count, kinds.joined(separator: ", "), imported.notices)
   }
 
-  /// Each request's envelope in order, nil where the core gave none. iOS answers in process on the main actor, as it
-  /// always has, so nothing runs between an operation's reading the catalog and changing it. The Mac app awaits one
-  /// helper launch off the main actor; the operation then checks that what it read still stands.
+  /// `work` off the main actor, for what takes hundreds of milliseconds with a thousand servers. The operation then
+  /// checks that what it read still stands.
+  private nonisolated func away<T>(_ work: () throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    return try autoreleasepool { try work() }
+  }
+
+  /// Each request's envelope in order, nil where the core gave none, off the main actor: iOS answers in process, the Mac
+  /// app awaits one helper launch. The operation then checks that what it read still stands.
   private func coreReplies(_ requests: [SubscriptionFeedFetcher.CoreRequest]) async throws -> [[String: Any]?] {
 #if os(iOS)
-    return requests.map { $0.envelopeNow() }
+    let replies = try await away { requests.map { $0.envelopeNow() } }
+    try Task.checkCancellation()
+    return replies
 #else
     var replies: [[String: Any]?]
     do { replies = try await invokeCore(requests) }
@@ -3738,14 +3839,14 @@ final class SubscriptionStore {
     let publicError: SubscriptionError
   }
 
-  private static let unsupportedClashGroupsMessage =
+  private nonisolated static let unsupportedClashGroupsMessage =
     "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
 
-  private static func capabilityRefusal() -> CapabilityRefusalError {
+  private nonisolated static func capabilityRefusal() -> CapabilityRefusalError {
     CapabilityRefusalError(publicError: .incompatibleProfile(Self.unsupportedClashGroupsMessage))
   }
 
-  private static func unwrapCapabilityRefusal<T>(_ body: () throws -> T) throws -> T {
+  private nonisolated static func unwrapCapabilityRefusal<T>(_ body: () throws -> T) throws -> T {
     do { return try body() } catch let refusal as CapabilityRefusalError { throw refusal.publicError }
   }
 
@@ -3753,13 +3854,18 @@ final class SubscriptionStore {
   /// a refresh sends them, an import by hand does not. Always attaches host-computed `policyGroupImportVersion` (Plan §3.7 F7).
   private func importRequest(_ data: Data, sourceURL: String? = nil, headers: [String: String]? = nil) throws
     -> SubscriptionFeedFetcher.CoreRequest {
+    try importRequest(data, sourceURL: sourceURL, headers: headers, groupCap: trustedPolicyGroupImportVersion)
+  }
+
+  private nonisolated func importRequest(_ data: Data, sourceURL: String? = nil, headers: [String: String]? = nil, groupCap: Int) throws
+    -> SubscriptionFeedFetcher.CoreRequest {
     guard let text = String(data: data, encoding: .utf8) else {
       throw SubscriptionError.invalidFeed
     }
     var payload: [String: Any] = [
       "text": text,
       "sourceURL": sourceURL ?? "",
-      "policyGroupImportVersion": trustedPolicyGroupImportVersion,
+      "policyGroupImportVersion": groupCap,
     ]
     if let headers { payload["headers"] = headers }
     return SubscriptionFeedFetcher.CoreRequest(method: "importClientProfiles", payload: payload)
@@ -3774,15 +3880,15 @@ final class SubscriptionStore {
   ) async throws -> ImportedFeed {
     do {
       let request = try importRequest(data, sourceURL: sourceURL, headers: headers)
-      let replies = try await coreReplies([request])
-      return try importedFeed(replies[0])
+      let reply = try await coreReplies([request])[0], groupCap = trustedPolicyGroupImportVersion
+      return try await away { try self.importedFeed(reply, groupCap: groupCap) }
     } catch let refusal as CapabilityRefusalError where !preserveCapabilityRefusal {
       throw refusal.publicError
     }
   }
 
   /// The core's reply to importClientProfiles; nil when it gave none.
-  private func importedFeed(_ envelope: [String: Any]?) throws -> ImportedFeed {
+  private nonisolated func importedFeed(_ envelope: [String: Any]?, groupCap: Int) throws -> ImportedFeed {
     guard let envelope else { throw SubscriptionError.invalidFeed }
     guard envelope["success"] as? Bool == true else {
       // Core errors may include provider-controlled keys or credentials. Only
@@ -3834,7 +3940,7 @@ final class SubscriptionStore {
       // The core cleaned the name, or gave an unnamed server its generated label (N-5).
       let name = (profile["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       let compiledReply = try RoutingDomainDecoder.requestStatus("compileProfile", payload: [
-        "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": trustedPolicyGroupImportVersion,
+        "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": groupCap,
       ])
       if compiledReply.status != ELARNI_STATUS_OK || compiledReply.response?["policyVersion"] as? Int != 1 {
         if ["policy_strategy_unsupported", "policy_runtime_unsupported"].contains(compiledReply.response?["code"] as? String) {
@@ -3888,7 +3994,7 @@ final class SubscriptionStore {
     return feed
   }
 
-  private static func hasServerRouting(_ config: [String: Any]) -> Bool {
+  private nonisolated static func hasServerRouting(_ config: [String: Any]) -> Bool {
     let routing = config["routing"] as? [String: Any]
     let rules = routing?["rules"] as? [Any] ?? []
     let outbounds = config["outbounds"] as? [[String: Any]] ?? []
@@ -3896,12 +4002,12 @@ final class SubscriptionStore {
     return !rules.isEmpty || outbounds.count > 1 || firstProtocol == "freedom" || firstProtocol == "blackhole"
   }
 
-  private func profileGroups(_ config: [String: Any]) throws -> [ProfileGroupSelection]? {
+  private nonisolated func profileGroups(_ config: [String: Any]) throws -> [ProfileGroupSelection]? {
     guard let groups = config["elarniGroups"] else { return nil }
     return try JSONDecoder().decode([ProfileGroupSelection].self, from: JSONSerialization.data(withJSONObject: groups))
   }
 
-  private func applyingGroups(_ node: ParsedNode, selections: [String: String]) throws -> ParsedNode {
+  private nonisolated func applyingGroups(_ node: ParsedNode, selections: [String: String], groupCap: Int) throws -> ParsedNode {
     guard node.format == "xrayProfile",
           var config = try JSONSerialization.jsonObject(with: node.outbound) as? [String: Any],
           var groups = config["elarniGroups"] as? [[String: Any]] else { return node }
@@ -3911,7 +4017,7 @@ final class SubscriptionStore {
     }
     config["elarniGroups"] = groups
     _ = try RoutingDomainDecoder.requestPolicy("compileProfile", payload: [
-      "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": trustedPolicyGroupImportVersion,
+      "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": groupCap,
     ], unnamed: Self.capabilityRefusal().publicError)
     var updated = node
     updated.outbound = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
@@ -3958,7 +4064,7 @@ final class SubscriptionStore {
       return ParsedNode(name: node.name, protocolName: node.protocolName, transport: node.transport, security: node.security,
         outbound: raw, format: node.format ?? "xrayOutbound", groups: node.groups, serverRouting: routing)
     }
-    parsed[position] = try applyingGroups(parsed[position], selections: [group: choice])
+    parsed[position] = try applyingGroups(parsed[position], selections: [group: choice], groupCap: trustedPolicyGroupImportVersion)
     let links = providerLinks(record)
     let approvedChain = try readApprovalChain(subscriptionID: record.id)
     let generation = UUID()
@@ -3966,7 +4072,7 @@ final class SubscriptionStore {
     defer { if refreshGenerations[record.id] == generation { refreshGenerations.removeValue(forKey: record.id) } }
     var replacement = try buildReplacement(old: record, parsed: parsed, metadata: record.metadata, links: links,
       title: record.providerName, finalURL: links.urls["source"].flatMap(URL.init(string:)) ?? URL(string: "elarni://local")!,
-      notices: record.notices ?? [], merge: nil)
+      notices: record.notices ?? [], merged: nil)
     replacement.record.refreshSchedule = record.refreshSchedule
     replacement.record.refreshInterval = record.refreshInterval
     replacement.record.lastSuccessfulFetch = record.lastSuccessfulFetch
@@ -4234,7 +4340,10 @@ final class SubscriptionStore {
     guard let ref = record.finalURLRef else { return ProviderLinks() }
     if let kept = linksRead[ref] { return kept }
     guard let data = try? readSecret(ref: ref),
-          let links = try? JSONDecoder().decode(ProviderLinks.self, from: data) else { return ProviderLinks() }
+          let links = try? JSONDecoder().decode(ProviderLinks.self, from: data) else {
+      shownChanges &+= 1
+      return ProviderLinks()
+    }
     if linksRead.count >= 1024 { linksRead.removeAll() }
     linksRead[ref] = links
     return links
@@ -4256,7 +4365,7 @@ final class SubscriptionStore {
     return value
   }
 
-  private func usableDisplayText(_ text: String) -> String? {
+  private nonisolated func usableDisplayText(_ text: String) -> String? {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, trimmed.count <= 256,
           !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
@@ -4268,7 +4377,7 @@ final class SubscriptionStore {
   /// A name the core produced or a backup holds, read back: trimmed, 1...256 Characters (accepting what older
   /// builds stored in backups, such as flag emoji sequences, as well as the core's 1...256 code-point names) and
   /// no control character (Cc). A format character (Cf), such as the joiner inside an emoji, stays.
-  private func storedName(_ text: String) throws -> String {
+  private nonisolated func storedName(_ text: String) throws -> String {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, trimmed.count <= 256,
           !trimmed.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {

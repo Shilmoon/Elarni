@@ -56,13 +56,18 @@ final class ElarniRoutingUITests: XCTestCase {
     XCTAssertLessThan(direct.frame.minY, proxy.frame.minY)
     let tld = element("routing.chip.domain:ru"), list = element("routing.chip.geosite:category-ru"), site = element("routing.chip.full:intranet.example")
     XCTAssertTrue(tld.label.contains(words.rule), tld.label)
-    XCTAssertTrue(list.exists)
-    XCTAssertTrue(tld.frame.minY < list.frame.minY || tld.frame.minX < list.frame.minX, "chips out of order")
+    // Longer words and a narrow iPhone fill two rows sooner: the last chips fold into "N more", the single
+    // site first. The editor shows them all.
+    let shown = [list, site].filter(\.exists), listShown = list.exists
+    if shown.count < 2 {
+      let more = direct.descendants(matching: .any)["routing.more"]
+      XCTAssertTrue(more.exists && more.label.contains("\(2 - shown.count)"), "chips are missing without \"N more\"")
+    }
+    if listShown {
+      XCTAssertTrue(tld.frame.minY < list.frame.minY || tld.frame.minX < list.frame.minX, "chips out of order")
+    }
     if site.exists {
-      XCTAssertTrue(list.frame.minY < site.frame.minY || list.frame.minX < site.frame.minX, "a single site comes before a list")
-    } else {
-      // Longer words fill two rows sooner: the last chip folds into "N more".
-      XCTAssertTrue(direct.descendants(matching: .any)["routing.more"].exists, "a chip is missing without \"N more\"")
+      XCTAssertTrue(listShown && (list.frame.minY < site.frame.minY || list.frame.minX < site.frame.minX), "a single site comes before a list")
     }
     XCTAssertTrue(direct.frame.contains(CGPoint(x: tld.frame.midX, y: tld.frame.midY)), "domain:ru is not in Direct")
     shot("path")
@@ -76,7 +81,7 @@ final class ElarniRoutingUITests: XCTestCase {
     waitForAnswer(answer, words.answer, words.rule)
     XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "routing.check.answer").count, 1, "more than one answer")
     for id in ["routing.step.rules.stop", "routing.step.network.dim", "routing.step.other.dim", "routing.lane.block.dim",
-               "routing.lane.proxy.dim", "routing.lane.direct", "routing.chip.domain:ru.ring", "routing.chip.geosite:category-ru.dim"] {
+               "routing.lane.proxy.dim", "routing.lane.direct", "routing.chip.domain:ru.ring"] + (listShown ? ["routing.chip.geosite:category-ru.dim"] : []) {
       XCTAssertTrue(element(id).waitForExistence(timeout: 5), id)
     }
     // Hide the keyboard for the picture; the check stays.
@@ -88,10 +93,11 @@ final class ElarniRoutingUITests: XCTestCase {
     search.buttons.firstMatch.tap()
     XCTAssertEqual(search.value as? String ?? "", search.placeholderValue ?? "")
     XCTAssertTrue(answer.waitForNonExistence(timeout: 5))
-    for id in ["routing.step.rules", "routing.step.network", "routing.lane.block", "routing.chip.domain:ru", "routing.chip.geosite:category-ru"] {
+    for id in ["routing.step.rules", "routing.step.network", "routing.lane.block", "routing.chip.domain:ru"] + (listShown ? ["routing.chip.geosite:category-ru"] : []) {
       XCTAssertTrue(element(id).waitForExistence(timeout: 5), id)
     }
     XCTAssertFalse(element("routing.step.rules.stop").exists)
+    XCTAssertEqual(list.exists, listShown, "a check changed which chips fold")
     // Leave the search, so the toolbar is back.
     let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Cancel", "Закрыть", "Отменить", "Отмена"])).firstMatch
     XCTAssertTrue(close.waitForExistence(timeout: 5))
