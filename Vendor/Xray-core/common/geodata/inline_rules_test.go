@@ -71,6 +71,7 @@ func TestInlineRulesMatchInOrder(t *testing.T) {
 		12: inlineRule(Domain_Domain, ""),
 		13: inlineRule(Domain_Domain, "a..b"),
 		14: inlineRule(Domain_Domain, "net."),
+		15: inlineRule(Domain_Domain, "."),
 	}
 	m, err := registry(factories()["compact"]).BuildDomainMatcher(rules)
 	if err != nil {
@@ -87,7 +88,7 @@ func TestInlineRulesMatchInOrder(t *testing.T) {
 		"a_b.test":          nil,
 		"x.a..b":            {13},
 		"b":                 nil,
-		"x.net.":            {14},
+		"x.net.":            {14, 15},
 		"x.net":             nil,
 		"org":               nil,
 		"":                  nil,
@@ -97,6 +98,19 @@ func TestInlineRulesMatchInOrder(t *testing.T) {
 		}
 		if got := m.MatchAny(name); got != (len(want) > 0) {
 			t.Errorf("%q matches any: %v, want %v", name, got, len(want) > 0)
+		}
+	}
+}
+
+// Names that differ only by NUL bytes at their end had one hash, and the core did not start with them.
+func TestInlineRulesThatEndInNUL(t *testing.T) {
+	m, err := registry(factories()["compact"]).BuildDomainMatcher([]*DomainRule{inlineRule(Domain_Full, "a.test"), inlineRule(Domain_Full, "a.test\x00")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string][]uint32{"a.test": {0}, "a.test\x00": {1}, "a.test\x00\x00": nil} {
+		if got := m.Match(name); !slices.Equal(got, want) {
+			t.Errorf("%q matches the rules %v, want %v", name, got, want)
 		}
 	}
 }

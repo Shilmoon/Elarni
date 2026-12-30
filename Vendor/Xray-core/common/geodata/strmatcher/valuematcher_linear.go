@@ -19,8 +19,12 @@ func (g *LinearValueMatcher) Add(matcher Matcher, value uint32) {
 	case FullMatcher:
 		g.addName(matcher.Pattern(), mphKindFull, value)
 	case DomainMatcher:
-		if matcher.Pattern() != "" { // matches nothing
-			g.addName(strings.TrimPrefix(matcher.Pattern(), "."), mphKindDomain, value)
+		switch pattern := matcher.Pattern(); pattern {
+		case "": // matches nothing
+		case ".": // names that end in a dot, but not the empty one
+			g.addName("", mphKindParent, value)
+		default:
+			g.addName(strings.TrimPrefix(pattern, "."), mphKindDomain, value)
 		}
 	case SubstrMatcher:
 		if g.substr == nil {
