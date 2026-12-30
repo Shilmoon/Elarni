@@ -105,3 +105,13 @@ func startSession(timeout time.Duration) (*ActivityTimer, weak.Pointer[[64]byte]
 	timer := CancelAfterInactivity(context.Background(), func() { session[0] = 1; close(ended) }, timeout)
 	return timer, weak.Make(session), ended
 }
+
+// Elarni: a connection whose timer was not set yet looked like the one that had waited longest.
+func TestActivityIsNotKnownBeforeItsTimerIsSet(t *testing.T) {
+	var activity Activity
+	CancelAfterInactivity(ContextWithActivity(context.Background(), &activity), func() { // runs while the timer is set to 0
+		if last, known := activity.Last(); known {
+			t.Errorf("the last traffic is known, %v, before the timer is set", last)
+		}
+	}, 0)
+}

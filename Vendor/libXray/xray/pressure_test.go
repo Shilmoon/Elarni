@@ -69,6 +69,16 @@ func TestLittleMemoryEndsAnIdleConnection(t *testing.T) {
 		t.Cleanup(func() { c.Close() })
 		return c
 	}
+	// As in the extension, it watches before the first connection. 6 MiB are left, 2 less than wanted, from little on
+	// until a connection has ended.
+	var little, ended atomic.Bool
+	watchMemory(func() uint64 {
+		if !little.Load() || ended.Load() {
+			return 20 << 20
+		}
+		return 6 << 20
+	}, 250*time.Millisecond)
+	defer dispatcher.OnOpen.Store(nil)
 	target, _ := xnet.ParseDestination("tcp:" + echo.Addr().String())
 	check, err := core.Dial(context.Background(), runningCore().(*core.Instance), target)
 	if err != nil {
@@ -84,20 +94,12 @@ func TestLittleMemoryEndsAnIdleConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 6 MiB are left, 2 less than wanted, until a connection has ended.
-	var ended atomic.Bool
 	go func() {
 		_, err := idle.Read(make([]byte, 1))
 		ended.Store(true)
 		sees <- err
 	}()
-	watchMemory(func() uint64 {
-		if ended.Load() {
-			return 20 << 20
-		}
-		return 6 << 20
-	}, 250*time.Millisecond)
-	defer dispatcher.OnOpen.Store(nil)
+	little.Store(true)
 	fresh := open()
 
 	// The packet bridge passes a reset on to the app.

@@ -38,17 +38,20 @@ func (d *DefaultDispatcher) CloseIdlest(n int, idleFor time.Duration, inbounds .
 	slices.SortFunc(found, func(a, b idle) int { return a.since.Compare(b.since) })
 
 	d.rerouting.Lock()
-	defer d.rerouting.Unlock()
 	var closed []*openConnection
 	for _, idle := range found {
 		if len(closed) == n {
 			break
 		}
-		if !idle.connection.ended {
-			idle.connection.ended = true
-			idle.connection.end()
-			closed = append(closed, idle.connection)
+		if since, _ := idle.connection.activity.Last(); idle.connection.ended || !since.Equal(idle.since) {
+			continue // or it had traffic meanwhile
 		}
+		idle.connection.ended = true
+		closed = append(closed, idle.connection)
+	}
+	d.rerouting.Unlock()
+	for _, connection := range closed {
+		connection.end() // without the lock: it may take long
 	}
 	return len(closed), func() { waitGone(closed) }
 }

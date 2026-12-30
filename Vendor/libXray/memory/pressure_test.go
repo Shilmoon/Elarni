@@ -144,3 +144,21 @@ func TestPressureDoesNotPauseNextToTheLimit(t *testing.T) {
 		}
 	})
 }
+
+// The search for idle connections may wait for the core meanwhile, and memory may come back.
+func TestPressureLooksAgainBeforeItEndsUsedConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := phone{room: 3 << 20, busy: 100}
+		pressure := p.pressure()
+		find := pressure.CloseIdlest
+		pressure.CloseIdlest = func(n int, idleFor time.Duration) (int, func()) {
+			ended, wait := find(n, idleFor)
+			p.room = 6 << 20
+			return ended, wait
+		}
+		pressure.Relieve()
+		if p.busy != 100 {
+			t.Errorf("%d used connections ended with 6 MiB left", 100-p.busy)
+		}
+	})
+}

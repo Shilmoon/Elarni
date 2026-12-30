@@ -49,7 +49,7 @@ type openConnection struct {
 	again []routedAgain
 	// What else may ride it, for a UDP flow of an inbound that notes that; nil for others.
 	flow *routing.FlowRoute
-	// When it last had traffic, for CloseIdlest.
+	// When it last had traffic, for CloseIdlest; only known where OnOpen is set.
 	activity signal.Activity
 	// Closed once its outbound is done with it.
 	gone chan struct{}
@@ -173,7 +173,11 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 			common.Interrupt(writer)
 		},
 	}
-	ctx = signal.ContextWithActivity(context.WithValue(ctx, openKey{}, open), &open.activity)
+	ctx = context.WithValue(ctx, openKey{}, open)
+	opened := OnOpen.Load()
+	if opened != nil {
+		ctx = signal.ContextWithActivity(ctx, &open.activity)
+	}
 	d.open.Lock()
 	if d.open.entries == nil {
 		d.open.entries = map[*openConnection]struct{}{}
@@ -210,7 +214,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	if !isLoopback {
 		finishInFlight()
 	}
-	if opened := OnOpen.Load(); opened != nil {
+	if opened != nil {
 		(*opened)()
 	}
 	handler.Dispatch(ctx, link)

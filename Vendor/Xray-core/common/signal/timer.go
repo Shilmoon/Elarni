@@ -144,9 +144,9 @@ func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeo
 	timer := &ActivityTimer{
 		onTimeout: cancel,
 	}
+	timer.SetTimeout(timeout)
 	if a, _ := ctx.Value(activityKey{}).(*Activity); a != nil {
 		a.timer.Store(timer)
 	}
-	timer.SetTimeout(timeout)
 	return timer
 }

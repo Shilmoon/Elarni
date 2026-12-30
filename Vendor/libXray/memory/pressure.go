@@ -52,8 +52,11 @@ func (p *Pressure) Relieve() {
 			return
 		}
 		ended, wait := p.CloseIdlest(missing(reserve, room), p.IdleFor)
-		if ended == 0 && room < reserve/2 {
-			ended, wait = p.CloseIdlest(missing(reserve/2, room), 0)
+		if ended == 0 {
+			// The search may have waited for the core, and memory may be back.
+			if room = p.Available(); room < reserve/2 {
+				ended, wait = p.CloseIdlest(missing(reserve/2, room), 0)
+			}
 		}
 		if ended == 0 {
 			return
