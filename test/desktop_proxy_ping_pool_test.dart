@@ -22,10 +22,12 @@ class _Core {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  // A disconnected controller. [answer] gives the reply of a test, in a pool or alone.
+  // A disconnected controller. [answer] gives the reply of a test, in a pool or alone. With
+  // [ready] false a process takes the request to hold many tests and never answers it.
   ({DesktopProxy proxy, List<_Core> cores}) build(
     Future<Map<String, Object?>> Function(_Core core, String node) answer, {
     bool pools = true,
+    bool ready = true,
   }) {
     final cores = <_Core>[];
     final catalog = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, liveDomain);
@@ -54,7 +56,7 @@ void main() {
           if (!const {'servePings', 'ping', 'cancelPing'}.contains(method)) return {'success': true, 'data': <String, Object?>{}};
           if (core.asked.isEmpty) cores.add(core);
           core.asked.add(method);
-          if (method == 'servePings') return {'success': true, 'data': <String, Object?>{}};
+          if (method == 'servePings') return ready ? {'success': true, 'data': <String, Object?>{}} : Completer<Map<String, Object?>>().future;
           final id = request['id'] as String?;
           // The cancelled test itself replies.
           if (method == 'cancelPing') {
@@ -143,6 +145,9 @@ void main() {
       core.process.kill();
       return failed;
     });
+    // The window starts each again, with its whole time and at its turn.
+    await Future.wait([for (var i = 0; i < 4; i++) expectLater(ping(lab.proxy, i), failsWith('cancelled'))]);
+    expect(lab.cores, hasLength(1));
     await Future.wait([
       for (var i = 0; i < 4; i++)
         i == 2
@@ -153,12 +158,54 @@ void main() {
     expect([for (final core in lab.cores) core.pool], [true, false, false, false, false]);
   });
 
+  test('a single test whose process is lost runs again by itself', () async {
+    final lab = build((core, _) async {
+      if (core.pool) core.process.kill();
+      return passed;
+    });
+    expect(await ping(lab.proxy, 0), containsPair('status', 'success'));
+    expect([for (final core in lab.cores) core.pool], [true, false]);
+  });
+
   test('a test the process has no room for runs in its own', () async {
-    final lab = build((core, node) async => core.pool && node == 'node-1'
-        ? {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'code': 'probe_busy'}}}
-        : passed);
-    expect(await Future.wait([for (var i = 0; i < 3; i++) ping(lab.proxy, i)]), everyElement(containsPair('status', 'success')));
+    final lab = build((core, node) async {
+      while (core.pool && core.tests.length < 3) await Future<void>.delayed(const Duration(milliseconds: 5));
+      return core.pool && node == 'node-1'
+          ? {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'code': 'probe_busy'}}}
+          : passed;
+    });
+    await Future.wait([
+      for (var i = 0; i < 3; i++)
+        i == 1
+            ? expectLater(ping(lab.proxy, i), failsWith('cancelled'))
+            : ping(lab.proxy, i).then((result) => expect(result['status'], 'success')),
+    ]);
+    expect(await ping(lab.proxy, 1), containsPair('status', 'success'));
     expect(lab.cores.where((core) => !core.pool), hasLength(1));
+  });
+
+  test('a process whose core does not close takes no more tests, and ends after its last', () async {
+    final slow = Completer<Map<String, Object?>>();
+    final lab = build((core, node) async => switch (node) {
+      'node-0' => {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'code': 'timeout', 'cleanupState': 'pending'}}},
+      'node-1' => await slow.future,
+      _ => passed,
+    });
+    final other = ping(lab.proxy, 1);
+    await expectLater(ping(lab.proxy, 0), failsWith('ping_failed'));
+    expect(await ping(lab.proxy, 2), containsPair('status', 'success'));
+    expect([for (final core in lab.cores) core.pool], [true, true]);
+    slow.complete(passed);
+    expect(await other, containsPair('status', 'success'));
+    await lab.cores.first.process.exitCode.timeout(const Duration(seconds: 3));
+  });
+
+  test('a process that never gets ready is ended, and says nothing of the servers', () async {
+    final lab = build((_, _) async => passed, ready: false);
+    await Future.wait([for (var i = 0; i < 3; i++) expectLater(ping(lab.proxy, i, timeout: 1), failsWith('cancelled'))]);
+    await lab.cores.single.process.exitCode.timeout(const Duration(seconds: 1));
+    expect(await Future.wait([for (var i = 0; i < 3; i++) ping(lab.proxy, i)]), everyElement(containsPair('status', 'success')));
+    expect([for (final core in lab.cores) core.pool], [true, false, false, false]);
   });
 
   test('a core that cannot hold many tests gets a process for each', () async {
@@ -195,7 +242,10 @@ void main() {
     final ended = [for (var i = 0; i < 3; i++) expectLater(ping(lab.proxy, i, timeout: 15), failsWith('cancelled'))];
     while (lab.cores.isEmpty || lab.cores.single.tests.length < 3) await Future<void>.delayed(const Duration(milliseconds: 10));
     final settings = catalogMap(await lab.proxy.request('tunnelSettings'));
+    // The second is of the tunnel alone.
     await lab.proxy.request('updateTunnelSettings', {...settings, 'disconnectOnSleep': true});
+    await lab.proxy.request('updateTunnelSettings', {...catalogMap(await lab.proxy.request('tunnelSettings')), 'hideVPNIcon': true});
+    await Future<void>.delayed(const Duration(milliseconds: 50));
     expect(lab.cores.single.cancelled, isEmpty);
     await lab.proxy.request('updateTunnelSettings', {...catalogMap(await lab.proxy.request('tunnelSettings')), 'fragmentationEnabled': true});
     await Future.wait(ended);

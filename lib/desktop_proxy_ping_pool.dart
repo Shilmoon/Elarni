@@ -8,12 +8,19 @@ class _PingPool {
   // The tests it has not answered yet, by the ID of their request. One that
   // was cancelled or ran out of time stays until its core is gone.
   final Map<String, Completer<CatalogMap>> tests = {};
+  // Whether tests ran side by side since it last had none.
+  bool many = false;
   Timer? idle;
+  Process? process;
+  bool ended = false;
 }
 
 // The process ended or refused a test: that says nothing of the test's server.
 class _PingPoolLost implements Exception {
-  const _PingPoolLost();
+  const _PingPoolLost({this.many = false});
+
+  // The test ran beside others.
+  final bool many;
 }
 
 extension _ProxyPingPool on DesktopProxy {
@@ -25,16 +32,27 @@ extension _ProxyPingPool on DesktopProxy {
   // A "ping" request beside the others of a bulk test. A process that is lost
   // takes no verdict with it: each of its tests runs again in a process of its
   // own, where a server's config that ends the core ends only its own test.
+  // One of many is cancelled for that, and the window starts it again with its
+  // whole time and at its server's turn.
   Future<CatalogMap> _pooledPing(
+    String node,
     CatalogMap payload,
     Duration timeout,
     int manualProbe,
   ) async {
     final generation = _generation;
+    // Only a bulk test is started again by the window.
+    final bulk = payload['trace'] != true;
+    if (bulk && _lostTests.remove(node))
+      return _pingAlone(payload, timeout, generation, manualProbe);
     try {
       return await _askPingPool(payload, timeout, manualProbe);
-    } on _PingPoolLost {
+    } on _PingPoolLost catch (lost) {
       _checkGeneration(generation, manualProbe);
+      if (bulk && lost.many) {
+        _lostTests.add(node);
+        throw desktopError('cancelled');
+      }
       return _pingAlone(payload, timeout, generation, manualProbe);
     } on Object {
       _checkGeneration(generation, manualProbe);
@@ -91,6 +109,7 @@ extension _ProxyPingPool on DesktopProxy {
     if (request.length > 1024 * 1024) throw const _PingPoolLost();
     final pool = _pingPools[revision] ??= _startPingPool(revision);
     final answer = pool.tests[id] = Completer<CatalogMap>();
+    pool.many = pool.tests.length > 1;
     pool.idle?.cancel();
     var sent = false;
     void end(Object error) {
@@ -129,9 +148,7 @@ extension _ProxyPingPool on DesktopProxy {
       final data = reply['data'];
       if (data is Map &&
           (data['diagnostics'] as Map?)?['code'] == 'probe_busy') {
-        // A core in it does not close: it ends its tests and takes no more.
-        if (_pingPools[revision] == pool) _pingPools.remove(revision);
-        throw const _PingPoolLost();
+        throw _PingPoolLost(many: pool.many);
       }
       throw PlatformException(
         code: 'ping_failed',
@@ -139,6 +156,13 @@ extension _ProxyPingPool on DesktopProxy {
         details: data,
       );
     } on TimeoutException {
+      if (!sent) {
+        // The process never said that it takes tests.
+        final lost = _PingPoolLost(many: pool.many);
+        end(lost);
+        _endPingPool(pool, revision);
+        throw lost;
+      }
       end(desktopError('ping_failed'));
       throw desktopError('ping_failed');
     } finally {
@@ -150,15 +174,14 @@ extension _ProxyPingPool on DesktopProxy {
     pool.tests.remove(id);
     if (pool.tests.isNotEmpty) return;
     pool.idle?.cancel();
-    pool.idle = Timer(_idle, () {
-      if (_pingPools[revision] == pool) _pingPools.remove(revision);
-      unawaited(
-        pool.started.future.then<void>(
-          _ProxyRuntime._killCore,
-          onError: (Object _) {},
-        ),
-      );
-    });
+    pool.idle = Timer(_idle, () => _endPingPool(pool, revision));
+  }
+
+  void _endPingPool(_PingPool pool, String revision) {
+    if (_pingPools[revision] == pool) _pingPools.remove(revision);
+    pool.idle?.cancel();
+    pool.ended = true;
+    if (pool.process case final process?) _ProxyRuntime._killCore(process);
   }
 
   _PingPool _startPingPool(String revision) {
@@ -167,9 +190,9 @@ extension _ProxyPingPool on DesktopProxy {
     unawaited(() async {
       Process? process;
       try {
-        process = await _startProcess(corePath);
+        process = pool.process = await _startProcess(corePath);
         _workers.add(process);
-        if (_disposed) return;
+        if (_disposed || pool.ended) return;
         unawaited(process.stderr.drain<void>().catchError((Object _) {}));
         await _writeLine(
           process,
@@ -185,13 +208,26 @@ extension _ProxyPingPool on DesktopProxy {
         await for (final line in lines) {
           final reply = catalogMap(jsonDecode(line));
           if (!pool.started.isCompleted) {
-            if (reply['success'] != true) return;
+            if (reply['success'] != true) {
+              // It cannot hold many and says so at once: its tests lost no
+              // time, and run alone right away.
+              if (_pingPools[revision] == pool) _pingPools.remove(revision);
+              pool.many = false;
+              return;
+            }
             pool.started.complete(process);
             continue;
           }
           final id = reply['id'];
           final answer = pool.tests[id];
           if (id is! String || answer == null) return;
+          final data = reply['data'];
+          final diagnostics = data is Map ? data['diagnostics'] as Map? : null;
+          // A core in it does not close: it ends its tests and takes no more.
+          if ((diagnostics?['code'] == 'probe_busy' ||
+                  diagnostics?['cleanupState'] == 'pending') &&
+              _pingPools[revision] == pool)
+            _pingPools.remove(revision);
           _pingAnswered(pool, revision, id);
           if (!answer.isCompleted) answer.complete(reply);
         }
@@ -211,7 +247,8 @@ extension _ProxyPingPool on DesktopProxy {
         if (!pool.started.isCompleted)
           pool.started.completeError(const _PingPoolLost());
         for (final answer in pool.tests.values.toList()) {
-          if (!answer.isCompleted) answer.completeError(const _PingPoolLost());
+          if (!answer.isCompleted)
+            answer.completeError(_PingPoolLost(many: pool.many));
         }
         pool.tests.clear();
       }

@@ -824,7 +824,7 @@ extension _ProxyCatalog on DesktopProxy {
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>();
-    var generation = _generation;
+    final generation = _generation;
     final before = _catalog!, candidate = _catalog!.copy();
     final previousState = _state;
     final wasConnected = previousState == 'connected';
@@ -1152,10 +1152,6 @@ extension _ProxyCatalog on DesktopProxy {
       // A change of routing rules alone goes to the running tunnel, whose core
       // ends the connections it moves and keeps the others; a restart cuts
       // them all.
-      if (restart) {
-        generation = await _interruptManualProbes();
-        _checkGeneration(generation);
-      }
       if (restart &&
           !forceRestart &&
           !coreLeft &&
@@ -1176,6 +1172,8 @@ extension _ProxyCatalog on DesktopProxy {
           });
       }
       if (restart) {
+        await _interruptManualProbes();
+        _checkGeneration(generation);
         // Another tunnel follows: the core keeps the kill switch in
         // place between the two.
         final hold =

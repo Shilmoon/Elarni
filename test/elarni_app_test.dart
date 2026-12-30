@@ -1373,6 +1373,35 @@ void main() {
     }
 
     testWidgets(
+      'tests that start again keep their places, on ${platform.name}',
+      (tester) async {
+        final pending = <Completer<PingResult>>[];
+        final control = FakeTunnelControl()..snapshot = servers(40);
+        await pumpOn(tester, control, platform);
+        await tester.pumpAndSettle();
+        control.onPing = (_) {
+          pending.add(Completer<PingResult>());
+          return pending.last.future;
+        };
+        await reveal(tester, find.byKey(const Key('ping-all')));
+        await tester.tap(find.byKey(const Key('ping-all')));
+        for (var i = 0; i < 40; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+          pending[i].completeError(PlatformException(code: 'cancelled'));
+        }
+        // Each is a process of its own now, of which 32 run at a time.
+        for (var second = 0; second < 3; second++) {
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(pending, hasLength(40 + 32));
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 9));
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+
+    testWidgets(
       'a rename leaves a bulk test alone, and a changed server is tested again, on ${platform.name}',
       (tester) async {
         final pending = List.generate(33, (_) => <Completer<PingResult>>[]);
@@ -1405,7 +1434,13 @@ void main() {
         expect(pending.where((tests) => tests.isEmpty), hasLength(1));
         // While it is saved the running tests answer, and none starts. The core ends those of the servers it changes.
         pending[0].single.complete(passed('0', 41));
-        pending[1].single.completeError(PlatformException(code: 'cancelled'));
+        pending[1].single.completeError(
+          PlatformException(
+            code: platform == TargetPlatform.macOS
+                ? 'operation_cancelled'
+                : 'cancelled',
+          ),
+        );
         await tester.pump(const Duration(milliseconds: 100));
         expect(pending.where((tests) => tests.isEmpty), hasLength(1));
         renamed.complete(control.snapshot = servers(33, altered: {1, 2}));

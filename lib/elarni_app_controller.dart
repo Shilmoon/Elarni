@@ -195,6 +195,7 @@ extension _HomeController on _ElarniHomeState {
       error is PlatformException &&
       const {
         'cancelled',
+        'operation_cancelled',
         'automation_staleContext',
         'stale_probe',
         'probe_cancelled',
@@ -1020,7 +1021,11 @@ extension _HomeController on _ElarniHomeState {
         final altered = revision != node?.revision;
         if (node != null &&
             (altered ||
-                error is PlatformException && error.code == 'cancelled') &&
+                error is PlatformException &&
+                    const {
+                      'cancelled',
+                      'operation_cancelled',
+                    }.contains(error.code)) &&
             again.add(nodeId)) {
           // A change ended it: it runs once more, on what the server is now.
           queues[nodeId] = node;
@@ -1104,7 +1109,8 @@ extension _HomeController on _ElarniHomeState {
           });
         }
         final place = Completer<void>();
-        final leaves = mostRunning() == places
+        // One that runs again may be a process of its own, as on a Mac.
+        final leaves = mostRunning() == places || again.contains(nodeId)
             ? null
             : Timer(const Duration(seconds: 1), place.complete);
         running++;

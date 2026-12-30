@@ -366,6 +366,7 @@ extension _ProxyProbes on DesktopProxy {
         // full limit plus a short flush grace.
         final response = manualProbe != null && !transfer && reserved != null
             ? await _pooledPing(
+                id,
                 payload,
                 limit + const Duration(milliseconds: 250),
                 manualProbe,
@@ -1086,6 +1087,9 @@ extension _ProxyProbes on DesktopProxy {
         xrayTunEnabled: false,
         systemProxyEnabled: false,
         perAppMode: 'off',
+        perAppProcesses: const [],
+        perAppTargets: const {},
+        hideVPNIcon: false,
         socksPort: 1080,
         httpInboundEnabled: false,
         allowLAN: false,
