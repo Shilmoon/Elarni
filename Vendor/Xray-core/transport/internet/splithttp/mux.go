@@ -57,6 +57,15 @@ func (c *XmuxClient) warm() bool {
 	return !ok || w.warm()
 }
 
+// roundTrip returns the round trip to the server, 0 where the transport does not know it.
+func (c *XmuxClient) roundTrip() time.Duration {
+	r, ok := c.XmuxConn.(interface{ roundTrip() time.Duration })
+	if !ok {
+		return 0
+	}
+	return r.roundTrip()
+}
+
 const (
 	busyWindow = time.Second
 	busyBytes  = 64 << 10
@@ -361,13 +370,13 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 	room := create && connections > 0 && len(pool) < int(connections)
 
 	// Elarni: a flow takes a warm connection, if one is free. Of several that start together the second one opens
-	// another connection, or all of them would share the congestion window of the first.
+	// another connection on a long path, or all of them would share the congestion window of the first.
 	if free && !replacing {
 		if m.opening != nil && m.opening.warm() {
 			m.opening = nil
 		}
 		cold := slices.IndexFunc(candidates, func(c *XmuxClient) bool { return !c.warm() })
-		if !create || (cold < 0 && !room) || (m.opening != nil && now.Sub(m.openedAt) < openPause) ||
+		if !create || (cold < 0 && !room) || !m.longPath() || (m.opening != nil && now.Sub(m.openedAt) < openPause) ||
 			slices.ContainsFunc(up, func(c *XmuxClient) bool { return now.Sub(c.taken) >= together }) {
 			return pick(up, now), removed
 		}
@@ -399,6 +408,18 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 		return add(realtime), removed
 	}
 	return pick(up, now), removed
+}
+
+// longPath reports whether another connection is worth its cost (see internet.AnotherCarrierRoundTrip). The shortest
+// round trip of the pool counts: a lost SYN or a name lookup makes one look longer.
+func (m *XmuxManager) longPath() bool {
+	var least time.Duration
+	for _, c := range m.xmuxClients {
+		if roundTrip := c.roundTrip(); roundTrip > 0 && (least == 0 || roundTrip < least) {
+			least = roundTrip
+		}
+	}
+	return least >= internet.AnotherCarrierRoundTrip
 }
 
 // newReplacement is newXmuxClient beside a connection that stopped passing packets.

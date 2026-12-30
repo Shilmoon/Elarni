@@ -8,13 +8,14 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
 	"google.golang.org/grpc/connectivity"
 )
 
 // Elarni: all flows to a server shared one connection and so one congestion window, which on a lossy or long path
 // carries a fraction of the line: four downloads got 39 Mbit/s of 100 at 300 ms and 1 % loss. New flows get another
-// connection once every one in the pool carries crowded downloads. Nothing else opens one, for a censor sees each. A
-// flow never moves, so downloads that all start together stay on one.
+// connection once every one in the pool carries crowded downloads, on a long path (see longPath). Nothing else opens
+// one, for a censor sees each. A flow never moves, so downloads that all start together stay on one.
 const (
 	maxConnections = 3
 	crowded        = 2
@@ -93,8 +94,8 @@ func (d *dialer) pool(dest net.Destination) []*client {
 }
 
 // leastLoaded returns the connection for a new flow to dest: first, the one every flow gets, unless it is crowded.
-// Then it is the one with the fewest downloads, and if that is crowded too, another one is dialed for the flows to
-// come. It needs d.mu, and returns what it took out of the pool, for closeIdle without it.
+// Then it is the one with the fewest downloads, and if that is crowded too, another one is dialed on a long path for the
+// flows to come. It needs d.mu, and returns what it took out of the pool, for closeIdle without it.
 func (d *dialer) leastLoaded(ctx context.Context, dest net.Destination, first *client) (least *client, removed []*client) {
 	now := time.Now()
 	least, load := first, first.downloads(now)
@@ -112,7 +113,7 @@ func (d *dialer) leastLoaded(ctx context.Context, dest net.Destination, first *c
 		removed = append(removed, c)
 		return true
 	})
-	if load >= crowded && d.connectionsLocked(dest) < maxConnections && d.widenings[dest].Allow() {
+	if load >= crowded && d.connectionsLocked(dest) < maxConnections && d.longPath(dest) && d.widenings[dest].Allow() {
 		errors.LogDebug(ctx, "dialing another gRPC connection to ", dest, ": each has ", load, " downloads or more")
 		go d.connect(ctx, dest, func(fresh *client) bool {
 			if d.clients[dest] != first {
@@ -123,6 +124,18 @@ func (d *dialer) leastLoaded(ctx context.Context, dest net.Destination, first *c
 		})
 	}
 	return least, removed
+}
+
+// longPath reports whether another connection to dest is worth its cost (see internet.AnotherCarrierRoundTrip). The
+// shortest dial of the pool counts: a lost SYN or a name lookup makes one look longer. It needs d.mu.
+func (d *dialer) longPath(dest net.Destination) bool {
+	var least time.Duration
+	for _, c := range d.pool(dest) {
+		if roundTrip := time.Duration(c.roundTrip.Load()); roundTrip > 0 && (least == 0 || roundTrip < least) {
+			least = roundTrip
+		}
+	}
+	return least >= internet.AnotherCarrierRoundTrip
 }
 
 // connectionsLocked counts the connections to dest, with those that only carry their flows to the end or are being

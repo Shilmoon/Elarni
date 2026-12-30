@@ -524,3 +524,25 @@ func TestXHTTP2PooledDialDropsSessionPathLoss(t *testing.T) {
 		t.Fatal("pooled XHTTP/h2 dial retained session's path-loss callback")
 	}
 }
+
+// Where the round trip is not known no flow opens another connection, however long the path is.
+func TestXHTTPKnowsTheRoundTripOfItsConnection(t *testing.T) {
+	for name, h3 := range map[string]bool{"HTTP/2": false, "HTTP/3": true} {
+		t.Run(name, func(t *testing.T) {
+			client := xhttpClient(t, h3, `{"path":"/x","mode":"stream-one"}`)
+			dest := destination(t, echoServer(t, h3, nil))
+			if err := echo(dialXHTTP(t, context.Background(), dest, client), 1); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				roundTrip := splithttp.XmuxRoundTrip(client)
+				if roundTrip > 0 && roundTrip < internet.AnotherCarrierRoundTrip {
+					return
+				}
+				if time.Now().After(end) {
+					t.Fatalf("round trip %v on loopback", roundTrip)
+				}
+			}
+		})
+	}
+}

@@ -9,7 +9,9 @@ import (
 	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -48,6 +50,8 @@ type DefaultDialerClient struct {
 	endDials       context.CancelFunc
 	doubt          atomic.Pointer[internet.CarrierDoubt] // whether the latest of them still passes packets
 	persistent     atomic.Bool                           // see persist
+	tcpDial        *atomic.Int64                         // how long the latest TCP dial took
+	quicConn       atomic.Pointer[quic.Conn]             // the latest HTTP/3 connection whose server answered
 }
 
 // sent tells the doubt of the HTTP/2 or HTTP/3 connection of a request, or of a part of one.
@@ -67,6 +71,17 @@ func (c *DefaultDialerClient) IsClosed() bool {
 // warm reports whether a request would find a connection without a handshake.
 func (c *DefaultDialerClient) warm() bool {
 	return c.open.Load() > 0 || c.preconnect != nil && c.preconnect.waiting()
+}
+
+// roundTrip returns the round trip to the server, 0 if it is not known.
+func (c *DefaultDialerClient) roundTrip() time.Duration {
+	if conn := c.quicConn.Load(); conn != nil {
+		return conn.ConnectionStats().MinRTT // the smoothed one counts the queue of a download too
+	}
+	if c.tcpDial == nil {
+		return 0
+	}
+	return time.Duration(c.tcpDial.Load())
 }
 
 func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessionId string, body io.Reader, uploadOnly bool) (wrc io.ReadCloser, remoteAddr, localAddr net.Addr, err error) {

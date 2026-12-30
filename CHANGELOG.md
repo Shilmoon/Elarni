@@ -29,11 +29,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   a change that does not fit the memory is refused instead of ending the app and its connection.
 - iPhone: with 150 to 225 open connections the VPN no longer keeps the processor busy freeing memory. On an iPhone 17 Pro Max with 200
   open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
-- XHTTP servers: several downloads that start together are faster on a line that loses packets or has a long delay, up to 1.8 times as fast at
-  300 ms. They use a second connection to the server instead of sharing one. A call beside them can get more delay, as on any full line.
-- gRPC servers: with two downloads running, those started after them are faster on a line with a long delay, and all together up to 1.7
-  times as fast at 300 ms. They use a second connection to the server, and at most a third, instead of sharing one. A call beside them
-  can get more delay.
+- XHTTP servers on a path of 150 ms or more: several downloads that start together are up to 1.8 times as fast, most of all when the line
+  loses packets. They use a second connection to the server instead of sharing one. A call beside them can get more delay.
+- gRPC servers on a path of 150 ms or more: with two downloads running, those started after them are faster, and all together up to 1.7
+  times as fast. They use a second connection to the server, and at most a third, instead of sharing one. A call beside them can get
+  more delay.
 
 ### Fixed
 

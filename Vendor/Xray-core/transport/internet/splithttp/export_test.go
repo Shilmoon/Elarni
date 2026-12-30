@@ -74,6 +74,17 @@ func XmuxConnClosed(client internet.Dialer, dest net.Destination) bool {
 	return false
 }
 
+// XmuxRoundTrip returns the round trip that the connection of client knows.
+func XmuxRoundTrip(client internet.Dialer) time.Duration {
+	d := client.(*dialer)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, manager := range d.xmux { // the only one: its key has UDP for HTTP/3
+		return manager.xmuxClients[0].roundTrip()
+	}
+	return 0
+}
+
 // PathCheckState returns the state of the check of the open XHTTP/2 or XHTTP/3 connection to remote, and
 // whether one is open.
 func PathCheckState(remote string) (internet.CarrierState, bool) {

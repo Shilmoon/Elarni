@@ -815,11 +815,13 @@ and a path that ends with `/` for the whole folder.
   window, queued at the server in front of a call or game, would delay it by seconds. The test runs
   on an emulated line of 20 Mbps and 50 ms, whose emulator the latency harness shares. Test:
   `transport/internet/splithttp/{realtime,line}_test.go`.
-- `transport/internet/splithttp/mux.go`: of several streams that start within 250 ms of each other the
-  second one opens another connection, as far as `maxConnections` allows, instead of all sharing the
-  congestion window of the warm one. A stream on its own takes the warm connection and none is dialed
-  ahead for it: that one closed unused after 2 s. A connection that does not come up is tried once a
-  minute. Test: `transport/internet/splithttp/{mux,rotation}_test.go`.
+- `transport/internet/splithttp/{mux,client,dialer}.go`: on a path of 150 ms or more the second of
+  several streams that start within 250 ms of each other opens another connection, as far as
+  `maxConnections` allows, instead of all sharing the congestion window of the warm one. On a shorter
+  path that gains little, and a call beside downloads waits longer. A stream on its own takes the
+  warm connection and none is dialed ahead for it: that one closed unused after 2 s. A connection
+  that does not come up is tried once a minute. The round trip is that of the TCP dial or the least
+  one of QUIC. Test: `transport/internet/splithttp/{mux,rotation,path_change}_test.go`.
 - `transport/internet/splithttp/dialer.go`: a handshake that may end in HTTP/2, by configuration or
   by the server's ALPN, is hedged with a second one after 1 s, as all requests of a client wait for
   the same connection attempt.
@@ -911,10 +913,10 @@ and a path that ends with `/` for the whole folder.
   flows (`carrier_doubt.go`) instead of taking them until TCP gives up after 16 minutes. The question
   is a health check, asked only after a silence, because a server closes a connection that pings
   often. Test: `transport/internet/grpc/frozen_test.go`.
-- `transport/internet/grpc/{crowded,dial}.go`: once every connection to a server carries two flows that
-  have downloaded for 3 s, another one is dialed for the flows to come, up to three. All flows shared
-  one congestion window before. Pages open none, and a flow never moves. Test:
-  `transport/internet/grpc/crowded_test.go`.
+- `transport/internet/grpc/{crowded,dial}.go`: on a path of 150 ms or more, once every connection to a
+  server carries two flows that have downloaded for 3 s, another one is dialed for the flows to come,
+  up to three. All flows shared one congestion window before. Pages open none, and a flow never
+  moves. Test: `transport/internet/grpc/crowded_test.go`.
 - `transport/internet/httpupgrade/dialer.go`, `transport/internet/raw/dialer.go`: the TLS and
   upgrade handshakes have a time limit and release their socket on failure, since a handshake that a
   censor swallows waits for the kernel to give up. HTTPUpgrade keeps the bytes that came with the

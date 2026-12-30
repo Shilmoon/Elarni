@@ -394,11 +394,11 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		probe.Emit(ctxInner, "proxy_socket_start", nil, 0)
 		started := time.Now()
 		conn, err := streamSettings.FinalMask.DialTCP(ctxInner, dest)
-		roundTrip.Store(int64(time.Since(started)))
 		probe.Emit(ctxInner, "proxy_socket_done", err, 0)
 		if err != nil {
 			return nil, err
 		}
+		roundTrip.Store(int64(time.Since(started))) // not of the attempt that hedgedDial ended after more than 1 s
 		released := &releasableConn{Conn: conn}
 		released.stopRelease = context.AfterFunc(releaseCtx, func() {
 			released.Conn.Close()
@@ -457,6 +457,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 		transportConfig: transportConfig,
 		open:            open,
 		endDials:        endDials,
+		tcpDial:         &roundTrip,
 	}
 
 	httpConfig := http2.ClientConfig{
@@ -654,6 +655,7 @@ func (c *DefaultDialerClient) watchQUIC(conn *quic.Conn) {
 	case <-conn.Context().Done():
 		return
 	}
+	c.quicConn.Store(conn)
 	if doubt := livePaths.doubt(conn, func() time.Duration { return conn.ConnectionStats().SmoothedRTT }); doubt != nil {
 		c.doubt.Store(doubt)
 		c.sent()

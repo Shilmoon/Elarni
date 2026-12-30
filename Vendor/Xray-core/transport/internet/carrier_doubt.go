@@ -13,6 +13,12 @@ import (
 // CarrierReplacement gives new flows another carrier. The old one is not closed: its flows go on if it is heard
 // again, else its own timers end them.
 
+// AnotherCarrierRoundTrip is the round trip from which XHTTP and gRPC open another connection to a server that has one,
+// for downloads. At 100 ms and 1 % loss it gave them 2 to 5 %, and a call beside them waited 255 instead of 104 ms with
+// XHTTP and 491 instead of 335 ms with gRPC. At 300 ms and 1 % loss they are 1.5 to 1.7 times as fast with it, and the
+// call waits 394 instead of 328 ms and 799 instead of 708 ms.
+const AnotherCarrierRoundTrip = 150 * time.Millisecond
+
 // carrierSilence is how long a carrier may owe an answer before it is asked, and carrierPatience how long the
 // answer to that may take. Both grow with the round trip, where that is long.
 var carrierSilence, carrierPatience atomic.Int64

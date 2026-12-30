@@ -121,6 +121,15 @@ func (p *crowdedPool) wait(t *testing.T, what string, reached func() bool) {
 	}
 }
 
+// setRoundTrip has the connections of the pool to have taken roundTrip to dial.
+func (p *crowdedPool) setRoundTrip(roundTrip time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.pool(p.dest) {
+		c.roundTrip.Store(int64(roundTrip))
+	}
+}
+
 // crowd starts downloads until connections of the pool each have two, without the distance between the dials.
 func (p *crowdedPool) crowd(t *testing.T, connections int) {
 	t.Helper()
@@ -135,6 +144,7 @@ func (p *crowdedPool) crowd(t *testing.T, connections int) {
 			}
 			return len(p.pool(p.dest)) == n
 		})
+		p.setRoundTrip(internet.AnotherCarrierRoundTrip)
 		if n == connections {
 			return
 		}
@@ -156,6 +166,7 @@ func TestNewDownloadsLeaveACrowdedConnection(t *testing.T) {
 			if n := p.path.Connections(); n != 1 {
 				t.Fatalf("%d connections before a flow needed another", n)
 			}
+			p.setRoundTrip(internet.AnotherCarrierRoundTrip)
 			p.echo(t) // on the connection that is up: nothing waits for the new one's handshake
 			if n := p.clients[p.dest].streams.Load(); n != 3 {
 				t.Errorf("%d flows on the first connection, want the one that found it crowded there too", n)
@@ -167,6 +178,36 @@ func TestNewDownloadsLeaveACrowdedConnection(t *testing.T) {
 			a, b := first.Load(), second.Load()
 			p.wait(t, "the first downloads go on", func() bool { return first.Load() > a && second.Load() > b })
 		})
+	}
+}
+
+// At a round trip of 100 ms another connection gave downloads 5 % and a call beside them half as much delay again.
+func TestDownloadsShareAConnectionOnAShortPath(t *testing.T) {
+	const limit = internet.AnotherCarrierRoundTrip
+	p := newCrowdedPool(t, &Config{ServiceName: "svc"})
+	p.crowd(t, 1)
+	for _, roundTrip := range []time.Duration{0, limit - 1} {
+		p.setRoundTrip(roundTrip)
+		p.echo(t)
+		time.Sleep(100 * time.Millisecond)
+		if n := p.path.Connections(); n != 1 {
+			t.Fatalf("%d connections at a round trip of %v, want 1", n, roundTrip)
+		}
+	}
+	p.setRoundTrip(limit)
+	p.echo(t)
+	p.wait(t, "a second connection at the limit", func() bool { return len(p.pool(p.dest)) == 2 })
+	// It took the time of loopback: the first dial was long for another reason.
+	p.download(t)
+	p.download(t)
+	p.wait(t, "every connection has two downloads", func() bool { return p.pool(p.dest)[1].downloads(time.Now()) == 2 })
+	p.mu.Lock()
+	p.widenings[p.dest] = &internet.CarrierReplacement{}
+	p.mu.Unlock()
+	p.echo(t)
+	time.Sleep(100 * time.Millisecond)
+	if n := p.path.Connections(); n != 2 {
+		t.Errorf("%d connections after the second one showed a short path, want 2", n)
 	}
 }
 
