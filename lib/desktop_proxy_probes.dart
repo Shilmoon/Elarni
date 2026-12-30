@@ -335,15 +335,9 @@ extension _ProxyProbes on DesktopProxy {
                 'username': username,
                 'password': password,
               },
-              'settings': catalog.settings
+              'settings': _probeSettings(catalog.settings)
                   .copyWith(
-                    xrayTunEnabled: false,
-                    systemProxyEnabled: false,
-                    perAppMode: 'off',
                     socksPort: port,
-                    httpInboundEnabled: false,
-                    allowLAN: false,
-                    inboundAuthEnabled: true,
                     // The VPN blocks DNS outside the tunnel, so the probe core
                     // dials the address the app resolved through it.
                     resolveServer:
@@ -597,7 +591,7 @@ extension _ProxyProbes on DesktopProxy {
     if (_stale(generation, manualProbe)) { cancel(); throw desktopError('cancelled'); }
     final aborted = Completer<int>();
     void abort() { cancel(); if (!aborted.isCompleted) aborted.completeError(desktopError('cancelled')); }
-    _manualProbeCancels.add(abort);
+    _manualProbeCancels[abort] = manualProbe;
     try { return await Future.any<int>([done, aborted.future]).timeout(timeout, onTimeout: () { cancel(); throw desktopError('ping_failed'); }); }
     finally { _manualProbeCancels.remove(abort); }
   }
@@ -636,7 +630,7 @@ extension _ProxyProbes on DesktopProxy {
     ]);
     void cancelProbe() => process.kill();
     _workers.add(process);
-    if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
+    if (manualProbe != null) _manualProbeCancels[cancelProbe] = manualProbe;
     try {
       _checkGeneration(generation, manualProbe);
       final output = process.stdout.transform(utf8.decoder).join();
@@ -991,7 +985,7 @@ extension _ProxyProbes on DesktopProxy {
             }
           } on Object {
             if (!allOptional && !its.every((e) => e['optional'] == true) ||
-                (manualProbe != null && _manualProbeGeneration != manualProbe))
+                (manualProbe != null && !_manualTests.containsKey(manualProbe)))
               rethrow;
             for (final endpoint in its) {
               failed.add(endpoint['addressPath']! as String);
@@ -1086,14 +1080,39 @@ extension _ProxyProbes on DesktopProxy {
     );
   }
 
+  // What a test's own core keeps of the user's settings, but for its listener.
+  static TunnelSettings _probeSettings(TunnelSettings settings) =>
+      settings.copyWith(
+        xrayTunEnabled: false,
+        systemProxyEnabled: false,
+        perAppMode: 'off',
+        socksPort: 1080,
+        httpInboundEnabled: false,
+        allowLAN: false,
+        inboundAuthEnabled: true,
+      );
+
+  // Ends the user's tests of the servers [changed] names, and no other.
+  void _cancelManualTests(bool Function(Object? nodeId) changed) {
+    final ended = {
+      for (final MapEntry(:key, :value) in _manualTests.entries)
+        if (changed(value)) key,
+    };
+    _manualTests.removeWhere((test, _) => ended.contains(test));
+    for (final MapEntry(key: cancel, value: test)
+        in _manualProbeCancels.entries.toList()) {
+      if (ended.contains(test)) cancel();
+    }
+  }
+
   // Callers validate this revision after awaiting cleanup so a newer Stop wins.
   Future<int> _interruptManualProbes() async {
     final generation = _generation;
     if (_manualProbes == 0) return generation;
     _interruptingProbes++;
-    _manualProbeGeneration++;
     try {
-      for (final cancel in _manualProbeCancels.toList()) cancel();
+      _manualTests.clear();
+      for (final cancel in _manualProbeCancels.keys.toList()) cancel();
       await _manualProbesDone?.future;
       return generation;
     } finally {

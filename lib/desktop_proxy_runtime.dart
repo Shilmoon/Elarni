@@ -1597,7 +1597,7 @@ extension _ProxyRuntime on DesktopProxy {
       unawaited(process.stderr.drain<void>().catchError((Object _) {}));
     void cancelProbe() => process.kill();
     if (cancellable) _workers.add(process);
-    if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
+    if (manualProbe != null) _manualProbeCancels[cancelProbe] = manualProbe;
     var running = true;
     unawaited(
       interrupt?.then((_) {

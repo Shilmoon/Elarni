@@ -325,7 +325,7 @@ extension _ProxyCatalog on DesktopProxy {
             error is PlatformException &&
             error.code == 'vpn_guard_stale')
           rethrow;
-        if (manualProbe != null && _manualProbeGeneration != manualProbe)
+        if (manualProbe != null && !_manualTests.containsKey(manualProbe))
           rethrow;
         unavailable.add(path);
         final mapping = mappings[path];
@@ -842,8 +842,6 @@ extension _ProxyCatalog on DesktopProxy {
                 download.mark)
           throw desktopError('cancelled');
       }
-      generation = await _interruptManualProbes();
-      _checkGeneration(generation);
       final result = await edit(candidate);
       final subscriptionRefresh = isSubscriptionRefresh?.call() ?? false;
       _checkGeneration(generation);
@@ -964,6 +962,16 @@ extension _ProxyCatalog on DesktopProxy {
       if (!forceRestart &&
           jsonEncode(candidate.data) == jsonEncode(before.data))
         return result;
+      final otherProbes =
+          jsonEncode(_runtimeSettings(_ProxyProbes._probeSettings(candidate.settings))) !=
+          jsonEncode(_runtimeSettings(_ProxyProbes._probeSettings(before.settings)));
+      _cancelManualTests(
+        (id) =>
+            otherProbes ||
+            id != null &&
+                (revised.containsKey(id) ||
+                    !candidateSemantics.containsKey(id)),
+      );
       if (candidate.isV2 && candidate.revision == before.revision) {
         candidate.bumpRevision();
       }
@@ -1144,6 +1152,10 @@ extension _ProxyCatalog on DesktopProxy {
       // A change of routing rules alone goes to the running tunnel, whose core
       // ends the connections it moves and keeps the others; a restart cuts
       // them all.
+      if (restart) {
+        generation = await _interruptManualProbes();
+        _checkGeneration(generation);
+      }
       if (restart &&
           !forceRestart &&
           !coreLeft &&
@@ -1328,6 +1340,7 @@ extension _ProxyCatalog on DesktopProxy {
       if (checkpoint) {
         // The way back to the old server, through the tunnel that runs.
         var back = false;
+        if (runtimeChanged) await _interruptManualProbes();
         if (runtimeChanged &&
             wasConnected &&
             generation == _generation &&

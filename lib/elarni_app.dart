@@ -624,16 +624,28 @@ class _ElarniHomeState extends State<ElarniHome> {
   bool _working = false;
   bool get _busy => _working;
   set _busy(bool value) {
-    _working = value;
     if (value) {
-      _stateRevision++;
-      _healthRun++;
-      _health = 'unknown';
-      _healthAt = null;
+      _beginEdit();
       // User operations supersede background tests and their late replies.
       _pingRun++;
       _pingPending.clear();
+      return;
     }
+    _working = false;
+    for (final wake in [..._probeHoldWaiters]) {
+      wake();
+    }
+  }
+
+  // Busy with a change of the servers or the settings, until _busy is false.
+  // The running tests go on, except where it alters their server; the next
+  // one starts after it.
+  void _beginEdit() {
+    _working = true;
+    _stateRevision++;
+    _healthRun++;
+    _health = 'unknown';
+    _healthAt = null;
   }
 
   bool get _pingControlsDisabled => _busy || _pinging || _pingCancelled;

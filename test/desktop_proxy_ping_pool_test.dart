@@ -167,4 +167,37 @@ void main() {
     expect(lab.cores, hasLength(3));
     expect(lab.cores, everyElement(isA<_Core>().having((core) => core.alone, 'alone', isTrue)));
   });
+
+  test('a change of the servers ends only the tests of those it changes', () async {
+    final answers = <String, Completer<Map<String, Object?>>>{};
+    final lab = build((_, node) => (answers[node] = Completer<Map<String, Object?>>()).future);
+    final alone = ping(lab.proxy, 0), changed = ping(lab.proxy, 1), deleted = ping(lab.proxy, 2);
+    final ended = [expectLater(changed, failsWith('cancelled')), expectLater(deleted, failsWith('cancelled'))];
+    while (answers.length < 3) await Future<void>.delayed(const Duration(milliseconds: 10));
+    await lab.proxy.request('renameNode', {'nodeId': 'node-0', 'name': 'Home'});
+    await lab.proxy.request('renameNode', {'nodeId': 'node-1', 'name': 'Work'});
+    await lab.proxy.request('setNodeFavorite', {'nodeId': 'node-2', 'favorite': true});
+    await lab.proxy.request('selectNode', {'id': 'node-3'});
+    expect(lab.cores.single.cancelled, isEmpty);
+    await lab.proxy.request('setNodeIPPreference', {'nodeId': 'node-1', 'preference': 'ipv6'});
+    await ended.first;
+    while (lab.cores.single.cancelled.isEmpty) await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(lab.cores.single.cancelled, ['node-1']);
+    await lab.proxy.request('deleteNode', {'nodeId': 'node-2'});
+    await ended.last;
+    answers['node-0']!.complete(passed);
+    expect(await alone, containsPair('status', 'success'));
+    expect(lab.cores.where((core) => !core.pool), isEmpty);
+  });
+
+  test('a setting every test reads ends all of them, another none', () async {
+    final lab = build((_, _) => Completer<Map<String, Object?>>().future);
+    final ended = [for (var i = 0; i < 3; i++) expectLater(ping(lab.proxy, i, timeout: 15), failsWith('cancelled'))];
+    while (lab.cores.isEmpty || lab.cores.single.tests.length < 3) await Future<void>.delayed(const Duration(milliseconds: 10));
+    final settings = catalogMap(await lab.proxy.request('tunnelSettings'));
+    await lab.proxy.request('updateTunnelSettings', {...settings, 'disconnectOnSleep': true});
+    expect(lab.cores.single.cancelled, isEmpty);
+    await lab.proxy.request('updateTunnelSettings', {...catalogMap(await lab.proxy.request('tunnelSettings')), 'fragmentationEnabled': true});
+    await Future.wait(ended);
+  });
 }

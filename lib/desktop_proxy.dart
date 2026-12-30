@@ -450,11 +450,14 @@ final class DesktopProxy {
   int _pingSeq = 0;
   int _lonePings = 0;
   final List<Completer<void>> _lonePingQueue = [];
-  final Set<void Function()> _manualProbeCancels = {};
+  // Each running test of the user, and the server it tests: one that is
+  // cancelled leaves at once. What ends its work stands under its number.
+  final Map<int, Object?> _manualTests = {};
+  final Map<void Function(), int?> _manualProbeCancels = {};
   Completer<void>? _operation;
   Completer<void>? _manualProbesDone;
   int _manualProbes = 0;
-  int _manualProbeGeneration = 0;
+  int _manualProbeSeq = 0;
   int _interruptingProbes = 0;
   late final _systemInfo = DesktopSystemInfo(
     native: _native,
@@ -1624,13 +1627,13 @@ final class DesktopProxy {
   }
 
   bool _stale(int generation, [int? manualProbe]) =>
-      _disposed || generation != _generation || manualProbe != null && manualProbe != _manualProbeGeneration;
+      _disposed || generation != _generation || manualProbe != null && !_manualTests.containsKey(manualProbe);
   void _checkGeneration(int generation, [int? manualProbe]) {
     if (_stale(generation, manualProbe)) throw desktopError('cancelled');
   }
   void _killWorkers() {
     for (final worker in _workers.toList()) worker.kill();
-    for (final cancel in _manualProbeCancels.toList()) cancel();
+    for (final cancel in _manualProbeCancels.keys.toList()) cancel();
   }
 
   Future<void> handleSleep(bool sleeping) async {

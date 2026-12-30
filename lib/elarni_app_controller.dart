@@ -771,6 +771,7 @@ extension _HomeController on _ElarniHomeState {
       _pingSkipped.remove(nodeId);
     });
     final run = ++_pingRun, path = _probePathFor(nodeId);
+    final revision = _findNode(nodeId)?.revision;
     try {
       final result = await _measureNode(nodeId);
       if (mounted && run == _pingRun) {
@@ -780,7 +781,10 @@ extension _HomeController on _ElarniHomeState {
         });
       }
     } on Object catch (error) {
-      if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) return;
+      if (path != _probePathFor(nodeId) ||
+          revision != _findNode(nodeId)?.revision ||
+          _obsoleteProbe(error))
+        return;
       if (mounted && run == _pingRun) {
         _set(() {
           if (_skippedProbe(error)) {
@@ -963,6 +967,15 @@ extension _HomeController on _ElarniHomeState {
     Set<String> keysOf(SubscriptionNode? node) =>
         node?.keysOfProbe(_pingProtocol) ?? const {};
     final busy = <String, int>{};
+    // While connected, the core of Windows and Linux lets 8 tests run at a
+    // time; tests queued behind them would run out their 7 s bound.
+    final coreLimited =
+        (widget.windows || widget.linux) &&
+        !{TunnelState.disconnected, TunnelState.prepared}.contains(_state);
+    final places = coreLimited ? 8 : 32;
+    var running = 0;
+    final again = <String>{};
+    var listed = _subscriptions;
     var needsDisconnect = false;
     Completer<void>? freed;
     void wakeWorkers() {
@@ -971,17 +984,102 @@ extension _HomeController on _ElarniHomeState {
       released?.complete();
     }
 
+    Future<void> test(String nodeId, Set<String> lanes) async {
+      final bound = _pingTimeout.clamp(5, 7);
+      final isProxy =
+          _pingProtocol == 'proxy' || _pingProtocol == 'activeProxy';
+      final bulkTimeout = isProxy && _pingMode == 'double'
+          ? Duration(seconds: max(7, bound + 1))
+          : isProxy && bound == 7
+          ? const Duration(seconds: 7, milliseconds: 500)
+          : const Duration(seconds: 7);
+      final watch = Stopwatch()..start();
+      final path = _probePathFor(nodeId);
+      final revision = _findNode(nodeId)?.revision;
+      try {
+        final result = await _measureNode(
+          nodeId,
+          timeout: bound,
+        ).timeout(bulkTimeout);
+        if (mounted && run == _pingRun) {
+          _set(() {
+            settled.add(nodeId);
+            _pingResults[nodeId] = result;
+          });
+        }
+      } on Object catch (error) {
+        final node = _findNode(nodeId);
+        final altered = revision != node?.revision;
+        if (node != null &&
+            (altered ||
+                error is PlatformException && error.code == 'cancelled') &&
+            again.add(nodeId)) {
+          // A change ended it: it runs once more, on what the server is now.
+          queues[nodeId] = node;
+        } else if (path != _probePathFor(nodeId) ||
+            altered ||
+            _obsoleteProbe(error)) {
+          settled.add(nodeId);
+        } else if (mounted && run == _pingRun) {
+          _set(() {
+            if (_skippedProbe(error)) {
+              _pingSkipped.add(nodeId);
+              needsDisconnect |=
+                  (error as PlatformException).code == 'disconnect_to_test';
+            } else if (pingFailureFor(
+                  error,
+                  DateTime.now(),
+                  // Under a longer timeout of the user's, a test that ran
+                  // out the bound was cut short, not given that timeout.
+                  cutShort:
+                      _pingTimeout > bound &&
+                      (error is TimeoutException ||
+                          watch.elapsed >= Duration(seconds: bound)),
+                )
+                case final failure?) {
+              settled.add(nodeId);
+              _pingUnavailable[nodeId] = failure;
+            }
+          });
+        }
+      } finally {
+        for (final key in lanes) {
+          busy[key] = busy[key]! - 1;
+        }
+        if (mounted && run == _pingRun && !queues.containsKey(nodeId)) {
+          _set(() => _pingPending.remove(nodeId));
+        }
+      }
+    }
+
     Future<void> worker() async {
-      while (mounted && run == _pingRun && queues.isNotEmpty) {
-        final next = queues.entries
-            .where(
-              (candidate) => keysOf(candidate.value).every(
-                (key) =>
-                    (busy[key] ?? 0) < 2 && !_probeStartHolds.containsKey(key),
-              ),
-            )
-            .firstOrNull;
+      // The last ones stay for a test that has to run again.
+      while (mounted && (running > 0 || run == _pingRun && queues.isNotEmpty)) {
+        if (!identical(listed, _subscriptions)) {
+          listed = _subscriptions;
+          for (final id in queues.keys.toList()) {
+            final node = _findNode(id);
+            if (node == null) {
+              queues.remove(id);
+              settled.add(id);
+            } else {
+              queues[id] = node;
+            }
+          }
+        }
+        final next = run != _pingRun || _busy
+            ? null
+            : queues.entries
+                  .where(
+                    (candidate) => keysOf(candidate.value).every(
+                      (key) =>
+                          (busy[key] ?? 0) < 2 &&
+                          !_probeStartHolds.containsKey(key),
+                    ),
+                  )
+                  .firstOrNull;
         if (next == null) {
+          if (queues.isEmpty && running == 0) continue;
           await (freed ??= Completer<void>()).future;
           continue;
         }
@@ -997,61 +1095,16 @@ extension _HomeController on _ElarniHomeState {
             }
           });
         }
-        final bound = _pingTimeout.clamp(5, 7);
-        final isProxy =
-            _pingProtocol == 'proxy' || _pingProtocol == 'activeProxy';
-        final bulkTimeout = isProxy && _pingMode == 'double'
-            ? Duration(seconds: max(7, bound + 1))
-            : isProxy && bound == 7
-            ? const Duration(seconds: 7, milliseconds: 500)
-            : const Duration(seconds: 7);
-        final watch = Stopwatch()..start();
-        final path = _probePathFor(nodeId);
-        try {
-          final result = await _measureNode(
-            nodeId,
-            timeout: bound,
-          ).timeout(bulkTimeout);
-          if (mounted && run == _pingRun) {
-            _set(() {
-              settled.add(nodeId);
-              _pingResults[nodeId] = result;
-            });
-          }
-        } on Object catch (error) {
-          if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) {
-            settled.add(nodeId);
-          } else if (mounted && run == _pingRun) {
-            _set(() {
-              if (_skippedProbe(error)) {
-                _pingSkipped.add(nodeId);
-                needsDisconnect |=
-                    (error as PlatformException).code == 'disconnect_to_test';
-              } else if (pingFailureFor(
-                    error,
-                    DateTime.now(),
-                    // Under a longer timeout of the user's, a test that ran
-                    // out the bound was cut short, not given that timeout.
-                    cutShort:
-                        _pingTimeout > bound &&
-                        (error is TimeoutException ||
-                            watch.elapsed >= Duration(seconds: bound)),
-                  )
-                  case final failure?) {
-                settled.add(nodeId);
-                _pingUnavailable[nodeId] = failure;
-              }
-            });
-          }
-        } finally {
-          for (final key in lanes) {
-            busy[key] = busy[key]! - 1;
-          }
-          wakeWorkers();
-          if (mounted && run == _pingRun) {
-            _set(() => _pingPending.remove(nodeId));
-          }
-        }
+        final place = Completer<void>();
+        running++;
+        unawaited(
+          test(nodeId, lanes).whenComplete(() {
+            place.complete();
+            running--;
+            wakeWorkers();
+          }),
+        );
+        await place.future;
         // Let input and result frames run before preparing another node.
         await Future<void>.delayed(Duration.zero);
       }
@@ -1059,15 +1112,8 @@ extension _HomeController on _ElarniHomeState {
 
     _probeHoldWaiters.add(wakeWorkers);
     try {
-      // While connected, the core of Windows and Linux lets 8 tests run at a
-      // time; tests queued behind them would run out their 7 s bound.
-      final width =
-          (widget.windows || widget.linux) &&
-              !{TunnelState.disconnected, TunnelState.prepared}.contains(_state)
-          ? 8
-          : 32;
       await Future.wait(
-        List.generate(nodeIds.length.clamp(0, width), (_) => worker()),
+        List.generate(nodeIds.length.clamp(0, places), (_) => worker()),
       );
       if (mounted && run == _pingRun) {
         _set(() {
@@ -1257,7 +1303,7 @@ extension _HomeController on _ElarniHomeState {
       return false;
     }
     _set(() {
-      if (!held) _busy = true;
+      if (!held) _beginEdit();
       _message = null;
     });
     try {
@@ -1526,7 +1572,7 @@ extension _HomeController on _ElarniHomeState {
   }
 
   Future<void> _hideResetSettings() async {
-    _set(() => _busy = true);
+    _set(() => _beginEdit());
     try {
       final settings = await widget.tunnelControl.hideResetSettings();
       if (mounted) _set(() => _settings = settings);
@@ -1738,8 +1784,7 @@ extension _HomeController on _ElarniHomeState {
       (entry) => newNodes[entry.key] != entry.value,
     );
     if (changed) {
-      _pingRun++;
-      _pingPending.clear();
+      _pingPending.removeWhere((id) => !newNodes.containsKey(id));
       _pingUnavailable.removeWhere((id, _) => oldNodes[id] != newNodes[id]);
       _pingSkipped.removeWhere((id) => oldNodes[id] != newNodes[id]);
     }
@@ -1848,7 +1893,7 @@ extension _HomeController on _ElarniHomeState {
   }
 
   Future<void> _refreshSubscription(String id, {String? format}) async {
-    _set(() => _busy = true);
+    _set(() => _beginEdit());
     try {
       final completed = await _applySubscriptionOperation(
         await widget.tunnelControl.refreshSubscription(id, format: format),
@@ -2204,7 +2249,7 @@ extension _HomeController on _ElarniHomeState {
   }
 
   Future<void> _setNodeIPPreference(String nodeID, String? preference) async {
-    _set(() => _busy = true);
+    _set(() => _beginEdit());
     try {
       await _applySubscriptionOperation(
         await widget.tunnelControl.setNodeIPPreference(nodeID, preference),
@@ -2224,7 +2269,7 @@ extension _HomeController on _ElarniHomeState {
     String choice,
   ) async {
     _set(() {
-      _busy = true;
+      _beginEdit();
       if (_state == TunnelState.connected) _resetLivePolicySession();
     });
     try {
@@ -2257,7 +2302,7 @@ extension _HomeController on _ElarniHomeState {
     bool held = false,
   }) async {
     _set(() {
-      if (!held) _busy = true;
+      if (!held) _beginEdit();
       _message = null;
     });
     try {
@@ -2284,10 +2329,12 @@ extension _HomeController on _ElarniHomeState {
   Future<void> _selectNode(String id) async {
     _set(() {
       _connectFailed = false;
-      _busy = true;
       if (_state == TunnelState.connected) {
+        _busy = true;
         _state = TunnelState.reconnecting;
         _resetLivePolicySession();
+      } else {
+        _beginEdit();
       }
       _message = null;
       _connectNotice = null;
@@ -2822,7 +2869,7 @@ extension _HomeController on _ElarniHomeState {
     // An open editor can save while the tray runs Connect.
     if (_busy) return false;
     _set(() {
-      _busy = true;
+      _beginEdit();
       _message = null;
     });
     try {

@@ -17,6 +17,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   servers with one name are tested in seconds instead of two and a half minutes, also at launch. Tests of one address, and all
   proxy tests, stay 0.5 s apart. iPhone and Mac: a server saved before needs one refresh of its subscription first.
 - Windows and Linux: a proxy test of many servers starts one core process for all of them instead of one for each server.
+- Windows, macOS and Linux: renaming a server, or another change that leaves the servers under test as they are, no longer ends a
+  running test of many servers. A server the change does alter is tested again.
 - Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
   copy of all the others.
 - A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is

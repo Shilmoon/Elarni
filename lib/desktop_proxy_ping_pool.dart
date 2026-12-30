@@ -113,7 +113,7 @@ extension _ProxyPingPool on DesktopProxy {
     }
 
     void cancel() => end(desktopError('cancelled'));
-    _manualProbeCancels.add(cancel);
+    _manualProbeCancels[cancel] = manualProbe;
     final bound = awakeTimeout(answer.future, timeout);
     unawaited(bound.then<void>((_) {}, onError: (Object _) {}));
     try {
