@@ -31,6 +31,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
 - iPhone, Android: each open connection takes less memory, so more of them fit before iOS ends the VPN. Windows, macOS and Linux use
   less too.
+- Long lists of domains written into routing rules take a third of the memory they took, most noticeably on iPhone and Android, where
+  such a list left less room for open connections. The VPN also starts sooner with them.
 
 ### Fixed
 

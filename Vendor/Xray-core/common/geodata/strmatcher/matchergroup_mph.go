@@ -78,17 +78,23 @@ func (g *MphMatcherGroup) AddDomainMatcher(matcher DomainMatcher, value uint32) 
 }
 
 func (g *MphMatcherGroup) add(pattern string, kind uint8, value uint32) {
-	if g.arena != "" {
-		panic(errMphBuilt)
-	}
 	pattern = strings.ToLower(pattern)
-	off := uint32(len(g.buf))
-	g.buf = append(g.buf, pattern...)
-	g.entries = append(g.entries, mphEntry{off: off, value: value, n: uint32(len(pattern)), kind: kind})
+	off := g.addExact(pattern, kind, value)
 	if len(pattern) > 0 && pattern[0] == '.' {
 		// ".x" has always matched "*.x" as well, so it also gets a parent-only record for "x"
 		g.entries = append(g.entries, mphEntry{off: off + 1, value: value, n: uint32(len(pattern) - 1), kind: mphKindParent})
 	}
+}
+
+// addExact adds a lowercase pattern without a meaning of its own for a leading dot, and returns where it starts in buf.
+func (g *MphMatcherGroup) addExact(pattern string, kind uint8, value uint32) uint32 {
+	if g.arena != "" {
+		panic(errMphBuilt)
+	}
+	off := uint32(len(g.buf))
+	g.buf = append(g.buf, pattern...)
+	g.entries = append(g.entries, mphEntry{off: off, value: value, n: uint32(len(pattern)), kind: kind})
+	return off
 }
 
 func (g *MphMatcherGroup) key(i uint32) []byte {

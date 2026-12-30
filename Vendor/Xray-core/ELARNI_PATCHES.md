@@ -307,6 +307,14 @@ and a path that ends with `/` for the whole folder.
   are keyed by the version of the asset, so a swapped file is read again. The IP matcher keeps the
   order of the addresses it filters and does not lose one when coarse and fine prefixes are mixed.
   Test: `common/geodata/{asset_cache,ip_matcher_regression}_test.go`.
+- `common/geodata/domain_{matcher,registry}.go`,
+  `common/geodata/strmatcher/{valuematcher_linear,matchergroup_mph}.go`, `app/dns/{dns,matched_rules}.go`:
+  a rule for a domain that the configuration lists itself takes 53 bytes instead of 320 on iOS and
+  Android, and 53 instead of 250 on the desktops. iOS and Android keep these names in the compact
+  table of the geosites, with the matches in the same order. The parsed rules are kept only on the
+  desktops and only where one of them names a geosite, for the reload. The DNS keeps the rules for
+  its debug log as they are encoded and writes their text when it logs. Test:
+  `common/geodata/inline_rules_test.go`, `app/dns/matched_rules_test.go`.
 
 ## Outbound handlers and server health
 
