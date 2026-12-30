@@ -1204,7 +1204,8 @@ class AndroidVpnE2E {
             shell("appops set $other ACTIVATE_VPN default")
         }
     }
-    // Android lists the network of a VPN some time after its interface is up: a start at boot that comes in between leaves it.
+    // Android lists the network of a VPN some time after its interface is up: a start at boot that comes in between leaves it,
+    // also when that VPN has the address of this app's, as another build of the app.
     @Test fun automaticStartLeavesAVpnThatAndroidDoesNotListYet() {
         val other = "com.elarni.traffic.b"
         shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
@@ -1212,7 +1213,7 @@ class AndroidVpnE2E {
         try {
             useServer("socks://127.0.0.1:1#Unlisted%20fixture")
             repeat(4) { round ->
-                shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn")
+                shell("am start -n $other/com.elarni.traffic.TrafficActivity --es mode vpn" + if (round % 2 == 1) " --es address 198.51.100.253" else "")
                 val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
                 while (!otherVpn() && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(1)
                 runBlocking { repo.requestConnect(false) }

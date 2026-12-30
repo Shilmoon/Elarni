@@ -9,7 +9,9 @@ import java.io.IOException;
 public final class TrafficVpnService extends VpnService {
     private ParcelFileDescriptor tunnel;
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (tunnel == null) tunnel = new Builder().setSession("Traffic fixture").addAddress("10.111.0.1", 32).addRoute("10.111.0.0", 24).establish();
+        Builder builder = new Builder().setSession("Traffic fixture").addAddress("10.111.0.1", 32).addRoute("10.111.0.0", 24);
+        if (intent.hasExtra("address")) builder.addAddress(intent.getStringExtra("address"), 32);
+        if (tunnel == null) tunnel = builder.establish();
         return START_NOT_STICKY;
     }
     @Override public void onRevoke() { close(); stopSelf(); }
