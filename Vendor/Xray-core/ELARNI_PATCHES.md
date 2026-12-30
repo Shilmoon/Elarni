@@ -312,7 +312,8 @@ and a path that ends with `/` for the whole folder.
   garbage collection two or three times for every matcher, to keep the peak of the memory low. Each
   goes through all that the process holds, so 2,000 rules of one address each took 4.5 s to start.
   `strmatcher.CollectGarbage` collects at the same places, but only when the process has allocated
-  1 MiB since it last did, on iOS 64 KiB, where 1 MiB raised the peak of a reload. Test:
+  1 MiB since the collection before the last one, on iOS 64 KiB, where 1 MiB raised the peak of a
+  reload. Not since the last one: what a step drops may have been alive then. Test:
   `common/geodata/collect_test.go`.
 
 ## Outbound handlers and server health

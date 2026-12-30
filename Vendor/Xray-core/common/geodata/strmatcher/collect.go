@@ -13,8 +13,9 @@ const (
 	garbageLimitIOS = 64 << 10
 )
 
-// collectedAt is how many bytes the process had allocated in all when CollectGarbage last collected.
-var collectedAt atomic.Uint64
+// How many bytes the process had allocated in all at the last collection and at the one before it. The limit counts from the
+// one before: a list just read is alive at the last one and dropped right after it, with nothing allocated to tell of it.
+var collectedAt, collectedBefore atomic.Uint64
 
 // CollectGarbage keeps the peak of the memory low while matchers are built, before and after a step that needs much (Elarni).
 // Upstream collects at each of these steps. A collection goes through everything the process holds, however small the
@@ -24,11 +25,11 @@ func CollectGarbage() {
 	if runtime.GOOS == "ios" {
 		limit = garbageLimitIOS
 	}
-	if allocated()-collectedAt.Load() < limit {
+	if allocated()-collectedBefore.Load() < limit {
 		return
 	}
 	runtime.GC()
-	collectedAt.Store(allocated())
+	collectedBefore.Store(collectedAt.Swap(allocated()))
 }
 
 func allocated() uint64 {
