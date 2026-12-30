@@ -799,9 +799,7 @@ func vpnChild(name string, brokerPID uint32) int {
 		return 1
 	}
 	// The broker runs this same build from its bundle; this is its protected copy.
-	own, err := fileDigest(executable)
-	broker, brokerErr := fileDigest(windows.UTF16ToString(buffer[:length]))
-	if err != nil || brokerErr != nil || own != broker {
+	if !sameProgram(executable, windows.UTF16ToString(buffer[:length])) {
 		return 1
 	}
 	pipeName, _ := windows.UTF16PtrFromString(name)

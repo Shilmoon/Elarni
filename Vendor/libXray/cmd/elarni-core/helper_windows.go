@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -166,6 +167,19 @@ func openRunningWindowsImage() (*os.File, string, error) {
 	return file, win32Path, nil
 }
 
+// sameProgram reports whether both files are the same build, by the digests of the two. They are hashed
+// at the same time: a first connect waits for it.
+func sameProgram(first, second string) bool {
+	digest := make(chan string, 1)
+	go func() {
+		// An unreadable file has no digest, which equals none.
+		sum, _ := fileDigest(first)
+		digest <- sum
+	}()
+	sum, err := fileDigest(second)
+	return <-digest == sum && err == nil
+}
+
 // windowsHelperFiles are the files of this build's protected copy, each with the digest
 // its copy must have.
 func windowsHelperFiles(executable, digest string) []helperFile {
@@ -189,15 +203,42 @@ func windowsHelperInstalled(directory string) bool {
 	return helperInstalled(directory, names...)
 }
 
+// knownDigest keeps a digest from the first time it could be computed.
+type knownDigest struct {
+	sync.Mutex
+	digest string
+}
+
+func (known *knownDigest) get(compute func() (string, error)) (string, error) {
+	known.Lock()
+	defer known.Unlock()
+	if known.digest == "" {
+		digest, err := compute()
+		if err != nil {
+			return "", err
+		}
+		known.digest = digest
+	}
+	return known.digest, nil
+}
+
+// ownImage is the digest of the program this process runs. Windows lets nobody write to a running
+// program, so it holds until the process ends; the service and the helper hash the file themselves.
+var ownImage knownDigest
+
+func runningImageDigest() (string, error) {
+	image, _, err := openRunningWindowsImage()
+	if err != nil {
+		return "", err
+	}
+	defer image.Close()
+	return readerDigest(image)
+}
+
 // windowsHelper returns this build's protected copy, installing it first behind
 // its own consent prompt when the build is new to this machine.
 func windowsHelper() (string, error) {
-	image, executable, err := openRunningWindowsImage()
-	if err != nil {
-		return "", errors.New("native_unavailable")
-	}
-	digest, err := readerDigest(image)
-	image.Close()
+	digest, err := ownImage.get(runningImageDigest)
 	if err != nil {
 		return "", errors.New("native_unavailable")
 	}
@@ -207,6 +248,11 @@ func windowsHelper() (string, error) {
 	}
 	directory := helperDirectory(root, digest)
 	if !windowsHelperInstalled(directory) {
+		image, executable, err := openRunningWindowsImage()
+		if err != nil {
+			return "", errors.New("native_unavailable")
+		}
+		image.Close()
 		if err := runElevated(executable, "--install-helper"); err != nil {
 			return "", err
 		}

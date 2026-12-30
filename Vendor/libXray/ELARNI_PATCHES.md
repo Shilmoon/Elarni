@@ -552,7 +552,8 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/helper_windows.go`: the helper is hashed while it is copied, the installed copy
   is started suspended and ended at once, also by the MSI. Windows Defender scans a new program on
   its first launch, about 4 s for the core, and this takes the scan before the first connect. Only
-  administrators and SYSTEM may change its folder. Test: `cmd/elarni-core/helper_windows_test.go`.
+  administrators and SYSTEM may change its folder. A broker hashes its own program once; the helper
+  hashes itself and the broker at the same time. Test: `cmd/elarni-core/helper_windows_test.go`.
 - `cmd/elarni-core/{vpn_windows,helper_windows}.go`: `--uninstall-helper`, which the MSI runs on
   uninstall, stops running helper copies, clears a stale DNS guard and deletes the helper folder.
   Copies and apps started through a short 8.3 path are found by their long one.
@@ -593,7 +594,9 @@ or owns a tunnel through a privileged copy of itself.
   system's resolver. Test: `cmd/elarni-core/{windows_system_dns,system_dns_windows}_test.go`.
 - `cmd/elarni-core/service_windows.go`: the ElarniVPN service starts this build's helper without a
   consent prompt for the accounts an administrator allowed. It serves only brokers of the same
-  build. Its pipe refuses other accounts. Test: `cmd/elarni-core/service_windows_test.go`.
+  build. Its pipe refuses other accounts. It lets a broker in while it still hashes its own program,
+  and starts nothing before both digests are known and equal. Test:
+  `cmd/elarni-core/service_windows_test.go`.
 - `cmd/elarni-core/recording_windows.go`: the VPN process may run as SYSTEM or another
   administrator, so it records into a folder in the helper's directory that only the user's account
   can read. Test: `cmd/elarni-core/recording_windows_test.go`.

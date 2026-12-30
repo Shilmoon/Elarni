@@ -48,7 +48,7 @@ type serviceReply struct {
 }
 
 type vpnServiceHooks struct {
-	own    string // this build's digest
+	own    func() (string, error) // this build's digest, once it is known
 	start  func(pipe string, broker uint32) (windows.Handle, error)
 	clear  func() error
 	update func(directory string, caller uint32) (windows.Handle, error)
@@ -476,8 +476,12 @@ func answerServiceRequest(handle windows.Handle, users []string, hooks vpnServic
 	if err != nil {
 		return rejected, 0, nil
 	}
+	own, err := hooks.own()
+	if err != nil {
+		return serviceReply{Error: "vpn_service_failed"}, 0, nil
+	}
 	// Another build's broker asks for consent; its helper install re-points the service.
-	if digest != hooks.own {
+	if digest != own {
 		return serviceReply{Error: "vpn_service_outdated"}, 0, nil
 	}
 	switch request.Action {
@@ -572,15 +576,19 @@ func (service vpnService) Execute(_ []string, requests <-chan svc.ChangeRequest,
 	if err != nil {
 		return false, 1
 	}
-	own, err := fileDigest(executable)
-	if err != nil {
-		return false, 1
-	}
 	stop, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return false, 1
 	}
 	defer windows.CloseHandle(stop)
+	// Hashing its own program takes longer than the rest of the start. A broker is let in meanwhile, so
+	// that its program is hashed at the same time; it is served once both are known and the same.
+	own := sync.OnceValues(func() (string, error) { return fileDigest(executable) })
+	go func() {
+		if _, err := own(); err != nil {
+			windows.SetEvent(stop)
+		}
+	}()
 	hooks := vpnServiceHooks{own: own, start: startVPNChild, clear: func() error { return clearStaleGuard(releaseGuard) }, update: startUpdateChild}
 	ready := make(chan struct{})
 	done := make(chan error, 1)
@@ -652,9 +660,17 @@ func vpnServiceProcess(name string) (uint32, error) {
 		return 0, err
 	}
 	defer closeService()
+	return awaitVPNService(service.Query, func() error { return service.Start() }, time.Sleep)
+}
+
+// servicePoll is how often a connect looks whether the service it started runs. A look takes well under
+// a millisecond, and the first connect after a boot waits for it.
+const servicePoll = 5 * time.Millisecond
+
+func awaitVPNService(query func() (svc.Status, error), start func() error, pause func(time.Duration)) (uint32, error) {
 	started := false
-	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		status, err := service.Query()
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); pause(servicePoll) {
+		status, err := query()
 		if err != nil {
 			return 0, errVPNServiceUnavailable
 		}
@@ -665,7 +681,7 @@ func vpnServiceProcess(name string) (uint32, error) {
 			if started {
 				return 0, errVPNServiceUnavailable
 			}
-			if err := service.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			if err := start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 				return 0, errVPNServiceUnavailable
 			}
 			started = true
