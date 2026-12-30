@@ -767,8 +767,10 @@ and a path that ends with `/` for the whole folder.
   scheduled check reports the address of every dial it makes and may be told to wait, so checks of
   servers that share an address keep their distance (`xray/probe_scheduler.go` in libXray). Such a
   check dials one address instead of racing several, but what outlives it, as a tunnel that its flow
-  opened, dials like any other afterwards (`DialsForProbe`). The name of a server is resolved with
-  the DNS of its flow. Test: `transport/internet/{flow_dns,udp_candidates}_test.go`.
+  opened, dials like any other afterwards (`DialsForProbe`). A `dialerProxy` hop ends with the
+  connection over it when that is a probe's, so that a probe that was given up dials nothing more.
+  The name of a server is resolved with the DNS of its flow. Test:
+  `transport/internet/{flow_dns,udp_candidates,redirect}_test.go`.
 
 ## TLS, REALITY and uTLS
 

@@ -232,3 +232,35 @@ func TestAnOutboundThatAProbeOpenedDialsAgain(t *testing.T) {
 		})
 	}
 }
+
+// The dial behind a dialerProxy hop goes on when its flow ends, so that the last bytes of the flow drain. That of a
+// probe which was given up while the dial waited for its turn is not made: it would go out past the scheduler's limits.
+func TestAChainedProbeThatIsGivenUpConnectsNowhere(t *testing.T) {
+	first, site := newFailoverServer(t, "a"), newFailoverServer(t, "b")
+	chained := redirectTo("b", site.address)
+	chained["streamSettings"] = map[string]any{"sockopt": map[string]any{"dialerProxy": "hop"}}
+	runFailoverOutbounds(t, redirectTo("a", first.address), chained, map[string]any{"tag": "hop", "protocol": "freedom"})
+	timings := roundTimings()
+	timings.memberKeys = map[string][]string{"a": {"a.example"}, "b": {"b.example"}}
+	timings.scheduler = NewProbeScheduler(ProbeSchedulerOptions{MaxGlobalConcurrency: 8, MaxPerKeyConcurrency: 1, AllowZeroSpacing: true})
+	defer timings.scheduler.Stop()
+	f := detachedFailover(t, FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "b"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}}, timings)
+	timings.scheduler.Run(t.Context(), ProbeRequest{Keys: []string{"other.example"}, TrackDialStart: true, BypassCoalesce: true}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+		if err := adm.MarkDialStart(ctx, site.address); err != nil { // the address is taken from now on
+			t.Error(err)
+		}
+		probe, giveUp := context.WithCancel(ctx)
+		outcome := make(chan ProbeOutcome, 1)
+		go func() { outcome <- f.probe(probe, f.members[1], ProbePriorityOutage, false) }()
+		waitCondition(t, 5*time.Second, "the probe's dial waits", func() bool { return timings.scheduler.Stats().DynamicWaiting == 1 })
+		giveUp()
+		if got := <-outcome; got != ProbeOutcomeCancelled {
+			t.Errorf("the probe came to %v", got)
+		}
+		time.Sleep(300 * time.Millisecond) // a dial that went out has arrived
+		return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+	})
+	if n := site.accepted.Load(); n != 0 {
+		t.Errorf("%d connections came from the probe that was given up", n)
+	}
+}

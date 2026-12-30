@@ -360,9 +360,10 @@ func (slot *activeProbeSlot) abort(err error) error {
 	return err
 }
 
-// outlivedBy reports whether dial, a dial of the slot, goes on after the probe, whose context ends before its slot is
-// released. The probe's flow left behind what makes it, as a tunnel or a connection that others share: it is no
-// probe's any more, and neither refused nor counted.
+// outlivedBy reports whether dial, a dial of the slot that starts now, comes after the probe, whose context ends before
+// its slot is released. The probe's flow left behind what makes it, as a tunnel or a connection that others share: it is
+// no probe's any more, and neither refused nor counted. One that waited for its turn as the slot was released is refused:
+// a dialerProxy hop of the probe may be behind it.
 func (slot *activeProbeSlot) outlivedBy(dial context.Context) bool {
 	return slot.released && dial.Err() == nil
 }
@@ -1031,7 +1032,7 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 		s.dynamicWaiters = slices.Delete(s.dynamicWaiters, i, i+1)
 		s.rearmTimerLocked(s.clock.Now())
 	}
-	if err == nil && !slot.outlivedBy(ctx) {
+	if err == nil {
 		err = slot.contextErr(ctx)
 	}
 	return slot.abort(err)
@@ -1165,10 +1166,6 @@ func (s *ProbeScheduler) completeSlotDialStartLocked(slot *activeProbeSlot, newI
 
 func (s *ProbeScheduler) dispatchDynamicWaitersLocked(now time.Time) {
 	s.dynamicWaiters = slices.DeleteFunc(s.dynamicWaiters, func(dw *dynamicKeyWaiter) bool {
-		if dw.slot.outlivedBy(dw.ctx) {
-			dw.finish(nil)
-			return true
-		}
 		err := s.slotStoppedLocked(dw.slot, dw.ctx)
 		if err == nil {
 			if !s.canStartDialLocked(dw.newKey, dw.spacingKeys, now) {

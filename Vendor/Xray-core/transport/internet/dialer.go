@@ -163,8 +163,13 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 	ur, uw := pipe.New(pipe.OptionsFromContext(ctx)...)
 	dr, dw := pipe.New(pipe.OptionsFromContext(ctx)...)
 
-	// The returned connection owns the link after dialing, including transport reconnects.
-	go h.Dispatch(context.WithoutCancel(ctx), &buf.Link{Reader: ur, Writer: dw})
+	// The returned connection owns the link after dialing, including transport reconnects. Elarni: a probe that is
+	// given up closes it, and what the hop has not dialed by then is not dialed. Other flows drain.
+	hop, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	go func() {
+		defer cancel()
+		h.Dispatch(hop, &buf.Link{Reader: ur, Writer: dw})
+	}()
 	var readerOpt cnc.ConnectionOption
 	if dst.Network == net.Network_TCP {
 		readerOpt = cnc.ConnectionOutputMulti(dr)
@@ -174,10 +179,18 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 	nc := cnc.NewConnection(
 		cnc.ConnectionInputMulti(uw),
 		readerOpt,
-		cnc.ConnectionOnClose(common.ChainedClosable{uw, dw}),
+		cnc.ConnectionOnClose(common.ChainedClosable{uw, dw, closeFunc(func() {
+			if session.DialsForProbe(ctx) {
+				cancel()
+			}
+		})}),
 	)
 	return nc
 }
+
+type closeFunc func()
+
+func (f closeFunc) Close() error { f(); return nil }
 
 var (
 	addressPortLookupSRV     func(ctx context.Context, service, proto, name string, sockopt *SocketConfig) (string, []*gonet.SRV, error)

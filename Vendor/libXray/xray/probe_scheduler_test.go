@@ -3012,7 +3012,9 @@ func TestProbeSchedulerAsyncDispatcherDynamicWaitAbortNeverBecomesFailureEvidenc
 							defer asyncWG.Done()
 							defer obsCancel()
 							close(obsEntered)
-							_ = adm.MarkDialStart(obsCtx, "198.51.100.77:443")
+							if err := adm.MarkDialStart(obsCtx, "198.51.100.77:443"); err == nil {
+								t.Error("the dial of a probe that is over went out")
+							}
 						}()
 						<-obsEntered
 						<-dialCtx.Done()
@@ -3388,7 +3390,8 @@ func TestProbeSchedulerExpiredDynamicWaiterBeforeHolderReleaseNeverBecomesFailur
 }
 
 // What a probe's flow left behind, as a tunnel's socket, dials with a context that outlives the probe: neither
-// refused nor counted, while a dial of the probe that comes too late is refused.
+// refused nor counted. A dial that waited for its turn as the probe ended, whose context may be alive too, is refused,
+// and so is a late one with the probe's own.
 func TestProbeSchedulerLetsWhatOutlivesAProbeDial(t *testing.T) {
 	sched, _ := newTestProbeScheduler(t, ProbeSchedulerOptions{MaxGlobalConcurrency: 4})
 	run := func(fn func(context.Context, ProbeAdmission)) {
@@ -3408,7 +3411,7 @@ func TestProbeSchedulerLetsWhatOutlivesAProbeDial(t *testing.T) {
 		go func() { waited <- adm.MarkDialStart(carrier, "198.51.100.2:443") }() // the clock stands still: it waits
 		waitCondition(t, 2*time.Second, "the second dial waits", func() bool { return sched.Stats().DynamicWaiting == 1 })
 	})
-	if err := <-waited; err != nil {
+	if err := <-waited; !errors.Is(err, ErrProbeCancelled) {
 		t.Errorf("a dial that waited as the probe ended: %v", err)
 	}
 	for range 2 { // no spacing between them: the clock stands still

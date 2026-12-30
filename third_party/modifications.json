@@ -600,6 +600,7 @@
         "Vendor/Xray-core/transport/internet/reality/spider_test.go",
         "Vendor/Xray-core/transport/internet/redial_backoff.go",
         "Vendor/Xray-core/transport/internet/redial_backoff_test.go",
+        "Vendor/Xray-core/transport/internet/redirect_test.go",
         "Vendor/Xray-core/transport/internet/required_controller_test.go",
         "Vendor/Xray-core/transport/internet/route_state.go",
         "Vendor/Xray-core/transport/internet/splithttp/alpn_test.go",
