@@ -8372,28 +8372,50 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.probes.values.filter { $0.serverFailure }.count, 100)
   }
 
-  /// The core refuses a 97th proxy test at once, which would show a working server as failed.
+  /// The core refuses a 97th proxy test at once, which would show a working server as failed. 96 run together, also while
+  /// the tests of a cancelled run still end, and none waits for a thread while its time runs out.
   func testProxyTestsStayWithinTheCoresLimit() async throws {
     let prepared = (0..<97).map { _ in UUID().uuidString.lowercased() }
     let admitted = prepared.filter { (try? NativeAPI.invoke("prepareProbe", ["operationId": $0, "timeout": 5])) != nil }
     for id in admitted { _ = try NativeAPI.invoke("releaseProbe", ["operationId": id]) }
     XCTAssertEqual(admitted.count, 96)
+    // Nobody accepts there: every request takes its whole two seconds.
+    let fd = socket(AF_INET, SOCK_STREAM, 0), port = try DarwinNetworkProbe.freePort(); defer { Darwin.close(fd) }
+    var address = sockaddr_in(); address.sin_len = 16; address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = UInt16(port).bigEndian; address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    XCTAssertEqual(withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, 16) } }, 0)
+    XCTAssertEqual(listen(fd, 128), 0)
+    var started = ProcessInfo.processInfo.systemUptime
+    await withTaskGroup(of: Void.self) { group in
+      for _ in 0..<96 {
+        group.addTask { _ = try? await NativeAPI.perform("ping", ["url": "http://127.0.0.1:\(port)/", "expectedStatus": 204, "expectedBody": "",
+          "method": "GET", "mode": "default", "timeout": 2, "packetPath": true]) }
+      }
+    }
+    let took = ProcessInfo.processInfo.systemUptime - started
+    XCTAssertGreaterThan(took, 1.9); XCTAssertLessThan(took, 3.5, "a test waited for a thread")
+
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
     await model.start()
-    try await model.importInput((0..<40).map { "socks://p\($0).example.com:1080#Place%20\($0)" }.joined(separator: "\n"))
+    try await model.importInput((0..<130).map { "socks://p\($0).example.com:1080#Place%20\($0)" }.joined(separator: "\n"))
     var running = 0, most = 0
     model.probeReplyOverride = { _ in
       running += 1; most = max(most, running)
       defer { running -= 1 }
-      try await Task.sleep(for: .milliseconds(1500))
+      do { try await Task.sleep(for: .seconds(4)) } catch { await Task { try? await Task.sleep(for: .milliseconds(300)) }.value; throw error }
       return ["delay": 10]
     }
+    started = ProcessInfo.processInfo.systemUptime
     model.testServers(model.nodes)
-    let started = ProcessInfo.processInfo.systemUptime
-    while model.probes.count < 40, ProcessInfo.processInfo.systemUptime - started < 15 { try await Task.sleep(for: .milliseconds(10)) }
-    XCTAssertEqual(most, 32)
-    XCTAssertEqual(model.probes.values.filter { $0.milliseconds != nil }.count, 40)
+    while running < 96, ProcessInfo.processInfo.systemUptime - started < 15 { try await Task.sleep(for: .milliseconds(10)) }
+    model.cancelTests()
+    while model.probes.count < 130, ProcessInfo.processInfo.systemUptime - started < 30 {
+      if model.testingIDs.isEmpty { model.testServers(model.nodes) }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(most, 96)
+    XCTAssertEqual(model.probes.values.filter { $0.milliseconds != nil }.count, 130)
   }
 
   /// TCP tests send no TLS name, so servers of one name are tested together; proxy tests of them stay 0.5 s apart.

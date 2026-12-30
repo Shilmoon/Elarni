@@ -3438,9 +3438,9 @@ final class IOSAppModel {
             self.pacingKeys(for: $0, in: pacingStore, handshake: !["tcp", "icmp"].contains(mode))
           }
           var keys: [String: Set<String>] = [:]
-          // A server that does not answer a TCP test keeps its place for a second, not for its whole timeout: the test
-          // goes on beside the next ones. A proxy test and a ping block a thread each.
-          let testsAtOnce = mode == "tcp" ? 3 * Self.testPlaces : Self.testPlaces
+          // A server that does not answer keeps its place for a second, not for its whole timeout: the test goes on
+          // beside the next ones. A ping blocks a thread of the system's shared pool, which has about 64.
+          let testsAtOnce = mode == "icmp" ? Self.testPlaces : 3 * Self.testPlaces
           var places: [String: Double] = [:]
           var wake = Double.infinity
           func enqueue(_ node: ServerNode) {

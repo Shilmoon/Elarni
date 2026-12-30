@@ -52,8 +52,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
 - Linux: with per-app routing on, new connections open sooner and use less CPU while many programs run. Elarni remembers more of the
   programs that opened connections, and looks for a new one among the programs of its user first.
-- iPhone: "Test visible servers" with TCP tests no longer waits for servers that do not answer: the others are tested meanwhile, and
-  each server still gets its full time.
+- iPhone: "Test visible servers" with TCP and proxy tests no longer waits for servers that do not answer: the others are tested
+  meanwhile, and each server still gets its full time.
 - iPhone and Mac: updating a subscription with hundreds of servers no longer stops the window for a moment.
 - iPhone and Mac: adding servers to a group with hundreds of them is faster.
 - Mac: while no server changed, the open window no longer reads the whole server list again every five seconds.
