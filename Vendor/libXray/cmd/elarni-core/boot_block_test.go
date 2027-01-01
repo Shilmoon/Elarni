@@ -27,18 +27,18 @@ func TestBootBlockLetsOnlyTheHelperOut(t *testing.T) {
 		{bootBlockBrowser, 6, "100.64.0.1:443", false}, // a carrier's network, not the user's
 		{bootBlockBrowser, 6, "172.32.0.1:80", false},
 		{bootBlockHelper, 6, "198.51.100.7:443", true},
-		{bootBlockHelper, 17, "192.168.1.1:53", true},
+		{bootBlockHelper, 17, "192.168.77.1:53", true},
 		{bootBlockClient, 17, "[2001:db8::7]:443", true},
-		{bootBlockBrowser, 6, "192.168.1.20:445", true},
+		{bootBlockBrowser, 6, "192.168.77.20:445", true},
 		{bootBlockBrowser, 17, "[fe80::1]:546", true},
 		{bootBlockBrowser, 17, "255.255.255.255:67", true},
 		{bootBlockBrowser, 17, "[ff02::fb]:5353", true},
 		{bootBlockBrowser, 6, "127.0.0.1:443", true},
 		{bootBlockBrowser, 17, "[::1]:443", true},
 		// The router's resolver passes a name on.
-		{bootBlockBrowser, 17, "192.168.1.1:53", false},
-		{dnsClient, 17, "192.168.1.1:53", false},
-		{dnsClient, 6, "192.168.1.1:853", false},
+		{bootBlockBrowser, 17, "192.168.77.1:53", false},
+		{dnsClient, 17, "192.168.77.1:53", false},
+		{dnsClient, 6, "192.168.77.1:853", false},
 		{dnsClient, 17, "224.0.0.252:5355", true},
 		{dnsClient, 17, "127.0.0.1:53", true},
 	} {
@@ -62,8 +62,8 @@ func TestBootTimeFiltersBlockTheInternetAndNames(t *testing.T) {
 			t.Fatalf("a boot-time filter asks for more than an address or port 53: %+v", filter)
 		}
 	}
-	for remote, out := range map[string]bool{"198.51.100.7:443": false, "[2001:db8::7]:443": false, "192.168.1.1:67": true, "[fe80::1]:547": true, "127.0.0.1:80": true,
-		"192.168.1.1:53": false, "[fe80::1]:53": false} {
+	for remote, out := range map[string]bool{"198.51.100.7:443": false, "[2001:db8::7]:443": false, "192.168.77.1:67": true, "[fe80::1]:547": true, "127.0.0.1:80": true,
+		"192.168.77.1:53": false, "[fe80::1]:53": false} {
 		for _, protocol := range []uintptr{6, 17} {
 			if _, blocked := guardDecision(filters, dnsClient, protocol, netip.MustParseAddrPort(remote), false, 0); blocked == out {
 				t.Errorf("protocol %d to %s: blocked %t, want %t", protocol, remote, blocked, !out)
