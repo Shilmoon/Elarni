@@ -72,7 +72,7 @@ of warning: a source it could not decide is marked "(possibly)".
 The kill switch of Windows and Linux begins with a tunnel. This option, off by default, covers the
 time before the first one: the computer starts with the internet blocked, and the block goes when
 the VPN is up. It needs System-wide VPN with the kill switch on: turning either off turns this option
-off first, and fails when that does. On Linux it needs systemd.
+off with it, and fails when that does. On Linux it needs systemd.
 
 - **Blocked**: every internet address, and DNS to any address but this computer's own, whichever
   program asks; on Linux also what this computer forwards.

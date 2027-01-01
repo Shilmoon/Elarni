@@ -1356,10 +1356,6 @@ extension _HomeController on _ElarniHomeState {
           _dropSavedRouteChecks();
         });
         _configureMonitoring();
-        // Such a change turns Block internet until connected off.
-        if (_systemInfo['bootBlock'] == true &&
-            !(saved.xrayTunEnabled && saved.blockWithoutVPN))
-          unawaited(_refreshSystemInfo());
       }
       await _refreshState();
       return true;
@@ -1387,6 +1383,12 @@ extension _HomeController on _ElarniHomeState {
       return false;
     } finally {
       if (mounted && !held) _set(() => _busy = false);
+      // Such a change turns Block internet until connected off, also when its
+      // save then fails.
+      if (mounted &&
+          _systemInfo['bootBlock'] == true &&
+          !(value.xrayTunEnabled && value.blockWithoutVPN))
+        unawaited(_refreshSystemInfo());
     }
   }
 

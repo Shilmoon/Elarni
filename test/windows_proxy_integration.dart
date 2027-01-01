@@ -4730,6 +4730,24 @@ if tunnel: note('closed')
         await save();
         expect(await events.readAsLines(), hasLength(2));
         await backend.control.updateTunnelSettings(before);
+
+        // The running tunnel does not come up again under the change, whose
+        // configuration the stand-in cannot validate: the old one goes on, and
+        // the option with it.
+        await option.create();
+        expect(await backend.control.connect(), 'connected');
+        await expectLater(save(), throwsCode('operation_failed'));
+        expect(await backend.control.state(), 'connected');
+        expect(
+          (await backend.control.tunnelSettings()).toMap(),
+          before.toMap(),
+        );
+        expect(await option.exists(), isTrue);
+        expect(
+          (await events.readAsLines()).where((e) => e.startsWith('setBoot')),
+          hasLength(2),
+        );
+        expect(await backend.control.disconnect(), 'disconnected');
       }
     },
     skip: !Platform.isWindows && !Platform.isLinux,

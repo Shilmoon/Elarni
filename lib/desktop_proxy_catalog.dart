@@ -1119,18 +1119,6 @@ extension _ProxyCatalog on DesktopProxy {
         }
         throw desktopError('assets_missing');
       }
-      // Block internet until connected needs System-wide VPN with the kill
-      // switch: without them nothing would hold once it is lifted. It stays
-      // with them when it cannot be turned off.
-      bool protects(DesktopCatalog catalog) =>
-          catalog.settings.xrayTunEnabled && catalog.settings.blockWithoutVPN;
-      if ((Platform.isWindows || Platform.isLinux) &&
-          protects(before) &&
-          !protects(candidate)) {
-        await _systemInfo.endBootBlock();
-        _bootBlocked = false;
-        _checkGeneration(generation);
-      }
       // Write a crash-safe refresh/mutation journal while keeping committed
       // intact before the running tunnel changes, so a failure from there to
       // the save below leaves the prior state recoverable. A change that leaves
@@ -1308,6 +1296,19 @@ extension _ProxyCatalog on DesktopProxy {
         _recordConnection(candidate);
         _runningPolicyRevision = candidate.revision;
         _runningSnapshotDiverged = false;
+      }
+      // Block internet until connected needs System-wide VPN with the kill
+      // switch: without them nothing would hold once it is lifted. It stays
+      // with them when it cannot be turned off, and this comes last, so that a
+      // change that fails for another reason leaves it on.
+      bool protects(DesktopCatalog catalog) =>
+          catalog.settings.xrayTunEnabled && catalog.settings.blockWithoutVPN;
+      if ((Platform.isWindows || Platform.isLinux) &&
+          protects(before) &&
+          !protects(candidate)) {
+        await _systemInfo.endBootBlock();
+        _bootBlocked = false;
+        _checkGeneration(generation);
       }
       await _save(
         {'version': 1, 'committed': candidate.data},
