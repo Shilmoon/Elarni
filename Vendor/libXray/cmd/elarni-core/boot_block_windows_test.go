@@ -5,12 +5,14 @@ package main
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 )
 
@@ -85,21 +87,58 @@ func TestBootBlockFiltersHoldAndLift(t *testing.T) {
 	}
 }
 
-func TestBootLiftServiceEndsWithTheLastUser(t *testing.T) {
-	notification := windows.WTSSESSION_NOTIFICATION{SessionID: 3}
-	notification.Size = uint32(unsafe.Sizeof(notification))
-	change := func(event uint32) svc.ChangeRequest {
-		return svc.ChangeRequest{Cmd: svc.SessionChange, EventType: event, EventData: uintptr(unsafe.Pointer(&notification))}
+// Windows reads the boot-time filters from its store before the filtering service runs. These stay in
+// it if the test is killed, so they block an address that nobody has (RFC 5737).
+func TestBootTimeFiltersAreStoredWhenWrittenAgain(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs an elevated token")
 	}
-	others := true
-	var left []uint32
+	place := bootBlockPlace{
+		sublayer: wfpGUID("5d0e6a0e-27d3-4a86-8e6d-2f3f7c1d9a11"),
+		key:      wfpGUID("5d0e6a0e-27d3-4a86-8e6d-2f4200000000"),
+		earlyKey: wfpGUID("5d0e6a0e-27d3-4a86-8e6d-2f4300000000"),
+	}
+	remove := func() error {
+		return place.change(func(engine uintptr) error {
+			return errors.Join(place.clear(engine), clearSublayer(engine, &place.sublayer))
+		})
+	}
+	if err := errors.Join(remove(), place.prepare()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := remove(); err != nil {
+			t.Error("the test's filters are left:", err)
+		}
+	})
+	store, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\BFE\Parameters\Policy\BootTime\Filter`, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	filters := make([]guardFilter, 3)
+	for i := range filters {
+		filters[i] = guardFilter{weight: weightBlock, remote: netip.MustParsePrefix("198.51.100.9/32")}
+	}
+	for _, turn := range []string{"first", "second"} {
+		if err := place.writeEarly(filters); err != nil {
+			t.Fatal(err)
+		}
+		for index := range filters {
+			if _, _, err := store.GetValue(numberedKey(place.earlyKey)(uint32(index)).String(), nil); err != nil {
+				t.Errorf("filter %d is not stored when written the %s time: %v", index, turn, err)
+			}
+		}
+	}
+}
+
+func TestBootLiftServiceEndsWithTheLastUser(t *testing.T) {
+	var users, looks atomic.Int32
+	users.Store(2)
 	ended := false
 	service := bootLiftService{
-		lift: func() (func(), error) { return func() { ended = true }, nil },
-		signedIn: func(except uint32) bool {
-			left = append(left, except)
-			return others
-		},
+		lift:     func() (func(), error) { return func() { ended = true }, nil },
+		signedIn: func() bool { looks.Add(1); return users.Load() > 0 },
 	}
 	requests, status := make(chan svc.ChangeRequest), make(chan svc.Status, 8)
 	done := make(chan uint32, 1)
@@ -107,18 +146,30 @@ func TestBootLiftServiceEndsWithTheLastUser(t *testing.T) {
 	if first, second := <-status, <-status; first.State != svc.StartPending || second.State != svc.Running || second.Accepts&svc.AcceptSessionChange == 0 {
 		t.Fatalf("started as %+v, %+v", first, second)
 	}
-	requests <- change(windows.WTS_SESSION_LOCK)
-	requests <- change(windows.WTS_SESSION_LOGOFF) // another user stays
-	requests <- svc.ChangeRequest{Cmd: svc.Interrogate, CurrentStatus: svc.Status{State: svc.Running}}
-	if got := <-status; got.State != svc.Running || ended {
-		t.Fatalf("the lift ended with a user signed in: %+v", got)
+	stays := func(why string) {
+		t.Helper()
+		requests <- svc.ChangeRequest{Cmd: svc.Interrogate, CurrentStatus: svc.Status{State: svc.Running}}
+		if got := <-status; got.State != svc.Running {
+			t.Fatalf("the lift ended %s: %+v", why, got)
+		}
 	}
-	others = false
-	requests <- change(windows.WTS_SESSION_LOGOFF)
+	requests <- svc.ChangeRequest{Cmd: svc.SessionChange, EventType: windows.WTS_SESSION_LOCK}
+	stays("when the screen was locked")
+	if looks.Load() != 0 {
+		t.Fatal("a locked screen is taken for a sign-out")
+	}
+	// The data Windows sends along is freed once it is delivered: reading this address would crash.
+	requests <- svc.ChangeRequest{Cmd: svc.SessionChange, EventType: windows.WTS_SESSION_LOGOFF, EventData: 1}
+	for looks.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	stays("with a user signed in")
+	// Windows forgets the last user a moment after it announced the sign-out.
+	users.Store(0)
 	select {
 	case code := <-done:
-		if code != 0 || !ended || len(left) != 2 || left[1] != 3 {
-			t.Fatalf("code %d, lift ended %t, asked about %v", code, ended, left)
+		if code != 0 || !ended {
+			t.Fatalf("code %d, lift ended %t", code, ended)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the lift outlives the last user")

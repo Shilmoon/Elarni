@@ -57,6 +57,11 @@ func bootBlockFilters(programs int) []guardFilter {
 // name no program or account: nothing of Elarni runs that early.
 func bootTimeFilters() []guardFilter {
 	var filters []guardFilter
+	for _, v6 := range []bool{false, true} {
+		for _, protocol := range []uintptr{6, 17} {
+			filters = append(filters, guardFilter{v6: v6, weight: weightBlock, dns: protocol})
+		}
+	}
 	for _, prefix := range bootBlockedPrefixes() {
 		filters = append(filters, guardFilter{v6: !prefix.Addr().Is4(), weight: weightBlock, remote: prefix})
 	}

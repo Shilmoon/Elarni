@@ -1606,10 +1606,6 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	if err := network.install(command.Request.RoutePolicy, dns); err != nil {
 		return 1
 	}
-	// From here on what the block held back goes into the tunnel, or meets the kill switch.
-	if err := liftBootBlock(); err != nil {
-		return 1
-	}
 	if dns.throughResolved {
 		// What it kept came from the network's resolver; from here on it asks the tunnel's.
 		linuxFlushResolved()
@@ -1623,6 +1619,10 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	var pathLast uint64
 	if err := xray.StartPolicyControllers(command.Request.PolicyFallback, command.Request.PolicyLatency, command.Request.Failover); err != nil {
 		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: policyErrorCode(err)}})
+		return 1
+	}
+	// Last, when the tunnel works: what the block held back goes into it, or meets the kill switch.
+	if err := liftBootBlock(); err != nil {
 		return 1
 	}
 	readyReply := linuxReply{

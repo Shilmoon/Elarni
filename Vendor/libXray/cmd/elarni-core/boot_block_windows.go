@@ -108,14 +108,26 @@ func (place bootBlockPlace) write(executable string) error {
 		return err
 	}
 	defer free()
+	if err := place.change(func(engine uintptr) error {
+		if err := clearFilters(engine, numberedKey(place.key)); err != nil {
+			return err
+		}
+		return addGuardFilters(engine, numberedKey(place.key), place.sublayer, place.flags(fwpmFlagPersistent), bootBlockFilters(len(outside)), 0, nil, outside)
+	}); err != nil {
+		return err
+	}
+	return place.writeEarly(bootTimeFilters())
+}
+
+// writeEarly replaces the filters of the time before the filtering service runs. The old ones go in a
+// transaction of their own: Windows does not store a boot-time filter under a key that the same
+// transaction deletes, and the next start would be open until that service runs.
+func (place bootBlockPlace) writeEarly(filters []guardFilter) error {
+	if err := place.change(func(engine uintptr) error { return clearFilters(engine, numberedKey(place.earlyKey)) }); err != nil {
+		return err
+	}
 	return place.change(func(engine uintptr) error {
-		if err := place.clear(engine); err != nil {
-			return err
-		}
-		if err := addGuardFilters(engine, numberedKey(place.key), place.sublayer, place.flags(fwpmFlagPersistent), bootBlockFilters(len(outside)), 0, nil, outside); err != nil {
-			return err
-		}
-		return addGuardFilters(engine, numberedKey(place.earlyKey), place.sublayer, place.flags(fwpmFlagBootTime), bootTimeFilters(), 0, nil, nil)
+		return addGuardFilters(engine, numberedKey(place.earlyKey), place.sublayer, place.flags(fwpmFlagBootTime), filters, 0, nil, nil)
 	})
 }
 
@@ -323,7 +335,7 @@ func removeBootBlock() error {
 // bootLiftService is bootBlockService. It takes no requests.
 type bootLiftService struct {
 	lift     func() (end func(), err error)
-	signedIn func(except uint32) bool
+	signedIn func() bool
 }
 
 func (service bootLiftService) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
@@ -334,39 +346,39 @@ func (service bootLiftService) Execute(_ []string, requests <-chan svc.ChangeReq
 	}
 	defer end()
 	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange}
-	for request := range requests {
-		switch request.Cmd {
-		case svc.Interrogate:
-			status <- request.CurrentStatus
-			continue
-		case svc.SessionChange:
-			if request.EventType != windows.WTS_SESSION_LOGOFF || service.signedIn(changedSession(request)) {
-				continue
+	// Windows can still know a user for a moment after it announced the sign-out. Which session it
+	// was is no help: the request's data is gone by the time it arrives here.
+	var look <-chan time.Time
+	looks := 0
+	for {
+		select {
+		case request := <-requests:
+			switch request.Cmd {
+			case svc.Interrogate:
+				status <- request.CurrentStatus
+			case svc.SessionChange:
+				if request.EventType == windows.WTS_SESSION_LOGOFF {
+					look, looks = time.After(0), 100
+				}
+			case svc.Stop, svc.Shutdown:
+				status <- svc.Status{State: svc.StopPending}
+				return false, 0
 			}
-		case svc.Stop, svc.Shutdown:
-		default:
-			continue
+		case <-look:
+			if !service.signedIn() {
+				status <- svc.Status{State: svc.StopPending}
+				return false, 0
+			}
+			if looks--; looks > 0 {
+				look = time.After(100 * time.Millisecond)
+			}
 		}
-		break
 	}
-	status <- svc.Status{State: svc.StopPending}
-	return false, 0
 }
 
-// noSession is a number Windows gives to no session.
-const noSession = ^uint32(0)
-
-func changedSession(request svc.ChangeRequest) uint32 {
-	notification := *(**windows.WTSSESSION_NOTIFICATION)(unsafe.Pointer(&request.EventData))
-	if notification == nil || uintptr(notification.Size) != unsafe.Sizeof(*notification) {
-		return noSession
-	}
-	return notification.SessionID
-}
-
-// userSignedIn says whether any session but except has a user, whether at the screen or not.
-// Only LocalSystem may ask.
-func userSignedIn(except uint32) bool {
+// userSignedIn says whether any session has a user, whether at the screen or not. Only
+// LocalSystem may ask.
+func userSignedIn() bool {
 	var first *windows.WTS_SESSION_INFO
 	var count uint32
 	if windows.WTSEnumerateSessions(0, 0, 1, &first, &count) != nil {
@@ -375,7 +387,7 @@ func userSignedIn(except uint32) bool {
 	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(first)))
 	for _, session := range unsafe.Slice(first, count) {
 		var user windows.Token
-		if session.SessionID != except && windows.WTSQueryUserToken(session.SessionID, &user) == nil {
+		if windows.WTSQueryUserToken(session.SessionID, &user) == nil {
 			user.Close()
 			return true
 		}

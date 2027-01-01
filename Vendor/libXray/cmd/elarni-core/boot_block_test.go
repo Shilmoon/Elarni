@@ -52,17 +52,20 @@ func TestBootBlockLetsOnlyTheHelperOut(t *testing.T) {
 	}
 }
 
-// Before the filtering service runs there are no programs to tell apart, so these name only addresses.
-func TestBootTimeFiltersBlockTheInternetOnly(t *testing.T) {
+// Before the filtering service runs there are no programs to tell apart, so these name only addresses and port 53.
+func TestBootTimeFiltersBlockTheInternetAndNames(t *testing.T) {
 	filters := bootTimeFilters()
 	for _, filter := range filters {
-		if filter.permit || filter.program != 0 || filter.service || filter.offLink || !filter.remote.IsValid() {
-			t.Fatalf("a boot-time filter asks for more than an address: %+v", filter)
+		if filter.permit || filter.program != 0 || filter.service || filter.offLink || filter.remote.IsValid() == (filter.dns != 0) {
+			t.Fatalf("a boot-time filter asks for more than an address or port 53: %+v", filter)
 		}
 	}
-	for remote, out := range map[string]bool{"198.51.100.7:443": false, "[2001:db8::7]:443": false, "192.168.1.1:67": true, "[fe80::1]:547": true, "127.0.0.1:80": true} {
-		if _, blocked := guardDecision(filters, bootBlockBrowser, 17, netip.MustParseAddrPort(remote), false, 0); blocked == out {
-			t.Errorf("%s: blocked %t, want %t", remote, blocked, !out)
+	for remote, out := range map[string]bool{"198.51.100.7:443": false, "[2001:db8::7]:443": false, "192.168.1.1:67": true, "[fe80::1]:547": true, "127.0.0.1:80": true,
+		"192.168.1.1:53": false, "[fe80::1]:53": false} {
+		for _, protocol := range []uintptr{6, 17} {
+			if _, blocked := guardDecision(filters, dnsClient, protocol, netip.MustParseAddrPort(remote), false, 0); blocked == out {
+				t.Errorf("protocol %d to %s: blocked %t, want %t", protocol, remote, blocked, !out)
+			}
 		}
 	}
 }
