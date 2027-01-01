@@ -4460,10 +4460,13 @@ for line in sys.stdin:
         send({'success': True, 'data': {'bootBlock': os.path.exists(${jsonEncode(bootBlockOption().path)}), 'bootBlockSupported': True}})
         sys.exit(0)
     # Other commands, such as the retiring of routing files at start, are not the tunnel's.
-    if method in ('runVPN', 'stopVPN'):
+    if method == 'validateConfig':
+        send({'success': True, 'data': {'valid': True}})
+        sys.exit(0)
+    if method in ('runVPN', 'stopVPN', 'runXrayFromJson'):
         note(' '.join([method] + [flag for flag in ('hold', 'release') if payload.get(flag)]))
-    if method == 'runVPN':
-        tunnel = True
+    if method in ('runVPN', 'runXrayFromJson'):
+        tunnel = method == 'runVPN'
         for inbound in json.loads(payload['configJSON'])['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
                 listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
@@ -4703,9 +4706,11 @@ if tunnel: note('closed')
         {'xrayTunEnabled': false},
       ]) {
         // As elarni-cli changes them.
-        Future<void> save() => HeadlessControl(
-          backend.request,
-        ).request({'command': 'settings', 'settings': change});
+        Future<void> save([CatalogMap more = const {}]) =>
+            HeadlessControl(backend.request).request({
+              'command': 'settings',
+              'settings': {...change, ...more},
+            });
         await option.create();
         await decline.create();
         await events.writeAsString('');
@@ -4731,23 +4736,59 @@ if tunnel: note('closed')
         expect(await events.readAsLines(), hasLength(2));
         await backend.control.updateTunnelSettings(before);
 
-        // The running tunnel does not come up again under the change, whose
-        // configuration the stand-in cannot validate: the old one goes on, and
-        // the option with it.
+        // Connected, the change first starts what follows the tunnel. When
+        // that fails, the old tunnel goes on, and the option with it.
         await option.create();
         expect(await backend.control.connect(), 'connected');
-        await expectLater(save(), throwsCode('operation_failed'));
+        Future<void> goesOn(Future<void> refused, List<String> steps) async {
+          await refused;
+          expect(await events.readAsLines(), steps);
+          await events.writeAsString('');
+          expect(await backend.control.state(), 'connected');
+          expect(
+            (await backend.control.tunnelSettings()).toMap(),
+            before.toMap(),
+          );
+          expect(await option.exists(), isTrue);
+        }
+
+        await events.writeAsString('');
+        final taken = await freePort();
+        final release = await holdPort(taken);
+        await goesOn(
+          expectLater(
+            save({'socksPort': taken}),
+            throwsCode('listener_unavailable'),
+          ),
+          ['stopVPN hold', 'runVPN'],
+        );
+        await release();
+
+        // Nothing lifts the old tunnel's kill switch (a stop without hold)
+        // before the user agreed.
+        final next = change.containsKey('xrayTunEnabled')
+            ? 'runXrayFromJson'
+            : 'runVPN';
+        await decline.create();
+        await goesOn(expectLater(save(), throwsCode('elevation_denied')), [
+          'stopVPN hold',
+          next,
+          'setBootBlock False',
+          if (next == 'runVPN') 'stopVPN hold',
+          'runVPN',
+        ]);
+        await decline.delete();
+        await save();
+        expect(await events.readAsLines(), [
+          'stopVPN hold',
+          next,
+          'setBootBlock False',
+          if (next == 'runXrayFromJson') 'stopVPN',
+        ]);
+        expect(await option.exists(), isFalse);
         expect(await backend.control.state(), 'connected');
-        expect(
-          (await backend.control.tunnelSettings()).toMap(),
-          before.toMap(),
-        );
-        expect(await option.exists(), isTrue);
-        expect(
-          (await events.readAsLines()).where((e) => e.startsWith('setBoot')),
-          hasLength(2),
-        );
         expect(await backend.control.disconnect(), 'disconnected');
+        await backend.control.updateTunnelSettings(before);
       }
     },
     skip: !Platform.isWindows && !Platform.isLinux,
@@ -4777,6 +4818,27 @@ if tunnel: note('closed')
         backend.control.connect(),
         throwsCode('storage_unavailable'),
       );
+
+      // A new account whose empty catalog cannot be saved.
+      await backend.dispose();
+      await option.create();
+      await events.writeAsString('');
+      storageLocked = false;
+      storedCatalog = null;
+      storageRevision = 0;
+      rejectNextCommit = true;
+      backend = createBackend();
+      await expectLater(
+        backend.control.tunnelSettings(),
+        throwsCode('storage_unavailable'),
+      );
+      expect((await backend.control.systemInfo())['bootBlock'], isTrue);
+      await backend.control.repairTunnel();
+      await backend.control.setBootBlock(false);
+      expect(await events.readAsLines(), [
+        'clearVPNGuard bootBlock',
+        'setBootBlock False',
+      ]);
     },
     skip: !Platform.isWindows && !Platform.isLinux,
   );

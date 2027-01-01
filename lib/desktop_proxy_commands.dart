@@ -177,7 +177,7 @@ extension _ProxyCommands on DesktopProxy {
     try {
       await _initialize();
     } on PlatformException catch (error) {
-      if (!machine || _catalog != null || error.code == 'storage_busy') rethrow;
+      if (!machine || error.code == 'storage_busy') rethrow;
     }
     if (_disposed || !readOnly && stopGeneration != _linkStopGeneration)
       throw desktopError('cancelled');

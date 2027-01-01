@@ -103,17 +103,33 @@ func (host linuxServiceHost) bootBlock(on bool, nft string) error {
 		}
 		return nil
 	}
-	if err := liftBootBlock(); err != nil || errors.Is(readErr, os.ErrNotExist) {
+	if errors.Is(readErr, os.ErrNotExist) {
+		return liftBootBlock()
+	}
+	// What blocks now goes last: a refusal leaves both it and the next start's.
+	if err := host.disableBootBlock(); err != nil {
 		return err
+	}
+	if err := liftBootBlock(); err != nil {
+		return errors.Join(err, host.systemctl("enable", linuxBootBlockUnit))
 	}
 	return host.removeBootBlock(unit)
 }
 
-// removeBootBlock takes the unit out. Until nothing starts it any more, its file stays.
-func (host linuxServiceHost) removeBootBlock(unit string) error {
+func (host linuxServiceHost) disableBootBlock() error {
 	err := host.systemctl("disable", linuxBootBlockUnit)
 	if host.bootBlockEnabled() {
 		return errors.Join(errors.New("vpn_service_failed"), err)
+	}
+	return nil
+}
+
+// removeBootBlock takes the unit out, whose file stays while something starts it.
+func (host linuxServiceHost) removeBootBlock(unit string) error {
+	if host.bootBlockEnabled() {
+		if err := host.disableBootBlock(); err != nil {
+			return err
+		}
 	}
 	if err := os.Remove(unit); err != nil {
 		return err

@@ -89,17 +89,24 @@ func TestLinuxBootBlockStaysAsItWasWhenAChangeFails(t *testing.T) {
 		t.Errorf("turned off although the block stays: %v", err)
 	}
 	state("the lift refused", true)
-	nftWithOutput = func(string) (string, error) { return "", nil }
+	lifts := 0
+	nftWithOutput = func(string) (string, error) { lifts++; return "", nil }
 	refused["disable"] = true
 	if err := host.bootBlock(false, ""); err == nil {
 		t.Error("turned off although the next start has the block")
 	}
 	state("disable refused", true)
+	if lifts != 0 || !bootBlocks() {
+		t.Error("the internet is open although the option is still on")
+	}
 	delete(refused, "disable")
 	if err := host.bootBlock(false, ""); err != nil {
 		t.Error(err)
 	}
 	state("turned off", false)
+	if lifts != 1 || bootBlocks() {
+		t.Error("turned off, but the block stays")
+	}
 }
 
 func TestLinuxBootBlockTurnsOnAndOff(t *testing.T) {

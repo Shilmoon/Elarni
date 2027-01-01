@@ -71,12 +71,11 @@ final class DesktopSystemInfo {
     'bootBlock': (await _change('setBootBlock', args))['bootBlock'] == true,
   };
 
-  /// Turns Block internet until connected off before what it needs goes: the
-  /// kill switch or System-wide VPN. Asks the computer itself, since another
-  /// account or the command line can have turned the option on.
-  Future<void> endBootBlock() async {
+  /// Whether Block internet until connected is on. Asks the computer itself,
+  /// since another account or the command line can have turned it on.
+  Future<bool> bootBlockOn() async {
     _keepStatus(await native('vpnServiceStatus', {}));
-    if (_vpnService!.bootBlock) await setBootBlock({'enabled': false});
+    return _vpnService!.bootBlock;
   }
 
   Future<CatalogMap> _change(String method, CatalogMap args) async {
