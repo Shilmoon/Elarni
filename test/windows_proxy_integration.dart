@@ -4463,6 +4463,9 @@ for line in sys.stdin:
     if method == 'validateConfig':
         send({'success': True, 'data': {'valid': True}})
         sys.exit(0)
+    if method == 'profileHostMappings':
+        send({'success': True, 'data': {host: {'addresses': ['127.0.0.1']} for host in payload['hosts']}})
+        sys.exit(0)
     if method in ('runVPN', 'stopVPN', 'runXrayFromJson'):
         note(' '.join([method] + [flag for flag in ('hold', 'release') if payload.get(flag)]))
     if method in ('runVPN', 'runXrayFromJson'):
@@ -4790,6 +4793,48 @@ if tunnel: note('closed')
         expect(await backend.control.disconnect(), 'disconnected');
         await backend.control.updateTunnelSettings(before);
       }
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
+
+  // A name nothing can look up under the kill switch lifts it for a start, but
+  // not while Block internet until connected waits for the user.
+  test(
+    'a change that loses the server address keeps the kill switch of Block internet until connected',
+    () async {
+      final (:events, lose: _, decline: _, messages: _) =
+          await useBlockingHelper();
+      final helperStub = stub;
+      stub = null;
+      const host = 'elarni-unknown.invalid';
+      await backend.control.selectNode(await importNamed(host, 'Named'));
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          profileDNSMode: 'custom',
+          customDNS: {
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '9.9.9.9',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '9.9.9.9',
+            'DnsHosts': {host: '127.0.0.1'},
+          },
+        ),
+      );
+      stub = helperStub;
+      final before = await backend.control.tunnelSettings();
+      await bootBlockOption().create();
+      expect(await backend.control.connect(), 'connected');
+      await events.writeAsString('');
+      await expectLater(
+        backend.control.updateTunnelSettings(
+          before.copyWith(xrayTunEnabled: false, profileDNSMode: 'inherit'),
+        ),
+        throwsA(isA<PlatformException>()),
+      );
+      expect(await events.readAsLines(), ['stopVPN hold', 'runVPN']);
+      expect(await backend.control.state(), 'connected');
+      expect((await backend.control.tunnelSettings()).toMap(), before.toMap());
+      expect(await bootBlockOption().exists(), isTrue);
     },
     skip: !Platform.isWindows && !Platform.isLinux,
   );

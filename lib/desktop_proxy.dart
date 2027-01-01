@@ -442,6 +442,7 @@ final class DesktopProxy {
   // tunnel that ended by itself and, when asked, between a restart's two
   // tunnels. _guardKept: one is in place, so no lookup is answered.
   // _guardHeld: a restart's stop kept it, and a plain stop lifts it.
+  // _guardAwaitsUser: and only the user's answer does, no lookup.
   // _guardStale: this connect left a crashed helper's in place.
   // _inFlightReaped: a helper that hung or refused its stop was ended, so its
   // kill switch may be left. Until the next tunnel, Disconnect or quitting
@@ -451,6 +452,7 @@ final class DesktopProxy {
   var _guardKept = false,
       _bootBlocked = false,
       _guardHeld = false,
+      _guardAwaitsUser = false,
       _guardStale = false,
       _inFlightReaped = false;
   // The addresses each server name last resolved to, for starts under a kept

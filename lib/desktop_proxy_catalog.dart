@@ -1131,6 +1131,7 @@ extension _ProxyCatalog on DesktopProxy {
           !protects(candidate) &&
           await _systemInfo.bootBlockOn();
       _checkGeneration(generation);
+      _guardAwaitsUser = endsBootBlock;
       // Write a crash-safe refresh/mutation journal while keeping committed
       // intact before the running tunnel changes, so a failure from there to
       // the save below leaves the prior state recoverable. A change that leaves
@@ -1470,6 +1471,7 @@ extension _ProxyCatalog on DesktopProxy {
       if (error is PlatformException) rethrow;
       throw desktopError('operation_failed');
     } finally {
+      _guardAwaitsUser = false;
       if (_sweepOwed ||
           jsonEncode(
                 candidate.routes
