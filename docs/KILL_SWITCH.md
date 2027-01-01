@@ -71,8 +71,8 @@ of warning: a source it could not decide is marked "(possibly)".
 
 The kill switch of Windows and Linux begins with a tunnel. This option, off by default, covers the
 time before the first one: the computer starts with the internet blocked, and the block goes when
-the VPN is up. It needs System-wide VPN with the kill switch on, and turning either off turns it off
-first. On Linux it needs systemd.
+the VPN is up. It needs System-wide VPN with the kill switch on: turning either off turns this option
+off first, and fails when that does. On Linux it needs systemd.
 
 - **Blocked**: every internet address, and DNS to any address but this computer's own, whichever
   program asks; on Linux also what this computer forwards.
@@ -83,7 +83,8 @@ first. On Linux it needs systemd.
 - **Turning it on** blocks nothing until the next start and asks for approval once.
 - **A server given by name** connects behind the block when it was the last one connected: Elarni
   keeps its address. Another name cannot be looked up, and Connect says so.
-- **Local proxy and System proxy** modes lift the block when they connect.
+- **Local proxy and System proxy** modes do not connect behind the block: lift it first.
+- **Locked or unreadable app data** does not hold it: Repair VPN setup and the option still work.
 
 A build older than this option knows nothing of the block, so turn the option off before going back.
 

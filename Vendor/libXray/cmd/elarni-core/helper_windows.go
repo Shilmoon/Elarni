@@ -297,7 +297,7 @@ func installWindowsHelper() error {
 	files := windowsHelperFiles(executable, digest)
 	files[0].reader = image
 	if err := installHelper(root, digest, files); err != nil {
-		return err
+		return errors.Join(err, resumeBootBlock(""))
 	}
 	helper := filepath.Join(helperDirectory(root, digest), "elarni-core.exe")
 	warmHelper(helper)

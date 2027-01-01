@@ -87,9 +87,10 @@ func TestBootBlockFiltersHoldAndLift(t *testing.T) {
 	}
 }
 
-// Windows reads the boot-time filters from its store before the filtering service runs. These stay in
-// it if the test is killed, so they block an address that nobody has (RFC 5737).
-func TestBootTimeFiltersAreStoredWhenWrittenAgain(t *testing.T) {
+// Windows reads the boot-time filters from its store before the filtering service runs, and a power cut may come at
+// any moment: some generation of them is always stored as a whole. These stay in it if the test is killed, so they
+// block an address that nobody has (RFC 5737).
+func TestBootTimeFiltersAreAlwaysStored(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		t.Skip("needs an elevated token")
 	}
@@ -116,20 +117,46 @@ func TestBootTimeFiltersAreStoredWhenWrittenAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	filters := make([]guardFilter, 3)
-	for i := range filters {
-		filters[i] = guardFilter{weight: weightBlock, remote: netip.MustParsePrefix("198.51.100.9/32")}
-	}
-	for _, turn := range []string{"first", "second"} {
-		if err := place.writeEarly(filters); err != nil {
-			t.Fatal(err)
+	filters := func(count int) []guardFilter {
+		made := make([]guardFilter, count)
+		for i := range made {
+			made[i] = guardFilter{weight: weightBlock, remote: netip.MustParsePrefix("198.51.100.9/32")}
 		}
-		for index := range filters {
-			if _, _, err := store.GetValue(numberedKey(place.earlyKey)(uint32(index)).String(), nil); err != nil {
-				t.Errorf("filter %d is not stored when written the %s time: %v", index, turn, err)
+		return made
+	}
+	stored := func(when string, generation uint32, want int) {
+		t.Helper()
+		count := 0
+		for index := range uint32(5) {
+			if _, _, err := store.GetValue(place.earlyKeys(generation)(index).String(), nil); err == nil {
+				count++
 			}
 		}
+		if count != want {
+			t.Errorf("%s: %d filters of generation %d are stored, want %d", when, count, generation, want)
+		}
 	}
+	step := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(place.writeEarly(1, filters(3)))
+	stored("first", 1, 3)
+	// As at every start of a tunnel behind the block: what is there is not touched, and not even for a moment gone.
+	step(place.writeEarly(1, filters(4)))
+	stored("written again", 1, 3)
+	step(place.addEarly(2, filters(2)))
+	stored("interrupted on the way to the next generation", 1, 3)
+	stored("interrupted on the way to the next generation", 2, 2)
+	step(place.writeEarly(2, filters(2)))
+	stored("the next generation", 1, 0)
+	stored("the next generation", 2, 2)
+	step(place.change(place.clear))
+	stored("turned off", 2, 0)
+	step(place.writeEarly(2, filters(2)))
+	stored("turned on again", 2, 2)
 }
 
 func TestBootLiftServiceEndsWithTheLastUser(t *testing.T) {

@@ -53,6 +53,10 @@ func bootBlockFilters(programs int) []guardFilter {
 	return filters
 }
 
+// bootTimeGeneration numbers what bootTimeFilters returns: raise it with every change of them. Each
+// generation has keys of its own, so the new one is in place before the old one goes.
+const bootTimeGeneration = 1
+
 // bootTimeFilters hold until Windows' filtering service runs and applies bootBlockFilters. They
 // name no program or account: nothing of Elarni runs that early.
 func bootTimeFilters() []guardFilter {

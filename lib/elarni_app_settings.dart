@@ -125,13 +125,12 @@ extension _HomeSettings on _ElarniHomeState {
   }
 
   /// Saves the Windows and Linux kill switch.
-  Future<void> _saveKillSwitch(bool value) async {
-    if (!value && !await _endBootBlock()) return;
+  void _saveKillSwitch(bool value) {
     final next = _settings.copyWith(blockWithoutVPN: value);
     if (next.routeEnforcementError case final error?) {
       _set(() => _message = routeEnforcementText(error));
     } else {
-      await _saveSettings(next);
+      _saveSettings(next);
     }
   }
 

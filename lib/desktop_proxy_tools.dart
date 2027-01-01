@@ -218,9 +218,9 @@ extension _ProxyTools on DesktopProxy {
 
   Future<CatalogMap> _repairTunnel() async {
     // Repair lifts the kill switch itself, elevated if it must, so its
-    // stop asks for nothing.
-    await _stop(release: false);
-    if (_operation != null || _state != 'disconnected')
+    // stop asks for nothing. Without a catalog nothing has run.
+    if (_catalog != null) await _stop(release: false);
+    if (_operation != null || _catalog != null && _state != 'disconnected')
       throw desktopError('busy');
     final done = _operation = Completer<void>();
     try {

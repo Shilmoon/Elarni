@@ -71,6 +71,14 @@ final class DesktopSystemInfo {
     'bootBlock': (await _change('setBootBlock', args))['bootBlock'] == true,
   };
 
+  /// Turns Block internet until connected off before what it needs goes: the
+  /// kill switch or System-wide VPN. Asks the computer itself, since another
+  /// account or the command line can have turned the option on.
+  Future<void> endBootBlock() async {
+    _keepStatus(await native('vpnServiceStatus', {}));
+    if (_vpnService!.bootBlock) await setBootBlock({'enabled': false});
+  }
+
   Future<CatalogMap> _change(String method, CatalogMap args) async {
     if (!Platform.isWindows && !Platform.isLinux) {
       throw desktopError('unsupported_method');
@@ -84,7 +92,7 @@ final class DesktopSystemInfo {
     return status;
   }
 
-  // Settings replace their system info with this reply.
+  // The app adds this reply to the system info it has.
   Future<CatalogMap> setLaunchAtLogin(CatalogMap args) async {
     return {
       ...await platformRequest('setLaunchAtLogin', args),

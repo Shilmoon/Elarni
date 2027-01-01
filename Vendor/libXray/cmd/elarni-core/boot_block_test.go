@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/netip"
 	"testing"
 )
@@ -67,5 +69,17 @@ func TestBootTimeFiltersBlockTheInternetAndNames(t *testing.T) {
 				t.Errorf("protocol %d to %s: blocked %t, want %t", protocol, remote, blocked, !out)
 			}
 		}
+	}
+}
+
+// A computer keeps the filters it has until their generation changes, so changed filters need the next number.
+func TestBootTimeFiltersKeepTheirGeneration(t *testing.T) {
+	const known = "1:9f7cfb2a5725aeb836d54faeb5a4aa68e7244fd39364c7ae5a3d5df56e497bef"
+	sum := sha256.New()
+	for _, filter := range bootTimeFilters() {
+		fmt.Fprintln(sum, filter.v6, filter.permit, filter.weight, filter.dns, filter.remote)
+	}
+	if got := fmt.Sprintf("%d:%x", bootTimeGeneration, sum.Sum(nil)); got != known {
+		t.Fatalf("the boot-time filters changed: raise bootTimeGeneration, and write their number and sum here: %s", got)
 	}
 }

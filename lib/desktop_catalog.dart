@@ -143,7 +143,7 @@ PlatformException desktopError(
     'vpn_guard_stale' =>
       'DNS is blocked by a crashed tunnel. Use Repair VPN setup to remove the block.',
     'internet_blocked' =>
-      "This server's address cannot be looked up while Block internet until connected holds. Use Repair VPN setup to lift the block, then connect again.",
+      "Elarni cannot reach this server while Block internet until connected holds. Use Repair VPN setup to lift the block, then connect again.",
     _ when wintunFailure(code) =>
       'The Windows network driver (Wintun) could not be loaded, or its network adapter could not be created. '
           'Antivirus software or a device installation policy can cause this. Reinstall Elarni, or use System proxy mode.',

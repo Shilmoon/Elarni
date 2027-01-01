@@ -66,6 +66,12 @@ extension _HomeController on _ElarniHomeState {
     }
     // Every storage failure shares one support code; the core says which.
     if (issue.code == 'storage_unavailable') _checkStorage();
+    if (issue.code == 'internet_blocked')
+      _messageAction = (
+        message: issue.description,
+        label: l10n.liftBlock,
+        onPressed: _repairTunnel,
+      );
   }
 
   /// Notes the local port failure [error] names, which the window's own
@@ -711,10 +717,13 @@ extension _HomeController on _ElarniHomeState {
             }
           : launchAtLogin == null
           ? await widget.tunnelControl.systemInfo()
-          : await widget.tunnelControl.setLaunchAtLogin(
-              launchAtLogin,
-              hidden: launchHidden,
-            );
+          : {
+              ..._systemInfo,
+              ...await widget.tunnelControl.setLaunchAtLogin(
+                launchAtLogin,
+                hidden: launchHidden,
+              ),
+            };
       if (mounted) {
         _set(() => _systemInfo = value);
         final version = value['appVersion'];
@@ -728,7 +737,10 @@ extension _HomeController on _ElarniHomeState {
               error.message ??
               l10n.systemSettingsNotLoaded;
           if (error.details is Map) {
-            _systemInfo = Map<String, Object?>.from(error.details as Map);
+            _systemInfo = {
+              ..._systemInfo,
+              ...Map<String, Object?>.from(error.details as Map),
+            };
           }
         });
       if (mounted) _storageFailed(error);
@@ -737,15 +749,6 @@ extension _HomeController on _ElarniHomeState {
     } finally {
       if (mounted) _set(() => _systemBusy = false);
     }
-  }
-
-  /// Turns Block internet until connected off before what it needs goes: the
-  /// kill switch or System-wide VPN. False when it stays on, which the system
-  /// settings' error explains.
-  Future<bool> _endBootBlock() async {
-    if (_systemInfo['bootBlock'] != true) return true;
-    await _refreshSystemInfo(bootBlock: false);
-    return _systemInfo['bootBlock'] != true;
   }
 
   Future<void> _refreshRouteTable() async {
@@ -1285,7 +1288,6 @@ extension _HomeController on _ElarniHomeState {
     final before = _settings, paused = widget.desktop.pausedPerAppMode;
     final leaving = before.xrayTunEnabled && !next.xrayTunEnabled;
     final returning = !before.xrayTunEnabled && next.xrayTunEnabled;
-    if (leaving && !await _endBootBlock()) return;
     final saved = await _saveSettings(
       next.copyWith(
         perAppMode: !next.xrayTunEnabled
@@ -1354,6 +1356,10 @@ extension _HomeController on _ElarniHomeState {
           _dropSavedRouteChecks();
         });
         _configureMonitoring();
+        // Such a change turns Block internet until connected off.
+        if (_systemInfo['bootBlock'] == true &&
+            !(saved.xrayTunEnabled && saved.blockWithoutVPN))
+          unawaited(_refreshSystemInfo());
       }
       await _refreshState();
       return true;

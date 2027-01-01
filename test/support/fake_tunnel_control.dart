@@ -524,11 +524,12 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     bool hidden = false,
   }) async {
     launchAtLoginChanges.add((enabled: enabled, hidden: hidden));
-    return systemInfoValue = {
-      ...systemInfoValue,
+    final login = {
       'launchAtLoginStatus': enabled ? 'enabled' : 'notRegistered',
       'launchHidden': enabled && hidden,
     };
+    systemInfoValue = {...systemInfoValue, ...login};
+    return login;
   }
 
   final vpnServiceChanges = <bool>[];

@@ -19,12 +19,91 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestLinuxBootBlockTurnsOnAndOff(t *testing.T) {
-	host, calls := linuxServiceFixtureHost(t)
-	marker := linuxBootBlockMarker
-	t.Cleanup(func() { linuxBootBlockMarker = marker })
+// bootBlockFixture is a host whose systemctl enables and disables units as systemd does, and refuses the commands in
+// refused. Nothing it does reaches this computer's own block.
+func bootBlockFixture(t *testing.T) (host linuxServiceHost, unit string, refused map[string]bool, calls func() []string) {
+	t.Helper()
+	marker, nft := linuxBootBlockMarker, nftWithOutput
+	t.Cleanup(func() { linuxBootBlockMarker, nftWithOutput = marker, nft })
 	linuxBootBlockMarker = filepath.Join(t.TempDir(), "elarni-boot-block")
-	unit := filepath.Join(host.units, linuxBootBlockUnit)
+	nftWithOutput = func(string) (string, error) { return "", nil }
+	host, calls = linuxServiceFixtureHost(t)
+	refused, unit = map[string]bool{}, filepath.Join(host.units, linuxBootBlockUnit)
+	wants := filepath.Join(host.units, "sysinit.target.wants")
+	record := host.systemctl
+	host.systemctl = func(arguments ...string) error {
+		_ = record(arguments...)
+		if refused[arguments[0]] {
+			return errors.New("exit status 1")
+		}
+		switch arguments[0] {
+		case "enable":
+			return errors.Join(os.MkdirAll(wants, 0o755), os.Symlink(unit, filepath.Join(wants, linuxBootBlockUnit)))
+		case "disable":
+			return os.Remove(filepath.Join(wants, linuxBootBlockUnit))
+		}
+		return nil
+	}
+	return host, unit, refused, calls
+}
+
+// A change that systemd or nftables refuses must not leave a switch that promises a block the next start does not have,
+// nor one that is off while the block stays.
+func TestLinuxBootBlockStaysAsItWasWhenAChangeFails(t *testing.T) {
+	host, unit, refused, _ := bootBlockFixture(t)
+	state := func(when string, on bool) {
+		t.Helper()
+		if _, err := os.Lstat(unit); (err == nil) != on || host.bootBlockEnabled() != on {
+			t.Errorf("%s: the unit is there %t and enabled %t, want %t", when, err == nil, host.bootBlockEnabled(), on)
+		}
+	}
+	for _, command := range []string{"daemon-reload", "enable"} {
+		refused[command] = true
+		if err := host.bootBlock(true, "/usr/sbin/nft"); err == nil {
+			t.Errorf("turned on although %s failed", command)
+		}
+		delete(refused, command)
+		if command == "enable" {
+			state("enable refused", false)
+		}
+		_ = host.bootBlock(false, "")
+	}
+	if err := host.bootBlock(true, "/usr/sbin/nft"); err != nil {
+		t.Fatal(err)
+	}
+	refused["daemon-reload"] = true
+	if err := host.bootBlock(true, "/opt/other/nft"); err == nil {
+		t.Error("turned on again although the reload failed")
+	}
+	delete(refused, "daemon-reload")
+	if text, _ := os.ReadFile(unit); !strings.Contains(string(text), "ExecStart=/usr/sbin/nft ") {
+		t.Errorf("the unit that worked is gone:\n%s", text)
+	}
+	state("turned on again in vain", true)
+
+	if err := os.Mkdir(linuxBootBlockMarker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nftWithOutput = func(string) (string, error) { return "Error: Operation not permitted", errors.New("exit status 1") }
+	if err := host.bootBlock(false, ""); err == nil || !bootBlocks() {
+		t.Errorf("turned off although the block stays: %v", err)
+	}
+	state("the lift refused", true)
+	nftWithOutput = func(string) (string, error) { return "", nil }
+	refused["disable"] = true
+	if err := host.bootBlock(false, ""); err == nil {
+		t.Error("turned off although the next start has the block")
+	}
+	state("disable refused", true)
+	delete(refused, "disable")
+	if err := host.bootBlock(false, ""); err != nil {
+		t.Error(err)
+	}
+	state("turned off", false)
+}
+
+func TestLinuxBootBlockTurnsOnAndOff(t *testing.T) {
+	host, unit, _, calls := bootBlockFixture(t)
 
 	if err := host.bootBlock(true, ""); err == nil {
 		t.Fatal("turned on without nftables")
@@ -51,8 +130,6 @@ func TestLinuxBootBlockTurnsOnAndOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	var scripts []string
-	real := nftWithOutput
-	t.Cleanup(func() { nftWithOutput = real })
 	nftWithOutput = func(script string) (string, error) { scripts = append(scripts, script); return "", nil }
 	if err := host.bootBlock(false, "/usr/sbin/nft"); err != nil {
 		t.Fatal(err)

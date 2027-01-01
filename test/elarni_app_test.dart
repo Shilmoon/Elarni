@@ -4368,7 +4368,8 @@ void main() {
     expect(bootBlockRow, findsNothing);
   });
 
-  testWidgets('the kill switch stays on when Block internet until connected cannot be turned off', (
+  // The backend turns the option off with what it needs.
+  testWidgets('Block internet until connected shows off once the kill switch is', (
     tester,
   ) async {
     final control = FakeTunnelControl()
@@ -4376,21 +4377,45 @@ void main() {
         xrayTunEnabled: true,
         blockWithoutVPN: true,
       )
-      ..systemInfoValue = {'bootBlock': true, 'bootBlockSupported': true}
-      ..bootBlockError = PlatformException(code: 'elevation_denied');
-    await openBootBlock(tester, control);
-    final killSwitch = find.widgetWithText(ElarniSwitchTile, 'Kill switch');
-    await tester.tap(killSwitch);
+      ..systemInfoValue = {
+        'bootBlock': true,
+        'bootBlockSupported': true,
+        'launchAtLoginStatus': 'notRegistered',
+      };
+    await pumpApp(tester, control, linux: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.general);
+    await tester.tap(
+      find.widgetWithText(ElarniSwitchTile, 'Launch app at login'),
+    );
     await tester.pumpAndSettle();
-    expect(control.bootBlockChanges, [false]);
-    expect(control.settings.blockWithoutVPN, isTrue);
-    control.bootBlockError = null;
-    await tester.tap(killSwitch);
+    await selectCategory(tester, SettingsCategory.connection);
+    await reveal(tester, bootBlockRow);
+    expect(tester.widget<ElarniSwitchTile>(bootBlockRow).value, isTrue);
+    control.onUpdate = (value) async {
+      control.systemInfoValue = {...control.systemInfoValue, 'bootBlock': false};
+      return control.settings = value;
+    };
+    await tester.tap(find.widgetWithText(ElarniSwitchTile, 'Kill switch'));
     await tester.pumpAndSettle();
-    expect(control.bootBlockChanges, [false, false]);
     expect(control.settings.blockWithoutVPN, isFalse);
     expect(tester.widget<ElarniSwitchTile>(bootBlockRow).value, isFalse);
     expect(tester.widget<ElarniSwitchTile>(bootBlockRow).onChanged, isNull);
+  });
+
+  testWidgets('a connection behind the block offers to lift it', (tester) async {
+    final control = FakeTunnelControl()
+      ..internetBlocked = true
+      ..onConnect = () async =>
+          throw PlatformException(code: 'internet_blocked');
+    await pumpApp(tester, control, linux: true);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Lift block'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Repair'));
+    await tester.pumpAndSettle();
+    expect(control.repairCalls, 1);
   });
 
   testWidgets('Home says that the internet is blocked until you connect', (

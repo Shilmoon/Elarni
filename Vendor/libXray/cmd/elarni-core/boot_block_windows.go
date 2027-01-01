@@ -35,7 +35,7 @@ const (
 type bootBlockPlace struct {
 	sublayer windows.GUID
 	key      windows.GUID // the first filter's; the others count on in its last four bytes
-	earlyKey windows.GUID // the same for the filters of the time before the filtering service runs
+	earlyKey windows.GUID // the same for the filters of the time before the filtering service runs (earlyKeys)
 	passing  bool         // a test's: nothing of it outlives a restart
 }
 
@@ -59,6 +59,13 @@ func numberedKey(key windows.GUID) func(uint32) windows.GUID {
 		return numbered
 	}
 }
+
+// earlyKeys are the keys of a generation of bootTimeFilters, which is never above earlyGenerations.
+func (place bootBlockPlace) earlyKeys(generation uint32) func(uint32) windows.GUID {
+	return func(index uint32) windows.GUID { return numberedKey(place.earlyKey)(generation<<16 | index) }
+}
+
+const earlyGenerations = 16
 
 // inTransaction runs change in one transaction of a session: all of it takes effect, or nothing.
 func inTransaction(engine uintptr, change func() error) error {
@@ -98,7 +105,20 @@ func (place bootBlockPlace) prepare() error {
 }
 
 func (place bootBlockPlace) clear(engine uintptr) error {
-	return errors.Join(clearFilters(engine, numberedKey(place.key)), clearFilters(engine, numberedKey(place.earlyKey)))
+	return errors.Join(clearFilters(engine, numberedKey(place.key)), place.clearEarly(engine, 0))
+}
+
+// clearEarly deletes the filters of the time before the filtering service runs, but those of keep.
+func (place bootBlockPlace) clearEarly(engine uintptr, keep uint32) error {
+	for generation := uint32(1); generation <= earlyGenerations; generation++ {
+		if generation == keep {
+			continue
+		}
+		if err := clearFilters(engine, place.earlyKeys(generation)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // write replaces the filters with those that let executable's folder out.
@@ -116,19 +136,28 @@ func (place bootBlockPlace) write(executable string) error {
 	}); err != nil {
 		return err
 	}
-	return place.writeEarly(bootTimeFilters())
+	return place.writeEarly(bootTimeGeneration, bootTimeFilters())
 }
 
-// writeEarly replaces the filters of the time before the filtering service runs. The old ones go in a
-// transaction of their own: Windows does not store a boot-time filter under a key that the same
-// transaction deletes, and the next start would be open until that service runs.
-func (place bootBlockPlace) writeEarly(filters []guardFilter) error {
-	if err := place.change(func(engine uintptr) error { return clearFilters(engine, numberedKey(place.earlyKey)) }); err != nil {
+// writeEarly puts the filters of the time before the filtering service runs in place and then takes
+// out those of other generations, so that an interruption never leaves the next start without any.
+// A generation that is there stays as it is: it names no program that could have moved.
+func (place bootBlockPlace) writeEarly(generation uint32, filters []guardFilter) error {
+	if err := place.addEarly(generation, filters); err != nil {
 		return err
 	}
-	return place.change(func(engine uintptr) error {
-		return addGuardFilters(engine, numberedKey(place.earlyKey), place.sublayer, place.flags(fwpmFlagBootTime), filters, 0, nil, nil)
+	return place.change(func(engine uintptr) error { return place.clearEarly(engine, generation) })
+}
+
+func (place bootBlockPlace) addEarly(generation uint32, filters []guardFilter) error {
+	err := place.change(func(engine uintptr) error {
+		return addGuardFilters(engine, place.earlyKeys(generation), place.sublayer, place.flags(fwpmFlagBootTime), filters, 0, nil, nil)
 	})
+	var code syscall.Errno
+	if errors.As(err, &code) && uint32(code) == uint32(windows.FWP_E_ALREADY_EXISTS) {
+		return nil // All of them: they were added in one transaction.
+	}
+	return err
 }
 
 // lift lets everything out until the returned function is called or this process ends.
@@ -293,7 +322,8 @@ func renewBootBlock() error {
 }
 
 // stopBootBlock ends the lift for an update, which replaces the folder the service runs from.
-// The returned function has the option use helper, the new copy, and lifts it again if it was.
+// The returned function has the option use helper, the new copy, or the one it had when the update
+// failed and helper is "", and lifts it again if it was.
 func stopBootBlock() (resume func(helper string) error) {
 	on, blocks := bootBlockState()
 	if !on {
@@ -304,7 +334,10 @@ func stopBootBlock() (resume func(helper string) error) {
 		closeService()
 	}
 	return func(helper string) error {
-		err := errors.Join(pointBootBlockService(helper), bootBlockFiltersPlace.write(helper))
+		var err error
+		if helper != "" {
+			err = errors.Join(pointBootBlockService(helper), bootBlockFiltersPlace.write(helper))
+		}
 		if !blocks {
 			err = errors.Join(err, liftBootBlock())
 		}

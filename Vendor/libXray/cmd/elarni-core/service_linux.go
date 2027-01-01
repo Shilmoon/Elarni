@@ -403,9 +403,8 @@ func (client linuxServiceClient) connect(uid int) *net.UnixConn {
 // have the service: a booted systemd, and a helper path the unit may name.
 func vpnServiceStatus() any {
 	service, found := linuxServiceSystem.read()
-	_, err := os.Lstat(filepath.Join(linuxServiceUnits, linuxBootBlockUnit))
 	return map[string]any{"enabled": found && slices.Contains(service.users, os.Getuid()), "supported": linuxServiceSupported(),
-		"bootBlock": err == nil, "bootBlockSupported": linuxServiceBooted()}
+		"bootBlock": linuxServiceSystem.bootBlockEnabled(), "bootBlockSupported": linuxServiceBooted()}
 }
 
 func linuxServiceSupported() bool {

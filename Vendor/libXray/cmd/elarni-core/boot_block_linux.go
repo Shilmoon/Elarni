@@ -74,13 +74,16 @@ WantedBy=sysinit.target
 `
 }
 
-// bootBlock turns the option on or off. Turning it on blocks nothing before the next start.
+// bootBlock turns the option on or off. Turning it on blocks nothing before the next start. A change
+// that fails leaves the option as it was.
 func (host linuxServiceHost) bootBlock(on bool, nft string) error {
 	lock, err := host.acquire()
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	unit := filepath.Join(host.units, linuxBootBlockUnit)
+	before, readErr := readLinuxUnit(unit)
 	if on {
 		if nft == "" {
 			return errors.New("vpn_firewall_unavailable")
@@ -88,13 +91,40 @@ func (host linuxServiceHost) bootBlock(on bool, nft string) error {
 		if err := host.write(linuxBootBlockUnit, linuxBootBlockUnitText(nft)); err != nil {
 			return err
 		}
-		return errors.Join(host.systemctl("daemon-reload"), host.systemctl("enable", linuxBootBlockUnit))
+		err := errors.Join(host.systemctl("daemon-reload"), host.systemctl("enable", linuxBootBlockUnit))
+		if err == nil && !host.bootBlockEnabled() {
+			err = errors.New("vpn_service_failed")
+		}
+		if err != nil && readErr == nil {
+			return errors.Join(err, host.write(linuxBootBlockUnit, before), host.systemctl("daemon-reload"))
+		}
+		if err != nil {
+			return errors.Join(err, host.removeBootBlock(unit))
+		}
+		return nil
 	}
-	_ = host.systemctl("disable", linuxBootBlockUnit)
-	if err := os.Remove(filepath.Join(host.units, linuxBootBlockUnit)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := liftBootBlock(); err != nil || errors.Is(readErr, os.ErrNotExist) {
 		return err
 	}
-	return errors.Join(liftBootBlock(), host.systemctl("daemon-reload"))
+	return host.removeBootBlock(unit)
+}
+
+// removeBootBlock takes the unit out. Until nothing starts it any more, its file stays.
+func (host linuxServiceHost) removeBootBlock(unit string) error {
+	err := host.systemctl("disable", linuxBootBlockUnit)
+	if host.bootBlockEnabled() {
+		return errors.Join(errors.New("vpn_service_failed"), err)
+	}
+	if err := os.Remove(unit); err != nil {
+		return err
+	}
+	return host.systemctl("daemon-reload")
+}
+
+// bootBlockEnabled says, for any account, whether the next start of the computer loads the block.
+func (host linuxServiceHost) bootBlockEnabled() bool {
+	_, err := os.Stat(filepath.Join(host.units, "sysinit.target.wants", linuxBootBlockUnit))
+	return err == nil
 }
 
 // bootBlocks says whether the block is in place now.

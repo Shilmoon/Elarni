@@ -63,7 +63,7 @@
   "issueSettingsBusyConnecting": "The connection is still starting, so its settings cannot change now.",
   "issueVpnGuardStaleRemedy": "Use Repair VPN setup and allow the administrator permission request.",
   "issueVpnGuardStale": "DNS is blocked by a crashed tunnel.",
-  "issueInternetBlocked": "This server's address can't be looked up while the internet is blocked.",
+  "issueInternetBlocked": "Elarni can't reach this server while the internet is blocked.",
   "issueInternetBlockedRemedy": "Lift the block, then connect again.",
   "issueVpnGuardBusyRemedy": "Disconnect the other user or the system service, then retry.",
   "issueVpnGuardBusy": "Another Elarni VPN is connected on this computer.",

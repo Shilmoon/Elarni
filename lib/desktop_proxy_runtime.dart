@@ -262,9 +262,12 @@ extension _ProxyRuntime on DesktopProxy {
             await _staleGuard()) {
           _guardKept = _guardStale = true;
         } else {
-          // Only a tunnel's helper gets past Block internet until connected.
-          await _clearStaleGuard(bootBlock: !settings.xrayTunEnabled);
+          await _clearStaleGuard();
         }
+        // Only a tunnel's helper gets past Block internet until connected, and
+        // a connection that may fail must not lift it: the user does.
+        if (_bootBlocked && !settings.xrayTunEnabled)
+          throw desktopError('internet_blocked');
         _checkGeneration(generation);
       }
       final candidate = _catalog!.copy();
@@ -585,9 +588,7 @@ extension _ProxyRuntime on DesktopProxy {
     }
   }
 
-  // [bootBlock]: lifts Block internet until connected too.
   Future<void> _clearStaleGuard({
-    bool bootBlock = false,
     Duration timeout = const Duration(seconds: 90),
     DateTime? deadline,
     bool allowDisposed = false,
@@ -623,7 +624,7 @@ extension _ProxyRuntime on DesktopProxy {
         _guardKept = _guardHeld = false;
         _inFlightReaped = true;
       }
-      if (!bootBlock || !_bootBlocked) return;
+      return;
     }
     final limit = deadline == null
         ? timeout
@@ -632,15 +633,11 @@ extension _ProxyRuntime on DesktopProxy {
     try {
       await _native(
         'clearVPNGuard',
-        {
-          if (allowDisposed) 'nonInteractive': true,
-          if (bootBlock) 'bootBlock': true,
-        },
+        {if (allowDisposed) 'nonInteractive': true},
         timeout: limit,
         allowDisposed: allowDisposed,
       );
       _guardKept = _guardHeld = false;
-      if (bootBlock) _bootBlocked = false;
     } on PlatformException catch (error) {
       if (error.code == 'cancelled') rethrow;
       // The cause tells a declined prompt from one nobody answered.
