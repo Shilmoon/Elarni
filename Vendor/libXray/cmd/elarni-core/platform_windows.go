@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,7 +66,7 @@ func windowsPingEndpoint(payload json.RawMessage) (any, error) {
 	return map[string]any{"delay": delay}, nil
 }
 
-func windowsOnPingLoaded(_ json.RawMessage, packetPath bool, _ map[string][]byte) (any, error, bool) {
+func windowsOnPingLoaded(_ context.Context, _ json.RawMessage, packetPath bool, _ map[string][]byte) (any, error, bool) {
 	if !packetPath && bindPhysicalRoutes() != nil {
 		return nil, errors.New("ping_failed"), true
 	}
@@ -120,7 +121,7 @@ func acquireCatalog(root string) (*os.File, error) {
 }
 
 func protectCatalog(data []byte, decrypt bool) ([]byte, error) {
-	if len(data) == 0 || len(data) > maxMessage+4096 {
+	if len(data) == 0 || len(data) > maxCatalogMessage+4096 {
 		return nil, errors.New("storage_corrupt")
 	}
 	in := windows.DataBlob{Size: uint32(len(data)), Data: &data[0]}

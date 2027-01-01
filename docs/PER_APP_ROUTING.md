@@ -234,7 +234,8 @@ has the connections it opened outside the tunnel closed, as when the tunnel star
 below). A server that the change leaves without any rule is closed, and with it the
 connections that shared one session to it (WireGuard, TUIC, ShadowQUIC, XHTTP or a
 multiplexed transport). A change of a routing profile's rules goes to the running tunnel too, and
-closes the open connections that the new rules send elsewhere or block. A change of anything else
+closes the open connections that the new rules send elsewhere or block, with server groups as well
+(see [POLICY_ROUTING.md](POLICY_ROUTING.md)). A change of anything else
 (the server, routes, DNS, listeners, new geofiles) restarts the tunnel.
 
 On macOS a change restarts the tunnel. While an app's server no longer exists, a change that

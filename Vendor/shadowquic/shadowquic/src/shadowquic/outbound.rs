@@ -1,10 +1,11 @@
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, SetOnce, watch};
 use tracing::{Instrument, instrument};
 
-use super::quinn_wrapper::EndClient;
+use super::carrier::{ClientConnection, Request};
+use super::quinn_wrapper::{EndClient, gen_client_cfg, var_int};
 use tracing::{error, info};
 
 use crate::{
@@ -13,18 +14,22 @@ use crate::{
     dns::ResolverManager,
     error::SError,
     msgs::squic::{SQExtError, UserStats},
-    quic::{ClientEndpoint, QuicClient},
+    quic::{ClientEndpoint, QuicConnection, doubt::Pace},
     squic::{inbound::UserManager, outbound},
     utils::socket_opt::{SocketFactory, UdpSocketFactory},
 };
 
 use crate::squic::{SQConn, handle_udp_packet_recv};
 
-pub type ShadowQuicConn = SQConn<<EndClient as QuicClient>::C>;
+pub type ShadowQuicConn = SQConn<ClientConnection>;
 
 /// Limits the DNS lookup and the handshake together. Matches Quinn's default `max_idle_timeout`
 /// (30 s) so slow or lossy censored links get the full QUIC handshake window.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Elarni: limits the connection that takes over from a frozen one. Requests wait for it, and go
+/// on the frozen one if it fails.
+const REPLACE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 enum ConnectState {
@@ -33,10 +38,19 @@ enum ConnectState {
     Failed(String),
 }
 
+/// The attempt that requests share.
+#[derive(Default)]
+struct Dial {
+    in_flight: Option<watch::Receiver<ConnectState>>,
+    replacements: Pace,
+}
+
 pub struct ShadowQuicClient {
     pub quic_conn: Arc<Mutex<Option<ShadowQuicConn>>>,
-    connect_in_flight: Arc<Mutex<Option<watch::Receiver<ConnectState>>>>,
+    dial: Arc<Mutex<Dial>>,
     pub config: ShadowQuicClientCfg,
+    /// Shared by all endpoints, with the session tickets in it.
+    quinn_cfg: Arc<OnceLock<quinn::ClientConfig>>,
     pub quic_end: Arc<ClientEndpoint<EndClient>>,
     pub addr_resolver: Arc<dyn crate::dns::DnsService>,
     pub socket_factory: Arc<dyn SocketFactory>,
@@ -55,7 +69,8 @@ impl ShadowQuicClient {
             .unwrap_or_else(|| panic!("dns resolver not found: {}", tag));
         Self {
             quic_conn: Arc::new(Mutex::new(None)),
-            connect_in_flight: Arc::new(Mutex::new(None)),
+            dial: Default::default(),
+            quinn_cfg: Default::default(),
             quic_end: Arc::new(ClientEndpoint::default()),
             socket_factory: Arc::new(UdpSocketFactory {
                 addr: cfg.addr.clone(),
@@ -70,23 +85,193 @@ impl ShadowQuicClient {
         }
     }
     pub async fn init_endpoint(&self) -> Result<EndClient, SError> {
-        EndClient::new_with_socket_factory(&self.config, self.socket_factory.clone()).await
+        self.connector().endpoint().await
     }
 
-    async fn connect_once(
-        config: ShadowQuicClientCfg,
-        quic_end: Arc<ClientEndpoint<EndClient>>,
-        addr_resolver: Arc<dyn crate::dns::DnsService>,
-        socket_factory: Arc<dyn SocketFactory>,
-    ) -> Result<ShadowQuicConn, SError> {
-        let addrs = crate::dns::resolve_all(&*addr_resolver, &config.addr.parse()?).await?;
-        let conn = quic_end
-            .connect(&addrs, &config.server_name, || {
-                EndClient::new_with_socket_factory(&config, socket_factory.clone())
-            })
-            .await?;
+    fn connector(&self) -> Connector {
+        Connector {
+            config: self.config.clone(),
+            quinn_cfg: self.quinn_cfg.clone(),
+            quic_end: self.quic_end.clone(),
+            addr_resolver: self.addr_resolver.clone(),
+            socket_factory: self.socket_factory.clone(),
+        }
+    }
 
-        let conn = SQConn::new(conn, SetOnce::new_with(Some(Ok(config.username.clone()))));
+    pub async fn get_conn(&self) -> Result<ShadowQuicConn, SError> {
+        self.connector().connect().await
+    }
+
+    /// The open connection, with a request counted on it.
+    async fn current(&self) -> Option<(ShadowQuicConn, Request)> {
+        let mut quic_conn = self.quic_conn.lock().await;
+        quic_conn.take_if(|conn| {
+            conn.close_reason().is_some_and(|reason| {
+                info!(
+                    event = "quic:connection_closed",
+                    "quic connection closed due to {}", reason
+                );
+                if conn.conn.timed_out() {
+                    self.quic_end.leave_socket();
+                }
+                true
+            })
+        });
+        quic_conn
+            .as_ref()
+            .map(|conn| (conn.clone(), conn.conn.request()))
+    }
+
+    #[hotpath::measure(impl_type = "ShadowQuicClient")]
+    async fn prepare_conn(&self) -> Result<(ShadowQuicConn, Request), SError> {
+        // Fast path: reuse an already open connection without contending with single-flight setup.
+        if let Some((conn, request)) = self.current().await {
+            if !conn.conn.is_frozen() {
+                return Ok((conn, request));
+            }
+            drop(request);
+            if let Some(mut attempt) = self.replace().await {
+                tokio::select! {
+                    _ = attempt.wait_for(|state| !matches!(state, ConnectState::Pending)) => {}
+                    _ = conn.conn.heard() => {}
+                }
+            }
+            // Without a new one, the request fares on the frozen connection as it did before.
+            if let Some(current) = self.current().await {
+                return Ok(current);
+            }
+        }
+
+        // Single-flight connect: decoupled from any individual caller's timeout so a timed-out
+        // waiter never cancels an in-progress handshake for other queued requests.
+        let mut attempt = {
+            let mut dial = self.dial.lock().await;
+            if let Some(current) = self.current().await {
+                return Ok(current);
+            }
+            self.attempt(&mut dial, false)
+        };
+
+        let final_state = attempt
+            .wait_for(|state| !matches!(state, ConnectState::Pending))
+            .await
+            .map_err(|_| SError::Io(std::io::Error::other("connection attempt aborted")))?
+            .clone();
+        match final_state {
+            ConnectState::Ready(conn) => {
+                let request = conn.conn.request();
+                Ok((conn, request))
+            }
+            ConnectState::Failed(msg) => Err(SError::Io(std::io::Error::other(msg))),
+            ConnectState::Pending => unreachable!("wait_for exited on non-pending"),
+        }
+    }
+
+    /// The attempt to take over from the frozen connection; None if it is no longer the one in use,
+    /// or if it is too early for another attempt.
+    async fn replace(&self) -> Option<watch::Receiver<ConnectState>> {
+        let mut dial = self.dial.lock().await;
+        let frozen = |conn: &ShadowQuicConn| conn.conn.is_frozen();
+        if !self.quic_conn.lock().await.as_ref().is_some_and(frozen) {
+            return None;
+        }
+        let running = dial.in_flight.is_some();
+        (running || dial.replacements.begin()).then(|| self.attempt(&mut dial, true))
+    }
+
+    /// The attempt that runs, or a new one.
+    fn attempt(&self, dial: &mut Dial, replaces: bool) -> watch::Receiver<ConnectState> {
+        if let Some(existing) = dial.in_flight.as_ref()
+            && matches!(*existing.borrow(), ConnectState::Pending)
+        {
+            return existing.clone();
+        }
+        let (tx, rx) = watch::channel(ConnectState::Pending);
+        dial.in_flight = Some(rx.clone());
+        let connector = self.connector();
+        let quic_conn = self.quic_conn.clone();
+        let dial = self.dial.clone();
+        tokio::spawn(
+            async move {
+                let result = if replaces {
+                    connector.connect_beside().await
+                } else {
+                    tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, connector.connect())
+                        .await
+                        .unwrap_or_else(|_| Err(timed_out()))
+                };
+                let state = match result {
+                    Ok(conn) => {
+                        info!(
+                            event = "quic:connection_ready",
+                            replaces, "new requests go to a new quic connection"
+                        );
+                        if let Some(old) = quic_conn.lock().await.replace(conn.clone()) {
+                            old.conn.replaced();
+                        }
+                        ConnectState::Ready(conn)
+                    }
+                    Err(err) => {
+                        connector.quic_end.leave_socket();
+                        ConnectState::Failed(err.to_string())
+                    }
+                };
+                let mut dial = dial.lock().await;
+                dial.in_flight = None;
+                if replaces && matches!(state, ConnectState::Failed(_)) {
+                    dial.replacements.failed();
+                }
+                drop(dial);
+                let _ = tx.send(state);
+            }
+            .in_current_span(),
+        );
+        rx
+    }
+}
+
+fn timed_out() -> SError {
+    SError::Io(std::io::Error::other("quic connection attempt timed out"))
+}
+
+/// What a connection attempt needs, on a task of its own.
+struct Connector {
+    config: ShadowQuicClientCfg,
+    quinn_cfg: Arc<OnceLock<quinn::ClientConfig>>,
+    quic_end: Arc<ClientEndpoint<EndClient>>,
+    addr_resolver: Arc<dyn crate::dns::DnsService>,
+    socket_factory: Arc<dyn SocketFactory>,
+}
+
+impl Connector {
+    async fn endpoint(&self) -> Result<EndClient, SError> {
+        let quinn_cfg = self.quinn_cfg.get_or_init(|| gen_client_cfg(&self.config));
+        EndClient::with_quinn_config(
+            quinn_cfg.clone(),
+            self.config.zero_rtt,
+            self.socket_factory.clone(),
+        )
+        .await
+    }
+
+    async fn connect(&self) -> Result<ShadowQuicConn, SError> {
+        let addrs =
+            crate::dns::resolve_all(&*self.addr_resolver, &self.config.addr.parse()?).await?;
+        let conn = self
+            .quic_end
+            .connect(&addrs, &self.config.server_name, || self.endpoint())
+            .await?;
+        // Quinn's own default is no limit.
+        let receive_window = self
+            .config
+            .receive_window
+            .map_or(quinn::VarInt::MAX, var_int);
+        let conn = ClientConnection::new(conn, receive_window);
+
+        let conn = SQConn::new(
+            conn,
+            SetOnce::new_with(Some(Ok(self.config.username.clone()))),
+        );
         let conn_clone = conn.clone();
         tokio::spawn(
             async move {
@@ -102,94 +287,20 @@ impl ShadowQuicClient {
         Ok(conn)
     }
 
-    pub async fn get_conn(&self) -> Result<ShadowQuicConn, SError> {
-        Self::connect_once(
-            self.config.clone(),
-            self.quic_end.clone(),
-            self.addr_resolver.clone(),
-            self.socket_factory.clone(),
-        )
-        .await
-    }
-
-    #[hotpath::measure(impl_type = "ShadowQuicClient")]
-    async fn prepare_conn(&self) -> Result<ShadowQuicConn, SError> {
-        // Fast path: reuse an already open connection without contending with single-flight setup.
-        {
-            let mut quic_conn = self.quic_conn.lock().await;
-            quic_conn.take_if(|x| {
-                x.close_reason().is_some_and(|x| {
-                    info!(
-                        event = "quic:connection_closed",
-                        "quic connection closed due to {}", x
-                    );
-                    true
-                })
-            });
-            if let Some(conn) = quic_conn.as_ref() {
-                return Ok(conn.clone());
-            }
-        }
-
-        // Single-flight connect: decoupled from any individual caller's timeout so a timed-out
-        // waiter never cancels an in-progress handshake for other queued requests.
-        let mut rx = {
-            let mut in_flight = self.connect_in_flight.lock().await;
-            {
-                let mut quic_conn = self.quic_conn.lock().await;
-                quic_conn.take_if(|x| x.close_reason().is_some());
-                if let Some(conn) = quic_conn.as_ref() {
-                    return Ok(conn.clone());
-                }
-            }
-            if let Some(existing) = in_flight.as_ref()
-                && matches!(*existing.borrow(), ConnectState::Pending)
-            {
-                existing.clone()
-            } else {
-                let (tx, rx) = watch::channel(ConnectState::Pending);
-                *in_flight = Some(rx.clone());
-                let config = self.config.clone();
-                let quic_end = self.quic_end.clone();
-                let addr_resolver = self.addr_resolver.clone();
-                let socket_factory = self.socket_factory.clone();
-                let quic_conn_slot = self.quic_conn.clone();
-                let in_flight_slot = self.connect_in_flight.clone();
-                tokio::spawn(
-                    async move {
-                        let result = tokio::time::timeout(
-                            DEFAULT_CONNECT_TIMEOUT,
-                            Self::connect_once(config, quic_end, addr_resolver, socket_factory),
-                        )
-                        .await;
-                        let state = match result {
-                            Ok(Ok(conn)) => {
-                                *quic_conn_slot.lock().await = Some(conn.clone());
-                                ConnectState::Ready(conn)
-                            }
-                            Ok(Err(err)) => ConnectState::Failed(err.to_string()),
-                            Err(_) => {
-                                ConnectState::Failed("quic connection attempt timed out".into())
-                            }
-                        };
-                        *in_flight_slot.lock().await = None;
-                        let _ = tx.send(state);
-                    }
-                    .in_current_span(),
-                );
-                rx
-            }
-        };
-
-        let final_state = rx
-            .wait_for(|state| !matches!(state, ConnectState::Pending))
+    /// A connection to use instead of a frozen one: on another port, and only once the server has
+    /// answered. A 0-RTT connection would be ready at once, also to a dead server.
+    async fn connect_beside(&self) -> Result<ShadowQuicConn, SError> {
+        let deadline = tokio::time::Instant::now() + REPLACE_TIMEOUT;
+        self.quic_end.leave_socket();
+        let conn = tokio::time::timeout_at(deadline, self.connect())
             .await
-            .map_err(|_| SError::Io(std::io::Error::other("connection attempt aborted")))?
-            .clone();
-        match final_state {
-            ConnectState::Ready(conn) => Ok(conn),
-            ConnectState::Failed(msg) => Err(SError::Io(std::io::Error::other(msg))),
-            ConnectState::Pending => unreachable!("wait_for exited on non-pending"),
+            .unwrap_or_else(|_| Err(timed_out()))?;
+        match tokio::time::timeout_at(deadline, conn.conn.authenticated()).await {
+            Ok(Ok(())) => Ok(conn),
+            failed => {
+                conn.close(0, b"");
+                Err(failed.map_or_else(|_| timed_out(), |error| error.unwrap_err().into()))
+            }
         }
     }
 }
@@ -281,7 +392,7 @@ impl UserManager for ShadowQuicClient {
 impl Outbound for ShadowQuicClient {
     #[instrument(name = "outbound", skip_all, fields(tag = %self.config.tag))]
     async fn handle(&self, req: crate::ProxyRequest) -> Result<(), crate::error::SError> {
-        let conn = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, self.prepare_conn())
+        let (conn, _request) = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, self.prepare_conn())
             .await
             .map_err(std::io::Error::from)??;
 
@@ -365,7 +476,7 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Once finished, `connect_in_flight` is cleared so a new caller starts a fresh attempt.
+        // Once finished, `in_flight` is cleared so a new caller starts a fresh attempt.
         release.notify_one();
         let err2 = match client.prepare_conn().await {
             Ok(_) => panic!("expected fresh prepare_conn to receive sentinel error"),

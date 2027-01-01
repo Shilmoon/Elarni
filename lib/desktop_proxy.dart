@@ -16,6 +16,7 @@ import 'desktop_catalog.dart';
 import 'desktop_automation.dart';
 import 'desktop_sharing.dart';
 import 'desktop_system_info.dart';
+import 'desktop_version.dart';
 import 'import_question.dart';
 import 'routing_policy.dart';
 import 'update_check.dart' show isHttpsURL;
@@ -26,6 +27,7 @@ import 'headless_transport.dart' show windowsPowerShell;
 
 part 'desktop_proxy_commands.dart';
 part 'desktop_proxy_probes.dart';
+part 'desktop_proxy_ping_pool.dart';
 part 'desktop_proxy_catalog.dart';
 part 'desktop_proxy_runtime.dart';
 part 'desktop_proxy_automation.dart';
@@ -41,6 +43,7 @@ final class DesktopProxy {
     required this.corePath,
     required this.domainPath,
     this.unattended = false,
+    String? appVersion,
     Future<Process> Function(String)? startProcess,
     DesktopRequest? catalogIO,
     DesktopRequest? platformIO,
@@ -68,6 +71,7 @@ final class DesktopProxy {
     Duration? wifiInterval,
     SystemProxySession? systemProxy,
     bool? coreFailover,
+    bool? spareCore,
     bool? linux,
     Future<ProcessResult> Function(String executable, List<String> arguments)?
     runRouteCommand,
@@ -109,6 +113,7 @@ final class DesktopProxy {
            (transferInterval ?? const Duration(minutes: 15)).inMilliseconds /
            1000,
        _transferIdleMs = transferIdle?.inMilliseconds,
+       _appVersion = appVersion ?? desktopAppVersion,
        // Tests also move the refresh schedule's clock and check it more often.
        _refreshClock = clock ?? DateTime.now,
        _refreshInterval = refreshInterval ?? const Duration(seconds: 30),
@@ -116,6 +121,8 @@ final class DesktopProxy {
        _wifiInterval = wifiInterval ?? const Duration(seconds: 5),
        _systemProxy = systemProxy,
        _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
+       // A test that starts fake cores counts them; it asks for the spare one.
+       _spareCore = spareCore ?? (startProcess == null && Platform.isWindows),
        _linux = linux ?? Platform.isLinux,
        _runRouteCommand = runRouteCommand,
        _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel))),
@@ -131,6 +138,7 @@ final class DesktopProxy {
            (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
                .policyGroupImportReleaseCap;
   final String corePath, domainPath;
+  final String? _appVersion;
   final PolicyReleaseCheckpoint _releaseCheckpoint;
   final int _policyGroupImportReleaseCap;
   // Links come from web pages and other apps. Imports and stops wait for the
@@ -171,7 +179,7 @@ final class DesktopProxy {
   // Whether the core is given the allowed backups and moves new connections
   // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
   // On Linux and Windows, which run this class; tests choose.
-  final bool _coreFailover, _linux;
+  final bool _coreFailover, _spareCore, _linux;
   final Future<ProcessResult> Function(
     String executable,
     List<String> arguments,
@@ -382,6 +390,29 @@ final class DesktopProxy {
   // catalog edit compiles only the servers whose inputs it changed.
   final _compiledMemo = <String, Map<String, _Compiled>>{};
   var _semanticsPass = 0;
+  // Whether every server of [_catalog] is known to compile (_semantics), and
+  // the stamp that says so in the store. Another app, core, library, setting,
+  // rule or server gives another stamp.
+  bool _allCompiled = false;
+  String? _compiledStamp;
+  List<Object?>? _compiler;
+
+  Future<List<Object?>?> _compilerIdentity() async {
+    if (_appVersion == null) return null;
+    final files = [
+      for (final path in [corePath, domainPath]) await FileStat.stat(path),
+    ];
+    if (files.any((file) => file.type == FileSystemEntityType.notFound))
+      return null;
+    return [
+      _appVersion,
+      for (final file in files) ...[
+        file.size,
+        file.modified.microsecondsSinceEpoch,
+      ],
+    ];
+  }
+
   final _probeTargets =
       <
         String,
@@ -393,6 +424,9 @@ final class DesktopProxy {
   final _refreshBackoff = <String, ({DateTime until, int failures})>{};
   // The refresh that is due and downloads now; it holds nothing (_refreshDue).
   _Download? _download;
+  // Whether a pass over what is due runs, which also waits between two items.
+  static const _refreshPause = Duration(milliseconds: 250);
+  bool _refreshPass = false;
   // The sweep of unused geofiles that runs, and whether one is still owed:
   // none may start while a download puts files there no profile names yet.
   Future<void>? _sweeping;
@@ -435,6 +469,8 @@ final class DesktopProxy {
   // Completed while a quit asks: no change waits for the app's own work then.
   var _quitAsked = Completer<void>();
   Future<Process>? _process, _lease;
+  // A core that waits for the first connect (_keepSpare).
+  Future<Process>? _spare;
   StreamIterator<List<int>>? _leaseOutput;
   Future<int>? _leaseExit;
   Future<void> _storageQueue = Future<void>.value();
@@ -444,11 +480,21 @@ final class DesktopProxy {
   void Function(CatalogMap data)? _vpnSwitched;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
-  final Set<void Function()> _manualProbeCancels = {};
+  // By the revision of the geofiles their tests read.
+  final Map<String, _PingPool> _pingPools = {};
+  // The servers whose bulk test lost its process: their next one runs alone.
+  final Set<String> _lostTests = {};
+  int _pingSeq = 0;
+  int _lonePings = 0;
+  final List<Completer<void>> _lonePingQueue = [];
+  // Each running test of the user, and the server it tests: one that is
+  // cancelled leaves at once. What ends its work stands under its number.
+  final Map<int, Object?> _manualTests = {};
+  final Map<void Function(), int?> _manualProbeCancels = {};
   Completer<void>? _operation;
   Completer<void>? _manualProbesDone;
   int _manualProbes = 0;
-  int _manualProbeGeneration = 0;
+  int _manualProbeSeq = 0;
   int _interruptingProbes = 0;
   late final _systemInfo = DesktopSystemInfo(
     native: _native,
@@ -785,6 +831,7 @@ final class DesktopProxy {
         await recoverProxy();
         _revision = stored['revision'] as String? ?? '';
         final document = stored['catalog'];
+        _compiler ??= await _compilerIdentity();
         if (document != null) {
           final Object? pending;
           try {
@@ -795,6 +842,10 @@ final class DesktopProxy {
             if (envelope['version'] != 1 || envelope['committed'] is! Map)
               throw const FormatException();
             pending = envelope['pending'];
+            _compiledStamp = switch (envelope['compiled']) {
+              final String stamp => stamp,
+              _ => null,
+            };
             final portableDefaults = DesktopProxy.portableDefaults(
               _settingsPlanDomain,
             );
@@ -885,6 +936,7 @@ final class DesktopProxy {
             (_) => unawaited(_refreshDue()),
           );
           _initialized = true;
+          if (_spareCore) _keepSpare();
           _scheduleAutomation();
           _wifiTimer = Timer.periodic(
             _wifiInterval,
@@ -976,8 +1028,17 @@ final class DesktopProxy {
     }
   }
 
-  Future<void> _save(CatalogMap document) async {
+  // [stamp]: of the servers in [document], when it is not that of the catalog
+  // in use. [unsettled]: the save failed, and the store does not say whether it
+  // holds [document].
+  Future<void> _save(
+    CatalogMap document, {
+    String? stamp,
+    void Function()? unsettled,
+  }) async {
     if (_storageLost) throw desktopError('storage_unavailable');
+    if (stamp ?? _compiledStamp case final compiled?)
+      document = {...document, 'compiled': compiled};
     try {
       final saved = await _storage('saveCatalog', {
         'revision': _revision,
@@ -987,7 +1048,13 @@ final class DesktopProxy {
     } on Object {
       // Resolve a lost acknowledgement after atomic replacement by reading the
       // authoritative store, before attempting any compensating publication.
-      final actual = await _storage('loadCatalog', {});
+      final CatalogMap actual;
+      try {
+        actual = await _storage('loadCatalog', {});
+      } on Object {
+        unsettled?.call();
+        rethrow;
+      }
       if (jsonEncode(actual['catalog']) != jsonEncode(document)) rethrow;
       _revision = actual['revision']! as String;
     }
@@ -1232,6 +1299,7 @@ final class DesktopProxy {
     CompileSource source,
     String nodeId,
     List<String> backups,
+    bool probe,
   ) => Isolate.run(
     () => _withDomain(path, (request) {
       final catalog = _workerCatalog(source, request);
@@ -1240,6 +1308,7 @@ final class DesktopProxy {
         catalog,
         catalog.node(nodeId),
         backups: backups,
+        probe: probe,
       );
     }),
   );
@@ -1344,6 +1413,7 @@ final class DesktopProxy {
     DesktopCatalog catalog,
     CatalogMap node, {
     List<String> backups = const [],
+    bool probe = false,
   }) {
     final source = catalog.sources.firstWhere(
       (source) =>
@@ -1357,6 +1427,7 @@ final class DesktopProxy {
       catalog.settings,
       nodeIpPreference: node['ipPreference'] as String?,
       backups: backups,
+      probe: probe,
     );
     // Whose choice it is when the tunnel sends everything Direct: a tunnel
     // is asked for `serverUse`. The routing profile is the user's when they
@@ -1498,6 +1569,7 @@ final class DesktopProxy {
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
     List<String> backups = const [],
+    bool probe = false,
   }) {
     final settings = nodeSettings.listeners;
     final plan = settingsPlanRequest(catalog.domain, {
@@ -1549,6 +1621,7 @@ final class DesktopProxy {
           ...catalogMap(plan['compilerRuntime']),
           if (settings.inboundAuthEnabled)
             'inboundAuth': catalog.data['inboundCredentials'],
+          if (probe) 'probe': true,
           'perAppMode': settings.perAppMode,
           'perAppProcesses': settings.perAppProcesses,
           'perAppTargets': catalog.perAppTargets(settings),
@@ -1612,13 +1685,13 @@ final class DesktopProxy {
   }
 
   bool _stale(int generation, [int? manualProbe]) =>
-      _disposed || generation != _generation || manualProbe != null && manualProbe != _manualProbeGeneration;
+      _disposed || generation != _generation || manualProbe != null && !_manualTests.containsKey(manualProbe);
   void _checkGeneration(int generation, [int? manualProbe]) {
     if (_stale(generation, manualProbe)) throw desktopError('cancelled');
   }
   void _killWorkers() {
     for (final worker in _workers.toList()) worker.kill();
-    for (final cancel in _manualProbeCancels.toList()) cancel();
+    for (final cancel in _manualProbeCancels.keys.toList()) cancel();
   }
 
   Future<void> handleSleep(bool sleeping) async {
@@ -1908,6 +1981,7 @@ final class DesktopProxy {
       } on Object {
         /* Preserve unreadable storage. */
       }
+      await _reap(_spare);
       await _reap(_lease);
       await _reap(_vpnSession);
       _vpnSession = null;
@@ -2185,4 +2259,14 @@ final class _Semantics {
   // A digest of the compiled config, the error that kept it from compiling,
   // or null for a server that is not compiled.
   String? compiled;
+
+  // The inputs all servers of a kind share, as the memo keeps them.
+  String get memo => dependencyKey.isEmpty ? shared : '$shared\n$dependencyKey';
+  bool reads(_Semantics? other) =>
+      other != null &&
+      other.key == key &&
+      other.shared == shared &&
+      other.dependencyKey == dependencyKey &&
+      // An error in place of the shared inputs.
+      (shared.isNotEmpty || other.compiled == compiled);
 }

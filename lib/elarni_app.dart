@@ -518,7 +518,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   PerAppRoutingDraft? _perAppDraft;
   // The settings and paused mode [_perAppSettings] was built from, and it.
   (TunnelSettings, String, TunnelSettings)? _perAppShown;
-  Map<String, Object?> _metrics = const <String, Object?>{};
+  // Only Home's monitoring lines listen, so new counters do not rebuild it.
+  final _metrics = ValueNotifier<Map<String, Object?>>(const {});
   bool _metricsLoading = false;
   Map<String, Object?> _systemInfo = const <String, Object?>{};
   String? _systemError;
@@ -624,16 +625,28 @@ class _ElarniHomeState extends State<ElarniHome> {
   bool _working = false;
   bool get _busy => _working;
   set _busy(bool value) {
-    _working = value;
     if (value) {
-      _stateRevision++;
-      _healthRun++;
-      _health = 'unknown';
-      _healthAt = null;
+      _beginEdit();
       // User operations supersede background tests and their late replies.
       _pingRun++;
       _pingPending.clear();
+      return;
     }
+    _working = false;
+    for (final wake in [..._probeHoldWaiters]) {
+      wake();
+    }
+  }
+
+  // Busy with a change of the servers or the settings, until _busy is false.
+  // The running tests go on, except where it alters their server; the next
+  // one starts after it.
+  void _beginEdit() {
+    _working = true;
+    _stateRevision++;
+    _healthRun++;
+    _health = 'unknown';
+    _healthAt = null;
   }
 
   bool get _pingControlsDisabled => _busy || _pinging || _pingCancelled;
@@ -829,6 +842,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     }
     _lifecycle?.dispose();
     _trafficRate.dispose();
+    _metrics.dispose();
     _pingSaveTimer?.cancel();
     _editorSaving.dispose();
     _nodeSearch.dispose();
@@ -968,28 +982,6 @@ class _ElarniHomeState extends State<ElarniHome> {
       // Every change of the connection state rebuilds; the counter reads follow it.
       _followMonitoring();
     });
-    final counters = Map<String, Object?>.from(
-      _metrics['counters'] as Map? ?? const <String, Object?>{},
-    );
-    String megabytes(Object? value) =>
-        (((value as num?)?.toDouble() ?? 0) / (1024 * 1024)).toStringAsFixed(1);
-    final xrayMetrics = {'xrayTun', 'xrayProxy'}.contains(_metrics['backend']);
-    final memoryLimit = _settings.memoryLimitMB == 0
-        ? l10n.memoryLimitAutomatic
-        : l10n.megabytesValue(megabytes(counters['memoryLimitBytes']));
-    final extensionMemory = l10n.extensionMemory(
-      megabytes(_metrics['extensionMemoryBytes']),
-    );
-    final memorySummary = xrayMetrics
-        ? '${l10n.xrayHeap(megabytes(counters['heapAllocBytes']), memoryLimit)}${widget.desktopCore ? ' ${l10n.softLimit}' : ' · $extensionMemory'}'
-        : extensionMemory;
-    final sessions = l10n.sessionsSummary(
-      counters['activeTcpSessions'] ?? 0,
-      counters['activeUdpSessions'] ?? 0,
-    );
-    final activitySummary = xrayMetrics
-        ? '${l10n.trafficSummary(counters['uplinkBytes'] ?? 0, counters['downlinkBytes'] ?? 0)} · $sessions'
-        : '${l10n.packetsSummary(counters['packetsIn'] ?? 0, counters['packetsOut'] ?? 0)} · $sessions';
     final perAppSettings = _perAppSettings;
     if (_page == DesktopPage.routing) {
       _perAppDraft ??= PerAppRoutingDraft(perAppSettings);
@@ -1348,7 +1340,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       };
     }
 
-    return ElarniShell(
+    final shell = ElarniShell(
       page: _page,
       onNavigate: (page) => unawaited(_navigate(page)),
       importBusy: _busy,
@@ -1463,37 +1455,43 @@ class _ElarniHomeState extends State<ElarniHome> {
                               child: networkRoutes(),
                             )
                           else if (_routingTab == 1)
-                            Padding(
+                            ElarniPageSliver(
                               // The back link above comes and goes; the key
                               // keeps the editor's state across that.
                               key: const ValueKey('per-app-editor-pane'),
-                              padding: EdgeInsets.fromLTRB(
-                                narrowPage ? 0 : 20,
-                                _perAppSubView ? 0 : 8,
-                                narrowPage ? 0 : 20,
-                                0,
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  // Defaults shown before a load name no mode.
-                                  if (!_perAppSubView &&
-                                      _settingsLoaded &&
-                                      !_settings.xrayTunEnabled) ...[
-                                    vpnModeNote(
-                                      // macOS has no connection mode, only the
-                                      // Xray TUN switch.
-                                      widget.desktopCore
-                                          ? l10n.perAppNeedsVpnMode(
-                                              l10n.systemWideVpn,
-                                            )
-                                          : l10n.perAppNeedsXrayTun,
-                                      const Key('per-app-needs-vpn-mode'),
-                                    ),
-                                    const SizedBox(height: 16),
+                              sliver: SliverPadding(
+                                padding: EdgeInsets.fromLTRB(
+                                  narrowPage ? 0 : 20,
+                                  _perAppSubView ? 0 : 8,
+                                  narrowPage ? 0 : 20,
+                                  0,
+                                ),
+                                sliver: SliverMainAxisGroup(
+                                  slivers: [
+                                    // Defaults shown before a load name no mode.
+                                    if (!_perAppSubView &&
+                                        _settingsLoaded &&
+                                        !_settings.xrayTunEnabled)
+                                      SliverPadding(
+                                        padding: const EdgeInsets.only(
+                                          bottom: 16,
+                                        ),
+                                        sliver: SliverToBoxAdapter(
+                                          child: vpnModeNote(
+                                            // macOS has no connection mode, only
+                                            // the Xray TUN switch.
+                                            widget.desktopCore
+                                                ? l10n.perAppNeedsVpnMode(
+                                                    l10n.systemWideVpn,
+                                                  )
+                                                : l10n.perAppNeedsXrayTun,
+                                            const Key('per-app-needs-vpn-mode'),
+                                          ),
+                                        ),
+                                      ),
+                                    ?perApp,
                                   ],
-                                  ?perApp,
-                                ],
+                                ),
                               ),
                             ),
                         ],
@@ -1579,10 +1577,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                             )
                           : null,
                     ),
-                    DesktopPage.home => _homeContent(
-                      memorySummary,
-                      activitySummary,
-                    ),
+                    DesktopPage.home => _homeContent(),
                   };
                 },
               ),
@@ -1607,5 +1602,6 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
       ),
     );
+    return ElarniBackIntoTable(child: shell);
   }
 }

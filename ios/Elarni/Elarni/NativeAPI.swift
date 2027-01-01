@@ -2,7 +2,6 @@ import Foundation
 
 enum NativeAPI {
   private static let queue = DispatchQueue(label: "elarni.ios.native", qos: .userInitiated)
-  private static let probes = DispatchQueue(label: "elarni.ios.probes", qos: .userInitiated, attributes: .concurrent)
   static let xrayVersion = (try? invoke("xrayVersion"))?["version"] as? String ?? String(localized: "Unavailable")
 
   static func invoke(_ method: String, _ payload: [String: Any] = [:]) throws -> [String: Any] {
@@ -13,7 +12,9 @@ enum NativeAPI {
   static func perform(_ method: String, _ payload: [String: Any] = [:]) async throws -> [String: Any] {
     let input = try JSONSerialization.data(withJSONObject: ["apiVersion": 1, "method": method, "payload": payload])
     let data: Data = try await withCheckedThrowingContinuation { continuation in
-      (method == "ping" ? probes : queue).async { continuation.resume(with: Result { try invokeData(input) }) }
+      // Each server test has a queue of its own: a shared concurrent one runs about 64 at once, and the time of the others would
+      // run out while they wait.
+      (method == "ping" ? DispatchQueue(label: "elarni.ios.probe", qos: .userInitiated) : queue).async { continuation.resume(with: Result { try invokeData(input) }) }
     }
     // Inspect cleanup diagnostics even if cancellation arrived during native
     // execution; otherwise an unjoined core could be mistaken for clean Stop.

@@ -603,3 +603,37 @@ func TestUDPCandidatesAskTheCoresDNSForTheGatewaysFamily(t *testing.T) {
 		t.Fatalf("candidates %s for an IPv4 gateway", got)
 	}
 }
+
+// A probe asks one address of a name. What its flow left behind and dials with the probe's context later, as a
+// tunnel does, tries them all.
+func TestDialUDPCandidatesTriesEveryAddressOnceTheProbeIsOver(t *testing.T) {
+	observer := func(context.Context, string, string) error { return nil }
+	for name, mark := range map[string]func(context.Context) context.Context{
+		"the marker":   session.ContextWithProbe,
+		"the observer": func(ctx context.Context) context.Context { return session.ContextWithProbeDialObserver(ctx, observer) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			probe, end := context.WithCancel(context.Background())
+			defer end()
+			carrier := context.WithoutCancel(mark(probe))
+			refused := errors.New("refused")
+			tried := func() int {
+				a := newAttempts()
+				run := a.run(func(context.Context, net.Destination) (string, error) { return "", refused })
+				candidates := []net.Destination{udpDest("192.0.2.1"), udpDest("192.0.2.2")}
+				_, err := DialUDPCandidates(carrier, udpDest("server.test"), candidates, time.Second, run, a.discard, nil)
+				if err == nil {
+					t.Fatal("a refused dial passed")
+				}
+				return len(a.tried)
+			}
+			if n := tried(); n != 1 {
+				t.Errorf("the probe tried %d addresses", n)
+			}
+			end()
+			if n := tried(); n != 2 {
+				t.Errorf("after the probe %d addresses were tried", n)
+			}
+		})
+	}
+}

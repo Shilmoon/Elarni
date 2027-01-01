@@ -55,6 +55,7 @@ type response struct {
 	run     bool
 	hold    bool // A storage lease lives until the parent's pipe closes.
 	session bool // Windows may reuse its elevated owner until parent EOF.
+	pings   pingServer
 }
 
 func dispatch(raw string) (result response) {
@@ -65,7 +66,7 @@ func dispatch(raw string) (result response) {
 		}
 	}()
 	var request libxray.LibXrayInvokeRequest
-	if len(raw) > maxMessage || json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 {
+	if oversized([]byte(raw)) || json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 {
 		return
 	}
 	diagnosticsRequest(string(request.Method), request.Payload)
@@ -79,7 +80,14 @@ func dispatch(raw string) (result response) {
 		return
 	}
 	if data, err, handled := platformRequest(string(request.Method), request.Payload); handled {
-		result.text = nativeResponse(data, err)
+		if pings, ok := data.(pingServer); ok {
+			return response{text: nativeResponse(map[string]any{}, nil), pings: pings}
+		}
+		limit := maxMessage
+		if request.Method == "loadCatalog" {
+			limit = maxCatalogMessage
+		}
+		result.text = nativeResponseWithin(data, err, limit)
 		result.hold = string(request.Method) == "acquireCatalog" && err == nil
 		result.run = string(request.Method) == "runVPN" && err == nil
 		if string(request.Method) == "runVPN" {
@@ -176,15 +184,8 @@ func dispatch(raw string) (result response) {
 			}
 		}
 		if request.Method == libxray.LibXrayMethodPing {
-			// Probe diagnostics contain typed codes and stages, never endpoints.
-			var parsed struct {
-				Data *libxray.PingResponse `json:"data"`
-			}
-			if json.Unmarshal([]byte(result.text), &parsed) == nil && parsed.Data != nil {
-				encoded, _ := json.Marshal(map[string]any{"success": false, "error": code, "data": parsed.Data})
-				result.text = string(encoded)
-				return
-			}
+			result.text = pingReply(result.text)
+			return
 		}
 		if request.Method == libxray.LibXrayMethodRunXrayFromJson {
 			if mapped := policyErrorFromText(reply.Error); mapped != "" {
@@ -244,6 +245,10 @@ func attachReplyID(text, id string) string {
 }
 
 func nativeResponse(data any, err error) string {
+	return nativeResponseWithin(data, err, maxMessage)
+}
+
+func nativeResponseWithin(data any, err error, limit int) string {
 	if err != nil {
 		// Native operations return fixed error codes, never OS/path diagnostics.
 		response := map[string]any{"success": false, "error": err.Error()}
@@ -254,15 +259,33 @@ func nativeResponse(data any, err error) string {
 		return string(encoded)
 	}
 	encoded, err := json.Marshal(map[string]any{"success": true, "data": data})
-	if err != nil || len(encoded) > maxMessage {
+	if err != nil || len(encoded) > limit {
 		return `{"success":false,"error":"response_too_large"}`
 	}
 	return string(encoded)
 }
 
+// oversized reports whether raw is longer than its method may be: only a whole catalog may pass maxMessage.
+func oversized(raw []byte) bool {
+	if len(raw) <= maxMessage {
+		return false
+	}
+	var request struct {
+		Method string `json:"method"`
+	}
+	return len(raw) > maxCatalogMessage || json.Unmarshal(raw, &request) != nil || request.Method != "saveCatalog"
+}
+
 // releaseWait bounds how long the end of serve waits for a quit's release to reach the VPN helper, so that
 // the stop behind it still runs in the time the core has to end.
 var releaseWait = 2 * time.Second
+
+// whileIdle does what the first request may need, in a core that got none for idleWait: the app keeps
+// such a core for its first connect. It needs no rights and no elevated process relies on it.
+var (
+	idleWait  = 300 * time.Millisecond
+	whileIdle = platformIdle
+)
 
 // A quit does not wait for a start or a command to end: it asks for the stop and closes the input at once.
 // The reader notes that stop, whether or not a session still takes it, and it reaches the VPN helper before
@@ -284,14 +307,16 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}
 	go func() {
 		scanner := bufio.NewScanner(input)
-		scanner.Buffer(make([]byte, 64*1024), maxMessage+1)
-		if scanner.Scan() {
+		scanner.Buffer(make([]byte, 64*1024), maxCatalogMessage+1)
+		// A line over its limit ends the input, as one the scanner cannot hold does.
+		scan := func() bool { return scanner.Scan() && !oversized(scanner.Bytes()) }
+		if scan() {
 			raw := scanner.Text()
 			_ = json.Unmarshal([]byte(raw), &request)
 			requests <- raw
 			if request.Method == "runVPN" && request.Payload.ReuseSession ||
 				request.Method == "acquireCatalog" {
-				for scanner.Scan() {
+				for scan() {
 					raw := scanner.Text()
 					released.Store(releasesVPN(raw))
 					select {
@@ -304,7 +329,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			} else if request.Method == string(libxray.LibXrayMethodRunXrayFromJson) {
 				// A running local proxy core accepts both fire-and-forget reserve restores
 				// (xray.RestoreFailover) and session-scoped control/reload commands.
-				for scanner.Scan() {
+				for scan() {
 					line := scanner.Text()
 					var next struct {
 						Method string `json:"method"`
@@ -322,6 +347,10 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 						close(closed)
 						return
 					}
+				}
+			} else if request.Method == "servePings" {
+				for scanner.Scan() {
+					requests <- scanner.Text()
 				}
 			} else {
 				scanner.Scan() // A second one-shot command is a protocol violation.
@@ -350,11 +379,13 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 		}
 	}()
 	var raw string
+	idle := time.AfterFunc(idleWait, whileIdle)
 	select {
 	case raw = <-requests:
 	case <-closed:
 		return 0
 	}
+	idle.Stop()
 	// Elarni: the live proxy core hears network changes itself, from before its start until it stops
 	// (with the VPN, its helper does): a reserve policy's start waits in the request for a first
 	// verdict, which a change meanwhile must void (xray/failover.go).
@@ -374,6 +405,9 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}
 	if result.session && (result.run || running()) {
 		return serveVPNSession(requests, closed, output, invoke, running, up, result.run, request.Payload.StreamMetrics, logCursor)
+	}
+	if result.pings != nil {
+		return servePings(requests, closed, output, result.pings)
 	}
 	if result.hold {
 		return serveCatalogLease(requests, closed, output, invoke)

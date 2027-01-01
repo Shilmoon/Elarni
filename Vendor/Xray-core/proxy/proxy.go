@@ -343,6 +343,9 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
 		}
 		w.rawInput = nil
+		if conn, ok := stat.TryUnwrapStatsConn(w.conn).(interface{ ReleaseRecords() }); ok { // Elarni
+			conn.ReleaseRecords()
+		}
 
 		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
 			// if w.isUplink && inbound.CanSpliceCopy == 2 { // TODO: enable uplink splice

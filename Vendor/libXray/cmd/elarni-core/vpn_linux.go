@@ -742,6 +742,9 @@ func platformStop() error {
 // state to report.
 func platformSystemDNS() (string, bool) { return "", false }
 
+// platformIdle has nothing to do: a packaged helper is trusted without a digest.
+func platformIdle() {}
+
 func platformPathGeneration() (uint64, bool) {
 	linuxBroker.Lock()
 	defer linuxBroker.Unlock()

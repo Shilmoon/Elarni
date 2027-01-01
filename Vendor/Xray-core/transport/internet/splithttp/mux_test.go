@@ -25,6 +25,8 @@ type openConn struct{}
 
 func (openConn) IsClosed() bool { return false }
 
+func (openConn) roundTrip() time.Duration { return internet.AnotherCarrierRoundTrip }
+
 // fullManager returns a manager whose TCP streams use every connection they
 // may: all but the one kept for UDP flows.
 func fullManager(connections int32) (*XmuxManager, []*XmuxClient) {
@@ -175,7 +177,7 @@ func testDialReportsDownload(t *testing.T, mode string) {
 // Another dial can retire a connection before the session that got it starts running.
 func TestRetiredClientStaysUsableForTheSessionThatGotIt(t *testing.T) {
 	m := NewXmuxManager(&XmuxConfig{CMaxReuseTimes: &RangeConfig{From: 1, To: 1}}, func() XmuxConn {
-		return &DefaultDialerClient{client: &http.Client{}, dialUploadConn: func(context.Context) (gonet.Conn, error) {
+		return &DefaultDialerClient{client: &http.Client{}, open: new(atomic.Int32), dialUploadConn: func(context.Context) (gonet.Conn, error) {
 			ours, _ := gonet.Pipe()
 			return ours, nil
 		}}
@@ -255,62 +257,234 @@ func TestGetExistingXmuxClient(t *testing.T) {
 }
 
 // dialingConn is warm once up is set: a request on it finds its connection.
-type dialingConn struct{ up *atomic.Bool }
+type dialingConn struct {
+	up  *atomic.Bool
+	rtt time.Duration
+}
 
 func (dialingConn) IsClosed() bool { return false }
 func (c dialingConn) warm() bool   { return c.up.Load() }
 
-func dialingManager() (*XmuxManager, *[]*atomic.Bool, *int) {
+func (c dialingConn) roundTrip() time.Duration { return c.rtt }
+
+// dialingManager returns a manager whose connections have the given round trips; those after them have the last one.
+func dialingManager(roundTrips ...time.Duration) (*XmuxManager, *[]*atomic.Bool, *int) {
 	var ups []*atomic.Bool
 	m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: 3, To: 3}}, func() XmuxConn {
 		up := new(atomic.Bool)
 		ups = append(ups, up)
-		return dialingConn{up}
+		return dialingConn{up, roundTrips[min(len(ups), len(roundTrips))-1]}
 	})
 	dials := 0
 	m.preDial = func(context.Context, XmuxConn) *done.Instance { dials++; return done.New() }
 	return m, &ups, &dials
 }
 
-// After a retirement the flow that found a connection missing paid for its handshake,
-// although a warm connection was free.
-func TestXmuxGivesNewFlowsAWarmConnectionWhileTheNextOneDials(t *testing.T) {
-	m, ups, dials := dialingManager()
-	warm := m.GetXmuxClient(context.Background())
-	(*ups)[0].Store(true)
-	if got := m.GetXmuxClient(context.Background()); got != warm || *dials != 1 {
-		t.Fatalf("the second flow got a cold connection (%d pre-dials)", *dials)
-	}
-	for range 10 {
-		if m.GetXmuxClient(context.Background()) != warm {
-			t.Fatal("a flow got the connection still doing its handshake")
+// onFakeClock runs test in a bubble without the usual log: that keeps a goroutine there, and the clock stands still if
+// no earlier test has started it.
+func onFakeClock(t *testing.T, test func(*testing.T)) {
+	log.RegisterHandler(noLog{})
+	defer log.RegisterHandler(log.NewLogger(log.CreateStdoutLogWriter()))
+	synctest.Test(t, test)
+}
+
+// A flow on its own takes the warm connection, as if the pool had no room: a connection dialed ahead for the next one
+// closed again when none came in time.
+func TestXmuxGivesAFlowOnItsOwnTheWarmConnection(t *testing.T) {
+	onFakeClock(t, func(t *testing.T) {
+		m, ups, dials := dialingManager(internet.AnotherCarrierRoundTrip)
+		warm := m.GetXmuxClient(context.Background())
+		(*ups)[0].Store(true)
+		for range 10 {
+			time.Sleep(together)
+			if m.GetXmuxClient(context.Background()) != warm {
+				t.Fatal("a flow on its own did not get the warm connection")
+			}
 		}
-	}
-	(*ups)[1].Store(true)
-	used := map[*XmuxClient]bool{}
-	for range 64 {
-		used[m.GetXmuxClient(context.Background())] = true
-	}
-	if len(used) != 2 || *dials != 1 {
-		t.Fatalf("flows used %d connections after %d pre-dials, want 2 after 1", len(used), *dials)
-	}
-	(*ups)[1].Store(false) // the early connection expired unused
-	for range 10 {
-		if m.GetXmuxClient(context.Background()) != warm {
-			t.Fatal("a flow got a connection that lost its early handshake while a warm one was free")
+		if len(*ups) != 1 || *dials != 0 {
+			t.Errorf("%d connections and %d dialed ahead, want 1 and 0", len(*ups), *dials)
 		}
+	})
+}
+
+// Eight downloads that started together all went to the one warm connection, and shared its congestion window. Only
+// one waits for the handshake of another: the files of a page start together too.
+func TestXmuxOpensAnotherConnectionForFlowsThatStartTogether(t *testing.T) {
+	onFakeClock(t, func(t *testing.T) {
+		m, ups, dials := dialingManager(internet.AnotherCarrierRoundTrip)
+		warm := m.GetXmuxClient(context.Background())
+		(*ups)[0].Store(true)
+		time.Sleep(time.Second)
+		for i := range 8 {
+			if other := m.GetXmuxClient(context.Background()) != warm; other != (i == 1) {
+				t.Errorf("flow %d waits for a handshake: %v", i, other)
+			}
+		}
+		(*ups)[1].Store(true)
+		used := map[*XmuxClient]bool{}
+		for range 64 {
+			used[m.GetXmuxClient(context.Background())] = true
+		}
+		if len(used) != 2 || len(*ups) != 2 || *dials != 0 {
+			t.Errorf("flows use %d of %d connections, %d dialed ahead, want 2, 2 and 0", len(used), len(*ups), *dials)
+		}
+		// Idle, the second connection closed. The next flows that start together open it again.
+		(*ups)[1].Store(false)
+		time.Sleep(time.Second)
+		others := 0
+		for range 8 {
+			if m.GetXmuxClient(context.Background()) != warm {
+				others++
+			}
+		}
+		if others != 1 || len(*ups) != 2 {
+			t.Errorf("%d of 8 flows opened the closed connection again, %d connections, want 1 and 2", others, len(*ups))
+		}
+	})
+}
+
+// At a round trip of 100 ms another connection gave downloads 2 % and a call beside them more than twice the delay.
+func TestXmuxKeepsFlowsTogetherOnAShortPath(t *testing.T) {
+	const limit = internet.AnotherCarrierRoundTrip
+	for name, c := range map[string]struct {
+		roundTrips  []time.Duration // of the first connection and of the next one
+		connections int
+	}{
+		"below the limit":     {[]time.Duration{limit - 1}, 1},
+		"at the limit":        {[]time.Duration{limit}, 2},
+		"unknown":             {[]time.Duration{0}, 1},
+		"long for a lost SYN": {[]time.Duration{time.Second + limit/2, limit / 2}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			onFakeClock(t, func(t *testing.T) {
+				m, ups, dials := dialingManager(c.roundTrips...)
+				warm := m.GetXmuxClient(context.Background())
+				(*ups)[0].Store(true)
+				burst := func() (others int) {
+					time.Sleep(2 * openPause)
+					for range 8 {
+						if m.GetXmuxClient(context.Background()) != warm {
+							others++
+						}
+					}
+					return others
+				}
+				if n := burst(); n != c.connections-1 || len(*ups) != c.connections || *dials != 0 {
+					t.Fatalf("%d of 8 flows left the warm connection, %d connections, %d dialed ahead, want %d, %d and 0", n, len(*ups), *dials, c.connections-1, c.connections)
+				}
+				if len(c.roundTrips) == 1 {
+					return
+				}
+				// The second connection came up, showed that the path is short, and closed idle.
+				(*ups)[1].Store(true)
+				m.GetXmuxClient(context.Background())
+				(*ups)[1].Store(false)
+				if n := burst(); n != 0 {
+					t.Errorf("%d of 8 flows left the warm connection of a short path", n)
+				}
+			})
+		})
+	}
+}
+
+// A censor may block new connections and leave the open ones: not one flow of every page may hang.
+func TestXmuxTriesAConnectionThatDoesNotComeUpOnceAMinute(t *testing.T) {
+	onFakeClock(t, func(t *testing.T) {
+		m, ups, _ := dialingManager(internet.AnotherCarrierRoundTrip)
+		warm := m.GetXmuxClient(context.Background())
+		(*ups)[0].Store(true)
+		others := func() (n int) {
+			for range 8 {
+				if m.GetXmuxClient(context.Background()) != warm {
+					n++
+				}
+			}
+			return n
+		}
+		time.Sleep(time.Second)
+		if n := others(); n != 1 {
+			t.Fatalf("%d of 8 flows tried a second connection, want 1", n)
+		}
+		for range 59 {
+			time.Sleep(time.Second)
+			if n := others(); n != 0 {
+				t.Fatalf("%d of 8 flows got the connection that did not come up", n)
+			}
+		}
+		time.Sleep(time.Second)
+		if n := others(); n != 1 {
+			t.Errorf("%d of 8 flows tried again after a minute, want 1", n)
+		}
+	})
+	for _, state := range []string{"closed", "still dialing", "early, not answered"} {
+		t.Run("beside a busy one, "+state, func(t *testing.T) {
+			onFakeClock(t, func(t *testing.T) {
+				var conns []*freezingConn
+				m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: 3, To: 3}}, func() XmuxConn {
+					conns = append(conns, &freezingConn{})
+					return conns[len(conns)-1]
+				})
+				busy := m.GetXmuxClient(context.Background())
+				conns[0].up = true
+				flow := func() *XmuxClient {
+					busy.noteDownload(busyBytes, time.Now())
+					return m.GetXmuxClient(context.Background())
+				}
+				second := flow()
+				if second == busy || len(conns) != 2 {
+					t.Fatal("no second connection beside a busy one")
+				}
+				conns[1].closed, conns[1].early = state == "closed", state == "early, not answered"
+				if state != "closed" && flow() != second {
+					t.Error("a flow did not wait for the handshake beside a busy connection")
+				}
+				time.Sleep(openBound)
+				for at := openBound; at < openPause; at += time.Second {
+					if flow() != busy || len(conns) != 2 {
+						t.Fatalf("%v after the dial a flow did not take the connection that is up; %d connections, want 2", at, len(conns))
+					}
+					time.Sleep(time.Second)
+				}
+				if flow() == busy {
+					t.Error("no flow tried again after a minute")
+				}
+				time.Sleep(openBound)
+				if flow() != busy {
+					t.Error("the next try started no new pause")
+				}
+				// Up now, it takes the flows. Once it closed the next one is opened at once: handshakes work.
+				last := conns[len(conns)-1]
+				last.up = true
+				third := flow()
+				if third == busy {
+					t.Error("a flow joined the busy connection although another one is up")
+				}
+				last.up, last.early, last.closed = false, false, true
+				if flow() == busy {
+					t.Error("no connection was opened after one that had come up closed")
+				}
+				// It does not come up either, but then the network changes.
+				time.Sleep(openBound)
+				m.retire()
+				busy = m.GetXmuxClient(context.Background())
+				conns[len(conns)-1].up = true
+				if flow() == busy {
+					t.Error("the pause outlived a network change")
+				}
+			})
+		})
 	}
 }
 
 // A new connection is quicker than a warm one queued behind a download, and a connection
 // that is not up is no warm one: packet-up moved its posts to it at once and they waited.
 func TestXmuxTakesTheNewConnectionWhenNoWarmOneIsFree(t *testing.T) {
-	m, ups, dials := dialingManager()
+	m, ups, dials := dialingManager(internet.AnotherCarrierRoundTrip)
 	first := m.GetXmuxClient(context.Background())
 	if m.GetXmuxClient(context.Background()) == first || *dials != 0 {
 		t.Fatal("a new flow was handed a connection that still needs its handshake")
 	}
-	m, ups, dials = dialingManager()
+	m, ups, dials = dialingManager(internet.AnotherCarrierRoundTrip)
 	first = m.GetXmuxClient(context.Background())
 	(*ups)[0].Store(true)
 	first.noteDownload(busyBytes, time.Now())
@@ -334,10 +508,11 @@ func TestXmuxCapsSessionsPerHTTP3Connection(t *testing.T) {
 	}
 }
 
-type freezingConn struct{ up, stuck, persistent bool }
+type freezingConn struct{ up, early, stuck, persistent, closed bool }
 
-func (c *freezingConn) IsClosed() bool { return false }
-func (c *freezingConn) warm() bool     { return c.up }
+func (c *freezingConn) IsClosed() bool { return c.closed }
+func (c *freezingConn) warm() bool     { return c.up || c.early }
+func (c *freezingConn) answered() bool { return c.up }
 func (c *freezingConn) frozen() bool   { return c.stuck }
 func (c *freezingConn) persist()       { c.persistent = true }
 

@@ -1292,14 +1292,15 @@ void main() {
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
         expect(calls, List.generate(32, (i) => i));
-        await tester.pump(const Duration(seconds: 6));
-        pending[0].complete(passed('0', 10));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 16));
-        expect(calls, List.generate(33, (i) => i));
-        await tester.pump(const Duration(seconds: 2));
-        await tester.pump();
+        // Tests without an answer after a second leave their places.
+        await tester.pump(const Duration(milliseconds: 990));
+        expect(calls, List.generate(32, (i) => i));
+        await tester.pump(const Duration(milliseconds: 10));
+        await tester.pump(const Duration(milliseconds: 10));
         expect(calls, List.generate(34, (i) => i));
+        await tester.pump(const Duration(seconds: 5));
+        pending[0].complete(passed('0', 10));
+        await tester.pump(const Duration(milliseconds: 1500));
         for (var i = 1; i < 34; i++) {
           pending[i].complete(passed('$i', 10));
         }
@@ -1307,6 +1308,163 @@ void main() {
         await tester.drag(find.byType(Scrollable).first, const Offset(0, 5000));
         await tester.pumpAndSettle();
         expect(find.text('Tested 3 of 34 nodes.'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+
+    SubscriptionSnapshot servers(int count, {Set<int> altered = const {}}) =>
+        SubscriptionSnapshot(
+          subscriptions: [
+            SubscriptionGroup(
+              id: 'group',
+              name: 'Fixture',
+              status: 'ready',
+              nodes: [
+                for (var i = 0; i < count; i++)
+                  SubscriptionNode(
+                    id: '$i',
+                    name: 'Node $i',
+                    protocol: 'VLESS',
+                    transport: 'tcp',
+                    security: 'tls',
+                    selected: false,
+                    configurationRevision: altered.contains(i) ? 'new' : 'old',
+                  ),
+              ],
+            ),
+          ],
+        );
+
+    for (final protocol in ['tcp', 'proxy']) {
+      testWidgets(
+        'dead servers leave their places in a bulk $protocol test, up to 96 at a time, on ${platform.name}',
+        (tester) async {
+          desktopPreferences(tester, jsonEncode({'pingProtocol': protocol}));
+          final pending = <Completer<PingResult>>[];
+          final control = FakeTunnelControl()..snapshot = servers(120);
+          await pumpOn(tester, control, platform);
+          await tester.pumpAndSettle();
+          control.onPing = (_) {
+            pending.add(Completer<PingResult>());
+            return pending.last.future;
+          };
+          await reveal(tester, find.byKey(const Key('ping-all')));
+          await tester.tap(find.byKey(const Key('ping-all')));
+          await tester.pump();
+          expect(pending, hasLength(32));
+          for (var second = 0; second < 4; second++) {
+            await tester.pump(const Duration(seconds: 1));
+            await tester.pump(const Duration(milliseconds: 10));
+          }
+          // On a Mac each proxy test is a process of its own.
+          final most = protocol == 'proxy' && platform == TargetPlatform.macOS
+              ? 32
+              : 96;
+          expect(pending, hasLength(most));
+          pending[1].complete(passed('1', 10));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 10));
+          expect(pending, hasLength(most + 1));
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump(const Duration(seconds: 9));
+        },
+        variant: TargetPlatformVariant.only(platform),
+      );
+    }
+
+    testWidgets(
+      'tests that start again keep their places, on ${platform.name}',
+      (tester) async {
+        final pending = <Completer<PingResult>>[];
+        final control = FakeTunnelControl()..snapshot = servers(40);
+        await pumpOn(tester, control, platform);
+        await tester.pumpAndSettle();
+        control.onPing = (_) {
+          pending.add(Completer<PingResult>());
+          return pending.last.future;
+        };
+        await reveal(tester, find.byKey(const Key('ping-all')));
+        await tester.tap(find.byKey(const Key('ping-all')));
+        for (var i = 0; i < 40; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+          pending[i].completeError(PlatformException(code: 'cancelled'));
+        }
+        // Each is a process of its own now, of which 32 run at a time.
+        for (var second = 0; second < 3; second++) {
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(pending, hasLength(40 + 32));
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 9));
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+
+    testWidgets(
+      'a rename leaves a bulk test alone, and a changed server is tested again, on ${platform.name}',
+      (tester) async {
+        final pending = List.generate(33, (_) => <Completer<PingResult>>[]);
+        final control = FakeTunnelControl()..snapshot = servers(33);
+        await pumpOn(tester, control, platform);
+        await tester.pumpAndSettle();
+        final renamed = Completer<SubscriptionSnapshot>();
+        control
+          ..onPing = (id) {
+            final test = Completer<PingResult>();
+            pending[int.parse(id)].add(test);
+            return test.future;
+          }
+          ..onRename = (() => renamed.future);
+        await reveal(tester, find.byKey(const Key('ping-all')));
+        await tester.tap(find.byKey(const Key('ping-all')));
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('node:0')),
+          buttons: kSecondaryButton,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.text('Rename server'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.enterText(find.byType(TextField).last, 'Home');
+        await tester.tap(find.text('Save'));
+        await tester.pump();
+        expect(pending.where((tests) => tests.isEmpty), hasLength(1));
+        // While it is saved the running tests answer, and none starts. The core ends those of the servers it changes.
+        pending[0].single.complete(passed('0', 41));
+        pending[1].single.completeError(
+          PlatformException(
+            code: platform == TargetPlatform.macOS
+                ? 'operation_cancelled'
+                : 'cancelled',
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(pending.where((tests) => tests.isEmpty), hasLength(1));
+        renamed.complete(control.snapshot = servers(33, altered: {1, 2}));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(pending[1], hasLength(2));
+        // An answer about the old server 2 is not one about the new.
+        pending[2].single.completeError(PlatformException(code: 'ping_failed'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(pending[2], hasLength(2));
+        for (var round = 0; round < 3; round++) {
+          for (final (i, tests) in pending.indexed) {
+            for (final test in tests) {
+              if (!test.isCompleted) test.complete(passed('$i', 41));
+            }
+          }
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pumpAndSettle();
+        expect([for (final tests in pending) tests.length], [1, 2, 2, ...List.filled(30, 1)]);
+        await tester.drag(find.byType(Scrollable).first, const Offset(0, 5000));
+        await tester.pumpAndSettle();
+        expect(find.text('Tested 33 of 33 nodes.'), findsOneWidget);
       },
       variant: TargetPlatformVariant.only(platform),
     );
@@ -5268,7 +5426,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(control.settings.perAppMode, 'proxyOnly');
     expect(bar, findsNothing);
-    expect(find.byKey(const Key('per-app-saved')), findsOneWidget);
+    // On the heading, which is scrolled away.
+    expect(
+      find.byKey(const Key('per-app-saved'), skipOffstage: false),
+      findsOneWidget,
+    );
   });
 
   testWidgets('long unsaved app names leave the save bar and the leave '
@@ -5617,6 +5779,48 @@ void main() {
       expect(control.metricsReads, disconnectedReads);
     },
   );
+
+  testWidgets('new monitoring counters redraw their own lines, not the window', (
+    tester,
+  ) async {
+    var heap = 8;
+    final control = FakeTunnelControl()
+      ..phase = 'connected'
+      ..settings = const TunnelSettings(monitoringEnabled: true)
+      ..onMetrics = () => {
+        'backend': 'xrayTun',
+        'state': 'connected',
+        'counters': {
+          'heapAllocBytes': heap * 1024 * 1024,
+          'uplinkBytes': heap,
+          'downlinkBytes': heap * 2,
+        },
+      };
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    final lines = find.textContaining('Runtime:');
+    expect(tester.widget<Text>(lines).data, contains('8.0 MB'));
+    // The first reading of the other polls can still change something.
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    var drawn = 0;
+    debugOnRebuildDirtyWidget = (element, _) {
+      if (element.widget is ElarniHome) drawn++;
+    };
+    try {
+      for (heap = 9; heap < 12; heap++) {
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(tester.widget<Text>(lines).data, contains('$heap.0 MB'));
+      }
+    } finally {
+      debugOnRebuildDirtyWidget = null;
+    }
+    expect(drawn, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'Home rates the macOS packet tunnel counters, its bytes out as the download',

@@ -53,6 +53,9 @@ func isASCII(text string) bool {
 	return true
 }
 
+// WindowsAdapterDescription is what the adapter of a tunnel is called in Windows' device lists.
+const WindowsAdapterDescription = "Elarni"
+
 // WindowsTunnelConfig is an independent elevation boundary. It accepts the
 // compiled client graph but reconstructs every privileged local resource.
 func WindowsTunnelConfig(raw []byte, adapter string, policy *WindowsRoutePolicy) ([]byte, error) {
@@ -303,7 +306,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policy *WindowsRoutePolicy)
 	// Wintun, Windows TCP and gVisor per MB. Elarni's own sockets bypass the TUN, so the path MTU is unchanged.
 	owned = append([]any{map[string]any{"tag": "elarni-tun", "port": 0, "protocol": "tun",
 		"sniffing": tunSniffing,
-		"settings": map[string]any{"name": adapter, "desc": "Elarni", "mtu": 9000,
+		"settings": map[string]any{"name": adapter, "desc": WindowsAdapterDescription, "mtu": 9000,
 			"gateway":                []string{TunGateway4, TunGateway6},
 			"dns":                    []string{TunDNS4, TunDNS6},
 			"autoSystemRoutingTable": routeStrings,

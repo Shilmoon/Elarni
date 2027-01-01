@@ -37,6 +37,34 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
+  test('an unchanged server list is read once', () async {
+    final control = NativeTunnelControl();
+    Map<String, Object?> list(String name) => {
+      'selectedNodeId': 'n',
+      'subscriptions': [
+        {'id': 's', 'name': name, 'status': 'ready'},
+      ],
+    };
+    reply = {...list('One'), 'key': 'k1'};
+    final first = await control.subscriptions();
+    expect(calls.last.arguments, isNot(contains('known')));
+    expect(first.signature, SubscriptionSnapshot.fromMap(list('One')).signature,
+        reason: 'the key is no part of what the window shows');
+    reply = {'unchanged': true};
+    expect(await control.subscriptions(), same(first));
+    expect(calls.last.arguments, {'known': 'k1'});
+    reply = {...list('Two'), 'key': 'k2'};
+    expect((await control.subscriptions()).subscriptions.single.name, 'Two');
+    reply = {'unchanged': true};
+    expect((await control.subscriptions()).subscriptions.single.name, 'Two');
+    expect(calls.last.arguments, {'known': 'k2'});
+    // An app without keys sends the list each time.
+    reply = list('Three');
+    expect((await control.subscriptions()).subscriptions.single.name, 'Three');
+    expect((await control.subscriptions()).subscriptions.single.name, 'Three');
+    expect(calls.last.arguments, isNot(contains('known')));
+  });
+
   // 0.3.6 stored a headless client's null as is; every snapshot then failed.
   test('a stored non-text download option leaves the snapshot readable', () {
     final group = SubscriptionGroup.fromMap({

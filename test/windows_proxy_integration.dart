@@ -487,7 +487,8 @@ void main() {
       };
     expect(payload['revision'], '$storageRevision');
     final document = catalogMap(payload['catalog']);
-    // The core refuses a catalog document over 12 MiB.
+    // The core takes 32 MiB; the largest catalog here is 8 MiB, and a document
+    // holds it once.
     if (utf8.encode(jsonEncode(document)).length > 12 * 1024 * 1024)
       throw desktopError('invalid_catalog');
     if (document['pending'] == null && rejectNextCommit) {
@@ -5472,8 +5473,18 @@ if tunnel: note('closed')
       await requests.first.response.close();
       await Future.any(probes);
       final settings = await backend.control.tunnelSettings();
+      var ended = false;
+      unawaited(results.whenComplete(() => ended = true));
       await backend.control
           .updateTunnelSettings(settings)
+          .timeout(const Duration(seconds: 3));
+      expect(ended, isFalse, reason: 'the settings of the tests did not change');
+      await backend.control
+          .updateTunnelSettings(
+            settings.copyWith(
+              fragmentationEnabled: !settings.fragmentationEnabled,
+            ),
+          )
           .timeout(const Duration(seconds: 3));
       final outcomes = await results;
       expect(outcomes.where((value) => value == 'success'), hasLength(1));
@@ -10094,9 +10105,9 @@ $bindInbounds
   );
 
   // A route keeps its profile, original and route model, so 40,000 sites make
-  // an 8 MiB catalog. Saving an edit of it must stay under the 12 MiB limit.
+  // an 8 MiB catalog. A save holds it once, so it stays under 12 MiB.
   test(
-    'a catalog over half the save limit still saves edits',
+    'an 8 MiB catalog still saves edits',
     () async {
       final routeId = (await backend.control.importRouting(
         jsonEncode({

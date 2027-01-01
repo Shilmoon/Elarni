@@ -2,9 +2,11 @@ package splithttp_test
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"errors"
 	"io"
 	gonet "net"
+	"net/http"
 	"runtime"
 	"strings"
 	"sync"
@@ -12,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/internal/freezetest"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -523,4 +527,90 @@ func TestXHTTP2PooledDialDropsSessionPathLoss(t *testing.T) {
 	if spy.sawLoss.Load() {
 		t.Fatal("pooled XHTTP/h2 dial retained session's path-loss callback")
 	}
+}
+
+// Where the round trip is not known no flow opens another connection, however long the path is.
+func TestXHTTPKnowsTheRoundTripOfItsConnection(t *testing.T) {
+	for name, h3 := range map[string]bool{"HTTP/2": false, "HTTP/3": true} {
+		t.Run(name, func(t *testing.T) {
+			client := xhttpClient(t, h3, `{"path":"/x","mode":"stream-one"}`)
+			dest := destination(t, echoServer(t, h3, nil))
+			if err := echo(dialXHTTP(t, context.Background(), dest, client), 1); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				roundTrip := splithttp.XmuxRoundTrip(client)
+				if roundTrip > 0 && roundTrip < internet.AnotherCarrierRoundTrip {
+					return
+				}
+				if time.Now().After(end) {
+					t.Fatalf("round trip %v on loopback", roundTrip)
+				}
+			}
+		})
+	}
+}
+
+// With a ticket the dial returns at once (0-RTT): the connection takes requests, but its server may never answer.
+func TestXHTTPKnowsWhetherAnEarlyConnectionWasAnswered(t *testing.T) {
+	pair := certificate()
+	keys, err := gotls.X509KeyPair(pair.Certificate, pair.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http3.Server{ // allows 0-RTT, which the listener of this package does not
+		TLSConfig: &gotls.Config{Certificates: []gotls.Certificate{keys}},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NewResponseController(w).Flush()
+			b := make([]byte, 1)
+			if _, err := io.ReadFull(r.Body, b); err == nil {
+				w.Write(b)
+			}
+		}),
+	}
+	go server.Serve(socket)
+	t.Cleanup(func() { server.Close(); socket.Close() })
+	path := freezetest.New(t, "udp", socket.LocalAddr())
+	dest := net.DestinationFromAddr(path.Addr())
+	dest.Network = net.Network_TCP
+	client := func() internet.Dialer {
+		config := xhttpClientConfig(t, true, `{"path":"/x","mode":"stream-one"}`)
+		security := config.SecuritySettings.(*tls.Config)
+		security.EnableSessionResumption = true
+		security.ServerName = "early-" + dest.Port.String() + ".test" // the process keeps tickets by name
+		config.QuicParams = &internet.QuicParams{DisableChromeParrot: true}
+		return splithttp.OpenDialer(t, config)
+	}
+	state := func(client internet.Dialer, warm, answered bool) {
+		t.Helper()
+		for end := time.Now().Add(4 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			w, a := splithttp.XmuxAnswered(client)
+			if w == warm && a == answered {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatalf("warm %v, answered %v; want %v, %v", w, a, warm, answered)
+			}
+		}
+	}
+	first := client()
+	if err := echo(dialXHTTP(t, context.Background(), dest, first), 1); err != nil {
+		t.Fatal(err)
+	}
+	state(first, true, true)
+
+	path.Silence()
+	early := client()
+	go func() {
+		if conn, err := early.Dial(context.Background(), dest); err == nil {
+			t.Cleanup(func() { conn.Close() })
+		}
+	}()
+	state(early, true, false)
+	path.Thaw()
+	state(early, true, true)
 }

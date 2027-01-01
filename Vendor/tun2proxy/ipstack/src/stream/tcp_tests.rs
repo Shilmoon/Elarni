@@ -884,24 +884,35 @@ async fn an_interrupted_device_read_is_retried() {
 
 // With the device waiting, datagrams queued without bound while a tunnel stopped reading.
 #[test]
-fn a_waiting_device_queue_drops_datagrams_past_its_bound_but_keeps_tcp() {
-    let packet = |tcp: bool| {
+fn a_waiting_device_queue_drops_datagrams_past_its_bounds_but_keeps_tcp() {
+    let packet = |tcp: bool, size: usize| {
         let mut bytes = Vec::new();
         let builder = PacketBuilder::ipv4(SERVER, CLIENT, 64);
         if tcp {
-            builder.tcp(443, 41000, ISN, 65535).ack(1).write(&mut bytes, &[1]).unwrap();
+            builder
+                .tcp(443, 41000, ISN, 65535)
+                .ack(1)
+                .write(&mut bytes, &vec![1; size])
+                .unwrap();
         } else {
-            builder.udp(443, 41000).write(&mut bytes, &[1]).unwrap();
+            builder.udp(443, 41000).write(&mut bytes, &vec![1; size]).unwrap();
         }
         NetworkPacket::parse(&bytes).unwrap()
     };
-    let mut queue = std::collections::VecDeque::new();
-    for _ in 0..crate::UPSTREAM_BACKLOG + 10 {
-        crate::enqueue_upstream(&mut queue, packet(false));
+    // The packets of a tunnel with an MTU of 4,064 took 2.7 times the memory.
+    for (size, room) in [(1, 1024), (1472, 1024), (4036, 380)] {
+        let mut queue = crate::UpstreamQueue::default();
+        for _ in 0..2 {
+            for _ in 0..1034 {
+                queue.push(packet(false, size));
+            }
+            assert_eq!(queue.packets.len(), room, "datagrams of {size} bytes");
+            queue.push(packet(true, size));
+            assert!(matches!(queue.packets.back().unwrap().transport, TransportHeader::Tcp(_)));
+            // Once the device takes them, there is room for as many again.
+            while queue.pop().is_some() {}
+        }
     }
-    assert_eq!(queue.len(), crate::UPSTREAM_BACKLOG);
-    crate::enqueue_upstream(&mut queue, packet(true));
-    assert!(matches!(queue.back().unwrap().transport, TransportHeader::Tcp(_)));
 }
 
 /// A stream driven without the stack's device task; the receiver gets every packet it sends.

@@ -753,7 +753,10 @@ object PolicyRouting {
         return candidate.selected.isNotEmpty() && compileBlocked()
     }
 
-    fun journalEnvelope(committed: JSONObject): JSONObject = obj("journalVersion" to 1, "committed" to committed)
+    /** [checked]: the keys the servers passed with ([Catalog.passed]). They stay out of the catalog, so out of its backups too. */
+    fun journalEnvelope(committed: JSONObject, checked: String = ""): JSONObject =
+        obj("journalVersion" to 1, "committed" to committed).apply { if (checked.isNotEmpty()) put(CHECKED, checked) }
+    const val CHECKED = "checked"
 
     /** Separate sibling staging envelope holding ONLY the candidate catalog (full 12 MiB capacity). */
     fun stagedPendingEnvelope(pending: JSONObject): JSONObject = obj("journalVersion" to 1, "pending" to pending)

@@ -171,8 +171,10 @@ internal fun waitStrip(waiting: Flow<Boolean>, runs: Flow<Boolean>, after: Long 
     }
 }.distinctUntilChanged()
 
-// Up to two probes share an SNI, so a part takes at most four probe timeouts.
-private const val CONNECTED_TEST_BATCH = 8
+// 32 servers start at once and the next 32 within a second ([ProbePlaces]), so a part of servers that share nothing takes at most
+// a second more than one probe timeout. Up to two probes share an SNI, so 8 servers that share one take at most four timeouts.
+private const val CONNECTED_TEST_BATCH = 64
+private const val CONNECTED_TEST_SHARED = 8
 private const val CRASH_RESTORE_MS = 10 * 60_000L
 
 class Repository(private val app: ElarniApplication) {
@@ -188,6 +190,8 @@ class Repository(private val app: ElarniApplication) {
     private val epoch = AtomicLong()
     private val stopRequested = AtomicBoolean(false)
     private val store = EncryptedStore(app)
+    /** The keys of the last servers that all passed ([Catalog.passed]); a save before this process has checked them keeps them. */
+    private var checked = ""
     private val assets = RoutingAssets(app)
     val engine = Engine(app, assets)
     private var catalog = Catalog.empty()
@@ -359,11 +363,12 @@ class Repository(private val app: ElarniApplication) {
             clearPending: () -> Unit,
             value: Catalog,
             candidate: Catalog? = null,
+            checked: String = "",
         ) {
             if (candidate != null) {
                 savePending(PolicyRouting.stagedPendingEnvelope(candidate.data))
             } else {
-                saveCommitted(PolicyRouting.journalEnvelope(committed = value.data))
+                saveCommitted(PolicyRouting.journalEnvelope(committed = value.data, checked = checked))
                 runCatching { clearPending() }
             }
         }
@@ -468,7 +473,8 @@ class Repository(private val app: ElarniApplication) {
         /**
          * Production live `selectPolicyMember` driver used by [Repository.command].
          * The core refuses a repeated `requestId` once anything changed the group since, so an older one never
-         * overwrites a newer choice; a choice that could not be saved is taken back in the core.
+         * overwrites a newer choice; a choice that could not be saved, or whose answer did not fit the memory, is taken back
+         * in the core. One that is or may be there still leaves with the core: [restartCore] starts it with the saved catalog.
          */
         internal fun applyLivePolicySelection(
             currentCatalog: Catalog,
@@ -487,7 +493,9 @@ class Repository(private val app: ElarniApplication) {
                 expectedRevision: Long,
                 expectedGroupGeneration: Long,
             ) -> JSONObject,
+            readLive: () -> JSONObject,
             persistCatalog: (Catalog) -> Unit,
+            restartCore: (Exception) -> Unit,
             validateCatalog: (Catalog) -> Unit = { it.validate() },
         ): LivePolicySelectionOutcome {
             val existingGroup = currentCatalog.policyGroup(groupId)
@@ -500,18 +508,27 @@ class Repository(private val app: ElarniApplication) {
             nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
             nextCatalog.data.put("revision", maxOf(currentCatalog.revision + 1L, nextCatalog.revision))
             validateCatalog(nextCatalog)
-            val snap = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+            var answer: JSONObject? = null
             val published = try {
-                withinMemory { snap.copy().also { persistCatalog(nextCatalog) } }
-            } catch (persistErr: Exception) {
-                val generation = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.getLong("generation")
-                if (previousMemberId.isNotEmpty() && previousMemberId != memberId && generation != null) runCatching {
-                    selectLive(groupId, previousMemberId, newId(), snap.getString("session"), snap.getLong("revision"), generation)
+                withinMemory {
+                    selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+                        .also { answer = it }.copy().also { persistCatalog(nextCatalog) }
                 }
-                throw persistErr
+            } catch (error: Exception) {
+                // Without an answer the core refused the choice, unless the memory ran out: then its groups tell.
+                if (answer != null || error.cause is OutOfMemoryError) {
+                    val undone = runCatching {
+                        val live = answer ?: readLive()
+                        val group = live.objects("groups").first { it.string("groupId") == groupId }
+                        if (group.getLong("generation") != expectedGroupGeneration && group.string("activeMemberId") != previousMemberId)
+                            selectLive(groupId, previousMemberId, newId(), live.getString("session"), live.getLong("revision"), group.getLong("generation"))
+                    }.isSuccess
+                    if (!undone) restartCore(error)
+                }
+                throw error
             }
             return LivePolicySelectionOutcome(
-                response = obj("snapshot" to snap, "persisted" to true),
+                response = obj("snapshot" to answer, "persisted" to true),
                 nextCatalog = nextCatalog,
                 publishedSnapshot = published,
             )
@@ -1121,7 +1138,11 @@ class Repository(private val app: ElarniApplication) {
     /** Opens the saved catalog, under the lock. A failure leaves the placeholder in memory and says why. */
     private fun open() {
         try {
-            openCatalogFromStore(store::load, store::hasPending, store::clearPending)?.let { (recovered, hadInlinePending) ->
+            // The compiler is the app's: its version, the installation, which an update of the same version changes too, and the core's.
+            Catalog.compiler = runCatching { listOf(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime,
+                Native.call("xrayVersion").getString("version")).joinToString("\n") }.getOrElse { newId() }
+            val load = { store.load()?.also { checked = it.string(PolicyRouting.CHECKED); Catalog.recall(checked) } }
+            openCatalogFromStore(load, store::hasPending, store::clearPending)?.let { (recovered, hadInlinePending) ->
                 // Recovery publishes only the last committed configuration, never an interrupted candidate.
                 catalog = recovered
                 // Before validation, which derives the DNS flag from the mode and so hides the old pair.
@@ -1314,7 +1335,8 @@ class Repository(private val app: ElarniApplication) {
         // Saving marks the catalog changed for publish(), even when the save fails.
         edits++
         if (loadFailed) return
-        persistCatalog(store::save, store::savePending, store::clearPending, value, candidate)
+        if (candidate == null) Catalog.passed(value)?.let { checked = it }
+        persistCatalog(store::save, store::savePending, store::clearPending, value, candidate, checked)
     }
     private fun state(value: String) {
         if (value != mutable.value.connection) {
@@ -1793,7 +1815,7 @@ class Repository(private val app: ElarniApplication) {
             decision?.check()
             if (yields && engine.service?.tunnelOpen != true && vpnTaken(ElarniVpnService.foreignVpn(app), value.settings)) throw AppFailure(VPN_TAKEN)
             beforeStop()
-        }, networkGeneration = watch.generation) { check(generation) } }
+        }, networkGeneration = watch.generation, yields = yields && engine.service?.tunnelOpen != true) { check(generation) } }
         yields = false
         runs()
         scheduled?.rerouted()
@@ -1896,24 +1918,7 @@ class Repository(private val app: ElarniApplication) {
             rollbackRuntime = { error ->
                 // Lists, geofiles and the config are prepared before the engine stops the old core, which then still serves.
                 // When live reload already mutated the running core, restore `before` before surfacing the commit error.
-                rollbackAppliedRuntime(
-                    error = error,
-                    started = started,
-                    liveReloaded = liveReloaded,
-                    wasRunning = wasRunning,
-                    engineRunning = { engine.running },
-                    isDropped = ::dropped,
-                    stopRequested = { stopRequested.get() },
-                    isCurrentGeneration = { epoch.get() == generation },
-                    reloadBefore = { engine.reloadRouting(before) },
-                    stopEngine = { engine.stop(releaseTunnel = !wantsRecovery()) },
-                    startBefore = { start(before, generation) },
-                    onConnected = { state("connected") },
-                    onFailed = {
-                        state("failed")
-                        if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
-                    },
-                )
+                restoreRuntime(error, before, generation, started, liveReloaded, wasRunning)
             },
             clearPending = {
                 runCatching { store.clearPending() }.onFailure { storageFailure = "storage_unavailable" }
@@ -1972,6 +1977,26 @@ class Repository(private val app: ElarniApplication) {
         app.scheduleRefresh(backgroundWork())
         return applySaveResult(candidate.revision, preserveLive)
     }
+    /** Takes the core back to [before] after a change of it failed with [error] ([rollbackAppliedRuntime]). */
+    private fun restoreRuntime(error: Exception, before: Catalog, generation: Long, started: Boolean, liveReloaded: Boolean, wasRunning: Boolean) =
+        rollbackAppliedRuntime(
+            error = error,
+            started = started,
+            liveReloaded = liveReloaded,
+            wasRunning = wasRunning,
+            engineRunning = { engine.running },
+            isDropped = ::dropped,
+            stopRequested = { stopRequested.get() },
+            isCurrentGeneration = { epoch.get() == generation },
+            reloadBefore = { engine.reloadRouting(before) },
+            stopEngine = { engine.stop(releaseTunnel = !wantsRecovery()) },
+            startBefore = { start(before, generation) },
+            onConnected = { state("connected") },
+            onFailed = {
+                state("failed")
+                if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
+            },
+        )
     /** The result of a refresh that applied, which says when it replaced the selected server [before], one now gone, and
      *  names the apps whose server it took ("perAppTargetsLeft") or chained ("perAppTargetsChained"); one whose server was
      *  already gone or chained before is not named again. */
@@ -2020,17 +2045,18 @@ class Repository(private val app: ElarniApplication) {
         }
     }
     /** A test batch holds the lock until it ends, so while connected it runs [CONNECTED_TEST_BATCH] servers
-     *  at a time with a health check between parts: a long batch can't hold failover back. */
+     *  at a time with a health check between parts: a long batch can't hold failover back. The command itself takes each part,
+     *  from the catalog as it is then, and names the servers "left". A Cancel ends the whole test, also between two parts. */
     suspend fun ping(args: JSONObject): JSONObject {
-        val ids = args.strings("ids")
-        if (!engine.running || ids.size <= CONNECTED_TEST_BATCH) return execute("ping", args)
+        val asked = epoch.get()
         val results = JSONArray()
-        for (part in ids.chunked(CONNECTED_TEST_BATCH)) {
-            val done = execute("ping", args.copy().put("ids", JSONArray(part))).getJSONArray("results")
-            for (i in 0 until done.length()) results.put(done.get(i))
+        var next = args.copy().put("parts", true)
+        while (true) {
+            val done = execute("ping", next) { epoch.get() != asked }
+            done.getJSONArray("results").let { for (i in 0 until it.length()) results.put(it.get(i)) }
+            next = next.put("left", done.optJSONArray("left") ?: return obj("results" to results))
             tick()
         }
-        return obj("results" to results)
     }
     /** [manual]: the user started [command], not the background pass; a manual refresh that fails starts the short retries again.
      *  [download]: the scheduled refresh whose answers this applies. [ended]: as for [apply]. */
@@ -2128,7 +2154,9 @@ class Repository(private val app: ElarniApplication) {
                             expectedGroupGeneration = guards.expectedGroupGeneration,
                             previousSnapshot = engine.policyGroupsSnapshot,
                             selectLive = engine.policy::selectPolicyMember,
+                            readLive = engine.policy::readPolicyGroups,
                             persistCatalog = ::persist,
+                            restartCore = { state("connecting"); restoreRuntime(it, catalog, generation, started = true, liveReloaded = false, wasRunning = true) },
                         )
                     } catch (persistErr: Exception) {
                         mutable.update { it.copy(policyGroupsSnapshot = engine.policyGroupsSnapshot?.copy()) }
@@ -2175,63 +2203,72 @@ class Repository(private val app: ElarniApplication) {
                 val sourceId = args.string("sourceId")
                 val scope = if (sourceId.isEmpty()) catalog.nodes else catalog.source(sourceId).objects("nodes")
                 if (id.isNotEmpty() && scope.none { it.string("id") == id }) throw AppFailure("not_found")
-                val eligible = scope.filter { it.string("format") == "xrayProfile" }.map { it.getString("id") }
-                val ids = if (args.has("ids")) {
+                val eligible = scope.filter { it.string("format") == "xrayProfile" }.mapTo(LinkedHashSet()) { it.getString("id") }
+                // A server that went since the part before is not tested.
+                val asked = if (args.has("left")) args.strings("left").filter(eligible::contains) else if (args.has("ids")) {
                     val requested = args.optJSONArray("ids") ?: throw AppFailure("invalid_input")
                     if ((0 until requested.length()).any { requested.get(it) !is String }) throw AppFailure("invalid_input")
                     val values = args.strings("ids")
                     if (values.size != values.distinct().size || values.any { it !in eligible }) throw AppFailure("not_found")
                     values
-                } else if (id.isNotEmpty()) listOf(id) else eligible
+                } else if (id.isNotEmpty()) listOf(id) else eligible.toList()
                 val results = mutableListOf<JSONObject>()
-                if (ids.isEmpty()) return obj("results" to JSONArray())
+                if (asked.isEmpty()) return obj("results" to JSONArray())
                 val trace = args.optBoolean("trace")
                 // Ping runs as this app, so inside a tunnel this app alone enters its echo would measure the tunnel; the TCP
                 // check, bound to the physical network, stands in for it and the result says so.
                 val probing = if (args.string("protocol") == "icmp" && engine.service?.selfOnly == true) args.copy().put("protocol", "tcp") else args
                 // Each check keeps its options until it ends, without the list of every server tested.
-                val each = JSONObject().merge(probing).apply { remove("ids") }
+                val each = JSONObject().merge(probing).apply { remove("ids"); remove("left"); remove("parts") }
+                val scoped = scope.associateBy { it.getString("id") }
+                val handshake = probing.string("protocol") !in setOf("tcp", "icmp")
+                val lanesOf = HashMap<String, Set<String>>()
+                val laneKeys = { nodeID: String -> lanesOf.getOrPut(nodeID) { Catalog.probeKeys(scoped.getValue(nodeID), handshake) } }
+                val ids = if (args.optBoolean("parts") && engine.running) ProbeLanes.part(asked, CONNECTED_TEST_BATCH, CONNECTED_TEST_SHARED, laneKeys) else asked
                 if (trace) mutable.update { it.copy(exits = it.exits + ids.associateWith { nodeID -> obj("nodeId" to nodeID, "status" to "pending") }) }
-                val workers = Executors.newFixedThreadPool(minOf(32, ids.size))
+                // [places] bounds it.
+                val workers = Executors.newCachedThreadPool()
                 val completed = ExecutorCompletionService<JSONObject>(workers)
                 // The actor holds the catalog read-only until all workers join;
                 // Engine copies disposable proxy configurations. Submit one round
                 // at a time so large subscriptions cannot queue catalog copies.
                 // TSPU freezes an SNI after more than 3 near-simultaneous handshakes: at most two probes share an SNI they send
                 // or a server address at a time, and starts on either are at least 500 ms apart.
-                val scoped = scope.associateBy { it.getString("id") }
                 val epoch = edits
-                val handshake = probing.string("protocol") !in setOf("tcp", "icmp")
-                val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it), handshake) }.toMutableMap(), probeStarts)
+                val held = Catalog(catalog.data, snapshot = true)
+                val lanes = ProbeLanes(ids.associateWithTo(LinkedHashMap(), laneKeys), probeStarts)
                 val keys = mutableMapOf<String, Set<String>>()
-                var running = 0
+                val places = ProbePlaces()
                 try {
                     fun submitNext(): Boolean {
-                        val (nodeID, used) = lanes.next(android.os.SystemClock.elapsedRealtime()) ?: return false
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (!places.free(now)) return false
+                        val (nodeID, used) = lanes.next(now) ?: return false
                         val options = each.copy()
-                        keys[nodeID] = used; running++
+                        keys[nodeID] = used; places.started(nodeID, now)
                         completed.submit(java.util.concurrent.Callable {
-                            check(generation)
-                            val result = try { engine.probe(catalog, nodeID, options, epoch) }
+                            check(generation, ended)
+                            val result = try { engine.probe(held, nodeID, options, epoch) }
                                 catch (error: Exception) { pingFailure(nodeID, error, now()) }
                             // The revision the check measured: through the running core, the one it started with ([Engine.checkedRevision]).
                             result.put("protocol", options.string("protocol", "proxy"))
-                                .put("configurationRevision", engine.checkedRevision(catalog, nodeID, options.string("protocol", "proxy")) ?: throw AppFailure("not_found"))
+                                .put("configurationRevision", engine.checkedRevision(held, nodeID, options.string("protocol", "proxy")) ?: throw AppFailure("not_found"))
                         })
                         return true
                     }
                     // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what
                     // started since. The wait also ends when a held start may go.
                     while (results.size < ids.size) {
-                        check(generation)
-                        while (running < 32 && submitNext()) { }
-                        val untilReady = if (running < 32) lanes.nextDelay(android.os.SystemClock.elapsedRealtime()) else null
+                        check(generation, ended)
+                        while (submitNext()) { }
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val untilReady = if (places.free(now)) lanes.nextDelay(now) else places.freeIn(now)
                         val completion = completed.poll(untilReady?.coerceIn(1, 250) ?: 250, TimeUnit.MILLISECONDS) ?: continue
                         val result = completion.get()
-                        check(generation); results.add(result)
+                        check(generation, ended); results.add(result)
                         val nodeID = result.getString("nodeId")
                         mutable.update { if (trace) it.copy(exits = it.exits + (nodeID to result)) else it.copy(pings = it.pings + (nodeID to result)) }
-                        lanes.finish(keys.remove(nodeID).orEmpty()); running--
+                        lanes.finish(keys.remove(nodeID).orEmpty()); places.ended(nodeID)
                     }
                 } finally {
                     workers.shutdownNow()
@@ -2241,6 +2278,7 @@ class Repository(private val app: ElarniApplication) {
                 }
                 val byID = results.associateBy { it.getString("nodeId") }
                 return obj("results" to JSONArray(ids.map { byID.getValue(it) }))
+                    .apply { if (ids.size < asked.size) put("left", JSONArray(asked.drop(ids.size))) }
             }
         }
         // Before the edit: a stale one can name what is gone since, and would be refused for that instead.

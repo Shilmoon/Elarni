@@ -1124,7 +1124,10 @@ void main() {
 
     CatalogMap makeCompiledPolicyReply(CatalogMap catalogData, {String? nodeId}) {
       final rev = (catalogData['revision'] as num?)?.toInt() ?? 1;
-      final groups = catalogList(catalogData['policyGroups']);
+      // Without a routing profile no server uses a group.
+      final groups = catalogMap(catalogData['assignments']).isEmpty
+          ? const <CatalogMap>[]
+          : catalogList(catalogData['policyGroups']);
       String hostOf(String id, String fallback) {
         for (final sub in catalogList(catalogData['subscriptions'])) {
           for (final n in catalogList(sub['nodes'])) {
@@ -1524,6 +1527,55 @@ void main() {
       expect(events, contains('selectPolicyMember'));
     });
 
+    for (final (what, assigned, journals) in [
+      ('that the running tunnel uses', true, [true, false]),
+      ('that the running tunnel does not use', false, [false]),
+    ])
+      test('a choice in a group $what is saved ${journals.length} times', () async {
+        final ports = await allocPorts();
+        final store = _Store({
+          ...buildPolicyCatalog(
+            socksPort: ports.socks,
+            httpPort: ports.http,
+            tun: false,
+            memBHost: '127.0.0.1',
+          ),
+          if (!assigned) 'assignments': const <String, Object?>{},
+        });
+        var coreStarts = 0;
+        final proxy = DesktopProxy(
+          corePath: '/fake/core',
+          domainPath: '/fake/domain',
+          coreFailover: false,
+          policyGroupsEnabled: true,
+          livenessTargets: const [],
+          catalogIO: store.io,
+          domainIO: makeFakeDomain(),
+          domainSync: fakeDomainSync,
+          startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
+              if (method != 'runXrayFromJson') return proc.answer(method, payload);
+              coreStarts++;
+              await proc.listen(ports.socks);
+              if (payload['policyManifest'] case final Map manifest) {
+                proc.installPolicy(catalogMap(manifest), sessionId: 'sess-$coreStarts');
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
+              }
+              return {'session': 'sess-$coreStarts'};
+            }, keepAliveOn: const {'runXrayFromJson'}),
+        );
+        addTearDown(proxy.dispose);
+        await proxy.request('connect');
+        store.pending.clear();
+        await proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mB'});
+        expect(store.pending, journals);
+        expect(coreStarts, 1);
+        expect(
+          catalogList(catalogMap(store.envelope['committed'])['policyGroups'])
+              .single['selectedMemberId'],
+          'mB',
+        );
+      });
+
     test('F3 stale DNS completion is discarded after path move and membership removal and never resurrects removed member', () async {
       final ports = await allocPorts();
       final pathMoveDnsStarted = Completer<void>();
@@ -1727,7 +1779,7 @@ void main() {
               default:
                 return proc.answer(method, payload);
             }
-          }, keepAliveOn: const {'runXrayFromJson'}),
+          }, keepAliveOn: const {'runXrayFromJson', 'servePings'}),
       );
       addTearDown(() async {
         if (!pingGate1.isCompleted) pingGate1.complete();
@@ -4885,6 +4937,8 @@ final class _Store {
   _Store(CatalogMap committed) : envelope = {'version': 1, 'committed': committed};
 
   CatalogMap envelope;
+  // Whether each save was a journal.
+  final pending = <bool>[];
   var _revision = 1;
 
   Future<CatalogMap> io(String method, CatalogMap payload) async {
@@ -4893,6 +4947,7 @@ final class _Store {
     }
     if (method == 'saveCatalog') {
       envelope = copyCatalog(catalogMap(payload['catalog']));
+      pending.add(envelope['pending'] != null);
       return {'revision': '${++_revision}'};
     }
     return {'stale': false};

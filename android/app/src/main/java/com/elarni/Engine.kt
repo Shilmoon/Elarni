@@ -513,7 +513,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
          * Atomically reloads routing rules, outbounds, and matching manifest under [runtimeLock].
          * Legacy non-policy sessions remain valid with config-only `ReloadRouting`; policy sessions
          * require a matching manifest + capabilities and roll back with zero state mutation on failure.
-         * [taken] is called as soon as the core took the reload: what fails after that leaves the new rules in it.
+         * [taken] is called as soon as the core took the reload, or may have: what fails after that leaves the new rules in it.
          */
         fun reloadRouting(
             configUtf8: String,
@@ -536,7 +536,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             verifyCapabilities(requireReload = true, requireSelection = policyManifest.objects("groups").isNotEmpty())
             val session = activeSessionId.ifEmpty { throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED) }
             val expectedRev = activeRevision
-            val rawSnap = bridge.reloadRoutingWithPolicy(configUtf8, policyManifest, session, expectedRev)
+            val rawSnap = try { bridge.reloadRoutingWithPolicy(configUtf8, policyManifest, session, expectedRev) } catch (error: OutOfMemoryError) {
+                // The core may have the reload and only its answer did not fit: the reload back must name the revision it is at.
+                taken()
+                runCatching { bridge.readPolicyGroups() }.onSuccess { activeRevision = it.optLong("revision", expectedRev) }
+                throw error
+            }
             taken()
             val nextRev = rawSnap.optLong("revision", policyManifest.optLong("revision", expectedRev))
             activeRevision = nextRev
@@ -810,7 +815,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** The servers the running core's start carries over XDNS ([xdnsServers]); empty while none runs. */
     @Volatile private var xdnsServers: Set<String> = emptySet()
     /** Which servers' own profiles are DNS tunnels, read once per configuration revision. */
-    val dnsTunnels = DnsTunnels { config -> Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints") }
+    val dnsTunnels = DnsTunnels { config -> if (DnsTunnels.masked(config)) Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints") else emptyList() }
     /** Whether no check through the running core says anything of server [id] of [catalog] ([Companion.uncheckable]). Such a
      *  check does not name the outbound it takes, so Direct or another outbound may answer it: [id]'s health stays unchecked. */
     fun uncheckable(catalog: Catalog, id: String) = running && uncheckable(xdnsServers, coreRevisions, id, catalog, dnsTunnels)
@@ -1033,7 +1038,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         probe: Boolean = false,
         link: NetworkMove.Link? = null,
     ): Prepared {
-        val compiled = catalog.compileTunnelWithPolicy(id, backups, app, inboundAuth, revisionOverride = revisionOverride, allowPolicy = allowPolicy)
+        val compiled = catalog.compileTunnelWithPolicy(id, backups, app, inboundAuth, revisionOverride = revisionOverride, allowPolicy = allowPolicy, probe = probe)
         val failover = compiled.failover
         val manifest = compiled.policyManifest
         val reply = profileEndpoints(compiled); val endpoints = Automation.physicalEndpoints(reply).let { if (probe) probeable(it) else it }
@@ -1151,7 +1156,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     // decided: called after the preparation, right before the running core stops, the start's first change of the runtime; it
     // throws to drop a restart or switch decided on a network path that moved meanwhile ([PathDecision]), and the core runs on.
     fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), decided: () -> Unit = {},
-        networkGeneration: Long = 0L, valid: () -> Unit) = synchronized(Native.runtimeLock) {
+        networkGeneration: Long = 0L, yields: Boolean = false, valid: () -> Unit) = synchronized(Native.runtimeLock) {
         val owner = service ?: throw AppFailure("service_unavailable")
         // Read before the tunnel and rules resolve them, so an install meanwhile shows up as a change.
         val uids = if (catalog.settings.getBoolean("xrayTunEnabled")) Catalog.listedUids(catalog.settings, ::uid) else null
@@ -1181,7 +1186,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             LibXray.setAndroidSessionLimits(setting.getInt("tcpMaxConnections").toLong(), setting.getInt("udpMaxConnections").toLong())
             val limit = setting.getInt("memoryLimitMB").let { if (it == 0) 192 else it }
             Native.call("setMemoryLimit", obj("bytes" to limit.toLong() * 1024 * 1024))
-            if (vpn) LibXray.setTunFD(owner.establishTunnel(setting).toLong())
+            if (vpn) LibXray.setTunFD(owner.establishTunnel(setting, yields).toLong())
             // After establishTunnel, so service.selfOnly is known before deciding whether a physical network's DNS may be used.
             bootstrap(setting).let { (server, useDefault) -> resolver.install(server, useDefault) }
             valid()
@@ -1454,8 +1459,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 } else {
                     val port = reserveProbePort().also { reserved = it }
                     // Only settings change; 32 workers each copying a 4,096-server catalog ran out of memory.
-                    val probe = Catalog(JSONObject().merge(catalog.data))
-                    probe.data.put("settings", probe.settings.put("socksPort", port).put("httpInboundEnabled", false).put("xrayTunEnabled", false).put("perAppMode", "off").put("allowLAN", false).put("inboundAuthEnabled", false))
+                    val probe = catalog.withSettings(JSONObject().merge(catalog.settings).put("socksPort", port).put("httpInboundEnabled", false).put("xrayTunEnabled", false).put("perAppMode", "off").put("allowLAN", false).put("inboundAuthEnabled", false))
                     // Other apps, including ones the VPN excludes, must not borrow this listener.
                     val auth = sessionCredentials()
                     request.put("configJSON", prepare(probe, id, auth, bulk = true, allowPolicy = false).toString()).put("proxy", "socks5://${auth.getString("username")}:${auth.getString("password")}@127.0.0.1:$port")
@@ -1532,8 +1536,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 }
 
 /** Separates connection-critical DNS lookups (startup, handover, start-retry) from bulk probe lookups so
- *  uninterruptible native `getAllByName()` calls on a dead network during a 32-worker server-test batch
- *  cannot starve tunnel startup or path moves, while keeping full 32-worker concurrency for failover batches. */
+ *  uninterruptible native `getAllByName()` calls on a dead network during a server-test batch
+ *  cannot starve tunnel startup or path moves, while each test that runs has a thread for its name. */
 internal class DnsPools(
     private val critical: ExecutorService = boundedPool(CRITICAL_THREADS, "elarni-dns-critical"),
     private val probe: ExecutorService = boundedPool(PROBE_THREADS, "elarni-dns-probe"),
@@ -1545,7 +1549,7 @@ internal class DnsPools(
     fun shutdownNow() { critical.shutdownNow(); probe.shutdownNow() }
     companion object {
         const val CRITICAL_THREADS = 32
-        const val PROBE_THREADS = 32
+        const val PROBE_THREADS = ProbePlaces.MOST
         private fun boundedPool(threads: Int, prefix: String): ExecutorService =
             ThreadPoolExecutor(threads, threads, 60L, TimeUnit.SECONDS, LinkedBlockingQueue(), namedDaemon(prefix))
                 .apply { allowCoreThreadTimeOut(true) }
@@ -1573,6 +1577,16 @@ class Lookups(private val queries: Map<String, Future<List<InetAddress>>>) {
  *  ([endpoints]) reports it, on the outbound the summary describes ([Catalog.summaryOutbound]). A server is read once per
  *  configuration revision, never in Compose or at each publication, and nothing the catalog says of it counts. */
 class DnsTunnels(private val endpoints: (JSONObject) -> List<JSONObject>) {
+    companion object {
+        /** Whether an outbound of [config] has a mask that names XDNS. Without one profileEndpoints reports no resolver, and
+         *  asking it for each server took most of the time to open a large catalog. The rest of the XDNS grammar stays its
+         *  matter. Keys and the name count in any case, as there; ignoreCase also takes the long s and the Kelvin sign. */
+        fun masked(config: JSONObject): Boolean = config.optJSONArray("outbounds")?.let { outbounds -> (0 until outbounds.length()).any { index ->
+            values(outbounds.opt(index), "streamSettings").flatMap { values(it, "finalmask") }.any { it.toString().contains("xdns", ignoreCase = true) }
+        } } == true
+        private fun values(of: Any?, key: String): List<Any> =
+            (of as? JSONObject)?.run { keys().asSequence().filter { it.equals(key, ignoreCase = true) }.map(::get).toList() }.orEmpty()
+    }
     private var known = HashMap<String, Boolean>()
     private fun key(node: JSONObject) = node.string("id") + "\n" + node.string("configurationRevision", node.string("id"))
     /** Whether [node], at its current revision, is one; an unreadable profile is none. */

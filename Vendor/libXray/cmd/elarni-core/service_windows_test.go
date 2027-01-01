@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
 )
 
 // serviceFixture serves a private pipe name the way the ElarniVPN service serves
@@ -44,6 +45,11 @@ func startServiceFixture(t *testing.T, users []string, own string) *serviceFixtu
 }
 
 func startServiceFixtureWith(t *testing.T, users []string, own string, spawnChild func() (windows.Handle, error)) *serviceFixture {
+	t.Helper()
+	return startServiceFixtureHashing(t, users, func() (string, error) { return own, nil }, spawnChild)
+}
+
+func startServiceFixtureHashing(t *testing.T, users []string, own func() (string, error), spawnChild func() (windows.Handle, error)) *serviceFixture {
 	t.Helper()
 	var random [8]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -173,6 +179,81 @@ func TestVPNServiceSendsAnotherBuildToConsent(t *testing.T) {
 	if err == nil || err.Error() != "vpn_service_outdated" || len(fixture.starts) != 0 {
 		t.Fatal("another build was served:", err, fixture.starts)
 	}
+}
+
+// The service lets a broker in while it still hashes itself, and starts nothing before it knows that
+// both are the same build.
+func TestVPNServiceStartsNothingBeforeItKnowsItsOwnBuild(t *testing.T) {
+	for name, test := range map[string]struct {
+		own     string
+		failure error
+		refusal string
+	}{
+		"the same build": {own: ownDigest(t)},
+		"another build":  {own: strings.Repeat("0", 64), refusal: "vpn_service_outdated"},
+		"unknown build":  {failure: errors.New("unreadable"), refusal: "vpn_service_failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked, known := make(chan struct{}, 1), make(chan struct{})
+			started := make(chan struct{}, 1)
+			fixture := startServiceFixtureHashing(t, []string{currentUserSID(t)}, func() (string, error) {
+				asked <- struct{}{}
+				<-known
+				return test.own, test.failure
+			}, func() (windows.Handle, error) {
+				started <- struct{}{}
+				return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, windows.GetCurrentProcessId())
+			})
+			answered := make(chan error, 1)
+			go func() {
+				reply, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "start", Pipe: testVPNPipe})
+				if err == nil {
+					windows.CloseHandle(windows.Handle(reply.Handle))
+				}
+				answered <- err
+			}()
+			select {
+			case <-asked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the service never compared the builds")
+			}
+			select {
+			case <-started:
+				t.Fatal("the helper started before the service knew its own build")
+			case err := <-answered:
+				t.Fatal("the broker was answered before the service knew its own build:", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(known)
+			err := <-answered
+			if test.refusal == "" && (err != nil || len(started) != 1) {
+				t.Fatal("the same build was not served:", err)
+			}
+			if test.refusal != "" && (err == nil || err.Error() != test.refusal || len(started) != 0) {
+				t.Fatalf("got %v and %d starts, want %s and none", err, len(started), test.refusal)
+			}
+		})
+	}
+}
+
+// On a slow disk the service hashes itself for longer than it waits for a silent broker. The answer
+// still arrives: without it the broker would ask for consent.
+func TestVPNServiceAnswersAfterASlowDigest(t *testing.T) {
+	previous := serviceClientWait
+	t.Cleanup(func() { serviceClientWait = previous })
+	serviceClientWait = 300 * time.Millisecond
+	digest := ownDigest(t)
+	fixture := startServiceFixtureHashing(t, []string{currentUserSID(t)}, func() (string, error) {
+		time.Sleep(3 * serviceClientWait)
+		return digest, nil
+	}, func() (windows.Handle, error) {
+		return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, windows.GetCurrentProcessId())
+	})
+	reply, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "start", Pipe: testVPNPipe})
+	if err != nil {
+		t.Fatal("the answer was lost:", err)
+	}
+	windows.CloseHandle(windows.Handle(reply.Handle))
 }
 
 // The helper's arguments come only from a pipe name of the broker's own form.
@@ -347,6 +428,35 @@ func TestVPNServiceClientRefusesAnotherServer(t *testing.T) {
 	_, err := askServicePipe(fixture.name, windows.GetCurrentProcessId()+1, serviceRequest{Action: "start", Pipe: testVPNPipe})
 	if err == nil || len(fixture.starts) != 0 {
 		t.Fatal("the broker asked a server that is not the service:", err, fixture.starts)
+	}
+}
+
+// The first connect after a boot waits for the service to start: not longer than it takes, and it is
+// started once.
+func TestVPNServiceIsUsedAsSoonAsItRuns(t *testing.T) {
+	const runs = 130 * time.Millisecond
+	var clock, startedAt time.Duration
+	starts := 0
+	pid, err := awaitVPNService(func() (svc.Status, error) {
+		switch {
+		case starts == 0:
+			return svc.Status{State: svc.Stopped}, nil
+		case clock-startedAt < runs:
+			return svc.Status{State: svc.StartPending}, nil
+		}
+		return svc.Status{State: svc.Running, ProcessId: 42}, nil
+	}, func() error { starts++; startedAt = clock; return nil }, func(pause time.Duration) { clock += pause })
+	if err != nil || pid != 42 || starts != 1 {
+		t.Fatal("the service was not used:", pid, err, starts)
+	}
+	if late := clock - startedAt - runs; late > 10*time.Millisecond {
+		t.Fatalf("the service ran for %v before the broker noticed", late)
+	}
+	// One that ends instead of running is not started again.
+	starts = 0
+	if _, err := awaitVPNService(func() (svc.Status, error) { return svc.Status{State: svc.Stopped}, nil },
+		func() error { starts++; return nil }, func(time.Duration) {}); !errors.Is(err, errVPNServiceUnavailable) || starts != 1 {
+		t.Fatal("a service that ended:", err, starts)
 	}
 }
 

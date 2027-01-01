@@ -15,9 +15,9 @@ import (
 func TestAStoppedCoreLeavesNothingOfItsRuleSets(t *testing.T) {
 	c := newSetsCore(t)
 	// A rule set whose rules weigh megabytes in the core.
-	names := make([]string, 40000)
+	names := make([]string, 2000)
 	for i := range names {
-		names[i] = fmt.Sprintf("full:h%d.other.example", i)
+		names[i] = fmt.Sprintf("regexp:^h%d.other.example$", i)
 	}
 	set := c.otherSet(map[string]any{"type": "field", "domain": names, "outboundTag": "direct"})
 	config := c.config(nil, set)

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"math/big"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,7 +33,17 @@ var (
 type Conn struct {
 	*tls.Conn
 	suppressCloseNotify atomic.Bool
+	records             IdleRecords
 }
+
+// Read also notes the end for WaitReadable (Elarni).
+func (c *Conn) Read(b []byte) (int, error) { return c.records.Read(c.Conn, b) }
+
+// WaitReadable implements what buf.SingleReader asks for before it takes a buffer (Elarni).
+func (c *Conn) WaitReadable() { c.records.Wait(c.Conn, c.NetConn()) }
+
+// ReleaseRecords is for a connection that is read past its TLS layer from now on (Elarni).
+func (c *Conn) ReleaseRecords() { c.records.Release(c.Conn) }
 
 const tlsCloseTimeout = 250 * time.Millisecond
 
@@ -88,7 +99,18 @@ func Server(c net.Conn, config *tls.Config) net.Conn {
 
 type UConn struct {
 	*utls.UConn
+	dropHandshake sync.Once
+	records       IdleRecords
 }
+
+// Read also notes the end for WaitReadable (Elarni).
+func (c *UConn) Read(b []byte) (int, error) { return c.records.Read(c.UConn, b) }
+
+// WaitReadable implements what buf.SingleReader asks for before it takes a buffer (Elarni).
+func (c *UConn) WaitReadable() { c.records.Wait(c.Conn, c.NetConn()) }
+
+// ReleaseRecords is for a connection that is read past its TLS layer from now on (Elarni).
+func (c *UConn) ReleaseRecords() { c.records.Release(c.Conn) }
 
 var _ Interface = (*UConn)(nil)
 
@@ -101,7 +123,25 @@ func (c *UConn) HandshakeContext(ctx context.Context) error {
 	// https://github.com/chromium/chromium/blob/94dd3627e9794fa2ad276da86422cf61f5cd4578/net/socket/tls_stream_attempt.h#L36-L37
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return c.UConn.HandshakeContext(ctx)
+	if err := c.UConn.HandshakeContext(ctx); err != nil {
+		return err
+	}
+	c.dropHandshake.Do(func() { DropHandshakeState(c.UConn) })
+	return nil
+}
+
+// DropHandshakeState frees what uTLS built for the TLS 1.3 handshake of c: the hello, its extensions and the
+// private keys of its shares, the post-quantum one above all. uTLS keeps them, 17 KB, as long as the connection
+// is open (Elarni). A TLS 1.2 connection needs them: a browser's hello lets the server renegotiate once, and
+// uTLS then sends that hello again. Call it once, after a handshake that succeeded.
+func DropHandshakeState(c *utls.UConn) {
+	// A handshake counts as complete a moment before uTLS writes its state for the last time; this call waits
+	// for the lock that is held until then.
+	if c.ConnectionState().Version != utls.VersionTLS13 {
+		return
+	}
+	c.HandshakeState = utls.PubClientHandshakeState{}
+	c.Extensions = nil
 }
 
 // WriteMultiBuffer packs small buffers into full ones first, as Conn does: each Write is a TLS record and a syscall.

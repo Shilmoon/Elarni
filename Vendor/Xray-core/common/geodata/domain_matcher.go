@@ -148,21 +148,46 @@ func (f *CompactMphDomainMatcherFactory) BuildMatcher(rules []*DomainRule) (Doma
 			}
 			compact.custom.Add(m, uint32(i))
 		case *DomainRule_Geosite:
-			m, err := f.getOrCreateFrom(v.Geosite)
-			if err != nil {
-				return nil, err
-			}
-			compact.combiner.Add(m, uint32(i))
+			compact.sites = append(compact.sites, indexedSite{v.Geosite, uint32(i)})
 		default:
 			panic("unknown domain rule type")
 		}
 	}
+	if compact.custom != nil {
+		if err := compact.custom.Build(); err != nil {
+			return nil, err
+		}
+	}
+	return f.load(compact.custom, compact.sites)
+}
+
+// load reads what sites name from the geofiles, for a matcher that also has the rules of custom.
+func (f *CompactMphDomainMatcherFactory) load(custom strmatcher.ValueMatcher, sites []indexedSite) (*CompactMphDomainMatcher, error) {
+	compact := &CompactMphDomainMatcher{custom: custom, sites: sites}
+	for _, site := range sites {
+		m, err := f.getOrCreateFrom(site.rule)
+		if err != nil {
+			return nil, err
+		}
+		compact.combiner.Add(m, site.index)
+	}
 	return compact, nil
+}
+
+type indexedSite struct {
+	rule  *GeoSiteRule
+	index uint32
 }
 
 type CompactMphDomainMatcher struct {
 	custom   strmatcher.ValueMatcher
+	sites    []indexedSite
 	combiner strmatcher.MphValueMatcherCombiner
+}
+
+// reload returns a matcher with the same inline rules and what the geofiles hold now, without the rules it was built of.
+func (c *CompactMphDomainMatcher) reload(factory DomainMatcherFactory) (DomainMatcher, error) {
+	return factory.(*CompactMphDomainMatcherFactory).load(c.custom, c.sites)
 }
 
 // Match implements DomainMatcher.

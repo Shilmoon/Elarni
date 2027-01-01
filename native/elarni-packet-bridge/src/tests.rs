@@ -433,6 +433,34 @@ fn tcp_segment(
     [ip, tcp].concat()
 }
 
+// The stack holds what a connection sent until the proxy takes it, for each of 256 connections, inside the 52 MB an
+// iOS extension may use. The window is that bound, and larger packets fill it: 64 KiB grew a burst of 200 uploads by 5 MB.
+#[test]
+fn a_connection_may_send_32_kib_ahead_of_the_proxy() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bridge = started(elarni_packet_bridge_new(port, 4064, 4, 4, 8, 4064));
+    let syn = tcp_syn([10, 0, 0, 2], [192, 0, 2, 10], 40_000, 443);
+    let (mut packet, mut written) = ([0; 4064], 0);
+    unsafe {
+        assert_eq!(
+            elarni_packet_bridge_submit(bridge, syn.as_ptr(), syn.len()),
+            ElarniPacketStatus::Ok
+        );
+        assert_eq!(
+            elarni_packet_bridge_wait(bridge, 5000),
+            ElarniPacketStatus::Ok
+        );
+        assert_eq!(
+            elarni_packet_bridge_receive(bridge, packet.as_mut_ptr(), packet.len(), &mut written),
+            ElarniPacketStatus::Ok
+        );
+        elarni_packet_bridge_free(bridge);
+    }
+    assert_eq!(packet[33] & 0x12, 0x12, "not a SYN-ACK");
+    assert_eq!(u16::from_be_bytes([packet[34], packet[35]]), 32 * 1024);
+}
+
 // A server that speaks first (SSH, SMTP, FTP) may have its greeting arrive with the SOCKS reply, in
 // one read. The handshake kept those bytes and the client waited for a greeting that never came.
 #[test]
@@ -504,6 +532,140 @@ fn bytes_that_arrive_with_the_socks_reply_reach_the_client() {
     release.send(()).unwrap();
     server.join().unwrap();
     assert_eq!(data, GREETING);
+}
+
+/// What the one bad connection does while the others ask for their answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bad {
+    /// Its server never answers the CONNECT.
+    Unanswered,
+    /// It downloads without a pause.
+    Flood,
+    /// Its server floods and the app takes nothing.
+    Unread,
+}
+
+// Every connection of the tunnel runs on one worker thread, so none may hold it: beside one that is slow,
+// stalled or busy, each of the 255 others still opens and gets its answer.
+#[test]
+fn one_bad_connection_among_256_holds_up_no_other() {
+    use std::io::{Read, Write};
+    const ANSWER: &[u8] = b"answer";
+    const BAD_PORT: u16 = 40_000;
+    for bad in [Bad::Unanswered, Bad::Flood, Bad::Unread] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The proxy's ends of the connections that are done, reset together before the bridge closes its own: a plain
+        // close leaves 256 local ports in TIME_WAIT, and a Mac has 16,384 of them.
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let server_done = done.clone();
+        let server = thread::spawn(move || {
+            let mut open = Vec::new();
+            while open.len() < 256 {
+                let Ok((mut stream, _)) = accept_within(&listener, Duration::from_secs(10)) else {
+                    break; // the assertion below says which connections are missing
+                };
+                let done = server_done.clone();
+                open.push(thread::spawn(move || -> std::io::Result<()> {
+                    socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO))?;
+                    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+                    let mut header = [0; 2];
+                    stream.read_exact(&mut header)?;
+                    stream.read_exact(&mut vec![0; usize::from(header[1])])?;
+                    stream.write_all(&[5, 0])?;
+                    let mut connect = [0; 10];
+                    stream.read_exact(&mut connect)?;
+                    let is_bad = connect[8..] == 1u16.to_be_bytes();
+                    if !(is_bad && bad == Bad::Unanswered) {
+                        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+                        if is_bad {
+                            loop {
+                                stream.write_all(&[0; 65_536])?; // until the bridge closes it
+                            }
+                        }
+                        stream.write_all(ANSWER)?;
+                    }
+                    done.lock().unwrap().push(stream);
+                    Ok(())
+                }));
+            }
+            open
+        });
+        let bridge = started(elarni_packet_bridge_new(port, 1500, 256, 4, 96, 1500));
+        let (client, target) = ([10, 0, 0, 2], [192, 0, 2, 10]);
+        // This app sends a packet once, so one that found the queue full goes again.
+        let send = |packet: Vec<u8>| unsafe {
+            while elarni_packet_bridge_submit(bridge, packet.as_ptr(), packet.len())
+                == ElarniPacketStatus::QueueOverflow
+            {}
+        };
+        let remote = |source: u16| if source == BAD_PORT { 1 } else { 2 };
+        let mut answered = std::collections::HashSet::new();
+        let mut bad_bytes = 0;
+        let mut opened = 0;
+        send(tcp_syn(client, target, BAD_PORT, 1));
+        let begun = Instant::now();
+        let mut packet = vec![0; 1500];
+        while answered.len() < 255 && begun.elapsed() < Duration::from_secs(20) {
+            // At most 64 wait for their answer, since the proxy's listener holds 128 connections on macOS.
+            while (bad == Bad::Unanswered || bad_bytes > 0)
+                && opened < 255
+                && usize::from(opened) < answered.len() + 64
+            {
+                opened += 1;
+                send(tcp_syn(client, target, BAD_PORT + opened, 2));
+            }
+            let mut written = 0;
+            let status = unsafe {
+                elarni_packet_bridge_receive(
+                    bridge,
+                    packet.as_mut_ptr(),
+                    packet.len(),
+                    &mut written,
+                )
+            };
+            if status != ElarniPacketStatus::Ok {
+                unsafe { elarni_packet_bridge_wait(bridge, 10) };
+                continue;
+            }
+            let segment = &packet[20..written];
+            let source = u16::from_be_bytes(segment[2..4].try_into().unwrap());
+            let sequence = u32::from_be_bytes(segment[4..8].try_into().unwrap());
+            let data = &segment[usize::from(segment[12] >> 4) * 4..];
+            let syn = segment[13] & 0x02 != 0;
+            if source == BAD_PORT {
+                bad_bytes += data.len();
+            } else if data == ANSWER {
+                answered.insert(source);
+            }
+            if syn || !data.is_empty() && !(source == BAD_PORT && bad == Bad::Unread) {
+                let next = sequence.wrapping_add(data.len() as u32 + u32::from(syn));
+                send(tcp_segment(
+                    client,
+                    target,
+                    source,
+                    remote(source),
+                    (2, next),
+                    0x10,
+                ));
+            }
+        }
+        done.lock().unwrap().clear();
+        unsafe { elarni_packet_bridge_free(bridge) };
+        for connection in server.join().unwrap() {
+            let _ = connection.join().unwrap(); // the bridge closed it, so its last write may fail
+        }
+        assert_eq!(
+            answered.len(),
+            255,
+            "{bad:?}: answers of the other connections"
+        );
+        assert_eq!(
+            bad_bytes > 0,
+            bad != Bad::Unanswered,
+            "{bad:?}: {bad_bytes} bytes"
+        );
+    }
 }
 
 #[test]
@@ -944,6 +1106,56 @@ fn large_udp_relay_replies_arrive_whole() {
             "a {size}-byte reply arrived as {} bytes",
             reply.len()
         );
+    }
+}
+
+// The system drops a packet that is larger than its interface takes, and an app sizes its datagrams by
+// the interface: both directions pass datagrams around the MTU and far above it, in packets that fit.
+#[test]
+fn datagrams_around_the_mtu_pass_in_packets_that_fit_it() {
+    for mtu in [1280, 1500, 4064] {
+        let socks = FakeSocks::start();
+        let bridge = started(elarni_packet_bridge_new(
+            socks.port, mtu as u16, 4, 4, 256, 65_535,
+        ));
+        for size in [mtu - 28, mtu - 27, 9000, 60_000] {
+            let payload = vec![b'a'; size];
+            send_from_app(bridge, 40_000, "192.0.2.10:443", &payload);
+            let events = socks.events_until(Duration::from_secs(5), |events| {
+                !datagrams(events).is_empty()
+            });
+            let sent = datagrams(&events);
+            assert!(
+                sent.len() == 1 && sent[0].payload.len() == size,
+                "MTU {mtu}: the app's {size} bytes did not reach the relay whole"
+            );
+            socks.reply(sent[0].id, sent[0].client, "192.0.2.10:443", &payload);
+            let (mut packet, mut received, mut last) = (vec![0; 65_535], 0, false);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(last && received == size + 8) {
+                assert!(
+                    Instant::now() < deadline,
+                    "MTU {mtu}: {received} of {size} came back"
+                );
+                let mut written = 0;
+                let status = unsafe {
+                    elarni_packet_bridge_receive(
+                        bridge,
+                        packet.as_mut_ptr(),
+                        packet.len(),
+                        &mut written,
+                    )
+                };
+                if status != ElarniPacketStatus::Ok {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                assert!(written <= mtu, "a packet of {written} bytes at MTU {mtu}");
+                received += written - 20;
+                last |= packet[6] & 0x20 == 0;
+            }
+        }
+        unsafe { elarni_packet_bridge_free(bridge) };
     }
 }
 

@@ -509,8 +509,18 @@ func (v *UDPDispatcher) resolveLink(ctx context.Context, dest, peer net.Destinat
 
 	var resolvedFake net.Address
 	var resolvedFakeDone bool
+	// The link the rules send the peer with, until it takes the peer: one that does not is not asked about it again.
+	var joined *udpConnEntry
+	leave := func() {
+		if joined != nil {
+			joined.route.Leave(peer)
+			joined = nil
+		}
+	}
+	defer leave()
 
 	for {
+		leave()
 		v.mu.Lock()
 		if v.closed {
 			v.mu.Unlock()
@@ -597,7 +607,7 @@ func (v *UDPDispatcher) resolveLink(ctx context.Context, dest, peer net.Destinat
 				continue
 			}
 			if v.rules.SharesOutbound(now, link.route, peer, shareTarget) {
-				matched = link
+				matched, joined = link, link
 				break
 			}
 		}
@@ -690,6 +700,7 @@ func (v *UDPDispatcher) resolveLink(ctx context.Context, dest, peer net.Destinat
 				v.mu.Unlock()
 				continue
 			}
+			joined = nil
 			if gen > matched.move {
 				matched.move = gen
 			}

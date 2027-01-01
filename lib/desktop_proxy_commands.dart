@@ -189,7 +189,7 @@ extension _ProxyCommands on DesktopProxy {
           },
         };
       case 'subscriptions':
-        return _catalog!.snapshot();
+        return {..._catalog!.snapshot()};
       case 'routingProfiles':
         return _catalog!.routingSnapshot();
       case 'tunnelSettings':
@@ -392,7 +392,6 @@ extension _ProxyCommands on DesktopProxy {
               }
               final v2Result = candidate.restoreBackupV2(opened);
               return {
-                ...candidate.snapshot(),
                 if (v2Result['budget'] != null) 'budget': v2Result['budget'],
               };
             }
@@ -400,8 +399,9 @@ extension _ProxyCommands on DesktopProxy {
               'catalog': opened,
             });
             candidate.restoreBackup(catalogMap(validated['catalog']));
-            return candidate.snapshot();
+            return {};
           },
+          reply: (catalog) => catalog.snapshot(),
           refreshAssets: false,
           journalKind: 'restore_backup',
         );
@@ -793,6 +793,9 @@ extension _ProxyCommands on DesktopProxy {
     String? published;
     var intentEnded = false;
     var refreshedSubscription = method == 'refreshSubscription';
+    // Compiles what [candidate] changes.
+    Future<Map<String, _Semantics>> compile(DesktopCatalog candidate) async =>
+        (await _semantics(_catalog!, candidate)).candidateSemantics;
     final publication = _mutate((candidate) async {
       CatalogMap? warning;
       String addSource(CatalogMap input) {
@@ -847,7 +850,7 @@ extension _ProxyCommands on DesktopProxy {
           explicit = explicit || challenge.explicitImport;
         }
         if (!automatic) _replaceDownload('source', id);
-        final beforeRefresh = copyCatalog(candidate.data);
+        final beforeRefresh = DesktopCatalog.copyData(candidate.data);
         final startGeneration = _generation;
         selectedBeforeRefresh = candidate.selected;
         try {
@@ -882,7 +885,7 @@ extension _ProxyCommands on DesktopProxy {
             ];
             Set<String> refused;
             try {
-              final semantics = await _semantics(candidate);
+              final semantics = await compile(candidate);
               // The publication compiles neither hidden servers nor those
               // whose per-app server is gone; they are checked here.
               final visible = {
@@ -911,7 +914,7 @@ extension _ProxyCommands on DesktopProxy {
             if (refused.isNotEmpty) {
               candidate.data
                 ..clear()
-                ..addAll(copyCatalog(beforeRefresh));
+                ..addAll(DesktopCatalog.copyData(beforeRefresh));
               ended = candidate.applyFeed(
                 id,
                 fetched,
@@ -923,7 +926,7 @@ extension _ProxyCommands on DesktopProxy {
                 expectedRevision: startGeneration,
                 currentRevision: _generation,
               );
-              await _semantics(candidate);
+              await compile(candidate);
             }
             // No server is left to take the selected one's place: the
             // connection intent ends with this publication (D-5), even with
@@ -1025,7 +1028,7 @@ extension _ProxyCommands on DesktopProxy {
               for (final node in local.added) node['id']! as String,
             };
             try {
-              final semantics = await _semantics(candidate);
+              final semantics = await compile(candidate);
               // The publication does not compile a server whose per-app
               // server is gone; it is checked here.
               final unchecked = {
@@ -1059,7 +1062,7 @@ extension _ProxyCommands on DesktopProxy {
               );
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;
-              await _semantics(candidate);
+              await compile(candidate);
             }
             // Pasting a server is the user's import (D-6).
             candidate.selectImported(added);
@@ -1480,11 +1483,29 @@ extension _ProxyCommands on DesktopProxy {
         'addSubscription' ||
         'refreshSubscription' ||
         'setNodeIPPreference' ||
-        'selectProfileGroup' => {
-          'subscriptions': candidate.snapshot(),
-          'warning': warning,
-        },
-        'selectNode' => {'subscriptions': candidate.snapshot()},
+        'selectProfileGroup' => {'warning': warning},
+        'updateTunnelSettings' ||
+        'updateInboundCredentials' => candidate.settingsSnapshot(),
+        'duplicateRoutingProfile' => {'duplicatedId': duplicatedId},
+        'createRoutingProfile' => {'createdId': createdId},
+        _ => const {},
+      };
+    },
+      reply: (catalog) => switch (method) {
+        'createPolicyGroup' ||
+        'updatePolicyGroup' ||
+        'deletePolicyGroup' ||
+        'selectPolicyMember' ||
+        'updateRoutingPolicy' ||
+        'confirmRoutingTarget' ||
+        'updateTunnelSettings' ||
+        'updateInboundCredentials' => const {},
+        'importClientProfiles' ||
+        'addSubscription' ||
+        'refreshSubscription' ||
+        'setNodeIPPreference' ||
+        'selectProfileGroup' ||
+        'selectNode' => {'subscriptions': catalog.snapshot()},
         'renameSubscription' ||
         'hideSubscriptionMove' ||
         'hideSubscriptionPerApp' ||
@@ -1496,20 +1517,9 @@ extension _ProxyCommands on DesktopProxy {
         'showNode' ||
         'updateNodeConfig' ||
         'deleteSubscription' ||
-        'updateSubscriptionFetchOptions' => candidate.snapshot(),
-        'updateTunnelSettings' ||
-        'updateInboundCredentials' => candidate.settingsSnapshot(),
-        'duplicateRoutingProfile' => {
-          ...candidate.routingSnapshot(),
-          'duplicatedId': duplicatedId,
-        },
-        'createRoutingProfile' => {
-          ...candidate.routingSnapshot(),
-          'createdId': createdId,
-        },
-        _ => candidate.routingSnapshot(),
-      };
-    },
+        'updateSubscriptionFetchOptions' => catalog.snapshot(),
+        _ => catalog.routingSnapshot(),
+      },
       isSubscriptionRefresh: () => refreshedSubscription,
       automatic: automatic,
       expectedRevision: expectedRevision,

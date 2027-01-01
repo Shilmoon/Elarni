@@ -265,7 +265,8 @@ and a path that ends with `/` for the whole folder.
   only routing rules and their outbounds changed; a restart cut every connection for about two
   seconds. A reload that changes the per-app rules ends the open connections whose decision changes,
   so their apps reconnect by the new rule, and one that leaves the rules as they were asks no open
-  connection again. One that changes ordinary rules ends every open connection whose route changes. `ReloadRouting` refuses a core whose TUN inbound stopped. Test:
+  connection again. One that changes ordinary rules ends every open connection whose route changes, with server groups
+  too (`endMoved`). `ReloadRouting` refuses a core whose TUN inbound stopped. Test:
   `xray/reload_test.go`, `xray/reload_moved_test.go`, `xray/reload_rules_test.go`.
 - `xray/{failover,reload}.go`: a restore or a reload first builds every outbound it adds or restores
   and then publishes them in one `ReplaceHandlers` step through `Router.ReloadPublishing`. A reserve
@@ -277,6 +278,23 @@ and a path that ends with `/` for the whole folder.
   selector judges a server by its own traffic, confirms with a probe, and finds servers that freeze
   larger downloads with a transfer check. Test: `xray/failover_test.go`,
   `cmd/elarni-core/failover_test.go`.
+- `xray/failover.go`: a round asks the next backup when the last one asked has not answered for
+  0.7 s, and lets the probes under way go on: each dead backup cost a whole probe, 4 s. The probe
+  scheduler's limits and spacing hold. A metered reserve and an XDNS server wait until every server
+  before them failed, and nothing starts beside them. The servers that failed lately wait until all
+  the others failed; among themselves they are asked 0.7 s apart like any backup. Where the
+  scheduler has no room, first pages go before second ones, and every other server but a reserve or
+  an XDNS server begins with another page. Test: `xray/failover_round_test.go`.
+- `xray/probe_scheduler.go`: a dial whose context outlived its probe, whose slot is released, goes
+  on uncounted. An outbound that keeps the context of its first flow for its later sockets
+  (WireGuard, TUIC, port hopping, the XDNS resolvers) was refused every one of them when that flow
+  was a probe's. A late dial of the probe itself, and one that waited as the slot was released, are
+  refused as before. Test:
+  `xray/probe_carrier_test.go`, `xray/probe_scheduler_test.go`.
+- `xray/failover.go`: a server in use whose confirming probe failed, but that was heard meanwhile
+  (`session.ProbeHeard`), is asked once more before a round. On a slow line that loses packets one
+  probe may miss its limit, and a round now finds a backup in 2 s. Test:
+  `xray/failover_slow_line_test.go`.
 - `xray/failover.go`: while no server answers, a retry that has no other server to ask asks one
   backup that only failed a probe, the one asked longest ago. A failed early request keeps the time
   of the backup's failure, and so its next regular turn. Test: `xray/failover_test.go`.
@@ -357,7 +375,9 @@ and a path that ends with `/` for the whole folder.
   matchers once instead of once for each server while the timeouts run. Routes with equal geofiles
   share them. Test: `probe_assets_android_test.go`.
 - `invoke.go`, `invoke_model.go`: probes are registered before they are dispatched, so a cancel
-  cannot race a future start, and an enclosing deadline bounds each one. Test: `invoke_test.go`.
+  cannot race a future start, and an enclosing deadline bounds each one. At most 96 are registered at
+  a time: 32 that hold a place of a server test, and those still waiting for a server that does not
+  answer. Test: `invoke_test.go`.
 - `xray/ping.go`, `nodep/measure.go`: probes go through the running core's routing or the active
   packet path, the way app traffic goes, and expect an exact HTTP response. A failed DNS lookup on
   the packet path is an error of its own. Test: `nodep/measure_test.go`, `invoke_test.go`.
@@ -391,7 +411,9 @@ and a path that ends with `/` for the whole folder.
   part of one. Test: `share/catalog_backup_test.go`.
 - `cmd/elarni-core/catalog_envelope.go`: Windows and Linux share the catalog envelope: bounded
   reading, checks of the save payload, the comparison of revisions, clearing the plain text from
-  memory, and a durable replacement through a temporary file. Test:
+  memory, and a durable replacement through a temporary file. A catalog may take 32 MiB, 16,384
+  servers of 2 KiB; only `saveCatalog` and the reply to `loadCatalog` may pass the 16 MiB of a
+  message, and a larger catalog is refused with `catalog_limit`. Test:
   `cmd/elarni-core/catalog_envelope_test.go`.
 - `cmd/elarni-core/catalog_aside.go`: a stored catalog that cannot be decrypted or parsed, or that
   the app rejects, is set aside under a free name instead of being overwritten. A busy store or a
@@ -483,6 +505,14 @@ and a path that ends with `/` for the whole folder.
   idle, after a burst or when connections close, instead of on a timer. iOS forced a release every
   second under load, which only cost CPU, because its memory limit already returns memory. Test:
   `memory/idle_release_test.go`.
+- `memory/{pressure,available_ios}.go`, `xray/{pressure,pressure_ios}.go`: iOS ends an extension
+  that takes more than 50 MiB, and all its connections with it. While less than 8 MiB are left, the
+  core collects its garbage and then ends the connections of apps that had no traffic for the
+  longest time, at least a minute. One with traffic in the last minute goes only when less than 4
+  MiB are left and no other remains. While collections do not help, the pause between them grows to
+  a second, but ends early when memory falls further. It looks when a connection opens and when the
+  idle check above runs, so it wakes the phone for nothing else. Other platforms do not run it.
+  Test: `memory/pressure_test.go`, `xray/pressure_test.go`.
 
 ## elarni-core, all platforms
 
@@ -499,6 +529,9 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/platform_dispatch.go`: Windows and Linux share the dispatch of VPN, service,
   probe and catalog requests, the checks of `pingEndpoint` and the routing asset requests. Test:
   `cmd/elarni-core/platform_dispatch_test.go`.
+- `cmd/elarni-core/ping_pool.go`, `invoke.go`: `servePings` runs up to 96 tests of servers in one
+  process, a core each, until the input closes. Each `ping` has an ID, by which `cancelPing` ends it.
+  Test: `cmd/elarni-core/ping_pool_test.go`.
 - `cmd/elarni-core/vpn_ipc.go`: Windows and Linux share the framing and the messages between the
   app's process and the privileged one. Test: `cmd/elarni-core/vpn_ipc_test.go`.
 - `cmd/elarni-core/data.go`: answers requests that need no running core, such as a configuration
@@ -552,7 +585,12 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/helper_windows.go`: the helper is hashed while it is copied, the installed copy
   is started suspended and ended at once, also by the MSI. Windows Defender scans a new program on
   its first launch, about 4 s for the core, and this takes the scan before the first connect. Only
-  administrators and SYSTEM may change its folder. Test: `cmd/elarni-core/helper_windows_test.go`.
+  administrators and SYSTEM may change its folder. A broker hashes its own program once; the helper
+  hashes itself and the broker at the same time. Test: `cmd/elarni-core/helper_windows_test.go`.
+- `cmd/elarni-core/{main,helper_windows,platform_other,vpn_linux}.go`: a core that got no request for
+  0.3 s hashes its own program on Windows. The app keeps one such core for its first connect, which
+  then waits for neither the process nor the digest. The service and the helper still hash both
+  programs themselves. Test: `cmd/elarni-core/{main,helper_windows}_test.go`.
 - `cmd/elarni-core/{vpn_windows,helper_windows}.go`: `--uninstall-helper`, which the MSI runs on
   uninstall, stops running helper copies, clears a stale DNS guard and deletes the helper folder.
   Copies and apps started through a short 8.3 path are found by their long one.
@@ -560,7 +598,9 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/vpn_windows.go`: the elevated process that owns the tunnel checks each request
   again. The adapter's name and GUID are fixed for each Windows session: Windows keeps a network
   profile for every adapter it sees, and another user's helper needs an adapter of its own. The
-  geodata it holds is released from memory when a stopped VPN is not started again. Before it ends
+  geodata it holds is released from memory when a stopped VPN is not started again. It has the
+  adapter created while it checks the geodata and loads the core; a start that fails before the core
+  took it closes it before the guard's claim ends. Before it ends
   because the core no longer runs or its adapter is down, it sends the core's pending log lines.
   Test: `cmd/elarni-core/vpn_windows_test.go`.
 - `cmd/elarni-core/{dns_guard,dns_windows}.go`: WFP filters stop DNS and the protected routes from
@@ -593,7 +633,10 @@ or owns a tunnel through a privileged copy of itself.
   system's resolver. Test: `cmd/elarni-core/{windows_system_dns,system_dns_windows}_test.go`.
 - `cmd/elarni-core/service_windows.go`: the ElarniVPN service starts this build's helper without a
   consent prompt for the accounts an administrator allowed. It serves only brokers of the same
-  build. Its pipe refuses other accounts. Test: `cmd/elarni-core/service_windows_test.go`.
+  build. Its pipe refuses other accounts. It lets a broker in while it still hashes its own program,
+  and starts nothing before both digests are known and equal. A slow digest does not use up the time
+  to answer. Test:
+  `cmd/elarni-core/service_windows_test.go`.
 - `cmd/elarni-core/recording_windows.go`: the VPN process may run as SYSTEM or another
   administrator, so it records into a folder in the helper's directory that only the user's account
   can read. Test: `cmd/elarni-core/recording_windows_test.go`.
@@ -666,6 +709,7 @@ or owns a tunnel through a privileged copy of itself.
   bypass the tunnel, with limits on their number and memory. It serves only the cores of the app
   that started the supervisor, known by their parent process, its start time and their program; any
   other program is denied and probes by itself. Its deadlines grow with the samples of a probe.
+  It tests the server that the compiler's rule for the test's listener names, not always the first.
   Test: `cmd/elarni-core/{probe_linux,probe_caller_linux,probe_deadlines}_test.go`.
 - `cmd/elarni-core/platform_linux.go`: the encrypted catalog on Linux, recording directories and the
   lookup of system tools in fixed root-owned places, never through PATH. Test:

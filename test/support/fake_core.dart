@@ -49,7 +49,10 @@ class FakeSessionProcess implements Process {
   }
 
   Future<void> _dispatch(Map<String, Object?> request) async {
-    final reply = await _handle(request);
+    // A process that ends after one reply cannot hold the tests of many servers.
+    final reply = request['method'] == 'servePings' && keepOpen?.call(request) != true
+        ? {'success': false, 'error': 'unsupported_method'}
+        : await _handle(request);
     if (_stdoutController.isClosed) return;
     _stdoutController.add(utf8.encode('${jsonEncode(reply)}\n'));
     if (keepOpen?.call(request) != true) {

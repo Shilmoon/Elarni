@@ -3,13 +3,13 @@ package geodata
 import (
 	"context"
 	"net/netip"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/geodata/strmatcher"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/utils"
@@ -909,8 +909,8 @@ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error)
 	}
 
 	// peak mem
-	runtime.GC()
-	defer runtime.GC()
+	strmatcher.CollectGarbage()
+	defer strmatcher.CollectGarbage()
 
 	ipv4, err := ipv4Builder.IPSet()
 	if err != nil {

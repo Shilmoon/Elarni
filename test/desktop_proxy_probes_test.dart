@@ -361,6 +361,59 @@ void main() {
     expect(dialed, ['192.0.2.9:1084']);
   });
 
+  test('a proxy test goes to its server past every rule of its route', () async {
+    CatalogMap server(String id, {List<Object?> rules = const []}) => {
+      'id': id, 'name': id, 'format': 'xrayProfile', 'configurationRevision': 'rev-$id',
+      'config': {
+        'outbounds': [
+          {'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '192.0.2.1', 'port': 1080}]}},
+          {'tag': 'direct', 'protocol': 'freedom'},
+        ],
+        if (rules.isNotEmpty) 'routing': {'rules': rules},
+      },
+    };
+    final catalog = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, liveDomain);
+    catalog.putSource({
+      'id': 'a', 'name': 'A', 'format': 'source', 'status': 'ready',
+      'nodes': [
+        server('listed'),
+        server('own', rules: [{'type': 'field', 'network': 'tcp,udp', 'outboundTag': 'direct'}]),
+      ],
+    });
+    // Unlisted traffic goes direct, and so does the address of the test page.
+    catalog.data['assignments'] = {
+      'a': catalog.importRouting(jsonEncode({'Name': 'Work', 'GlobalProxy': 'false', 'DirectIp': ['198.51.100.0/24']})),
+    };
+    var committed = copyCatalog(catalog.data), revision = 1;
+    final configs = <CatalogMap>[];
+    final proxy = DesktopProxy(
+      corePath: 'unused-core', domainPath: liveDomainPath, domainSync: liveDomain, livenessTargets: const [],
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
+        if (method == 'saveCatalog') committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
+        return {'revision': '${++revision}'};
+      },
+      platformIO: (_, _) async => {},
+      startProcess: (_) async => FakeSessionProcess((request) async {
+        if (request['method'] == 'ping') {
+          configs.add(catalogMap(jsonDecode(catalogMap(request['payload'])['configJSON']! as String)));
+          return {'success': true, 'data': {'delay': 5}};
+        }
+        return {'success': true, 'data': <String, Object?>{}};
+      }),
+    );
+    addTearDown(proxy.dispose);
+    for (final id in ['listed', 'own']) {
+      await proxy.request('pingNode', {'nodeId': id, 'protocol': 'proxy', 'method': 'GET', 'mode': 'default', 'timeout': 5, 'url': 'http://198.51.100.1/'});
+    }
+    expect(configs, hasLength(2));
+    for (final config in configs) {
+      // The tunnel's own addresses stay blocked ahead of it.
+      final rule = catalogList(catalogMap(config['routing'])['rules']).firstWhere((rule) => rule['outboundTag'] != 'elarni-block');
+      expect(rule, {'type': 'field', 'network': 'tcp,udp', 'inboundTag': ['elarni-socks'], 'outboundTag': 'proxy'});
+    }
+  });
+
   // Above 2,048 servers the remembered ones were all dropped, over and over.
   test('testing every server again compiles only those that changed', () async {
     final nodes = ['node-a', for (var i = 0; i < 2100; i++) 'node-$i'];

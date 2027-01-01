@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/proxy/socks"
@@ -41,7 +42,7 @@ func testClient(server uint16) *Client {
 
 func clientFor(config *ClientConfig) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Client{config: config, policy: new(policy.Instance), closeCtx: ctx, closeCancel: cancel}
+	return &Client{parent: new(proxyman.Handler), config: config, policy: new(policy.Instance), closeCtx: ctx, closeCancel: cancel}
 }
 
 // echoThrough sends a message to the echo server through the running client.

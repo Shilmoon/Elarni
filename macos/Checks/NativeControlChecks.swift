@@ -804,6 +804,7 @@ struct NativeControlChecks {
     try await selectionChecks(defaults: defaults)
     currentCheck = "freshInstallLoginChecks"
     try await freshInstallLoginChecks()
+    await record("unchangedListCheck") { try await unchangedListCheck(defaults: defaults) }
     await record("otherSubscriptionAssetsCheck") { try await otherSubscriptionAssetsCheck(defaults: defaults) }
     await record("connectAfterBackupRestorePreparesAssetsCheck") { try await connectAfterBackupRestorePreparesAssetsCheck(defaults: defaults) }
     await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
@@ -829,6 +830,7 @@ struct NativeControlChecks {
     await record("protectionLevelSettingsCheck") { try await protectionLevelSettingsCheck(defaults: defaults) }
     await record("protectionLevelPolicyOnlyCheck") { try await protectionLevelPolicyOnlyCheck(defaults: defaults) }
     await record("protectionLevelStandardGuardsCheck") { try await protectionLevelStandardGuardsCheck(defaults: defaults) }
+    await record("tunnelMTUCheck") { try await tunnelMTUCheck(defaults: defaults) }
     await record("protectionLevelAutomaticReconnectCheck") { try await protectionLevelAutomaticReconnectCheck(defaults: defaults) }
     await record("protectionLevelRecoveryMatrixCheck") { try await protectionLevelRecoveryMatrixCheck(defaults: defaults) }
     await record("protectionAndWifiContractCheck") { try await protectionAndWifiContractCheck(defaults: defaults) }
@@ -1912,6 +1914,8 @@ struct NativeControlChecks {
       ("published a refresh", { _ = try await store.refresh(id: other.subscription) }, { group(other.subscription)["status"] as? String == "ready" }),
       ("recorded a success", { try store.recordSuccess(nodeID: other.node, revision: store.configurationRevision(nodeID: other.node), session: "s") },
         { node(other.subscription)["lastSuccessAt"] != nil }),
+      ("recorded a test's answers", { try store.recordSuccesses([(other.node, store.configurationRevision(nodeID: other.node), Date(timeIntervalSince1970: 9))]) },
+        { node(other.subscription)["lastSuccessAt"] as? Double == 9 }),
       ("renamed a server", { _ = try store.renameNode(id: other.node, name: "Meanwhile") },
         { node(other.subscription)["name"] as? String == "Meanwhile" }),
       ("lost a server", { _ = try store.deleteNodes(ids: [leaving]) }, { !store.nodeIDs(subscriptionID: two).contains(leaving) }),
@@ -1929,6 +1933,11 @@ struct NativeControlChecks {
     do {
       _ = try await store.refresh(id: mine.subscription)
       failures.append("a success recorded for the subscription's own server did not discard its older refresh")
+    } catch is CancellationError {}
+    meanwhile = { try store.recordSuccesses([(mine.node, store.configurationRevision(nodeID: mine.node), Date())]) }
+    do {
+      _ = try await store.refresh(id: mine.subscription)
+      failures.append("answers recorded for the subscription's own server did not discard its older refresh")
     } catch is CancellationError {}
     guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
     print("PASS a refresh is discarded for an edit of its own subscription only")
@@ -4860,6 +4869,15 @@ struct NativeControlChecks {
     _ = try await store.refresh(id: id)
     guard let named = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap({ $0["nodes"] as? [[String: Any]] ?? [] })
       .first(where: { $0["name"] as? String == "Named" })?["id"] as? String else { throw Failure(message: "ping fixture with a name") }
+    // Its rules send everything direct, and nothing answers at its address.
+    _ = try await store.registerProfiles("""
+      {"remarks": "Direct", "outbounds": [{"tag": "proxy", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 9}]}},
+        {"tag": "direct", "protocol": "freedom"}],
+       "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]}}
+      """)
+    _ = try await store.refresh(id: id)
+    guard let direct = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap({ $0["nodes"] as? [[String: Any]] ?? [] })
+      .first(where: { $0["name"] as? String == "Direct" })?["id"] as? String else { throw Failure(message: "a server with a direct rule") }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
@@ -4895,6 +4913,36 @@ struct NativeControlChecks {
     do { _ = try await ping("proxy"); throw Failure(message: "proxy ping accepted an empty test URL") }
     catch let failure as Failure where failure.message == "pingNode: operation_failed" {}
     print("PASS TCP ping needs no test URL; proxy ping still requires one")
+
+    // The proxy test asks the server under test, whatever its own rules say: this one answers nothing, and its rules send
+    // everything direct, where the test page does answer.
+    let page = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(page) }
+    var pageAddress = address
+    pageAddress.sin_port = 0
+    let serving = withUnsafeMutablePointer(to: &pageAddress) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        bind(page, $0, length) == 0 && listen(page, 4) == 0 && getsockname(page, $0, &length) == 0
+      }
+    }
+    guard page >= 0, serving else { throw Failure(message: "test page listener") }
+    Thread.detachNewThread {
+      while true {
+        let client = accept(page, nil, nil)
+        guard client >= 0 else { return }
+        var request = [UInt8](repeating: 0, count: 4096)
+        _ = read(client, &request, request.count)
+        let answer = Array("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".utf8)
+        _ = write(client, answer, answer.count)
+        close(client)
+      }
+    }
+    do {
+      _ = try await messenger.call("pingNode", arguments: ["nodeId": direct, "protocol": "proxy", "method": "GET", "mode": "default",
+        "timeout": 5, "url": "http://127.0.0.1:\(UInt16(bigEndian: pageAddress.sin_port))/"])
+      throw Failure(message: "a dead server passed its proxy test by a direct rule")
+    } catch let failure as Failure where failure.message.hasPrefix("pingNode: ") {}
+    print("PASS a proxy test goes to its server past the rules that send traffic direct")
 
     // Include all networks sends the Runner's own probes into the tunnel, whose stack completes
     // any handshake itself: a test of the unselected server would report a made-up latency or fail.
@@ -7873,6 +7921,62 @@ struct NativeControlChecks {
     return digest
   }
 
+  // The window asks for the servers every few seconds. While nothing it shows has changed it gets no list, and after
+  // any change, saved or not, it does.
+  static func unchangedListCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-unchanged-list-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let keychain = FixtureKeychain()
+    let (store, mine, other) = try await twoSubscriptions(directory, keychain: keychain)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    func shown() throws -> Data { try JSONSerialization.data(withJSONObject: store.snapshot(), options: [.sortedKeys]) }
+    var reply = try await messenger.call("subscriptions")
+    var key = reply["key"] as? String ?? ""
+    guard !key.isEmpty, (reply["subscriptions"] as? [Any])?.count == 2 else { throw Failure(message: "the list has no key") }
+    func expectUnchanged(_ when: String) async throws {
+      let reply = try await messenger.call("subscriptions", arguments: ["known": key])
+      guard reply["unchanged"] as? Bool == true, reply["subscriptions"] == nil else { throw Failure(message: "the unchanged list was sent again \(when)") }
+    }
+    try await expectUnchanged("at once")
+    var third = ""
+    let edits: [(String, () async throws -> Void)] = [
+      ("a favorite", { _ = try store.setFavorite(nodeID: mine.node, favorite: true) }),
+      ("a favorite changed in the window", { _ = try await messenger.call("setNodeFavorite", arguments: ["nodeId": other.node, "favorite": true]) }),
+      ("a server's name", { _ = try store.renameNode(id: other.node, name: "Renamed") }),
+      ("a subscription's name", { _ = try store.rename(id: other.subscription, name: "Renamed too") }),
+      ("a recorded success", { try store.recordSuccess(nodeID: mine.node, revision: store.configurationRevision(nodeID: mine.node), session: "s") }),
+      ("the selection", { try store.commitSelection(nodeID: other.node) }),
+      ("a hidden refresh", { _ = try await store.refresh(id: mine.subscription) }),
+      ("a routing profile", { try store.routing.importProviderOn(#"{"Name":"List","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:a.example"]}"#, subscriptionID: other.subscription) }),
+      ("a setting its servers run with", { _ = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true]) }),
+      ("a new subscription", { third = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1098#Third\nsocks://127.0.0.1:1099#Fourth") }),
+      ("its servers", { _ = try await store.refresh(id: third) }),
+      ("a deleted server", {
+        let group = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == third }
+        _ = try store.deleteNodes(ids: [(group?["nodes"] as? [[String: Any]])?.last?["id"] as? String ?? ""])
+      }),
+    ]
+    for (name, edit) in edits {
+      let before = try shown()
+      do { try await edit() } catch { throw Failure(message: "\(name): \(error)") }
+      guard try shown() != before else { throw Failure(message: "the fixture's edit changes nothing shown: \(name)") }
+      reply = try await messenger.call("subscriptions", arguments: ["known": key])
+      guard reply["unchanged"] == nil, let next = reply["key"] as? String else { throw Failure(message: "the window did not get \(name)") }
+      var list = reply; list["key"] = nil
+      guard try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys]) == shown() else { throw Failure(message: "the window got an old list after \(name)") }
+      key = next
+      try await expectUnchanged("after \(name)")
+    }
+    // Another store, as after a reset, starts its counts again: its key is still another one.
+    let again = try keychainStore(directory, group: "TEST.com.elarni.other-assets-checks", keychain: keychain).store
+    guard again.snapshotKey != store.snapshotKey else { throw Failure(message: "a new store took the key of the old one") }
+    print("PASS an unchanged server list is not sent again, and every change is")
+  }
+
   // A server of a subscription that is not selected gets its routing geofiles before its plan is saved.
   static func otherSubscriptionAssetsCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-other-assets-\(UUID())")
@@ -8555,6 +8659,34 @@ struct NativeControlChecks {
     guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
     print("PASS Off <-> Standard while connected, reconnecting or connecting changes only the Connect rule, keeps the " +
       "plan and digest, and a failed preference save restores the previous rule")
+  }
+
+  // A tunnel started before the MTU grew keeps 1500 while it runs, so an automatic change of server stays live;
+  // one that is off starts with the largest.
+  static func tunnelMTUCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-tunnel-mtu-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let controller = TunnelMethodChannel(messenger: ControlMessenger(), defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    func plan(_ node: String) throws -> [String: Any] {
+      try JSONSerialization.jsonObject(with: controller.makePlan(secretRef: store.outboundRef(nodeID: node))) as! [String: Any]
+    }
+    var running = try plan(selected.node)
+    guard running["mtu"] as? Int == 4064 else { throw Failure(message: "a new plan has MTU \(running["mtu"] ?? "none")") }
+    running["mtu"] = 1500
+    let saved = try JSONSerialization.data(withJSONObject: running)
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": saved]
+    _ = try await controller.loadManager()
+    for (status, mtu) in [(NEVPNStatus.connected, 1500), (.reasserting, 1500), (.disconnected, 4064)] {
+      manager.fixtureSession.fixtureStatus = status
+      let next = try plan(other.node)
+      guard next["mtu"] as? Int == mtu, TunnelMethodChannel.canSwitchLive(from: saved, to: next) == (mtu == 1500) else {
+        throw Failure(message: "a plan beside a tunnel of 1500 with status \(status.rawValue) has MTU \(next["mtu"] ?? "none")")
+      }
+    }
   }
 
   // Standard installed, so the system's Include all networks is off: the ICMP test still refuses to stop the

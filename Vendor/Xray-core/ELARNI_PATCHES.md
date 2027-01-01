@@ -155,14 +155,26 @@ and a path that ends with `/` for the whole folder.
   alters a route it ends the connections where a per-app rule gave the old route or gives the new
   one, also a connection routed by the old rules that the change missed before it was listed: a rule
   generation is checked after the insert. Test: `app/dispatcher/open_connections_test.go`.
+- `app/dispatcher/{idlest,open_connections}.go`, `common/signal/timer.go`: `CloseIdlest` ends the open
+  connections of apps that had no traffic for the longest time, but no DNS, no health check and none
+  whose traffic it does not know, for the iOS extension that runs out of memory (libXray's
+  `memory/pressure.go`). The activity timer of the outbound tells when the last traffic was, and
+  `OnOpen` tells of each new connection; without it no activity is kept. They end after the lock of
+  the dispatcher is released. Test: `app/dispatcher/idlest_test.go`.
 - `app/dispatcher/{open_connections,flow_route}.go`, `app/router/dns_context.go`,
   `app/router/session/context.go`, `app/routing/flow_route.go`: `CloseMovedConnections`, for a live
   change of the ordinary rules, ends every open connection that the new rules send elsewhere or
   block, whichever rule decides, and waits up to a second until their outbounds are done with them.
   Each decision of a connection is asked again, also the one after a per-app rule's loopback, with
   the addresses its name had when it was routed. Ended too is a connection whose new route nothing
-  tells: the rules ask for addresses that were not looked up before, or it is a UDP flow that also
-  carries other peers than the one it was routed by. Test: `app/dispatcher/rule_change_test.go`.
+  tells, as when the rules ask for addresses that were not looked up before. A connection of a server
+  group stays on its server while the rules leave it to that group, and is ended when they give it to
+  another group, also one that uses the same server. Test: `app/dispatcher/rule_change_test.go`.
+- `app/routing/{flow_route,udp_moves}.go`, `app/dispatcher/{flow_route,open_connections}.go`,
+  `proxy/tun/udp_moves.go`: the flow of an app's UDP socket keeps what the rules were told of each
+  peer it took (`FlowRoute.Join`, about 200 bytes a peer), and a change of the ordinary rules ends
+  it only when one of them moves. A peer that the inbound gives another flow after all is taken off
+  (`Leave`). Tests: `app/dispatcher/rule_change_test.go`, `proxy/tun/udp_rule_change_test.go`.
 - `app/dispatcher/open_connections.go`, `app/router/router.go`: that check asks the router with
   `Router.MatchRoute`, which picks the rule and the outbound as `PickRoute` does without telling the
   rule's webhook.
@@ -278,8 +290,9 @@ and a path that ends with `/` for the whole folder.
   computers' shares are not followed, as an elevated process also asks about other accounts'
   programs. Test: `common/net/find_process_windows_test.go`,
   `app/router/process_link_windows_test.go`.
-- `common/net/find_process_linux.go`: the lookup asks netlink for one socket and tries the recent
-  socket owners before scanning every process. Test: `common/net/find_process_linux_test.go`.
+- `common/net/find_process_linux.go`: the lookup asks netlink for one socket and tries the last 128
+  socket owners before scanning every process, those of the socket's user first. Each must still hold
+  the socket. A burst shares its walks also on one CPU. Test: `common/net/find_process_linux_test.go`.
 - `common/net/{find_process_android,socket_owner,socket_owner_other}.go`,
   `common/session/session.go`, `app/dispatcher/open_connections.go`, `app/router/condition.go`,
   `proxy/dns/{dns,ipv6_check}.go`: Android names the owner of a socket only while the socket exists,
@@ -307,6 +320,22 @@ and a path that ends with `/` for the whole folder.
   are keyed by the version of the asset, so a swapped file is read again. The IP matcher keeps the
   order of the addresses it filters and does not lose one when coarse and fine prefixes are mixed.
   Test: `common/geodata/{asset_cache,ip_matcher_regression}_test.go`.
+- `common/geodata/{geodat_loader,ip_matcher}.go`,
+  `common/geodata/strmatcher/{collect,indexmatcher_mph,valuematcher_mph}.go`: upstream forces a
+  garbage collection two or three times for every matcher, to keep the peak of the memory low. Each
+  goes through all that the process holds, so 2,000 rules of one address each took 4.5 s to start.
+  `strmatcher.CollectGarbage` collects at the same places, but only when the process has allocated
+  1 MiB since the collection before the last one, on iOS 64 KiB, where 1 MiB raised the peak of a
+  reload. Not since the last one: what a step drops may have been alive then. Test:
+  `common/geodata/collect_test.go`.
+- `common/geodata/domain_{matcher,registry}.go`,
+  `common/geodata/strmatcher/{valuematcher_linear,matchergroup_mph}.go`, `app/dns/{dns,matched_rules}.go`:
+  a rule for a domain that the configuration lists itself takes 53 bytes instead of 320 on iOS and
+  Android, and 53 instead of 250 on the desktops. iOS and Android keep these names in the compact
+  table of the geosites, with the matches in the same order. The parsed rules are kept only on the
+  desktops and only where one of them names a geosite, for the reload. The DNS keeps the rules for
+  its debug log as they are encoded and writes their text when it logs. Test:
+  `common/geodata/inline_rules_test.go`, `app/dns/matched_rules_test.go`.
 
 ## Outbound handlers and server health
 
@@ -343,6 +372,16 @@ and a path that ends with `/` for the whole folder.
   `AddAfter`). The unwrapping that lets Vision and the TUN writer move large batches works through
   it. While a read counter asks for `EachRead`, `CopyRawConnIfExist` does not splice, because the
   kernel counts spliced bytes only a megabyte at a time.
+- `app/proxyman/outbound/{health,handler}.go`, `proxy/{tuic,shadowquic,wireguard}/client.go`,
+  `transport/internet/stat/connection.go`: these three proxies open the sockets to their servers
+  themselves, so the account did not see what waited there, and only the failover's own probe, every
+  30 s, noticed a dead server. They now report each flow's dial (`WatchDial`) and bytes
+  (`WatchFlow`). Test: `proxy/{tuic,shadowquic,wireguard}/account_test.go` with
+  `internal/outboundtest/account.go`.
+- `common/session/context.go`, `app/proxyman/outbound/handler.go`: a probe's context can carry a flag
+  (`ContextWithProbeHeard`) that is set when the server itself was heard: its TLS or REALITY
+  handshake over raw TCP ended, or a site took a connection through WireGuard. Test:
+  `proxy/wireguard/account_test.go`, `Vendor/libXray/xray/failover_slow_line_test.go`.
 - `app/observatory/burst/{ping,healthping}.go`, `app/observatory/observer.go`: sample counts,
   intervals and the number of checks in one round are bounded (256, 24 h and 1,024), and a round
   continues where the last one stopped. The observer waits at least 10 s between rounds. A direct
@@ -574,7 +613,9 @@ and a path that ends with `/` for the whole folder.
   and remove of about 1 s each. A parked adapter that was disabled, or whose start failed, is
   replaced by a fresh one, a device left disabled under the adapter's GUID is removed on a second
   attempt, and the start waits up to 3 s until an orphaned adapter is gone. `AdapterGUID` tells the
-  embedder the GUID that a name stands for. Test: `proxy/tun/tun_windows_test.go`.
+  embedder the GUID that a name stands for. `PrepareAdapter` opens the adapter while the embedder
+  still prepares its core; `NewTun` waits for it, and an embedder whose core never took it closes it
+  again. Test: `proxy/tun/tun_windows_test.go`.
 - `proxy/tun/tun_windows.go`: `Close` does not end a Wintun session that the driver has ended
   because its adapter was disabled or removed: the driver has then closed the session's handle in
   this process, and closing the number again could hit another handle and crash the helper. The
@@ -756,8 +797,11 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/{dialer,system_dialer,udp_candidates}.go`, `common/session/context.go`: a
   scheduled check reports the address of every dial it makes and may be told to wait, so checks of
   servers that share an address keep their distance (`xray/probe_scheduler.go` in libXray). Such a
-  check dials one address instead of racing several. The name of a server is resolved with the DNS
-  of its flow. Test: `transport/internet/flow_dns_test.go`.
+  check dials one address instead of racing several, but what outlives it, as a tunnel that its flow
+  opened, dials like any other afterwards (`DialsForProbe`). A `dialerProxy` hop ends with the
+  connection over it when that is a probe's, so that a probe that was given up dials nothing more.
+  The name of a server is resolved with the DNS of its flow. Test:
+  `transport/internet/{flow_dns,udp_candidates,redirect}_test.go`.
 
 ## TLS, REALITY and uTLS
 
@@ -783,6 +827,12 @@ and a path that ends with `/` for the whole folder.
 - `transport/internet/tls/tls.go`, `transport/internet/reality/reality.go`: uTLS and REALITY client
   connections pack small buffers into full ones before writing, since each write is a TLS record and
   a system call.
+- `transport/internet/tls/tls.go`, `transport/internet/reality/reality.go`: a uTLS client connection
+  over TLS 1.3 frees the state of its finished handshake (`DropHandshakeState`): hello, extensions
+  and private keys, 17 KB for each open connection. REALITY does so after it verified the server,
+  which reads the hellos. A TLS 1.2 connection keeps the state, as a browser's hello allows one
+  renegotiation and uTLS reads it then. Test:
+  `transport/internet/{tls,reality}/handshake_state_test.go`.
 - `transport/internet/tls/ech.go`: the caches of ECH configurations and DNS clients are bounded, as
   is the body of a DNS-over-HTTPS answer. Test: `transport/internet/tls/ech_test.go`.
 - `transport/internet/reality/reality.go`: a fingerprint without an X25519MLKEM768 key share is
@@ -815,6 +865,15 @@ and a path that ends with `/` for the whole folder.
   window, queued at the server in front of a call or game, would delay it by seconds. The test runs
   on an emulated line of 20 Mbps and 50 ms, whose emulator the latency harness shares. Test:
   `transport/internet/splithttp/{realtime,line}_test.go`.
+- `transport/internet/splithttp/{mux,client,dialer}.go`: on a path of 150 ms or more the second of
+  several streams that start within 250 ms of each other opens another connection, as far as
+  `maxConnections` allows, instead of all sharing the congestion window of the warm one. On a shorter
+  path that gains little, and a call beside downloads waits longer. A stream on its own takes the
+  warm connection and none is dialed ahead for it: that one closed unused after 2 s. A connection
+  that does not come up is tried once a minute, also one opened because the warm one is busy, on any
+  path: flows take the warm one meanwhile. One dialed with 0-RTT has come up once its server answered.
+  The round trip is that of the TCP dial or the least one of QUIC. Test:
+  `transport/internet/splithttp/{mux,rotation,path_change}_test.go`.
 - `transport/internet/splithttp/dialer.go`: a handshake that may end in HTTP/2, by configuration or
   by the server's ALPN, is hedged with a second one after 1 s, as all requests of a client wait for
   the same connection attempt.
@@ -906,6 +965,11 @@ and a path that ends with `/` for the whole folder.
   flows (`carrier_doubt.go`) instead of taking them until TCP gives up after 16 minutes. The question
   is a health check, asked only after a silence, because a server closes a connection that pings
   often. Test: `transport/internet/grpc/frozen_test.go`.
+- `transport/internet/grpc/{crowded,dial}.go`: on a path of 150 ms or more, once every connection to a
+  server carries two flows that have downloaded for 3 s, another one is dialed for the flows to come,
+  up to three. The limit is for these: beside connections that a network change or a freeze left with
+  their flows, the one that takes over is always dialed. All flows shared one congestion window
+  before. Pages open none, and a flow never moves. Test: `transport/internet/grpc/crowded_test.go`.
 - `transport/internet/httpupgrade/dialer.go`, `transport/internet/raw/dialer.go`: the TLS and
   upgrade handshakes have a time limit and release their socket on failure, since a handshake that a
   censor swallows waits for the kernel to give up. HTTPUpgrade keeps the bytes that came with the
@@ -1132,6 +1196,13 @@ and a path that ends with `/` for the whole folder.
   there and brings an engine back that the change took down. A listening socket
   (`proxy/wireguard/server.go`) is not moved. A masked bind counts as one whose interface is
   unknown, so a change opens it again too. Test: `proxy/wireguard/path_restore_test.go`.
+- `proxy/wireguard/{bind,client}.go`: a client's socket is opened again, on another port, when the
+  server has answered nothing for 12.5 s to datagrams it answers within 10 s (`KeepaliveTimeout`).
+  Both engines send every further handshake from the same port, so a tunnel whose port a censor or a
+  NAT froze stayed dead until the network changed. The keys stay. `CarrierReplacement` spaces the
+  sockets. AmneziaWG's keepalives, which are owed no answer, are told by their sizes, with
+  S4 and `content_padding_addition`. With `random_trailers` they can have any size from there up,
+  and the socket is seldom opened again for silence. Test: `proxy/wireguard/frozen_test.go`.
 - `proxy/wireguard/sleep.go`, `proxy/wireguard/{bind,client,amnezia}.go`: both engines expire a
   peer's send keys, so that its next packet starts a handshake, when the wall clock shows that the
   device slept 60 s or more since the peer's last handshake (or the last expiry) and the key is
@@ -1381,6 +1452,17 @@ and a path that ends with `/` for the whole folder.
   `proxy/http/{interrupt,upload_end}_test.go`.
 - `common/buf/stats.go`: `SizeStatWriter`, which counts the bytes written, passes on the failure of
   a reply and the state of its drain to the writer it wraps.
+- `common/buf/{io,reader,readv_reader,readv_windows,readable_unix,readable_other}.go`,
+  `transport/internet/tls/{idle_records,tls}.go`, `transport/internet/reality/reality.go`,
+  `proxy/proxy.go`: a connection that waits for data holds no buffer, because iOS ends the extension
+  at 52 MB and most of its connections wait. On Unix a TCP read takes its buffers only for the
+  attempt and gives them back when nothing is there. A TLS or REALITY read waits for the socket
+  before it takes a buffer, and the record buffer, 48 KB after a download, goes back to the pool for
+  the wait. Once a read of the connection returned an error, also one that nobody looked at, every
+  reader of it reads at once, as TLS remembers its end. Vision lets go of that buffer when it
+  changes to a direct copy. Windows, whose reads complete instead of reporting data, keeps
+  its TCP read buffers. Test: `common/buf/idle_reader_test.go`,
+  `transport/internet/tls/idle_records_test.go`.
 
 ## Configuration
 

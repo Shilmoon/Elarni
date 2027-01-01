@@ -115,12 +115,12 @@ func TestTCPSocketInodeFindsTheConnection(t *testing.T) {
 				connection    net.Conn
 				local, remote netip.AddrPort
 			}{{client, local, remote}, {server, remote, local}} {
-				inode, err := tcpSocketInode(end.local, end.remote)
-				if want := socketInode(t, end.connection); err != nil || inode != want {
+				inode, uid, err := tcpSocketInode(end.local, end.remote)
+				if want := socketInode(t, end.connection); err != nil || inode != want || uid != uint32(os.Getuid()) {
 					t.Fatalf("%v -> %v: inode %d, %v; want %d", end.local, end.remote, inode, err, want)
 				}
 			}
-			if inode, err := tcpSocketInode(addrPort(listener.Addr()), netip.AddrPortFrom(remote.Addr(), 9)); err != nil || inode != 0 {
+			if inode, _, err := tcpSocketInode(addrPort(listener.Addr()), netip.AddrPortFrom(remote.Addr(), 9)); err != nil || inode != 0 {
 				t.Fatalf("a listener's address gave inode %d, %v", inode, err)
 			}
 		})

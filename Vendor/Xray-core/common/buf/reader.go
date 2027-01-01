@@ -163,10 +163,19 @@ func (r *BufferedReader) Close() error {
 // SingleReader is a Reader that read one Buffer every time.
 type SingleReader struct {
 	io.Reader
+	idle idleReader
+}
+
+// idleReader is a connection that can wait for its next bytes without a buffer to read them into (Elarni).
+type idleReader interface {
+	WaitReadable()
 }
 
 // ReadMultiBuffer implements Reader.
 func (r *SingleReader) ReadMultiBuffer() (MultiBuffer, error) {
+	if r.idle != nil {
+		r.idle.WaitReadable()
+	}
 	b, err := ReadBuffer(r.Reader)
 	return MultiBuffer{b}, err
 }

@@ -1,12 +1,18 @@
 part of 'desktop_proxy.dart';
 
 extension _ProxyCatalog on DesktopProxy {
-  // A probe core's config: one server, and no failover.
+  // A probe core's config: one server, whatever the rules say, and no
+  // failover.
   Future<String> _prepareConfig(
     DesktopCatalog catalog,
     CatalogMap node, {
     int? manualProbe,
-  }) async => (await _prepare(catalog, node, manualProbe: manualProbe)).config;
+  }) async => (await _prepare(
+    catalog,
+    node,
+    manualProbe: manualProbe,
+    probe: true,
+  )).config;
 
   // The servers the selected one's core may move to by itself; none where
   // the core is not asked to.
@@ -165,6 +171,7 @@ extension _ProxyCatalog on DesktopProxy {
     void Function(void Function())? stageAddresses,
     bool automatic = false,
     bool live = false,
+    bool probe = false,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -185,7 +192,7 @@ extension _ProxyCatalog on DesktopProxy {
           ? _vpnLogin
           : {'username': token(), 'password': token()};
     }
-    final compiled = await _compileTunnel(catalog, node, backups);
+    final compiled = await _compileTunnel(catalog, node, backups, probe);
     final raw = compiled.raw;
     final config = catalogMap(jsonDecode(raw));
     final compiledManifest = compiled.policyManifest;
@@ -318,7 +325,7 @@ extension _ProxyCatalog on DesktopProxy {
             error is PlatformException &&
             error.code == 'vpn_guard_stale')
           rethrow;
-        if (manualProbe != null && _manualProbeGeneration != manualProbe)
+        if (manualProbe != null && !_manualTests.containsKey(manualProbe))
           rethrow;
         unavailable.add(path);
         final mapping = mappings[path];
@@ -789,6 +796,8 @@ extension _ProxyCatalog on DesktopProxy {
 
   Future<CatalogMap> _mutate(
     Future<CatalogMap> Function(DesktopCatalog) edit, {
+    // What the caller is told of the catalog, beside what [edit] returns.
+    CatalogMap Function(DesktopCatalog)? reply,
     bool forceRestart = false,
     bool refreshAssets = true,
     // A subscription refresh, which may take a server per-app routing names.
@@ -817,7 +826,7 @@ extension _ProxyCatalog on DesktopProxy {
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>();
-    var generation = _generation;
+    final generation = _generation;
     final before = _catalog!, candidate = _catalog!.copy();
     final previousState = _state;
     final wasConnected = previousState == 'connected';
@@ -835,8 +844,6 @@ extension _ProxyCatalog on DesktopProxy {
                 download.mark)
           throw desktopError('cancelled');
       }
-      generation = await _interruptManualProbes();
-      _checkGeneration(generation);
       final result = await edit(candidate);
       final subscriptionRefresh = isSubscriptionRefresh?.call() ?? false;
       _checkGeneration(generation);
@@ -912,7 +919,6 @@ extension _ProxyCatalog on DesktopProxy {
           before.selected != null &&
           killSwitchActive)
         throw desktopError('protected_restart_forbidden');
-      final beforeSemantics = await _semantics(before);
       final selectedMissingGeo = wasConnected || forceRestart
           ? _ProxyRuntime._missingGeofiles(candidate)
           : null;
@@ -932,7 +938,17 @@ extension _ProxyCatalog on DesktopProxy {
       candidate.validate();
       _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
-      final candidateSemantics = await _semantics(candidate);
+      final (:beforeSemantics, :candidateSemantics) = await _semantics(
+        before,
+        candidate,
+        // Two servers may compile to the same config.
+        checked: {
+          if (wasConnected && candidate.selected != before.selected) ...[
+            ?before.selected,
+            ?candidate.selected,
+          ],
+        },
+      );
       final revised = <String, CatalogMap>{};
       for (final MapEntry(key: id, value: node) in candidateSemantics.entries) {
         final old = beforeSemantics[id];
@@ -954,36 +970,34 @@ extension _ProxyCatalog on DesktopProxy {
           throw desktopError('per_app_target_chained', missing: newlyChained);
         }
       }
-      if (!forceRestart &&
-          jsonEncode(candidate.data) == jsonEncode(before.data))
-        return result;
+      if (!forceRestart && sameJson(candidate.data, before.data))
+        return {...result, ...?reply?.call(candidate)};
+      final otherProbes =
+          jsonEncode(_runtimeSettings(_ProxyProbes._probeSettings(candidate.settings))) !=
+          jsonEncode(_runtimeSettings(_ProxyProbes._probeSettings(before.settings)));
+      _cancelManualTests(
+        (id) =>
+            otherProbes ||
+            id != null &&
+                (revised.containsKey(id) ||
+                    !candidateSemantics.containsKey(id)),
+      );
       if (candidate.isV2 && candidate.revision == before.revision) {
         candidate.bumpRevision();
       }
-      // Write a crash-safe refresh/mutation journal while keeping committed
-      // intact so a failure between writes leaves prior state recoverable.
-      final Object pendingJournal = journalKind != null || candidate.isV2
-          ? <String, Object?>{
-              'kind':
-                  journalKind ??
-                  (subscriptionRefresh ? 'subscription_refresh' : 'mutation'),
-              'fromRevision': before.revision,
-              'targetRevision': candidate.revision,
-              if (journalSubscriptionId != null)
-                'subscriptionId': journalSubscriptionId,
-              if (automatic) 'automatic': true,
-              'candidateDigest': sha256
-                  .convert(utf8.encode(jsonEncode(candidate.data)))
-                  .toString(),
-            }
-          : true;
-      await _save({
-        'version': 1,
-        'committed': before.data,
-        'pending': pendingJournal,
-      });
-      checkpoint = true;
-      _checkGeneration(generation);
+      final stamp = _stampAfter(
+        beforeSemantics,
+        // The revisions are among what the servers under a policy compile from.
+        revised.isEmpty &&
+                (candidate.revision == before.revision ||
+                    candidateSemantics.values.every(
+                      (node) => node.dependencyKey.isEmpty,
+                    ))
+            ? candidateSemantics
+            : _compileTexts(candidate, _semanticsPass),
+      );
+      // What cannot be told of must fail the change while nothing is saved.
+      reply?.call(candidate);
       final sameAssets =
           jsonEncode(_heldAssets(candidate)) == jsonEncode(_heldAssets(before));
       final coreLeft = _coreServersChanged(
@@ -999,8 +1013,10 @@ extension _ProxyCatalog on DesktopProxy {
           _coreNodes.values.any(
             (id) =>
                 id != candidate.selected &&
-                beforeSemantics[id]?.compiled !=
-                    candidateSemantics[id]?.compiled,
+                (beforeSemantics.containsKey(id) !=
+                        candidateSemantics.containsKey(id) ||
+                    beforeSemantics[id]?.compiled !=
+                        candidateSemantics[id]?.compiled),
           );
       var restart =
           (wasConnected || forceRestart) &&
@@ -1102,6 +1118,36 @@ extension _ProxyCatalog on DesktopProxy {
         }
         throw desktopError('assets_missing');
       }
+      // Write a crash-safe refresh/mutation journal while keeping committed
+      // intact before the running tunnel changes, so a failure from there to
+      // the save below leaves the prior state recoverable. A change that leaves
+      // the tunnel alone is one atomic save.
+      if (restart ||
+          wasConnected &&
+              _runningMember(candidate, selection?['id']) != null) {
+        final Object pendingJournal = journalKind != null || candidate.isV2
+            ? <String, Object?>{
+                'kind':
+                    journalKind ??
+                    (subscriptionRefresh ? 'subscription_refresh' : 'mutation'),
+                'fromRevision': before.revision,
+                'targetRevision': candidate.revision,
+                if (journalSubscriptionId != null)
+                  'subscriptionId': journalSubscriptionId,
+                if (automatic) 'automatic': true,
+                'candidateDigest': sha256
+                    .convert(utf8.encode(jsonEncode(candidate.data)))
+                    .toString(),
+              }
+            : true;
+        await _save({
+          'version': 1,
+          'committed': before.data,
+          'pending': pendingJournal,
+        });
+        checkpoint = true;
+        _checkGeneration(generation);
+      }
       // A choice in a running group goes to the core alone: no reload, no restart. The core refuses it when the session,
       // the revision or the group is not what the caller read.
       if (selection != null) {
@@ -1157,6 +1203,8 @@ extension _ProxyCatalog on DesktopProxy {
           });
       }
       if (restart) {
+        await _interruptManualProbes();
+        _checkGeneration(generation);
         // Another tunnel follows: the core keeps the kill switch in
         // place between the two.
         final hold =
@@ -1248,9 +1296,17 @@ extension _ProxyCatalog on DesktopProxy {
         _runningPolicyRevision = candidate.revision;
         _runningSnapshotDiverged = false;
       }
-      await _save({'version': 1, 'committed': candidate.data});
+      await _save(
+        {'version': 1, 'committed': candidate.data},
+        stamp: stamp,
+        unsettled: () => checkpoint = true,
+      );
+      // A sleep or a Disconnect meanwhile cancels the change: the store then
+      // gets back what the app goes on with.
+      checkpoint = true;
       _checkGeneration(generation);
       _catalog = candidate;
+      _compiledStamp = stamp;
       // A server that left may come back under another route or DNS, with the
       // revision it had: a test must not dial what it dialed before.
       _probeTargets.removeWhere((id, _) => !candidateSemantics.containsKey(id));
@@ -1304,7 +1360,7 @@ extension _ProxyCatalog on DesktopProxy {
         if (policyNotice != null) policyNotice,
       ];
       _listener?.call(notices.isEmpty ? null : notices.join('\n'));
-      return _currentResult(result, candidate);
+      return {...result, ...?reply?.call(candidate)};
     } on Object catch (error) {
       // The core has a choice that was not saved: it gets the old one back, or the rollback restarts the tunnel.
       if (livePolicySwitch case final live?) {
@@ -1321,6 +1377,7 @@ extension _ProxyCatalog on DesktopProxy {
       if (checkpoint) {
         // The way back to the old server, through the tunnel that runs.
         var back = false;
+        if (runtimeChanged) await _interruptManualProbes();
         if (runtimeChanged &&
             wasConnected &&
             generation == _generation &&
@@ -1408,24 +1465,102 @@ extension _ProxyCatalog on DesktopProxy {
     }
   }
 
-  CatalogMap _currentResult(CatalogMap result, DesktopCatalog catalog) => {
-    ...result,
-    if (result['subscriptions'] is Map) 'subscriptions': catalog.snapshot(),
-    if (result['subscriptions'] is List) ...catalog.snapshot(),
-    if (result.containsKey('profiles')) ...catalog.routingSnapshot(),
-  };
-
-  // By server ID. Compiles, on a worker, only what no earlier pass compiled
-  // from the same inputs.
-  Future<Map<String, _Semantics>> _semantics(DesktopCatalog catalog) async {
+  // What the servers of [before], the catalog in use, and [candidate] compile
+  // to, by server ID. A worker compiles those that are new or whose inputs
+  // changed, and those in [checked], unless an earlier pass had the same
+  // inputs. The others were compiled when they came: by this run, or by an
+  // earlier one of the same app when the store's stamp says so. Without that
+  // the first pass compiles them all, so a stored server that this app refuses
+  // still fails it. [_Semantics.compiled] of one left out is null in both, as
+  // the same inputs compile to the same config. From then on the stamp in use
+  // is that of [before].
+  Future<
+    ({
+      Map<String, _Semantics> beforeSemantics,
+      Map<String, _Semantics> candidateSemantics,
+    })
+  >
+  _semantics(
+    DesktopCatalog before,
+    DesktopCatalog candidate, {
+    Set<String> checked = const {},
+  }) async {
     final pass = ++_semanticsPass;
-    final shared = Map<CatalogMap, String>.identity();
-    final nodes = <String, _Semantics>{}, missing = <String>{};
+    final was = _compileTexts(before, pass),
+        now = _compileTexts(candidate, pass);
+    final stamp = _allCompiled ? _compiledStamp : _stampOf(was);
+    final known = _allCompiled || stamp != null && stamp == _compiledStamp;
+    final changed = {
+      for (final MapEntry(key: id, value: node) in now.entries)
+        if (!node.reads(was[id])) id,
+    };
+    await _digest(before, was, known ? changed : {...was.keys}, pass);
+    _allCompiled = true;
+    _compiledStamp = stamp;
+    await _digest(
+      candidate,
+      now,
+      known ? changed.union(checked) : {...now.keys},
+      pass,
+    );
+    if (known)
+      for (final id in checked.difference(changed))
+        was[id]?.compiled = now[id]?.compiled;
+    // An edit compares the catalog before it with the one after it.
+    _compiledMemo.removeWhere((_, entries) {
+      entries.removeWhere((_, entry) => entry.pass < pass - 1);
+      return entries.isEmpty;
+    });
+    return (beforeSemantics: was, candidateSemantics: now);
+  }
+
+  // The stamp of the servers in [now], given those of the catalog in use,
+  // whose stamp holds when nothing in it changed, their order included.
+  String? _stampAfter(
+    Map<String, _Semantics> was,
+    Map<String, _Semantics> now,
+  ) {
+    final before = was.entries.iterator;
+    return was.length == now.length &&
+            now.entries.every(
+              (node) =>
+                  before.moveNext() &&
+                  before.current.key == node.key &&
+                  before.current.value.assetRevision ==
+                      node.value.assetRevision &&
+                  node.value.reads(before.current.value),
+            )
+        ? _compiledStamp
+        : _stampOf(now);
+  }
+
+  // One digest of everything the servers in [nodes] compile from and of the
+  // programs that compile them; null when those cannot be told apart.
+  String? _stampOf(Map<String, _Semantics> nodes) {
+    final compiler = _compiler;
+    if (compiler == null) return null;
+    final shared = <String, String>{};
+    final text = StringBuffer(jsonEncode(compiler));
+    for (final node in nodes.values)
+      text
+        ..write('\n')
+        ..write(DesktopCatalog.configDigest(node.config))
+        ..write(
+          shared[node.memo] ??= sha256.convert(utf8.encode(node.memo)).toString(),
+        )
+        ..write(jsonEncode(node.assetRevision))
+        // What kept it from compiling.
+        ..write(node.shared.isEmpty ? node.compiled : '');
+    return sha256.convert(utf8.encode('$text')).toString();
+  }
+
+  Map<String, _Semantics> _compileTexts(DesktopCatalog catalog, int pass) {
+    final nodes = <String, _Semantics>{};
+    final shared = Map<Object, String>.identity();
     for (final input in DesktopProxy._compileInputs(catalog)) {
-      final id = input.node['id']! as String;
-      final node = nodes[id] = _Semantics(
+      final node = nodes[input.node['id']! as String] = _Semantics(
         input.node['config'],
-        jsonEncode(input.node['config']),
+        DesktopCatalog.configText(input.node['config']),
         input.context == null
             ? ''
             : shared[input.context!] ??= jsonEncode(input.context),
@@ -1433,41 +1568,45 @@ extension _ProxyCatalog on DesktopProxy {
         dependencyKey: input.dependencyKey,
       )..compiled = input.error;
       if (input.context == null) continue;
-      final memoShared = node.dependencyKey.isEmpty
-          ? node.shared
-          : '${node.shared}\n${node.dependencyKey}';
-      final known = (_compiledMemo[memoShared] ??= {})[node.key];
+      final known = _compiledMemo[node.memo]?[node.key];
       known?.pass = pass;
       node.compiled = known?.digest;
-      if (known == null) missing.add(id);
     }
-    if (missing.isNotEmpty) {
-      final digests = _domainIO != null
-          ? Map<String, String>.from(
-              await _domainIO('digests', {
-                'catalog': catalog.data,
-                'nodeIds': missing.toList(),
-              }),
-            )
-          : await DesktopProxy._digestsOff(
-              domainPath,
-              catalog.compileSource,
-              missing,
-            );
-      for (final MapEntry(key: id, value: digest) in digests.entries) {
-        final node = nodes[id]!..compiled = digest;
-        final memoShared = node.dependencyKey.isEmpty
-            ? node.shared
-            : '${node.shared}\n${node.dependencyKey}';
-        (_compiledMemo[memoShared] ??= {})[node.key] = _Compiled(digest, pass);
-      }
-    }
-    // An edit compares the catalog before it with the one after it.
-    _compiledMemo.removeWhere((_, entries) {
-      entries.removeWhere((_, entry) => entry.pass < pass - 1);
-      return entries.isEmpty;
-    });
     return nodes;
+  }
+
+  Future<void> _digest(
+    DesktopCatalog catalog,
+    Map<String, _Semantics> nodes,
+    Set<String> ids,
+    int pass,
+  ) async {
+    final missing = <String>{};
+    for (final id in ids) {
+      final node = nodes[id];
+      if (node == null || node.compiled != null || node.shared.isEmpty)
+        continue;
+      // The pass over the other catalog may have it by now.
+      node.compiled = _compiledMemo[node.memo]?[node.key]?.digest;
+      if (node.compiled == null) missing.add(id);
+    }
+    if (missing.isEmpty) return;
+    final digests = _domainIO != null
+        ? Map<String, String>.from(
+            await _domainIO('digests', {
+              'catalog': catalog.data,
+              'nodeIds': missing.toList(),
+            }),
+          )
+        : await DesktopProxy._digestsOff(
+            domainPath,
+            catalog.compileSource,
+            missing,
+          );
+    for (final MapEntry(key: id, value: digest) in digests.entries) {
+      final node = nodes[id]!..compiled = digest;
+      (_compiledMemo[node.memo] ??= {})[node.key] = _Compiled(digest, pass);
+    }
   }
 
   // Whether the selected server now compiles to another config. A digest
@@ -1762,6 +1901,16 @@ extension _ProxyCatalog on DesktopProxy {
         : null;
   }
 
+  // The slot that the running tunnel has for the member chosen in the group
+  // [id] of [catalog], if the tunnel uses that group and it can be chosen in.
+  int? _runningMember(DesktopCatalog catalog, Object? id) {
+    final group = _runningPolicySlotMap[id];
+    if (group == null || group.strategy != 'select') return null;
+    return group.memberSlots[catalog.policyGroups
+        .where((group) => group['id'] == id)
+        .firstOrNull?['selectedMemberId']];
+  }
+
   /// Gives the running group of [selection] the member chosen in [candidate]; null when this tunnel has no such group
   /// or member.
   Future<({int group, int member, CatalogMap? undo})?> _switchPolicyMember(
@@ -1771,12 +1920,9 @@ extension _ProxyCatalog on DesktopProxy {
   ) async {
     final id = selection['id']! as String;
     final group = _runningPolicySlotMap[id];
-    int? chosen(DesktopCatalog catalog) =>
-        group?.memberSlots[catalog.policyGroups
-            .where((group) => group['id'] == id)
-            .firstOrNull?['selectedMemberId']];
-    final member = chosen(candidate), previous = chosen(before);
-    if (group == null || group.strategy != 'select' || member == null) {
+    final member = _runningMember(candidate, id),
+        previous = _runningMember(before, id);
+    if (group == null || member == null) {
       if (selection['expectedGroupGeneration'] == null) return null;
       throw desktopError('policy_revision_conflict');
     }
@@ -1876,16 +2022,18 @@ extension _ProxyCatalog on DesktopProxy {
       (await _compileTunnel(catalog, node)).raw;
 
   // A tunnel's config: with [backups] behind the server, and what the
-  // compiler made of them.
+  // compiler made of them. A [probe]'s goes to the server past every rule.
   Future<_CompiledTunnel> _compileTunnel(
     DesktopCatalog catalog,
     CatalogMap node, [
     List<String> backups = const [],
+    bool probe = false,
   ]) async {
     final reply = _domainIO != null
         ? await _domainIO(backups.isEmpty ? 'compileProfile' : 'compileTunnel', {
             'nodeId': node['id']! as String,
             if (backups.isNotEmpty) 'backups': backups,
+            if (probe) 'probe': true,
             'catalog': catalog.data,
           })
         : await DesktopProxy._compileTunnelOff(
@@ -1893,6 +2041,7 @@ extension _ProxyCatalog on DesktopProxy {
             catalog.compileSource,
             node['id']! as String,
             backups,
+            probe,
           );
     if (_domainIO != null && _nodeHasActivePolicy(catalog, node)) {
       assertPolicyVersion(reply);

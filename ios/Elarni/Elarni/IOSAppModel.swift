@@ -94,6 +94,10 @@ final class IOSAppModel {
   @ObservationIgnored private var remindersTask: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
+  /// Answers of the running test of many servers that are not in the catalog yet, for at most a second: a save writes
+  /// the whole catalog.
+  @ObservationIgnored private var unsavedAnswers: [(nodeID: String, revision: String, at: Date)] = []
+  @ObservationIgnored private var answersTimer: Task<Void, Never>?
   @ObservationIgnored let probeStarts = ProbeStartSpacing()
   @ObservationIgnored var probeNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   @ObservationIgnored var probeSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
@@ -649,6 +653,7 @@ final class IOSAppModel {
     maintenance?.cancel(); maintenance = nil
     trafficTask?.cancel(); trafficTask = nil; traffic.reset()
     guard active else {
+      try? saveAnswers()
       refreshAllStopped = true
       store?.cancelRefreshes(); store?.routing.cancelManagedRefreshes(); probeTask?.cancel()
       commands.invalidateAutomatic()
@@ -1938,7 +1943,8 @@ final class IOSAppModel {
                       preference: preference, port: effectiveSettings.socksPort, settings: effectiveSettings)
     }
     let choices = try store.choices(nodeID: nodeID)
-    let plan = TunnelPlan(schemaVersion: policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion, secretRef: ref, socksPort: UInt16(effectiveSettings.socksPort), mtu: 1500,
+    let plan = TunnelPlan(schemaVersion: policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion, secretRef: ref, socksPort: UInt16(effectiveSettings.socksPort),
+      mtu: TunnelPlan.mtu(running: vpn.active ? vpn.savedPlan : nil),
       dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: effectiveSettings.includedRoutes, excludedRoutes: effectiveSettings.effectiveExcludedRoutes), controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: policy?.routes.name ?? routes?.name, routingDigest: policy?.routes.digest ?? routes?.digest,
@@ -2001,7 +2007,7 @@ final class IOSAppModel {
     let effective = preference ?? (!profile || effectiveSettings.profilePreferredIP == "inherit" ? nil : effectiveSettings.profilePreferredIP)
     if let effective { runtime["preferredIp"] = effective }
     if let ref = effectiveSettings.inboundCredentialRef, effectiveSettings.inboundAuthEnabled { runtime["inboundAuth"] = try (credentials ?? catalog().inboundCredentials)(ref) }
-    if probe { runtime["httpInboundEnabled"] = false; runtime["allowLan"] = false; runtime.removeValue(forKey: "inboundAuth") }
+    if probe { runtime["httpInboundEnabled"] = false; runtime["allowLan"] = false; runtime["probe"] = true; runtime.removeValue(forKey: "inboundAuth") }
     var payload: [String: Any] = [profile ? "profile" : "outbound": config, "socksPort": port, "runtime": runtime, "packetBackend": "nativeTun2Proxy"]
     if let routes { payload["routes"] = routes }
     else if !profile { payload["routes"] = ["rules": [], "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"] }
@@ -3405,6 +3411,9 @@ final class IOSAppModel {
     }
   }
 
+  /// How many tests hold a place. The core admits three times as many proxy tests at once (`maxConcurrentProbes`).
+  private static let testPlaces = 32
+
   func testServers(_ values: [ServerNode]) {
     guard probeTask == nil, !probeQuarantined else { return }
     let eligible = values.filter { $0.format != "telegram" }
@@ -3418,9 +3427,10 @@ final class IOSAppModel {
         let mode = self.preferences.probeMode
         let intentRevision = self.commands.revision
         self.testingIDs = Set(eligible.map(\.id))
+        defer { do { try self.saveAnswers() } catch { self.show(error) } }
         enum BulkProbeEvent {
           case result(String, ProbeResult)
-          case laneReady
+          case startNext(Double)
         }
         try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
           let pacingStore = try? self.catalog()
@@ -3428,14 +3438,17 @@ final class IOSAppModel {
             self.pacingKeys(for: $0, in: pacingStore, handshake: !["tcp", "icmp"].contains(mode))
           }
           var keys: [String: Set<String>] = [:]
-          var running = 0
-          var waiting = false
+          // A server that does not answer keeps its place for a second, not for its whole timeout: the test goes on
+          // beside the next ones. A ping blocks a thread of the system's shared pool, which has about 64.
+          let testsAtOnce = mode == "icmp" ? Self.testPlaces : 3 * Self.testPlaces
+          var places: [String: Double] = [:]
+          var wake = Double.infinity
           func enqueue(_ node: ServerNode) {
             group.addTask { @MainActor in
               try Task.checkCancellation()
               let result: ProbeResult
               do {
-                let delay = try await self.probe(node, mode: mode)
+                let delay = try await self.measure(node, mode: mode, together: true).delay
                 result = ProbeResult(milliseconds: delay, status: "Passed", revision: node.revision, date: Date(), mode: mode)
               } catch is CancellationError { throw CancellationError() }
               catch AutomationFailure.staleContext { throw AutomationFailure.staleContext }
@@ -3450,32 +3463,39 @@ final class IOSAppModel {
           }
           @MainActor func fill() {
             let now = ProcessInfo.processInfo.systemUptime
-            while running < 32, let (key, node) = lanes.next(at: now) {
-              keys[node.id] = key; running += 1; enqueue(node)
+            var held = places.values.filter { $0 > now }.count
+            while held < Self.testPlaces, keys.count < testsAtOnce, let (key, node) = lanes.next(at: now) {
+              keys[node.id] = key; places[node.id] = now + 1; held += 1; enqueue(node)
             }
-            if running < 32, !waiting, let next = lanes.nextStart() {
-              waiting = true
-              group.addTask {
-                try await Task.sleep(for: .seconds(max(0, next - ProcessInfo.processInfo.systemUptime)))
-                return .laneReady
-              }
+            guard keys.count < testsAtOnce else { return }
+            // Nothing starts before a place is free: a wake no later than that needs no look at the whole queue.
+            let free = held < Self.testPlaces ? now : places.values.filter { $0 > now }.min() ?? now
+            guard free < wake, let lane = lanes.nextStart() else { return }
+            let next = max(lane, free)
+            guard next < wake else { return }
+            wake = next
+            group.addTask {
+              try await Task.sleep(for: .seconds(max(0, next - ProcessInfo.processInfo.systemUptime)))
+              return .startNext(next)
             }
           }
           fill()
           while let event = try await group.next() {
             try Task.checkCancellation()
-            guard case let .result(id, result) = event else {
-              waiting = false
+            if case let .startNext(time) = event {
+              if time == wake { wake = .infinity }
               fill()
               continue
             }
+            guard case let .result(id, result) = event else { continue }
             guard self.commands.revision == intentRevision,
                   self.nodes.first(where: { $0.id == id })?.revision == result.revision else { throw AutomationFailure.staleContext }
             self.probes[id] = result
             self.testingIDs.remove(id)
             if let key = keys.removeValue(forKey: id) { lanes.finish(key) }
-            running -= 1
+            places[id] = nil
             fill()
+            if keys.isEmpty, lanes.nextStart() == nil { group.cancelAll(); break }
           }
         }
         self.lastCheck = Date()
@@ -3506,6 +3526,14 @@ final class IOSAppModel {
       }
       if !checked { exitFailures.insert(node.id) }
     }
+  }
+
+  /// Saves the answers a test holds. One that cannot be saved is tried again with the next ones.
+  private func saveAnswers() throws {
+    answersTimer?.cancel(); answersTimer = nil
+    guard !unsavedAnswers.isEmpty else { return }
+    try catalog().recordSuccesses(unsavedAnswers)
+    unsavedAnswers = []
   }
 
   func cancelTests() { probeTask?.cancel() }
@@ -3585,7 +3613,7 @@ final class IOSAppModel {
   }
 
   private func measure(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil, expectedPlan: Data? = nil,
-                       trace: Bool = false, samples: Int? = nil, deadline: Double? = nil, space: Bool = false,
+                       trace: Bool = false, samples: Int? = nil, deadline: Double? = nil, space: Bool = false, together: Bool = false,
                        validate: (() throws -> Void)? = nil) async throws -> (delay: Int, exit: [String: Any]?, delays: [Double]) {
     let store = try catalog()
     let revision = try store.configurationRevision(nodeID: node.id)
@@ -3627,7 +3655,20 @@ final class IOSAppModel {
     }
     try Task.checkCancellation()
     guard commands.revision == intentRevision, try store.configurationRevision(nodeID: node.id) == revision else { throw AutomationFailure.staleContext }
-    if !["tcp", "icmp"].contains(mode) { try store.recordSuccess(nodeID: node.id, revision: revision) }
+    if !["tcp", "icmp"].contains(mode) {
+      if together {
+        unsavedAnswers.append((node.id, revision, Date()))
+        if answersTimer == nil {
+          answersTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            try? self?.saveAnswers()
+          }
+        }
+      } else {
+        try store.recordSuccess(nodeID: node.id, revision: revision)
+        unsavedAnswers.removeAll { $0.nodeID == node.id }
+      }
+    }
     return (delay, exit, delays)
   }
 

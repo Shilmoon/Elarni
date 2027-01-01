@@ -1117,11 +1117,15 @@ extension TunnelMethodChannel {
         planSettings[hostOnly] = nil
       }
     }
+    let runningPlan = manager.flatMap { manager -> Data? in
+      guard ![.disconnected, .invalid].contains(manager.connection.status) else { return nil }
+      return (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    }
     var plan: [String: Any] = [
       "schemaVersion": policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion,
       "secretRef": secretRef,
       "socksPort": baseSettings.socksPort,
-      "mtu": 1_500,
+      "mtu": TunnelPlan.mtu(running: runningPlan),
       "dnsServers": settings.routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"],
       "controlledRoutes": [],
       "staticHosts": [:],

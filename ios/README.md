@@ -86,4 +86,6 @@ The app and packet tunnel need the App Group and Network Extension
 - A new install's local proxy listeners require a generated login; set your own
   in Settings › Connection › Inbound credentials. Settings saved before keep their choice.
 - The packet tunnel targets a 30 MiB Go heap while its core starts and 40 MiB while it runs.
+- While less than 8 of the 50 MiB that iOS allows the packet tunnel are left, the core resets the app connections that have been
+  idle longest, at least a minute. An app sees a server that closed an idle connection. Below 4 MiB, used ones follow.
 - Backups carry servers, credentials and routing, not app settings.

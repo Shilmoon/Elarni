@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -24,7 +25,18 @@ type FlowRoute struct {
 	ownership FlowOwnership
 	hasOwner  bool
 	resolved  atomic.Pointer[net.Address]
-	shared    atomic.Bool
+	peers     []FlowPeer
+}
+
+// FlowPeer is another peer than the first that may ride a connection, by what the rules were told of it: a change of
+// the rules asks them the same again.
+type FlowPeer struct {
+	Original, Target, RouteTarget net.Destination
+	Protocol                      string
+	// Resolved are the addresses that the rules looked up for the target's name.
+	Resolved []net.IP
+	// Pinned is what the peer was routed by (Pinner).
+	Pinned any
 }
 
 func NewFlowRoute() *FlowRoute {
@@ -99,11 +111,31 @@ func (f *FlowRoute) Resolved() net.Address {
 	return nil
 }
 
-// Share notes that another peer than the first may ride the connection, by the same route.
-func (f *FlowRoute) Share() { f.shared.Store(true) }
+// Join notes that peer may ride the connection, by the same route.
+func (f *FlowRoute) Join(peer FlowPeer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.peers = append(f.peers, peer)
+}
 
-// Shared reports whether the connection's first decision does not tell the route of all it carries.
-func (f *FlowRoute) Shared() bool { return f.shared.Load() }
+// Leave takes back the last Join of the peer the app calls original, which does not ride the connection after all.
+func (f *FlowRoute) Leave(original net.Destination) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.peers) - 1; i >= 0; i-- {
+		if f.peers[i].Original == original {
+			f.peers = slices.Delete(f.peers, i, i+1)
+			return
+		}
+	}
+}
+
+// Peers returns the peers that joined.
+func (f *FlowRoute) Peers() []FlowPeer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.peers)
+}
 
 type flowRouteKey struct{}
 

@@ -16,22 +16,79 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Direct TCP and ICMP tests of servers that share a TLS name no longer wait for each other: such a test does not send the name. 300
   servers with one name are tested in seconds instead of two and a half minutes, also at launch. Tests of one address, and all
   proxy tests, stay 0.5 s apart. iPhone and Mac: a server saved before needs one refresh of its subscription first.
+- Windows: the first VPN connection after the app starts is ready about a third sooner, also right after the computer started.
+- Windows and Linux: a proxy test of many servers starts one core process for all of them instead of one for each server.
+- Windows, macOS and Linux: renaming a server, or another change that leaves the servers under test as they are, no longer ends a
+  running test of many servers. A server the change does alter is tested again.
+- Windows, macOS and Linux: testing many servers no longer waits long for dead ones. A server that has not answered after a second gives its
+  place to the next one and still gets its whole time. On a Mac this holds for Direct TCP tests.
 - Windows and Linux: testing many servers is much faster and no longer makes the window stutter. Each server used to be prepared with a
   copy of all the others.
 - A change of a routing profile, or of a setting that every server uses, is saved sooner with many servers or long rule lists, as is
   the first change after a start: Elarni compiles the shared rules once, not once for each server.
 - Windows and Linux: a change of routing rules while connected no longer rebuilds the VPN. Connections whose route stays the same go
-  on, and only those that the new rules send elsewhere or block are closed. Android closes those too now.
+  on, and only those that the new rules send elsewhere or block are closed. Android closes those too now. A call, game or torrent
+  that talks to several addresses from one socket goes on as well, unless the new rules move one of them.
 - Windows, macOS and Linux: Elarni stays quick with hundreds or thousands of servers. Changes no longer take longer on a long
   Subscriptions page, a far jump in Home's long server list holds the window for much less time, and server groups that did not
   change no longer redraw the window every five seconds.
+- Windows and Linux: choosing, renaming, marking or deleting a server, and changing a setting, take a third of the time with hundreds
+  of servers and a quarter with thousands. Such a change no longer works through every other server again.
+- Windows and Linux: after sleep or a long time off, all subscriptions, routing lists and geofiles that are due are updated one after
+  another in seconds, no longer one every 30 seconds. One that failed last time waits for the others. Each update also costs less.
+- Windows and Linux: the first change after a start is nearly as quick as the next ones. Elarni remembers that this version already checked the
+  saved servers, and checks them all again when the app, its settings, the rules or the servers are not the ones it checked.
+- Windows and Linux: an account can hold about 16,000 servers instead of about 8,000.
+- Windows, macOS and Linux: with monitoring on, new counters redraw only their own lines on Home, not the whole window every two seconds.
+- Windows, macOS and Linux: the routing editor stays quick with thousands of sites in a profile.
+- Windows, macOS and Linux: Per-app routing opens and answers at once with hundreds of apps in the list.
 - Android: with thousands of servers, choosing a server and every other small change take a fraction of the time and memory they took, and
   a change that does not fit the memory is refused instead of ending the app and its connection.
+- iPhone: "Test visible servers" is much faster with many servers in the proxy modes: Elarni no longer saves the whole server list after
+  each answer. What was measured is still kept when you leave the app in the middle.
+- Android: the first change after the app starts no longer checks every server again. With 3,000 servers it took seconds. Such a list also
+  opens sooner, and testing all servers no longer waits for the ones that do not answer.
 - iPhone: with 150 to 225 open connections the VPN no longer keeps the processor busy freeing memory. On an iPhone 17 Pro Max with 200
   open connections, 20 new ones per second and a download at 10 MB/s it uses half a CPU core instead of one and a half.
+- Linux: with per-app routing on, new connections open sooner and use less CPU while many programs run. Elarni remembers more of the
+  programs that opened connections, and looks for a new one among the programs of its user first.
+- iPhone: "Test visible servers" with TCP and proxy tests no longer waits for servers that do not answer: the others are tested
+  meanwhile, and each server still gets its full time.
+- iPhone and Mac: updating a subscription with hundreds of servers no longer stops the window for a moment.
+- iPhone and Mac: adding servers to a group with hundreds of them is faster.
+- Mac: while no server changed, the open window no longer reads the whole server list again every five seconds.
+- Connecting, changing rules while connected and proxy tests are faster with routing rules, most of all with many separate IP rules: with
+  2,000 of them a connection starts in less than 0.1 s instead of 4 s and more, and a changed rule applies as fast.
+- iPhone, iPad and Mac: downloads and uploads through the VPN take less processor time, since the tunnel now carries packets of up to
+  4,064 bytes instead of 1,500. A VPN that was connected during the update changes over at its next connect.
+- XHTTP servers on a path of 150 ms or more: several downloads that start together are up to 1.8 times as fast, most of all when the line
+  loses packets. They use a second connection to the server instead of sharing one. A call beside them can get more delay.
+- gRPC servers on a path of 150 ms or more: with two downloads running, those started after them are faster, and all together up to 1.7
+  times as fast. They use a second connection to the server, and at most a third, instead of sharing one. A call beside them can get
+  more delay.
+- iPhone, Android: each open connection takes less memory, so more of them fit before iOS ends the VPN. Windows, macOS and Linux use
+  less too.
+- Long lists of domains written into routing rules take a third of the memory they took, most noticeably on iPhone and Android, where
+  such a list left less room for open connections. The VPN also starts sooner with them.
+- iPhone: when the VPN is about to run out of the memory iOS allows it, it closes the connections that apps have not used for the
+  longest time. iOS used to end the VPN and every connection with it.
 
 ### Fixed
 
+- With server groups, an edit of the routing rules while connected closes the open connections that it sends elsewhere or blocks. They
+  used to stay on their old route.
+- Automatic server switching finds a working server sooner when several backups are down too: it no longer waits out each dead backup
+  before it asks the next one. With seven dead backups the traffic goes on after 14 seconds instead of 37. A server that still
+  answers, but too late, as over a slow line that loses packets, is asked once more before the traffic leaves it.
+- Automatic server switching leaves a dead TUIC, ShadowQUIC or WireGuard server about as soon as any other one. It noticed only
+  with its own check, up to 30 seconds later.
+- A server that automatic switching or a test while connected had reached first can connect again after its first connection is lost:
+  TUIC, WireGuard and AmneziaWG servers, and servers with port hopping or XDNS. They stayed dead until the next connect.
+- WireGuard and AmneziaWG: a connection whose traffic a provider or a router froze comes back on its own. It stayed dead until the
+  network changed.
+- Testing servers with a proxy test, on every platform: a routing profile that sends unlisted sites directly, or lists the address of the
+  test page as direct, no longer makes dead servers pass. The test goes through the server it tests. Only the test of the server you
+  are connected to still goes through the connection and its rules.
 - Windows, Linux: while connected, testing many servers no longer shows working servers as unavailable. Their tests waited for each
   other, 0.5 s apart, although they share no address and no name, or stood behind the tests of servers that do not answer.
 - Windows, Linux, Android, iPhone, iPad: Connect, choosing a server and every other change no longer wait while the app updates a
@@ -43,11 +100,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Pages open again within about 5 seconds when the connection to the server silently stops working while the server itself is fine,
   for example after a provider froze it or the server restarted. Hysteria2 and TUIC waited 30 seconds, XHTTP 16 and gRPC up to 16
   minutes. Downloads on the old connection are not cut.
+- ShadowQUIC: the same within about 5 seconds. It waited 30 seconds after a server restart, and pages did not open again at all while
+  the network dropped the old connection's packets.
 - macOS and iPhone: connecting with a routing profile that has rules for a chosen server or server group, in a version of Elarni that
   does not support them, ended with a general start error. Elarni now names the cause and the way out, as on the other platforms, and
   the message is clearer on all of them.
-- Android: Connect on untrusted Wi-Fi, launch at boot and the reconnect after an update leave another app's active VPN alone. They
-  used to end it, because Android runs one VPN at a time. Local Proxy mode starts as before.
+- Android: Connect on untrusted Wi-Fi, launch at boot and the reconnect after an update leave another app's active VPN alone, also one
+  that comes up in the same moment. They used to end it, because Android runs one VPN at a time. Local Proxy mode starts as before.
 
 ## 0.8.1 - 2026-12-26
 

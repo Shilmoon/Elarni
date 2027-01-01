@@ -1554,9 +1554,13 @@ extension _ProxyRuntime on DesktopProxy {
     });
     // UTF-8 takes at most three bytes for a UTF-16 unit, so only a request
     // that could be too large is encoded to be measured.
-    const limit = 16 * 1024 * 1024;
+    // The core takes and sends a whole catalog, and nothing else, over 16 MiB.
+    final limit = (method == 'saveCatalog' ? 48 : 16) * 1024 * 1024;
     if (request.length * 3 > limit && utf8.encode(request).length > limit)
-      throw desktopError('request_too_large');
+      throw desktopError(
+        method == 'saveCatalog' ? 'catalog_limit' : 'request_too_large',
+      );
+    final replyLimit = (method == 'loadCatalog' ? 48 : 16) * 1024 * 1024;
     final runtime = {'runXrayFromJson', 'runVPN'}.contains(method),
         lease = method == 'acquireCatalog',
         storage = {
@@ -1576,6 +1580,8 @@ extension _ProxyRuntime on DesktopProxy {
         ? _lease!
         : reused
         ? _vpnSession!
+        : runtime
+        ? _takeSpare() ?? _startProcess(corePath)
         : _startProcess(corePath);
     if (session) _vpnSession = launch;
     if (runtime) _process = launch;
@@ -1597,7 +1603,7 @@ extension _ProxyRuntime on DesktopProxy {
       unawaited(process.stderr.drain<void>().catchError((Object _) {}));
     void cancelProbe() => process.kill();
     if (cancellable) _workers.add(process);
-    if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
+    if (manualProbe != null) _manualProbeCancels[cancelProbe] = manualProbe;
     var running = true;
     unawaited(
       interrupt?.then((_) {
@@ -1645,7 +1651,7 @@ extension _ProxyRuntime on DesktopProxy {
       // Awake time: a connect that straddles a sleep must not run out at resume.
       final response = awakeTimeout(
         lease || leased
-            ? _readLine(_leaseOutput!)
+            ? _readLine(_leaseOutput!, replyLimit)
             : reused
             ? () {
                 final completer = Completer<CatalogMap>();
@@ -1659,7 +1665,7 @@ extension _ProxyRuntime on DesktopProxy {
               }()
             : runtime
             ? _readRuntimeResponse(process, session: session)
-            : _readResponse(process),
+            : _readResponse(process, replyLimit),
         timeout ??
             (method == 'fetchSubscription' ||
                     method == 'subscriptionAccountInfo'
@@ -1736,27 +1742,53 @@ extension _ProxyRuntime on DesktopProxy {
     }
   }
 
+  // The first connect after the app's start finds its core running, with its own
+  // program hashed (whileIdle in the core). It runs with the user's own rights and
+  // does nothing until it gets a request. One that ended is not used.
+  void _keepSpare() {
+    final launch = _spare = _startProcess(corePath);
+    void forget() {
+      if (_spare == launch) _spare = null;
+    }
+
+    unawaited(
+      launch.then<void>((process) async {
+        await process.exitCode;
+        forget();
+      }).catchError((Object _) => forget()),
+    );
+  }
+
+  Future<Process>? _takeSpare() {
+    final spare = _spare;
+    _spare = null;
+    return spare;
+  }
+
   void _detachLease(Future<Process> launch) {
     if (_lease != launch) return;
     _lease = null;
     _leaseOutput = null;
   }
 
-  Future<CatalogMap> _readResponse(Process process) async {
+  Future<CatalogMap> _readResponse(Process process, int limit) async {
     final output = StreamIterator(process.stdout);
     try {
-      return await _readLine(output);
+      return await _readLine(output, limit);
     } finally {
       await output.cancel();
     }
   }
 
   // The core sends nothing after a reply until the next request.
-  Future<CatalogMap> _readLine(StreamIterator<List<int>> output) async {
+  Future<CatalogMap> _readLine(
+    StreamIterator<List<int>> output,
+    int limit,
+  ) async {
     final bytes = BytesBuilder(copy: false);
     while (await output.moveNext()) {
       final chunk = output.current;
-      if (bytes.length + chunk.length > 16 * 1024 * 1024 + 1)
+      if (bytes.length + chunk.length > limit + 1)
         throw desktopError('operation_failed');
       final end = chunk.indexOf(10);
       bytes.add(end < 0 ? chunk : chunk.sublist(0, end));
@@ -2319,6 +2351,7 @@ String desktopFailureCode(
     'storage_unavailable',
     'storage_conflict',
     'invalid_catalog',
+    'catalog_limit',
     'invalid_configuration',
     'unsupported_profile',
     'policy_group_import_disabled',

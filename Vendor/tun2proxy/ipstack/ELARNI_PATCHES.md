@@ -95,9 +95,9 @@ Local device repair (`src/lib.rs`, test in `src/stream/tcp_tests.rs`): packets g
 to the device from their own task over `tokio::io::split`, so a device write
 waiting for room (the packet bridge's full output queue) no longer stops the
 stack reading its input, which the bridge then dropped. While that write waits, UDP and
-ICMP packets beyond 1024 queued are dropped like a full TUN queue drops them,
-since their senders never wait and a tunnel that stopped reading grew the queue
-without bound; TCP packets stay queued, bounded by each connection's window.
+ICMP packets beyond 1024 queued, or 1,536,000 bytes of them, are dropped like a full
+TUN queue drops them, since their senders never wait and a tunnel that stopped reading
+grew the queue without bound; TCP packets stay queued, bounded by each connection's window.
 A device read that reaches EOF or fails ends the stack, so `accept` returns
 `AcceptError` and its user learns the device is gone; EOF used to be parsed as an
 empty packet on every turn of the loop, and a read error only skipped reads until
@@ -118,7 +118,15 @@ packet builder, so there is one builder. `IpStackUdpStream::recv_datagram`
 returns `Ok(Some(0))` for zero-length UDP datagrams and `Ok(None)` only when
 the stream closes, so empty keepalives are relayed instead of ending the stream.
 
+An idle `IpStackTcpStream` keeps no segment that its reader has read to the end
+(`poll_read`, `src/stream/tcp.rs`).
+
 `TcpConfig.close_wait_timeout` is removed: nothing read it.
 
 `Cargo.toml` asks for etherparse 0.20.4 or newer, the first release with the fix
 for RUSTSEC-2026-0596, so a regenerated or updated lockfile cannot pick 0.20.3.
+
+`Tcb::collect_timed_out_inflight_packets` (`src/stream/tcb.rs`, test
+`one_clock_reading_decides_for_all_packets_in_flight` there) takes the time from
+its caller, which reads the clock once per received segment, and not at all when
+nothing is in flight; it read it again for every packet in flight.

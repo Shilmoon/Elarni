@@ -1130,9 +1130,10 @@ class PerAppRoutingEditor extends StatefulWidget {
   /// save bar then says what saving costs.
   final bool connected;
 
-  /// Puts the editor on a page that pins [saveBar], while there is one,
-  /// under its scrolling list, so it stays on screen at any scroll offset.
-  /// Without it the bar follows the editor's own content.
+  /// Puts the editor, a sliver that makes only the apps near the window, on a
+  /// page that pins [saveBar], while there is one, under its scrolling list,
+  /// so it stays on screen at any scroll offset. Without it the editor is a
+  /// box, and the bar follows its content.
   final Widget Function(Widget editor, Widget? saveBar)? pinnedLayout;
 
   /// The pinned save bar's padding, which lines its text up with the list.
@@ -1184,6 +1185,9 @@ class PerAppRoutingEditor extends StatefulWidget {
   @override
   State<PerAppRoutingEditor> createState() => _PerAppRoutingEditorState();
 }
+
+/// What a save does with an app of the selected-apps view.
+enum _RowState { added, kept, removed }
 
 class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   late final draft = widget.draft ?? PerAppRoutingDraft(widget.settings);
@@ -3088,20 +3092,26 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  Widget _selected() {
+  /// The selected-apps view: what is over its rows, each row, and what is
+  /// under them. Only the rows on screen are asked for.
+  ({Widget top, int count, Widget Function(int) row, Widget end}) _selected() {
     _ensureChecks();
     final saved = draft._saved;
     final (:kept, :added, :removed) = _changes();
-    int byName((String, _RoutingApp, bool) a, (String, _RoutingApp, bool) b) =>
-        a.$2.name.toLowerCase().compareTo(b.$2.name.toLowerCase());
+    int byName(
+      (String, _RoutingApp, _RowState) a,
+      (String, _RoutingApp, _RowState) b,
+    ) => a.$2.name.toLowerCase().compareTo(b.$2.name.toLowerCase());
     // The apps the draft adds first, then the rest, each by name; an app
     // taken off stays in its place until a save.
     final selectedApps = [
-      ...[for (final process in added) (process, _app(process), false)]
+      ...[for (final process in added) (process, _app(process), _RowState.added)]
         ..sort(byName),
       ...[
-        for (final process in kept.keys) (process, _app(process), false),
-        for (final process in removed) (process, _app(process), true),
+        for (final process in kept.keys)
+          (process, _app(process), _RowState.kept),
+        for (final process in removed)
+          (process, _app(process), _RowState.removed),
       ]..sort(byName),
     ];
     final (goodColor, goodBackground) = statusToneColors(
@@ -3284,11 +3294,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       'proxyOnly' => l10n.perAppOnlyHelp,
       _ => l10n.perAppOffHelp,
     };
-    return LayoutBuilder(
+    bool isNarrow(BuildContext context, BoxConstraints constraints) =>
+        constraints.maxWidth < 620 ||
+        MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+    final top = LayoutBuilder(
       builder: (context, constraints) {
-        final narrow =
-            constraints.maxWidth < 620 ||
-            MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+        final narrow = isNarrow(context, constraints);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -3380,84 +3391,97 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   ),
                 ),
               ),
-            for (final (process, app, gone) in selectedApps)
-              Opacity(
-                opacity: mode == 'off' ? 0.55 : 1,
-                child: Container(
-                  color: added.contains(process)
-                      ? _unsavedRow(context)
-                      : null,
-                  child: Column(
-                    children: [
-                      if (gone)
-                        removedRow(process, app)
-                      else
-                        appRow(process, app, narrow: narrow),
-                      const Divider(height: 1),
-                    ],
-                  ),
-                ),
-              ),
-            if (selections.isNotEmpty && mode != 'off')
-              ListTile(
-                key: const Key('per-app-other-apps'),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 4,
-                ),
-                title: Text(l10n.otherApps),
-                trailing: Text(
-                  mode == 'proxyOnly'
-                      ? l10n.targetDirect
-                      : l10n.targetFollowRouting,
-                ),
-              ),
-            if (_routesNarrowed) ...[
-              const SizedBox(height: 16),
-              Row(
-                key: const Key('per-app-routes-narrowed'),
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    CupertinoIcons.info,
-                    size: 16,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.perAppRoutesNarrowed,
-                          style: TextStyle(
-                            color: Theme.of(
-                              context,
-                            ).colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                        if (widget.onShowNetworkRoutes case final show?)
-                          TextButton.icon(
-                            key: const Key('per-app-open-network-routes'),
-                            style: elarniCompactButton(context),
-                            onPressed: show,
-                            icon: const Icon(
-                              CupertinoIcons.chevron_right,
-                              size: 14,
-                            ),
-                            iconAlignment: IconAlignment.end,
-                            label: Text(l10n.networkRoutes),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ],
           ],
         );
       },
     );
+    Widget row(int index) {
+      final (process, app, state) = selectedApps[index];
+      return Opacity(
+        opacity: mode == 'off' ? 0.55 : 1,
+        child: Container(
+          color: state == _RowState.added ? _unsavedRow(context) : null,
+          child: Column(
+            children: [
+              if (state == _RowState.removed)
+                removedRow(process, app)
+              else
+                LayoutBuilder(
+                  builder: (context, constraints) => appRow(
+                    process,
+                    app,
+                    narrow: isNarrow(context, constraints),
+                  ),
+                ),
+              const Divider(height: 1),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final end = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (selections.isNotEmpty && mode != 'off')
+          ListTile(
+            key: const Key('per-app-other-apps'),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 4,
+              vertical: 4,
+            ),
+            title: Text(l10n.otherApps),
+            trailing: Text(
+              mode == 'proxyOnly'
+                  ? l10n.targetDirect
+                  : l10n.targetFollowRouting,
+            ),
+          ),
+        if (_routesNarrowed) ...[
+          const SizedBox(height: 16),
+          Row(
+            key: const Key('per-app-routes-narrowed'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                CupertinoIcons.info,
+                size: 16,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      l10n.perAppRoutesNarrowed,
+                      style: TextStyle(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    if (widget.onShowNetworkRoutes case final show?)
+                      TextButton.icon(
+                        key: const Key('per-app-open-network-routes'),
+                        style: elarniCompactButton(context),
+                        onPressed: show,
+                        icon: const Icon(
+                          CupertinoIcons.chevron_right,
+                          size: 14,
+                        ),
+                        iconAlignment: IconAlignment.end,
+                        label: Text(l10n.networkRoutes),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+    return (top: top, count: selectedApps.length, row: row, end: end);
   }
 
   Widget _picker() {
@@ -3899,15 +3923,50 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     if (draft.dirty) _justSaved = false;
     final layout = widget.pinnedLayout;
     final bar = _barShown ? _saveBar(pinned: layout != null) : null;
+    final selected = view == _AppView.selected ? _selected() : null;
+    if (layout != null && selected != null) {
+      return layout(
+        FocusTraversalGroup(
+          child: SliverMainAxisGroup(
+            slivers: [
+              SliverToBoxAdapter(
+                child: ElarniTableRow(index: -1, child: selected.top),
+              ),
+              // What is under the rows is one more of them: it comes and goes
+              // with the end of the list. The page counts the editor as one
+              // item, whatever is on screen.
+              SliverList.builder(
+                addSemanticIndexes: false,
+                itemCount: selected.count + 1,
+                itemBuilder: (context, index) => ElarniTableRow(
+                  index: index,
+                  child: index < selected.count
+                      ? selected.row(index)
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [selected.end, _notice()],
+                        ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        bar,
+      );
+    }
     final editor = FocusTraversalGroup(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          switch (view) {
-            _AppView.selected => _selected(),
-            _AppView.picker => _picker(),
-            _AppView.connections => _connectionsView(),
-            _ => _tool(),
+          ...switch (view) {
+            _AppView.selected => [
+              selected!.top,
+              for (var i = 0; i < selected.count; i++) selected.row(i),
+              selected.end,
+            ],
+            _AppView.picker => [_picker()],
+            _AppView.connections => [_connectionsView()],
+            _ => [_tool()],
           },
           // Without a page to pin it, where Cancel and Save were.
           if (layout == null && bar != null)
@@ -3918,7 +3977,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         ],
       ),
     );
-    return layout == null ? editor : layout(editor, bar);
+    return layout == null
+        ? editor
+        : layout(SliverToBoxAdapter(child: editor), bar);
   }
 }
 

@@ -387,6 +387,14 @@ class EngineTest {
         assertEquals(expectedDigest, compiled.policyManifest!!.getString("configDigest"))
         assertFalse(compiled.config.objects("inbounds").single().getJSONObject("settings").has("autoSystemRoutingTable"))
 
+        // A test's core goes to the server past every rule, a tunnel's never.
+        assertFalse(req.getJSONObject("runtime").has("probe"))
+        expectFailureCode("asked") {
+            cat.compileTunnelWithPolicy("n1", emptyList(), null, allowPolicy = false, probe = true, settingsOverride = testSettings) { _, asked ->
+                assertTrue(asked.getJSONObject("runtime").getBoolean("probe")); throw AppFailure("asked")
+            }
+        }
+
         // Missing policyVersion or manifest in compiler response fails closed.
         expectFailureCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
             cat.compileTunnelWithPolicy("n1", emptyList(), null, settingsOverride = testSettings) { _, _ -> obj("configUtf8" to "{}") }
@@ -550,6 +558,37 @@ class EngineTest {
         controller.startCore("""{"outbounds":[{"tag":"proxy"}]}""", null, null, null, emptyList(), emptyList(), emptyList(), 1L, 30.0, online = true, doze = false)
         controller.reloadRouting("""{"outbounds":[{"tag":"proxy"}],"routing":{}}""", null, null, emptyList(), emptySet(), 35.0, online = true) { taken++ }
         assertEquals(2, taken)
+    }
+
+    // The memory ran out while the app read the core's answer: the core has the reload, and the reload back must be one it takes.
+    @Test fun aReloadWhoseAnswerDoesNotFitTheMemoryCanBeTakenBack() {
+        fun started(): Pair<FakePolicyBridge, Engine.PolicySessionController> {
+            val bridge = FakePolicyBridge()
+            val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+            val (config, manifest) = sampleCompiledManifest(1L)
+            controller.startCore(config, manifest, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+            return bridge to controller
+        }
+        fun Engine.PolicySessionController.reload(revision: Long, taken: () -> Unit = {}): JSONObject {
+            val (config, manifest) = sampleCompiledManifest(revision)
+            return reloadRouting(config, manifest, sampleSlotMap(revision), emptyList(), emptySet(), 10.0, online = true, taken = taken)!!
+        }
+        val (bridge, controller) = started()
+        var taken = 0
+        bridge.spoilStatus = { bridge.spoilStatus = {}; throw OutOfMemoryError("test") }
+        assertThrows(OutOfMemoryError::class.java) { controller.reload(2L) { taken++ } }
+        assertEquals("The core has it", 2L, bridge.revision); assertEquals(1, taken)
+        assertEquals(2L, controller.activeRevision)
+        assertFalse(controller.reload(3L).optBoolean("unknown"))
+        assertEquals(3L, bridge.revision)
+
+        // No memory to ask the core either: the caller still knows, and the refused reload back makes it start the core again.
+        val (full, other) = started()
+        full.spoilStatus = { throw OutOfMemoryError("test") }
+        assertThrows(OutOfMemoryError::class.java) { other.reload(2L) { taken++ } }
+        assertEquals(2, taken)
+        full.spoilStatus = {}
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { other.reload(3L) }
     }
 
     @Test fun atomicReloadRoutingPreservesLiveChoicesRollsBackOnFailureAndKeepsLegacyValid() {
@@ -984,8 +1023,10 @@ class EngineTest {
         var persistedCount = 0
         var failNextPersist = false
         var publishedSnapshot = controller.latestSnapshot!!.copy()
+        var restarts = 0
 
-        fun runSelect(memberId: String, requestId: String, expectedGen: Long): JSONObject {
+        fun runSelect(memberId: String, requestId: String, expectedGen: Long,
+                      select: (String, String, String, String, Long, Long) -> JSONObject = controller::selectPolicyMember): JSONObject {
             val outcome = Repository.applyLivePolicySelection(
                 currentCatalog = catalog,
                 groupId = "g-select",
@@ -995,12 +1036,14 @@ class EngineTest {
                 expectedRevision = 1L,
                 expectedGroupGeneration = expectedGen,
                 previousSnapshot = publishedSnapshot,
-                selectLive = controller::selectPolicyMember,
+                selectLive = select,
+                readLive = controller::readPolicyGroups,
                 persistCatalog = { next ->
                     if (failNextPersist) throw AppFailure("storage_unavailable")
                     persistedCount++
                     catalog = next
                 },
+                restartCore = { restarts++ },
                 validateCatalog = { PolicyRouting.validateCatalogV2(it) },
             )
             publishedSnapshot = outcome.publishedSnapshot
@@ -1038,6 +1081,53 @@ class EngineTest {
         assertEquals("Compensated replay must never persist", 2, persistedCount)
         assertEquals("Compensated replay must never mutate core", 0, bridge.activeMemberByGroup[0])
         expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) { runSelect("m-a", "req-3", 3L) }
+
+        // Step 5: the core took m-b and its answer did not fit the memory: the core goes back to m-a, and nothing is saved.
+        fun generation() = bridge.groupGenerations.getValue(0)
+        val before = generation()
+        bridge.spoilStatus = { bridge.spoilStatus = {}; throw OutOfMemoryError("test") }
+        expectFailureCode("input_too_large") { runSelect("m-b", "req-4", before) }
+        assertEquals("Chosen and taken back", before + 2, generation())
+        assertEquals(0, bridge.activeMemberByGroup[0]); assertEquals(2, persistedCount)
+
+        // Step 6: the memory ran out before the core had the choice: there is nothing to take back.
+        val requests = bridge.selectRequests.size
+        expectFailureCode("input_too_large") { runSelect("m-b", "req-5", generation(), select = { _, _, _, _, _, _ -> throw OutOfMemoryError("test") }) }
+        assertEquals(requests, bridge.selectRequests.size); assertEquals(before + 2, generation())
+
+        // Step 7: a refusal by the core asks nothing further.
+        val reads = bridge.readCount
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { runSelect("m-b", "req-6", 1L) }
+        assertEquals(reads, bridge.readCount)
+        assertEquals("None of these needed a new core", 0, restarts)
+
+        // Step 8: the choice is in the core and cannot be taken back: a new core starts with the saved catalog.
+        /** The restarts of a choice of m-b that fails with [code], from a core on m-a or, [blocked], on a group without a member. */
+        fun restartsOf(code: String, blocked: Boolean = false, select: (String, String, String, String, Long, Long) -> JSONObject = controller::selectPolicyMember): Int {
+            bridge.activeMemberByGroup[0] = 0; restarts = 0
+            val kept = catalog; val shown = publishedSnapshot
+            if (blocked) {
+                catalog = catalog.copy().also { it.policyGroup("g-select").remove("selectedMemberId") }
+                publishedSnapshot = shown.copy().also { it.objects("groups")[0].remove("activeMemberId") }
+            }
+            try { expectFailureCode(code) { runSelect("m-b", newId(), generation(), select) } } finally { catalog = kept; publishedSnapshot = shown; failNextPersist = false; bridge.spoilStatus = {} }
+            assertEquals("Nothing is saved", 2, persistedCount)
+            return restarts
+        }
+        val left = LinkedHashMap<String, Int>()
+        bridge.spoilStatus = { throw OutOfMemoryError("test") }
+        left["the memory is gone twice"] = restartsOf("input_too_large")
+        failNextPersist = true
+        left["the group had no member"] = restartsOf("storage_unavailable", blocked = true)
+        failNextPersist = true
+        left["the core refuses the way back"] = restartsOf("storage_unavailable") { group, member, request, session, revision, generation ->
+            if (member == "m-a") throw AppFailure("policy_member_unavailable")
+            controller.selectPolicyMember(group, member, request, session, revision, generation)
+        }
+        assertEquals(mapOf("the memory is gone twice" to 1, "the group had no member" to 1, "the core refuses the way back" to 1), left)
+        // Refused by the core, or never there: the core runs on, also with a group without a member.
+        assertEquals(0, restartsOf("policy_member_unavailable", blocked = true) { _, _, _, _, _, _ -> throw AppFailure("policy_member_unavailable") })
+        assertEquals(0, restartsOf("input_too_large", blocked = true) { _, _, _, _, _, _ -> throw OutOfMemoryError("test") })
     }
 
     @Test fun finding4_f3RecoveryExceptionNeverStallsInFlightAndRetriesAfterBackoff() {
@@ -1244,7 +1334,7 @@ class EngineTest {
         val liveness = LivenessCheck()
         liveness.checked("srv-1:rev1", ok = true, time = 10.0) // Server passed once (eligible for DeadCore restart on 2 failures).
         var measuredCalls = 0
-        for (code in listOf("probe_queue_timeout", "probe_busy", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")) {
+        for (code in listOf("probe_queue_timeout", "probe_busy", "probe_admission_failed", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")) {
             val attempt = spacedProbeAttempt<JSONObject>(
                 targets = listOf(obj("url" to "https://a.example/")),
                 keys = setOf("host:a"),
@@ -1277,8 +1367,8 @@ class EngineTest {
         // 2. Recovery health consumer: repeated scheduler refusals never increment automation.failures or trigger Recovery.
         val automation = Automation(JSONObject()).apply { intent = true; online = true }
         var healthMeasured = 0
-        for (idx in 0 until 5) {
-            val code = listOf("probe_queue_timeout", "probe_busy", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")[idx]
+        for (idx in 0 until 6) {
+            val code = listOf("probe_queue_timeout", "probe_busy", "probe_admission_failed", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")[idx]
             val attempt = spacedProbeAttempt(
                 targets = listOf(obj("url" to "https://a.example/")),
                 keys = setOf("host:a"),
@@ -2015,6 +2105,26 @@ class EngineTest {
         assertEquals(setOf("b"), tunnels.of(catalog(node("a", plain, "r2"), node("b", xdns, "r2"))))
         assertEquals(setOf("b", "c"), tunnels.of(catalog(node("a", plain, "r2"), node("b", xdns, "r2"), node("c", xdns))))
         assertEquals(5, reads.size)
+    }
+
+    // The domain library is asked only about a configuration with such a mask: whatever it reports a resolver for has one,
+    // in any spelling it takes, and no ordinary configuration costs a call.
+    @Test fun everyConfigurationWithAResolverIsAskedAbout() {
+        fun resolvers(config: JSONObject) = try { Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints").count { Engine.xdnsResolver(it) } } catch (_: AppFailure) { 0 }
+        val cases = JSONObject(repoFile("Vendor/libXray/share/testdata/xdns_cases.json").readText()).getJSONArray("cases").objects()
+        val spellings = listOf<(String) -> String>({ it }, { it.replace("\"xdns\"", "\"XDNS\"") }, { it.replace("\"streamSettings\"", "\"STREAMSETTINGS\"") },
+            { it.replace("\"finalmask\"", "\"FinalMask\"") }, { it.replace("\"streamSettings\"", "\"\u017ftreamSettings\"") },
+            { it.replace("\"finalmask\"", "\"finalma\u017f\u212a\"") }, { it.replace("\"xdns\"", "\"xdn\u017f\"") }, { it.replace("\"xdns\"", "\"\\u0078dns\"") })
+        val found = IntArray(spellings.size)
+        for (case in cases) spellings.forEachIndexed { index, spell ->
+            val config = try { JSONObject(spell(case.getString("raw"))) } catch (_: org.json.JSONException) { return@forEachIndexed }
+            if (resolvers(config) > 0) { found[index]++; assertTrue("$index ${case.getString("name")}", DnsTunnels.masked(config)) }
+        }
+        assertTrue(found.toList().toString(), found[0] > 0 && found.last() == found[0])
+        for (plain in listOf(profile("vless"), JSONObject(), obj("outbounds" to "xdns"), obj("remarks" to "xdns", "outbounds" to JSONArray(listOf(
+            obj("tag" to "xdns", "streamSettings" to obj("network" to "kcp", "finalmask" to obj("udp" to JSONArray(listOf(obj("type" to "mkcp-aes128gcm")))))), "xdns"))))) {
+            assertFalse(plain.toString(), DnsTunnels.masked(plain)); assertEquals(0, resolvers(plain))
+        }
     }
 
     // A check through the running core says nothing of a selection whose own profile is a DNS tunnel, nor of a server the core

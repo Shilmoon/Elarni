@@ -799,9 +799,7 @@ func vpnChild(name string, brokerPID uint32) int {
 		return 1
 	}
 	// The broker runs this same build from its bundle; this is its protected copy.
-	own, err := fileDigest(executable)
-	broker, brokerErr := fileDigest(windows.UTF16ToString(buffer[:length]))
-	if err != nil || brokerErr != nil || own != broker {
+	if !sameProgram(executable, windows.UTF16ToString(buffer[:length])) {
 		return 1
 	}
 	pipeName, _ := windows.UTF16PtrFromString(name)
@@ -1220,6 +1218,12 @@ func (p *preStartGuard) finish() (installed bool, dnsErr error) {
 	return installed, dnsErr
 }
 
+// Tests replace these: they have no Wintun.
+var (
+	loadTunnelWintun = loadPinnedWintun
+	prepareAdapter   = tun.PrepareAdapter
+)
+
 // runVPNTunnel runs one tunnel. code 0 is a requested stop; ready says the tunnel
 // was up; fatal says this process cannot run another one.
 func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, commands <-chan vpnCommand, closed <-chan struct{}, guard *childGuard, held *heldAssets) (code int, ready, fatal bool) {
@@ -1246,10 +1250,6 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		writeFrame(pipe, map[string]any{"ready": false, "error": code})
 		return 1, false, false
 	}
-	if held.load(request) != nil {
-		return fail("assets", nil)
-	}
-	filesystem.NewFileReader = func(string) (io.ReadCloser, error) { return nil, errors.New("file_access_denied") }
 	// The broker's session: a runas child shares it, the service's child runs in session 0.
 	var session uint32
 	broker, err := windows.GetProcessId(parent)
@@ -1260,6 +1260,38 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		return fail("adapter", err)
 	}
 	adapter := tunnelAdapter(session)
+	// Claimed before any route or adapter exists, so another user's live helper
+	// keeps the machine untouched; held until the guard has been released.
+	err = guard.claim()
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		writeFrame(pipe, map[string]any{"ready": false, "error": "vpn_guard_busy"})
+		return 1, false, false
+	}
+	if err != nil {
+		return fail("dns", err)
+	}
+	wintun, err := bundledWintun()
+	if err == nil {
+		err = loadTunnelWintun(wintun)
+	}
+	if err != nil {
+		return fail("wintun", err)
+	}
+	// Creating the adapter is the longest step of a first start and needs none of the work below.
+	takeBack := prepareAdapter(adapter, share.WindowsAdapterDescription)
+	// A start that fails before its core takes the adapter leaves none. This runs after the core's stop
+	// and before the caller gives up the guard, whose claim covers every change to the machine, however long
+	// Wintun takes: it bounds its own waits, and the failed start is answered already. After a fatal end the
+	// process goes, and its adapter with it.
+	defer func() {
+		if !fatal {
+			takeBack()
+		}
+	}()
+	if held.load(request) != nil {
+		return fail("assets", nil)
+	}
+	filesystem.NewFileReader = func(string) (io.ReadCloser, error) { return nil, errors.New("file_access_denied") }
 	if err := xray.ValidatePolicySpecs(request.PolicyManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": tunnelConfigErrorCode(err)})
 		return 1, false, false
@@ -1271,25 +1303,8 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		writeFrame(pipe, map[string]any{"ready": false, "error": tunnelConfigErrorCode(err)})
 		return 1, false, false
 	}
-	// Claimed before any route or adapter exists, so another user's live helper
-	// keeps the machine untouched; held until the guard has been released.
-	err = guard.claim()
-	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		writeFrame(pipe, map[string]any{"ready": false, "error": "vpn_guard_busy"})
-		return 1, false, false
-	}
-	if err != nil {
-		return fail("dns", err)
-	}
 	if err = bindPhysicalRoutes(); err != nil {
 		return fail("routes", err)
-	}
-	wintun, err := bundledWintun()
-	if err == nil {
-		err = loadPinnedWintun(wintun)
-	}
-	if err != nil {
-		return fail("wintun", err)
 	}
 	if request.LogLevel != "" && xray.SetLogLevel(request.LogLevel) != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": "invalid_vpn_config"})

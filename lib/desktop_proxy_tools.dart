@@ -113,14 +113,20 @@ extension _ProxyTools on DesktopProxy {
     if (probeClock.elapsed >= budget) throw desktopError('ping_failed');
     final done = _manualProbesDone ??= Completer<void>();
     _manualProbes++;
+    final test = ++_manualProbeSeq;
+    // What changes the running server restarts it, which ends every test.
+    _manualTests[test] = args['protocol'] == 'activeProxy'
+        ? null
+        : args['nodeId'];
     try {
       return await _ping(
         args,
         requestGeneration,
-        manualProbe: _manualProbeGeneration,
+        manualProbe: test,
         probeClock: probeClock,
       );
     } finally {
+      _manualTests.remove(test);
       if (--_manualProbes == 0) {
         _manualProbesDone = null;
         done.complete();

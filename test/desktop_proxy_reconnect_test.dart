@@ -24,6 +24,47 @@ void main() {
   Future<Process> noCore(String _) =>
       Future.error(const ProcessException('unused-core', []));
 
+  // Windows takes a while to start a core, and the first connect waited for it.
+  for (final tun in [true, false]) {
+    test('the first ${tun ? 'VPN' : 'proxy'} connect runs in the core that waited for it', () async {
+      final cores = <FakeSessionProcess>[];
+      final (:proxy, :runtime, stored: _, runningNode: _) = await connectedProxy(
+        spareCore: true, xrayTunEnabled: tun, onStart: cores.add, onCore: (_, _) async => {'success': true, 'data': {}});
+      expect(await proxy.request('state'), {'state': 'prepared'});
+      // Windows and Linux start one before it, which looks for a guard left behind.
+      final waiting = cores.last;
+      await proxy.request('connect');
+      expect(runtime(), same(waiting));
+      if (tun) return; // The VPN's next connect stays in this core.
+      await proxy.request('disconnect');
+      await proxy.request('connect');
+      expect(await proxy.request('state'), containsPair('state', 'connected'));
+      expect(runtime(), isNot(same(waiting)));
+    });
+  }
+
+  test('a waiting core that ended is not used', () async {
+    final cores = <FakeSessionProcess>[];
+    final (:proxy, :runtime, stored: _, runningNode: _) = await connectedProxy(
+      spareCore: true, onStart: cores.add, onCore: (_, _) async => {'success': true, 'data': {}});
+    await proxy.request('state');
+    final waiting = cores.last..kill();
+    await waiting.exitCode;
+    await pumpEventQueue();
+    await proxy.request('connect');
+    expect(await proxy.request('state'), containsPair('state', 'connected'));
+    expect(runtime(), isNot(same(waiting)));
+  });
+
+  test('quitting ends a waiting core', () async {
+    final cores = <FakeSessionProcess>[];
+    final proxy = (await connectedProxy(
+      spareCore: true, onStart: cores.add, onCore: (_, _) async => {'success': true, 'data': {}})).proxy;
+    await proxy.request('state');
+    await proxy.dispose();
+    await cores.last.exitCode.timeout(const Duration(seconds: 2));
+  });
+
   test(
     'connect in the window after stop reports disconnected follows the stop',
     () async {

@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,7 +118,7 @@ func writeLinuxProbe(writer io.Writer, request linuxProbeRequest) error {
 	}
 	return nil
 }
-func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
+func callLinuxProbe(ctx context.Context, method string, payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
 	conn, err := net.DialTimeout("unix", linuxProbePath(os.Getuid()), time.Second)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
@@ -126,6 +127,8 @@ func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]
 		return nil, errors.New("ping_failed"), true
 	}
 	defer conn.Close()
+	// A closed connection ends the probe in the service too.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	socket, _, _ := linuxProbeDeadlines(payload)
 	_ = conn.SetDeadline(time.Now().Add(socket))
 	// A service that denies the probe answers without reading it, so the write can fail then.
@@ -155,11 +158,11 @@ func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]
 	}
 	return data, nil, true
 }
-func linuxPhysicalProbe(payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
-	return callLinuxProbe("ping", payload, assets)
+func linuxPhysicalProbe(ctx context.Context, payload json.RawMessage, assets map[string][]byte) (any, error, bool) {
+	return callLinuxProbe(ctx, "ping", payload, assets)
 }
 func linuxPingEndpoint(payload json.RawMessage) (any, error) {
-	if data, err, handled := callLinuxProbe("pingEndpoint", payload, nil); handled {
+	if data, err, handled := callLinuxProbe(context.Background(), "pingEndpoint", payload, nil); handled {
 		return data, err
 	}
 	return linuxTCPProbe(context.Background(), payload, 0)
@@ -503,6 +506,44 @@ func pruneProbeOutbounds(outbounds []any) []any {
 	return pruned
 }
 
+// probeServer is the index of the outbound a test goes to: the one that the compiler's leading rule for the
+// listener inbound names, for a balancer its first member, else the first. -1 when that one does not exist.
+func probeServer(routing map[string]any, outbounds []any, inbound string) int {
+	conditionless := map[string]bool{"type": true, "network": true, "inboundTag": true, "outboundTag": true, "balancerTag": true}
+	rules, _ := routing["rules"].([]any)
+	for _, item := range rules {
+		rule, _ := item.(map[string]any)
+		inbounds, _ := rule["inboundTag"].([]any)
+		if inbound == "" || !slices.Contains(inbounds, any(inbound)) {
+			continue
+		}
+		conditions := false
+		for key := range rule {
+			conditions = conditions || !conditionless[key]
+		}
+		if conditions {
+			continue
+		}
+		tag, _ := rule["outboundTag"].(string)
+		if tag == "" {
+			balancers, _ := routing["balancers"].([]any)
+			for _, item := range balancers {
+				balancer, _ := item.(map[string]any)
+				if selectors, _ := balancer["selector"].([]any); balancer["tag"] == rule["balancerTag"] && len(selectors) > 0 {
+					first, _ := selectors[0].(string)
+					tag = strings.TrimPrefix(first, linuxExactSelectorPrefix)
+					break
+				}
+			}
+		}
+		return slices.IndexFunc(outbounds, func(item any) bool {
+			outbound, _ := item.(map[string]any)
+			return tag != "" && outbound["tag"] == tag
+		})
+	}
+	return 0
+}
+
 func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 	if len(raw) > 8*1024*1024 {
 		return "", "", errors.New("invalid_configuration")
@@ -537,20 +578,13 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 	if !ok || len(outbounds) == 0 {
 		return "", "", errors.New("invalid_configuration")
 	}
-	primary, ok := outbounds[0].(map[string]any)
-	if !ok {
-		return "", "", errors.New("invalid_configuration")
-	}
-	primaryProtocol, _ := primary["protocol"].(string)
-	if !linuxProbeProxyProtocols[primaryProtocol] {
-		return "", "", errors.New("invalid_configuration")
-	}
 	inbounds, ok := config["inbounds"].([]any)
 	if !ok || len(inbounds) < 1 || len(inbounds) > 2 {
 		return "", "", errors.New("invalid_configuration")
 	}
 	hasSOCKS := false
 	matchedProxy := false
+	listener := ""
 	for _, entry := range inbounds {
 		inbound, ok := entry.(map[string]any)
 		if !ok || inbound["listen"] != "127.0.0.1" || (inbound["protocol"] != "socks" && inbound["protocol"] != "http") {
@@ -562,12 +596,29 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 		}
 		if inbound["protocol"] == wantProtocol && int(port) == proxyPort {
 			matchedProxy = true
+			listener, _ = inbound["tag"].(string)
 		}
 		hasSOCKS = hasSOCKS || inbound["protocol"] == "socks"
 	}
 	if !matchedProxy {
 		return "", "", errors.New("invalid_configuration")
 	}
+	// The server under test comes first: what follows makes the first outbound the primary one.
+	routing, _ := config["routing"].(map[string]any)
+	server := probeServer(routing, outbounds, listener)
+	if server < 0 {
+		return "", "", errors.New("invalid_configuration")
+	}
+	primary, ok := outbounds[server].(map[string]any)
+	if !ok {
+		return "", "", errors.New("invalid_configuration")
+	}
+	primaryProtocol, _ := primary["protocol"].(string)
+	if !linuxProbeProxyProtocols[primaryProtocol] {
+		return "", "", errors.New("invalid_configuration")
+	}
+	copy(outbounds[1:server+1], outbounds[:server])
+	outbounds[0] = primary
 	// The shared VPN validator requires SOCKS. Supply a validation-only inlet
 	// for an HTTP-only probe and remove it before starting the probe runtime.
 	if !hasSOCKS {

@@ -616,7 +616,10 @@ final class TunnelMethodChannel {
                 throw error
               }
             case "subscriptions":
-              result(try self.subscriptionStore().snapshot())
+              // The window asks every few seconds: while what it has still stands, it gets no list of thousands of servers.
+              let store = try self.subscriptionStore(), key = store.snapshotKey
+              if (call.arguments as? [String: Any])?["known"] as? String == key { result(["unchanged": true]) }
+              else { result(store.snapshot().merging(["key": key]) { shown, _ in shown }) }
             case "setNodeFavorite":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String, let favorite = arguments["favorite"] as? Bool else { throw SubscriptionError.invalidState }

@@ -306,6 +306,24 @@ impl QuicClient for EndClient {
         cfg: &Self::SC,
         socket_factory: Arc<dyn SocketFactory>,
     ) -> SResult<Self> {
+        Self::with_quinn_config(gen_client_cfg(cfg), cfg.zero_rtt, socket_factory).await
+    }
+
+    fn can_reach(&self, addr: &SocketAddr) -> bool {
+        self.reach.reaches(addr)
+    }
+
+    type C = Connection;
+}
+
+impl EndClient {
+    /// Elarni: endpoints made from clones of one `quinn_cfg` share its session tickets, so that a
+    /// connection from a new socket can be 0-RTT too.
+    pub async fn with_quinn_config(
+        quinn_cfg: ClientConfig,
+        zero_rtt: bool,
+        socket_factory: Arc<dyn SocketFactory>,
+    ) -> SResult<Self> {
         let runtime =
             quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
         let socket = socket_factory.create_socket().await?;
@@ -316,19 +334,13 @@ impl QuicClient for EndClient {
             std::net::UdpSocket::from(socket),
             runtime,
         )?;
-        end.set_default_client_config(gen_client_cfg(cfg));
+        end.set_default_client_config(quinn_cfg);
         Ok(EndClient {
             inner: end,
-            zero_rtt: cfg.zero_rtt,
+            zero_rtt,
             reach,
         })
     }
-
-    fn can_reach(&self, addr: &SocketAddr) -> bool {
-        self.reach.reaches(addr)
-    }
-
-    type C = Connection;
 }
 
 fn to_quinn_cipher_suite(suite: &CipherSuitePreference) -> quinn::rustls::SupportedCipherSuite {
@@ -342,7 +354,7 @@ fn to_quinn_cipher_suite(suite: &CipherSuitePreference) -> quinn::rustls::Suppor
 }
 
 /// Clamp a configured byte count into the range a QUIC varint can carry.
-fn var_int(value: u64) -> quinn::VarInt {
+pub fn var_int(value: u64) -> quinn::VarInt {
     quinn::VarInt::from_u64(value).unwrap_or(quinn::VarInt::MAX)
 }
 

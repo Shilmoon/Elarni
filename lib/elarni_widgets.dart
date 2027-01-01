@@ -1390,7 +1390,7 @@ class ElarniPageList extends StatelessWidget {
       if (title != null) SizedBox(height: caption == null ? 20 : 16),
       ...children,
     ];
-    // A card of slivers stands between the lists of what is above and under it.
+    // An item of slivers stands between the lists of what is above and under it.
     final slivers = <Widget>[];
     var start = 0;
     void list(int end) {
@@ -1407,15 +1407,17 @@ class ElarniPageList extends StatelessWidget {
     }
 
     for (final (index, item) in items.indexed) {
-      if (item is! ElarniSliverCard) continue;
+      if (item is! ElarniSliverCard && item is! ElarniPageSliver) continue;
       list(index);
       slivers.add(
         _SliverIndex(
           index: index,
-          sliver: SliverPadding(
-            padding: const EdgeInsets.only(bottom: 8),
-            sliver: item,
-          ),
+          sliver: item is ElarniSliverCard
+              ? SliverPadding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  sliver: item,
+                )
+              : item,
         ),
       );
       start = index + 1;
@@ -1452,6 +1454,17 @@ class ElarniPageList extends StatelessWidget {
       ),
     );
   }
+}
+
+/// An item of an [ElarniPageList] that is a sliver, so that a long table in it
+/// makes only the rows on screen.
+class ElarniPageSliver extends StatelessWidget {
+  const ElarniPageSliver({required this.sliver, super.key});
+
+  final Widget sliver;
+
+  @override
+  Widget build(BuildContext context) => sliver;
 }
 
 /// A [Card] whose content is slivers, so that a long table in it makes only
@@ -1592,8 +1605,10 @@ class _RenderSliverCard extends RenderProxySliver {
 /// the keyboard focus is in it, and Tab and the arrows go on from it after it
 /// was scrolled away.
 class ElarniTableRow extends StatefulWidget {
-  const ElarniTableRow({required this.child, super.key});
+  const ElarniTableRow({required this.index, required this.child, super.key});
 
+  /// The place among the rows: those beside this one are one off.
+  final int index;
   final Widget child;
 
   @override
@@ -1611,6 +1626,34 @@ class _ElarniTableRowState extends State<ElarniTableRow>
 
   @override
   bool get wantKeepAlive => _focused;
+
+  /// An edit can take away the control that has the focus. The one before gets
+  /// it then, which after scrolling can be far away or gone: keep it near.
+  @override
+  void didUpdateWidget(ElarniTableRow old) {
+    super.didUpdateWidget(old);
+    final had = primaryFocus?.context;
+    if (!_focused || had == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || had.mounted) return;
+      // Nothing tells the row that the focus left it with the control. If it
+      // comes back here, the row hears of that.
+      _focused = false;
+      updateKeepAlive();
+      int? away(FocusNode? node) => switch (node?.context
+          ?.findAncestorWidgetOfExactType<ElarniTableRow>()) {
+        final row? => (row.index - widget.index).abs(),
+        null => null,
+      };
+      final scope = FocusScope.of(context, createDependency: false);
+      if (away(scope.focusedChild) case 0 || 1) return;
+      final all = scope.traversalDescendants;
+      (all.where((node) => away(node) == 0).firstOrNull ??
+              all.where((node) => away(node) == 1).firstOrNull)
+          ?.requestFocus();
+      _reveal(context);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1630,6 +1673,15 @@ class _ElarniTableRowState extends State<ElarniTableRow>
         ),
       ),
     );
+  }
+}
+
+void _reveal(BuildContext target) {
+  for (final edge in const [
+    ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+    ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+  ]) {
+    Scrollable.ensureVisible(target, alignmentPolicy: edge);
   }
 }
 
@@ -1654,12 +1706,7 @@ class _MoveFromRow<T extends Intent> extends Action<T> {
         viewport.getOffsetToReveal(target, 0).offset + target.paintBounds.height;
     if (position.pixels > enters && position.pixels < leaves)
       return move.invoke(intent);
-    for (final edge in const [
-      ScrollPositionAlignmentPolicy.keepVisibleAtStart,
-      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-    ]) {
-      Scrollable.ensureVisible(focused, alignmentPolicy: edge);
-    }
+    _reveal(focused);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (row.mounted) move.invoke(intent);
     });
@@ -1669,6 +1716,61 @@ class _MoveFromRow<T extends Intent> extends Action<T> {
   @override
   KeyEventResult toKeyEventResult(T intent, Object? invokeResult) =>
       move.toKeyEventResult(intent, invokeResult);
+}
+
+/// Lets Shift+Tab from a control beside a page with an [ElarniTableRow] table
+/// go to the end of that page: its last rows may not be built.
+class ElarniBackIntoTable extends StatelessWidget {
+  const ElarniBackIntoTable({required this.child, super.key});
+
+  final Widget child;
+  static final _moves = <Type, Action<Intent>>{
+    PreviousFocusIntent: _MoveBackIntoTable(),
+  };
+
+  @override
+  Widget build(BuildContext context) => Actions(actions: _moves, child: child);
+}
+
+class _MoveBackIntoTable extends PreviousFocusAction {
+  @override
+  bool invoke(PreviousFocusIntent intent) {
+    final from = primaryFocus!;
+    final moved = super.invoke(intent);
+    final row = from.nearestScope?.focusedChild?.context
+        ?.findAncestorStateOfType<_ElarniTableRowState>();
+    if (row == null) return moved;
+    final page = Scrollable.of(row.context);
+    if (Scrollable.maybeOf(from.context!) == page) return moved;
+    // Until the end is built, a key would press the control the focus leaves.
+    KeyEventResult hold(KeyEvent _) => from.hasPrimaryFocus
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
+    void toEnd() {
+      final position = page.position;
+      if (position.extentAfter == 0) {
+        FocusManager.instance.removeEarlyKeyEventHandler(hold);
+        super.invoke(intent);
+        return;
+      }
+      // Where the end is stays an estimate until the last row is laid out.
+      position.jumpTo(position.maxScrollExtent);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // The control can be gone by now, or the focus elsewhere.
+        if (page.mounted && from.hasPrimaryFocus) {
+          toEnd();
+        } else {
+          FocusManager.instance.removeEarlyKeyEventHandler(hold);
+        }
+      });
+    }
+
+    if (page.position.extentAfter == 0) return moved;
+    from.requestFocus();
+    FocusManager.instance.addEarlyKeyEventHandler(hold);
+    toEnd();
+    return true;
+  }
 }
 
 /// Gives a row of a long list its own [TickerMode], which follows the page's.

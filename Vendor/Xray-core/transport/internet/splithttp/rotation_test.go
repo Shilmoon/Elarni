@@ -315,7 +315,8 @@ func TestPacketUpSurvivesFrontServerGoAway(t *testing.T) {
 
 // While XMUX has fewer connections than it may (after it retired one, or at the start),
 // the flow that found one missing paid for a new TCP and TLS handshake, three round trips
-// here, although a warm connection was free. It takes the warm one; the new one is dialed ahead.
+// here, although a warm connection was free. It takes the warm one, and no other is dialed:
+// that one closed again unless a flow took it within two seconds.
 func TestXHTTPNewFlowTakesAWarmConnection(t *testing.T) {
 	const oneWay = 50 * time.Millisecond
 	relay, accepted := delayRelay(t, echoServer(t, false, nil), oneWay)
@@ -331,9 +332,8 @@ func TestXHTTPNewFlowTakesAWarmConnection(t *testing.T) {
 	if elapsed := time.Since(started); elapsed >= 4*oneWay {
 		t.Fatalf("the second flow took %v; one round trip is %v", elapsed, 2*oneWay)
 	}
-	for deadline := time.Now().Add(2 * time.Second); accepted.Load() < 2; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the second connection was not dialed ahead")
-		}
+	time.Sleep(10 * oneWay)
+	if n := accepted.Load(); n != 1 {
+		t.Fatalf("%d connections for two flows that did not start together, want 1", n)
 	}
 }

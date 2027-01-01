@@ -60,3 +60,28 @@ async fn endpoint_is_kept_when_a_new_one_reaches_no_address_either() {
     let _ = endpoint.connect(&[v4], "name", create).await;
     assert_eq!(*asked.lock().unwrap(), [1, 1, 1]);
 }
+
+#[tokio::test]
+async fn a_socket_that_was_left_is_used_again_only_when_there_is_no_other() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = ClientEndpoint::<Fake>::default();
+    let v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let addrs = [v4];
+    let connect = |id: Option<usize>| {
+        let asked = asked.clone();
+        endpoint.connect(&addrs, "name", move || {
+            let asked = asked.clone();
+            async move {
+                let id = id.ok_or_else(|| std::io::Error::other("no socket"))?;
+                Ok(Fake { id, asked })
+            }
+        })
+    };
+    let _ = connect(Some(1)).await;
+    let _ = connect(Some(2)).await;
+    endpoint.leave_socket();
+    let _ = connect(None).await;
+    let _ = connect(Some(3)).await;
+    let _ = connect(Some(4)).await;
+    assert_eq!(*asked.lock().unwrap(), [1, 1, 1, 3, 3]);
+}

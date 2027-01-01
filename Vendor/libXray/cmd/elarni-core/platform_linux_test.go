@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -335,6 +336,32 @@ func TestLinuxSetAsideClearsAMalformedKeyItem(t *testing.T) {
 	}
 }
 
+// 16,384 servers take about 25 MiB, more than any other message may.
+func TestLinuxLargeCatalogIsSavedAndLoaded(t *testing.T) {
+	keyring := newFakeLinuxKeyring(t)
+	t.Setenv("XDG_DATA_HOME", keyring.directory)
+	call := func(method string, payload any) map[string]any {
+		t.Helper()
+		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		var reply map[string]any
+		if text := dispatch(string(request)).text; json.Unmarshal([]byte(text), &reply) != nil || reply["success"] != true {
+			t.Fatalf("%s: %.200s", method, text)
+		}
+		data, _ := reply["data"].(map[string]any)
+		return data
+	}
+	pad := strings.Repeat("x", 26<<20)
+	call("saveCatalog", map[string]any{"revision": "", "catalog": map[string]any{"pad": pad}})
+	if catalog, _ := call("loadCatalog", map[string]any{})["catalog"].(map[string]any); catalog["pad"] != pad {
+		t.Fatal("the catalog came back changed")
+	}
+	// No other request may be that large.
+	request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "loadCatalog", "payload": map[string]any{"pad": pad}})
+	if text := dispatch(string(request)).text; !strings.Contains(text, "invalid_request") {
+		t.Fatalf("a large request of another method: %.200s", text)
+	}
+}
+
 // End-to-end Linux catalogOperation checks: invalid payloads, missing/locked
 // keyring, revision conflicts, lock contention, failed writes, and corrupt
 // ciphertext all preserve disk state without leaking temp files.
@@ -522,7 +549,7 @@ func TestLinuxProbeTooLargeFailsWithoutWaitingForAnAnswer(t *testing.T) {
 	}
 	answered := make(chan answer, 1)
 	go func() {
-		_, err, handled := callLinuxProbe("ping", payload, nil)
+		_, err, handled := callLinuxProbe(context.Background(), "ping", payload, nil)
 		answered <- answer{err, handled}
 	}()
 	select {

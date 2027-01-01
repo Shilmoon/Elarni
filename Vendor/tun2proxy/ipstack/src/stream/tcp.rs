@@ -333,6 +333,10 @@ impl AsyncRead for IpStackTcpStream {
             self.temp_read_buffer.drain(..n);
             len += n;
         }
+        // Elarni: an idle stream keeps no segment that was read to its end.
+        if self.temp_read_buffer.is_empty() {
+            self.temp_read_buffer = Vec::new();
+        }
         let mut tcb = self.tcb.lock().unwrap();
         if tcb.take_unread(len) && tcb.get_state() != TcpState::Closed {
             // Announce the reopened window; the read already succeeded, so a send error is left to the task.
@@ -506,7 +510,13 @@ fn wake(notify: &std::sync::Mutex<Option<Waker>>) {
 
 /// Resends the segments whose timer expired. Returns false after one ran out of retries and the connection was reset.
 fn retransmit_timed_out(sender: &PacketSender, nt: NetworkTuple, tcb: &mut Tcb) -> std::io::Result<bool> {
-    for packet in tcb.collect_timed_out_inflight_packets() {
+    // An upload has nothing in flight, so it needs no clock.
+    let timed_out = if tcb.has_inflight_packets() {
+        tcb.collect_timed_out_inflight_packets(std::time::Instant::now())
+    } else {
+        Vec::new()
+    };
+    for packet in timed_out {
         let (seq, count) = (packet.seq, packet.retransmit_count);
         log::debug!("{nt} inflight packet retransmission timeout: {seq:?}, retransmit_count: {count}");
         write_packet_to_device(sender, nt, tcb, None, ACK | PSH, Some(seq), Some(packet.payload))?;
