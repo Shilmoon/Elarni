@@ -2000,6 +2000,8 @@ class AndroidUIE2E {
             ui.waitUntil(10_000) { feed.hwids["/feed"] == reset && !repo.state.value.busy }
             // Without device data the ID leaves the page, the next refresh sends none, and the options editor keeps the choice.
             fun options() = snapshot().source(id).mapObject("fetchOptions")
+            // The refresh is followed by the page's question for the account, which counts as a request too.
+            ui.waitUntil(5000) { feed.hwids["/feed?format=info"] == reset }
             val before = feed.requests.get()
             click("Send device ID and model")
             ui.waitUntil(5000) { options().string("deviceData") == "off" }
