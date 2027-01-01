@@ -346,8 +346,9 @@ func (service bootLiftService) Execute(_ []string, requests <-chan svc.ChangeReq
 	}
 	defer end()
 	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange}
-	// Windows can still know a user for a moment after it announced the sign-out. Which session it
-	// was is no help: the request's data is gone by the time it arrives here.
+	// Windows can still know a user for a while after it announced the sign-out. Which session it
+	// was is no help: the request's data is gone by the time it arrives here. So this looks until
+	// nobody is signed in, less often after ten seconds: somebody else may stay for hours.
 	var look <-chan time.Time
 	looks := 0
 	for {
@@ -358,7 +359,7 @@ func (service bootLiftService) Execute(_ []string, requests <-chan svc.ChangeReq
 				status <- request.CurrentStatus
 			case svc.SessionChange:
 				if request.EventType == windows.WTS_SESSION_LOGOFF {
-					look, looks = time.After(0), 100
+					look, looks = time.After(0), 0
 				}
 			case svc.Stop, svc.Shutdown:
 				status <- svc.Status{State: svc.StopPending}
@@ -369,9 +370,11 @@ func (service bootLiftService) Execute(_ []string, requests <-chan svc.ChangeReq
 				status <- svc.Status{State: svc.StopPending}
 				return false, 0
 			}
-			if looks--; looks > 0 {
-				look = time.After(100 * time.Millisecond)
+			every := 100 * time.Millisecond
+			if looks++; looks > 100 {
+				every = 5 * time.Second
 			}
+			look = time.After(every)
 		}
 	}
 }
