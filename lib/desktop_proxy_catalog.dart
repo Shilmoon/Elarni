@@ -320,10 +320,11 @@ extension _ProxyCatalog on DesktopProxy {
               live: deadline,
             )).first.address;
       } on Object catch (error) {
-        // A declined clear of a crashed helper's kill switch is its own error.
+        // A declined clear of a crashed helper's kill switch is its own error,
+        // and so is a lookup that Block internet until connected holds back.
         if (!optional &&
             error is PlatformException &&
-            error.code == 'vpn_guard_stale')
+            const {'vpn_guard_stale', 'internet_blocked'}.contains(error.code))
           rethrow;
         if (manualProbe != null && !_manualTests.containsKey(manualProbe))
           rethrow;

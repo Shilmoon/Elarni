@@ -178,6 +178,7 @@ extension _ProxyCommands on DesktopProxy {
             : 0;
         return {
           'state': _state,
+          if (_bootBlocked) 'internetBlocked': true,
           if (_state == 'connected') ...{
             'liveness': _reportedLiveness,
             'serverUse': ?_coreReady?.serverUse,
@@ -265,6 +266,11 @@ extension _ProxyCommands on DesktopProxy {
         return _systemInfo.systemInfo(args);
       case 'setVPNService':
         return _systemInfo.setVPNService(args);
+      case 'setBootBlock':
+        final changed = await _systemInfo.setBootBlock(args);
+        // Turned on, it holds from the computer's next start.
+        _bootBlocked = false;
+        return changed;
       case 'setLaunchAtLogin':
         return _systemInfo.setLaunchAtLogin(args);
       case 'routeTable':

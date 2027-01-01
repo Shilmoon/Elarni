@@ -16,7 +16,8 @@ final class DesktopSystemInfo {
   final DesktopRequest platformRequest;
   final int Function() elapsedMilliseconds;
   String? _coreVersion;
-  ({Object? enabled, bool supported, int at})? _vpnService;
+  ({Object? enabled, bool supported, bool bootBlock, bool bootBlockSupported, int at})?
+  _vpnService;
 
   Future<CatalogMap> systemInfo(CatalogMap args) async {
     // Asked once: each question starts a core process.
@@ -33,12 +34,7 @@ final class DesktopSystemInfo {
         (known == null || elapsedMilliseconds() - known.at >= 30000)) {
       try {
         final status = await native('vpnServiceStatus', {});
-        _vpnService = (
-          enabled: status['enabled'],
-          // Windows always has its service; Linux needs systemd.
-          supported: Platform.isWindows || status['supported'] == true,
-          at: elapsedMilliseconds(),
-        );
+        _keepStatus(status);
       } on Object {
         // The row then reads as off.
         _vpnService = null;
@@ -53,24 +49,39 @@ final class DesktopSystemInfo {
       if (vpnServicePlatform)
         'vpnServiceSupported':
             Platform.isWindows || _vpnService?.supported == true,
+      'bootBlock': ?_vpnService?.bootBlock,
+      'bootBlockSupported': ?_vpnService?.bootBlockSupported,
     };
   }
 
-  Future<CatalogMap> setVPNService(CatalogMap args) async {
+  void _keepStatus(CatalogMap status) => _vpnService = (
+    enabled: status['enabled'],
+    // Windows always has its service; Linux needs systemd.
+    supported: Platform.isWindows || status['supported'] == true,
+    bootBlock: status['bootBlock'] == true,
+    bootBlockSupported: status['bootBlockSupported'] == true,
+    at: elapsedMilliseconds(),
+  );
+
+  Future<CatalogMap> setVPNService(CatalogMap args) async => {
+    'vpnService': (await _change('setVPNService', args))['enabled'],
+  };
+
+  Future<CatalogMap> setBootBlock(CatalogMap args) async => {
+    'bootBlock': (await _change('setBootBlock', args))['bootBlock'] == true,
+  };
+
+  Future<CatalogMap> _change(String method, CatalogMap args) async {
     if (!Platform.isWindows && !Platform.isLinux) {
       throw desktopError('unsupported_method');
     }
     _vpnService = null;
     // The consent prompt waits for the user.
-    final service = await native('setVPNService', {
+    final status = await native(method, {
       'enabled': args['enabled'] == true,
     }, timeout: const Duration(seconds: 90));
-    _vpnService = (
-      enabled: service['enabled'],
-      supported: Platform.isWindows || service['supported'] == true,
-      at: elapsedMilliseconds(),
-    );
-    return {'vpnService': service['enabled']};
+    _keepStatus(status);
+    return status;
   }
 
   // Settings replace their system info with this reply.

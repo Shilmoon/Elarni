@@ -475,11 +475,12 @@ void main() {
   String? pickedRecording;
   var linkAnswer = true;
   final linkPrompts = <String>[];
-  var staleGuard = false;
+  var staleGuard = false, bootBlocks = false;
 
   Future<CatalogMap> storage(String method, CatalogMap payload) async {
     // The storage lease also answers the unelevated DNS guard check.
-    if (method == 'staleVPNGuard') return {'stale': staleGuard};
+    if (method == 'staleVPNGuard')
+      return {'stale': staleGuard, 'bootBlocks': bootBlocks};
     if (method == 'loadCatalog')
       return {
         'revision': '$storageRevision',
@@ -4439,7 +4440,7 @@ for line in sys.stdin:
     request = json.loads(line)
     method, payload = request['method'], request['payload']
     if method == 'clearVPNGuard':
-        note(method)
+        note(' '.join([method] + (['bootBlock'] if payload.get('bootBlock') else [])))
         if os.path.exists(${jsonEncode(decline.path)}):
             send({'success': False, 'error': 'elevation_denied'})
         else:
@@ -4574,6 +4575,68 @@ if tunnel: note('closed')
       await quit(keepBlock: false);
       expect(await backend.control.state(), 'prepared');
       expect(await events.readAsLines(), ['clearVPNGuard']);
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
+
+  // Block internet until connected answers no lookup either, and only a tunnel
+  // or the user lifts it.
+  test(
+    'a start under Block internet until connected reaches the last server and lifts nothing else',
+    () async {
+      final (:events, lose: _, decline: _, messages: _) =
+          await useBlockingHelper();
+      addTearDown(() => bootBlocks = false);
+      // The real core reads the links; the helper stub answers no import.
+      final helperStub = stub;
+      stub = null;
+      final named = await importNamed('localhost', 'Named');
+      final unknown = await importNamed('elarni-unknown.invalid', 'Unknown');
+      await backend.control.selectNode(named);
+      stub = helperStub;
+      Future<void> restartComputer() async {
+        expect(await backend.control.disconnect(), 'disconnected');
+        await backend.dispose();
+        await events.writeAsString('');
+        bootBlocks = true;
+        backend = createBackend();
+      }
+
+      expect(await backend.control.connect(), 'connected');
+      await restartComputer();
+      expect(await backend.control.state(), 'prepared');
+      expect(backend.control.internetBlocked, isTrue);
+      await backend.control.selectNode(unknown);
+      await expectLater(
+        backend.control.connect(),
+        throwsCode('internet_blocked'),
+      );
+      expect(await events.readAsLines(), isEmpty);
+      await backend.control.selectNode(named);
+      expect(await backend.control.connect(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isFalse);
+
+      // Lift block, which is Repair VPN setup.
+      await restartComputer();
+      await backend.control.state();
+      await backend.control.repairTunnel();
+      expect(await events.readAsLines(), ['clearVPNGuard bootBlock']);
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isFalse);
+
+      // No helper of a local proxy gets past the block, so it goes first.
+      await restartComputer();
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          xrayTunEnabled: false,
+        ),
+      );
+      await expectLater(backend.control.connect(), throwsA(anything));
+      expect(await events.readAsLines(), contains('clearVPNGuard bootBlock'));
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isFalse);
     },
     skip: !Platform.isWindows && !Platform.isLinux,
   );

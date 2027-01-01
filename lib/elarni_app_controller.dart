@@ -691,6 +691,7 @@ extension _HomeController on _ElarniHomeState {
     bool? launchAtLogin,
     bool launchHidden = false,
     bool? vpnService,
+    bool? bootBlock,
   }) async {
     if (_systemBusy) return;
     _set(() {
@@ -702,6 +703,11 @@ extension _HomeController on _ElarniHomeState {
           ? {
               ..._systemInfo,
               ...await widget.tunnelControl.setVPNService(vpnService),
+            }
+          : bootBlock != null
+          ? {
+              ..._systemInfo,
+              ...await widget.tunnelControl.setBootBlock(bootBlock),
             }
           : launchAtLogin == null
           ? await widget.tunnelControl.systemInfo()
@@ -731,6 +737,15 @@ extension _HomeController on _ElarniHomeState {
     } finally {
       if (mounted) _set(() => _systemBusy = false);
     }
+  }
+
+  /// Turns Block internet until connected off before what it needs goes: the
+  /// kill switch or System-wide VPN. False when it stays on, which the system
+  /// settings' error explains.
+  Future<bool> _endBootBlock() async {
+    if (_systemInfo['bootBlock'] != true) return true;
+    await _refreshSystemInfo(bootBlock: false);
+    return _systemInfo['bootBlock'] != true;
   }
 
   Future<void> _refreshRouteTable() async {
@@ -1270,6 +1285,7 @@ extension _HomeController on _ElarniHomeState {
     final before = _settings, paused = widget.desktop.pausedPerAppMode;
     final leaving = before.xrayTunEnabled && !next.xrayTunEnabled;
     final returning = !before.xrayTunEnabled && next.xrayTunEnabled;
+    if (leaving && !await _endBootBlock()) return;
     final saved = await _saveSettings(
       next.copyWith(
         perAppMode: !next.xrayTunEnabled
@@ -2555,18 +2571,21 @@ extension _HomeController on _ElarniHomeState {
       final serverUse = state == TunnelState.connected
           ? widget.tunnelControl.serverUse
           : null;
+      final internetBlocked = widget.tunnelControl.internetBlocked;
       final available = supportStates.contains(value) && value != 'unavailable';
       // The poll runs every second; an unchanged unavailable state must not repaint.
       if (_state != state ||
           _stateAvailable != available ||
           _liveness != liveness ||
-          _serverUse != serverUse) {
+          _serverUse != serverUse ||
+          _internetBlocked != internetBlocked) {
         final previousState = _state;
         _set(() {
           if (liveness == 'noTraffic' && _liveness != 'noTraffic')
             _noTrafficAt = DateTime.now();
           _liveness = liveness;
           _serverUse = serverUse;
+          _internetBlocked = internetBlocked;
           if (state == TunnelState.connected) _connectFailed = false;
           if (const {
                 TunnelState.connecting,

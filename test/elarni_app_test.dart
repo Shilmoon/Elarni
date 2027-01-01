@@ -4324,6 +4324,88 @@ void main() {
     expect(tester.widget<ElarniSwitchTile>(row).value, isTrue);
   });
 
+  const bootBlockTitle = 'Block internet until connected';
+  Future<void> openBootBlock(
+    WidgetTester tester,
+    FakeTunnelControl control,
+  ) async {
+    await pumpApp(tester, control, linux: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await reveal(tester, find.text('Kill switch'));
+  }
+
+  final bootBlockRow = find.widgetWithText(ElarniSwitchTile, bootBlockTitle);
+
+  testWidgets('Block internet until connected needs System-wide VPN with the kill switch', (
+    tester,
+  ) async {
+    for (final (settings, usable) in const [
+      (TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: true), true),
+      (TunnelSettings(xrayTunEnabled: true), false),
+      (TunnelSettings(blockWithoutVPN: true), false),
+    ]) {
+      final control = FakeTunnelControl()
+        ..settings = settings
+        ..systemInfoValue = {'bootBlock': false, 'bootBlockSupported': true};
+      await openBootBlock(tester, control);
+      await reveal(tester, bootBlockRow);
+      expect(
+        tester.widget<ElarniSwitchTile>(bootBlockRow).onChanged,
+        usable ? isNotNull : isNull,
+      );
+      if (usable) {
+        await tester.tap(bootBlockRow);
+        await tester.pumpAndSettle();
+        expect(control.bootBlockChanges, [true]);
+        expect(tester.widget<ElarniSwitchTile>(bootBlockRow).value, isTrue);
+      }
+      await tester.pumpWidget(const SizedBox());
+    }
+    final without = FakeTunnelControl()
+      ..systemInfoValue = {'bootBlock': false, 'bootBlockSupported': false};
+    await openBootBlock(tester, without);
+    expect(bootBlockRow, findsNothing);
+  });
+
+  testWidgets('the kill switch stays on when Block internet until connected cannot be turned off', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        blockWithoutVPN: true,
+      )
+      ..systemInfoValue = {'bootBlock': true, 'bootBlockSupported': true}
+      ..bootBlockError = PlatformException(code: 'elevation_denied');
+    await openBootBlock(tester, control);
+    final killSwitch = find.widgetWithText(ElarniSwitchTile, 'Kill switch');
+    await tester.tap(killSwitch);
+    await tester.pumpAndSettle();
+    expect(control.bootBlockChanges, [false]);
+    expect(control.settings.blockWithoutVPN, isTrue);
+    control.bootBlockError = null;
+    await tester.tap(killSwitch);
+    await tester.pumpAndSettle();
+    expect(control.bootBlockChanges, [false, false]);
+    expect(control.settings.blockWithoutVPN, isFalse);
+    expect(tester.widget<ElarniSwitchTile>(bootBlockRow).value, isFalse);
+    expect(tester.widget<ElarniSwitchTile>(bootBlockRow).onChanged, isNull);
+  });
+
+  testWidgets('Home says that the internet is blocked until you connect', (
+    tester,
+  ) async {
+    const text = 'Internet is blocked until you connect';
+    final control = FakeTunnelControl()..internetBlocked = true;
+    await pumpApp(tester, control, linux: true);
+    expect(find.text(text), findsOneWidget);
+    control.internetBlocked = false;
+    control.stateListener!();
+    await tester.pumpAndSettle();
+    expect(find.text(text), findsNothing);
+  });
+
   testWidgets('macOS has no administrator approval service row', (
     tester,
   ) async {

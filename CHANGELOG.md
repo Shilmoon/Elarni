@@ -9,6 +9,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - A provider can suggest per-app routing with Happ's `per-app-proxy` headers or `#` lines, on Windows, macOS, Linux and Android. Home
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
+- Windows and Linux: Settings > Connection > Block internet until connected. With it on, the computer starts with the internet
+  blocked until the VPN is up; the local network stays open. Off by default; it needs System-wide VPN with the kill switch on. See
+  `docs/KILL_SWITCH.md`.
 - macOS: Elarni says when another VPN is connected and the Strict kill switch blocks it. Standard and Off leave the other VPN working.
 
 ### Changed

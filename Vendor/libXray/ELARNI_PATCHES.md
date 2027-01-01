@@ -615,6 +615,14 @@ or owns a tunnel through a privileged copy of itself.
   Wintun's routes, the DNS settings and the cache flush take effect. A failure is still reported as
   `dns`, and an error after the guard cleans it up or holds it as the kill switch asks. Test:
   `cmd/elarni-core/vpn_windows_test.go`.
+- `cmd/elarni-core/{boot_block,boot_block_windows,boot_block_linux,dns_windows,vpn_windows,vpn_linux,helper_windows,service_windows,service_linux}.go`:
+  Block internet until connected (`--boot-block on|off|lift`). Windows: persistent and boot-time WFP
+  filters let only the helper's programs, loopback and the local network out, and the demand-start
+  service `ElarniBootBlock` holds the permit that lifts them until it ends with the last signed-in
+  user, because fast startup hibernates whatever still runs. Linux: `elarni-boot-block.service` loads
+  an nftables table before the network comes up, and the lift deletes it. A tunnel that is up, Repair
+  and turning the option off lift it; a helper's update and removal take it along. Test:
+  `cmd/elarni-core/{boot_block,boot_block_windows,boot_block_linux}_test.go`.
 - `cmd/elarni-core/fallback_routes.go`: with the kill switch the tunnel's routes also exist on the
   loopback interface with a worse metric, so traffic has nowhere else to go when the adapter
   disappears. Test: `cmd/elarni-core/fallback_routes_test.go`.

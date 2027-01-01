@@ -2,8 +2,8 @@
 
 On macOS and iPhone the kill switch has three levels: Off, Standard and Strict. On macOS it is in
 Settings › Connection, on iPhone in Settings › Apps & routes. Windows and Linux have one on/off
-switch, and on Android the system's "Always-on VPN" and "Block connections without VPN" do this
-job; this page is not about them.
+switch and [Block internet until connected](#block-internet-until-connected-windows-and-linux). On
+Android the system's "Always-on VPN" and "Block connections without VPN" do this job.
 
 ## The levels
 
@@ -66,6 +66,26 @@ of warning: a source it could not decide is marked "(possibly)".
 - **System DNS under Strict**: Strict suppresses System DNS (`systemLookup`) so those lookups go to
   the profile's resolvers instead of leaving the tunnel; suppressed System DNS does not trigger a
   Direct DNS warning, while explicit `localhost` / `+local` or Direct-routed resolvers still do.
+
+## Block internet until connected (Windows and Linux)
+
+The kill switch of Windows and Linux begins with a tunnel. This option, off by default, covers the
+time before the first one: the computer starts with the internet blocked, and the block goes when
+the VPN is up. It needs System-wide VPN with the kill switch on, and turning either off turns it off
+first. On Linux it needs systemd.
+
+- **Blocked**: every internet address, and DNS to any address but this computer's own, whichever
+  program asks; on Linux also what this computer forwards.
+- **Open**: the local network, replies to connections from outside (Linux), and Elarni's VPN helper.
+- **When it goes**: when a tunnel is up, with **Lift block** on Home, with Repair VPN setup, or when
+  the option is turned off. It then stays away until the computer's next start, also after a
+  Disconnect. Windows blocks again as soon as the last user has signed out.
+- **Turning it on** blocks nothing until the next start and asks for approval once.
+- **A server given by name** connects behind the block when it was the last one connected: Elarni
+  keeps its address. Another name cannot be looked up, and Connect says so.
+- **Local proxy and System proxy** modes lift the block when they connect.
+
+A build older than this option knows nothing of the block, so turn the option off before going back.
 
 ## Downgrading
 

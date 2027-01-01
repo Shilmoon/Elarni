@@ -403,7 +403,9 @@ func (client linuxServiceClient) connect(uid int) *net.UnixConn {
 // have the service: a booted systemd, and a helper path the unit may name.
 func vpnServiceStatus() any {
 	service, found := linuxServiceSystem.read()
-	return map[string]any{"enabled": found && slices.Contains(service.users, os.Getuid()), "supported": linuxServiceSupported()}
+	_, err := os.Lstat(filepath.Join(linuxServiceUnits, linuxBootBlockUnit))
+	return map[string]any{"enabled": found && slices.Contains(service.users, os.Getuid()), "supported": linuxServiceSupported(),
+		"bootBlock": err == nil, "bootBlockSupported": linuxServiceBooted()}
 }
 
 func linuxServiceSupported() bool {
@@ -431,15 +433,15 @@ func setVPNService(payload json.RawMessage) (any, error) {
 	if request.Enabled {
 		change = "add"
 	}
-	if err := elevateLinuxVPNService(executable, change, linuxHelperTrusted); err != nil {
+	if err := elevateLinuxChange(executable, "--vpn-service", change, linuxHelperTrusted); err != nil {
 		return nil, err
 	}
 	return vpnServiceStatus(), nil
 }
 
-// elevateLinuxVPNService runs the root side of setVPNService behind one prompt: as this build's
-// root-owned helper, or as its installer, which installs the helper first.
-func elevateLinuxVPNService(executable, change string, helperTrusted func(string) bool) error {
+// elevateLinuxChange runs the root side of setVPNService or setBootBlock behind one prompt: as this
+// build's root-owned helper, or as its installer, which installs the helper first if that needs it.
+func elevateLinuxChange(executable, setting, change string, helperTrusted func(string) bool) error {
 	program := executable
 	if !linuxTrusted(executable) {
 		digest, err := fileDigest(executable)
@@ -456,7 +458,7 @@ func elevateLinuxVPNService(executable, change string, helperTrusted func(string
 			program = installer
 		}
 	}
-	err := linuxElevate(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), program, "--vpn-service", change)
+	err := linuxElevate(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), program, setting, change)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
 		return errors.New("elevation_denied")

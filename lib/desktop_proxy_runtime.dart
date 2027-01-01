@@ -262,7 +262,8 @@ extension _ProxyRuntime on DesktopProxy {
             await _staleGuard()) {
           _guardKept = _guardStale = true;
         } else {
-          await _clearStaleGuard();
+          // Only a tunnel's helper gets past Block internet until connected.
+          await _clearStaleGuard(bootBlock: !settings.xrayTunEnabled);
         }
         _checkGeneration(generation);
       }
@@ -514,8 +515,13 @@ extension _ProxyRuntime on DesktopProxy {
   // A helper killed during this boot leaves its fail-closed DNS guard (on Linux,
   // a redirect to its dead resolver), which blocks every lookup, route
   // planning's included, until a helper removes it.
-  Future<bool> _staleGuard() async =>
-      (await _storage('staleVPNGuard', {}))['stale'] == true;
+  Future<bool> _staleGuard() async => (await _readGuard({}))['stale'] == true;
+
+  Future<CatalogMap> _readGuard(CatalogMap args) async {
+    final guard = await _storage('staleVPNGuard', args);
+    _bootBlocked = guard['bootBlocks'] == true;
+    return guard;
+  }
 
   // At start a guard is one an earlier run left: a crashed helper's, or the
   // kill switch of an app that was killed or quit for an update. With the
@@ -532,9 +538,11 @@ extension _ProxyRuntime on DesktopProxy {
           !settings.xrayTunEnabled ||
           !settings.blockWithoutVPN) {
         await _clearStaleGuard();
-      } else if (await _staleGuard()) {
-        _guardKept = true;
-        // The names the lost connection's servers resolved to.
+      } else {
+        _guardKept = await _staleGuard();
+      }
+      if (_guardKept || _bootBlocked) {
+        // The names the last connection's servers resolved to.
         if (catalog.data['connectionAddresses'] case final Map saved)
           for (final MapEntry(:key, :value) in saved.entries) {
             final addresses = [
@@ -553,7 +561,8 @@ extension _ProxyRuntime on DesktopProxy {
   }
 
   // A connection that is up: the server's success, and under the Kill switch
-  // setting what [_settleLeftGuard] needs to return to it.
+  // setting what [_settleLeftGuard] needs to return to it. A Disconnect keeps
+  // that too: the computer's next start may block the internet.
   // [proven] is false for a server the running core moved to whose config is
   // no longer the one that core has. A provider group's start proves only the
   // member its core said it runs on, which may not be the selected entry.
@@ -576,7 +585,9 @@ extension _ProxyRuntime on DesktopProxy {
     }
   }
 
+  // [bootBlock]: lifts Block internet until connected too.
   Future<void> _clearStaleGuard({
+    bool bootBlock = false,
     Duration timeout = const Duration(seconds: 90),
     DateTime? deadline,
     bool allowDisposed = false,
@@ -588,7 +599,7 @@ extension _ProxyRuntime on DesktopProxy {
     // A look without an answer within the quit's limit counts as nothing left.
     final quits = deadline != null && _inFlightReaped;
     Future<CatalogMap> look() {
-      final guard = _storage('staleVPNGuard', {if (quits) 'quit': true});
+      final guard = _readGuard({if (quits) 'quit': true});
       return deadline == null
           ? guard
           : guard.timeout(
@@ -612,7 +623,7 @@ extension _ProxyRuntime on DesktopProxy {
         _guardKept = _guardHeld = false;
         _inFlightReaped = true;
       }
-      return;
+      if (!bootBlock || !_bootBlocked) return;
     }
     final limit = deadline == null
         ? timeout
@@ -621,11 +632,15 @@ extension _ProxyRuntime on DesktopProxy {
     try {
       await _native(
         'clearVPNGuard',
-        {if (allowDisposed) 'nonInteractive': true},
+        {
+          if (allowDisposed) 'nonInteractive': true,
+          if (bootBlock) 'bootBlock': true,
+        },
         timeout: limit,
         allowDisposed: allowDisposed,
       );
       _guardKept = _guardHeld = false;
+      if (bootBlock) _bootBlocked = false;
     } on PlatformException catch (error) {
       if (error.code == 'cancelled') rethrow;
       // The cause tells a declined prompt from one nobody answered.
@@ -745,7 +760,8 @@ extension _ProxyRuntime on DesktopProxy {
     try {
       await _startCore(catalog, ready, generation);
       // The new tunnel's kill switch replaced any kept one.
-      if (tunnel) _guardKept = _guardHeld = _inFlightReaped = false;
+      if (tunnel)
+        _guardKept = _guardHeld = _inFlightReaped = _bootBlocked = false;
     } on Object catch (error) {
       _coreRuns(catalog, null);
       // A start that fails after touching the machine's guard leaves the kill

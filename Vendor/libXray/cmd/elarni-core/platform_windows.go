@@ -89,6 +89,8 @@ var windowsPlatform = desktopPlatform{
 	clearVPNGuard:    clearVPNGuard,
 	vpnServiceStatus: vpnServiceStatus,
 	setVPNService:    setVPNService,
+	bootBlocks:       bootBlocks,
+	setBootBlock:     setBootBlock,
 	pingEndpoint:     windowsPingEndpoint,
 	onPingLoaded:     windowsOnPingLoaded,
 	acquireCatalog: func(root string) error {

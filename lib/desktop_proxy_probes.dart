@@ -867,13 +867,16 @@ extension _ProxyProbes on DesktopProxy {
     int? manualProbe,
     Map<String, List<InternetAddress>>? names,
   }) async {
-    if (_guardKept) {
-      // A kept kill switch answers no lookup. A restart looked the name up
-      // through its old tunnel first (_rememberAddresses).
+    if (_guardKept || _bootBlocked) {
+      // A kept kill switch answers no lookup, nor does Block internet until
+      // connected. A restart looked the name up through its old tunnel first
+      // (_rememberAddresses).
       final known = _hostAddresses[host];
       if (known != null) return known;
       // The kill switch is not lifted for a backup's name.
       if (optional) throw desktopError('connection_failed');
+      // The user lifts that one, or picks a server whose address is known.
+      if (_bootBlocked) throw desktopError('internet_blocked');
       // A name that never resolved, behind a dead tunnel: this start goes
       // without the kill switch, as every restart did, or the user could not
       // switch away from a dead server.

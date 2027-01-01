@@ -47,6 +47,7 @@ extension _HomeSettings on _ElarniHomeState {
         onVpnMode: _saveVpnMode,
         onVpnService: (value) => _refreshSystemInfo(vpnService: value),
         onKillSwitch: _saveKillSwitch,
+        onBootBlock: (value) => _refreshSystemInfo(bootBlock: value),
         onKillSwitchLevel: _saveKillSwitchLevel,
         onNodeIPPreference: _setNodeIPPreference,
         onListenerPorts: _editListenerPorts,
@@ -124,12 +125,13 @@ extension _HomeSettings on _ElarniHomeState {
   }
 
   /// Saves the Windows and Linux kill switch.
-  void _saveKillSwitch(bool value) {
+  Future<void> _saveKillSwitch(bool value) async {
+    if (!value && !await _endBootBlock()) return;
     final next = _settings.copyWith(blockWithoutVPN: value);
     if (next.routeEnforcementError case final error?) {
       _set(() => _message = routeEnforcementText(error));
     } else {
-      _saveSettings(next);
+      await _saveSettings(next);
     }
   }
 

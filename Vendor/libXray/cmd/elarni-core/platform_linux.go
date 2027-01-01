@@ -123,6 +123,8 @@ var linuxPlatform = desktopPlatform{
 	clearVPNGuard:    clearVPNGuard,
 	vpnServiceStatus: vpnServiceStatus,
 	setVPNService:    setVPNService,
+	bootBlocks:       bootBlocks,
+	setBootBlock:     setBootBlock,
 	pingEndpoint:     linuxPingEndpoint,
 	pingICMP:         linuxICMP,
 	onPingLoaded:     linuxOnPingLoaded,

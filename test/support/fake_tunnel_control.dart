@@ -540,6 +540,18 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return {'vpnService': enabled};
   }
 
+  final bootBlockChanges = <bool>[];
+  Object? bootBlockError;
+  @override
+  Future<Map<String, Object?>> setBootBlock(bool enabled) async {
+    bootBlockChanges.add(enabled);
+    if (bootBlockError case final error?) throw error;
+    return {'bootBlock': enabled};
+  }
+
+  @override
+  bool internetBlocked = false;
+
   @override
   Future<TunnelSettings> tunnelSettings() async {
     settingsReads++;

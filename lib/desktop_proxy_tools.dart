@@ -231,10 +231,10 @@ extension _ProxyTools on DesktopProxy {
       if (Platform.isWindows || Platform.isLinux)
         await _native(
           'clearVPNGuard',
-          {},
+          {'bootBlock': true},
           timeout: const Duration(seconds: 90),
         );
-      _guardKept = _guardHeld = false;
+      _guardKept = _guardHeld = _bootBlocked = false;
       return {'state': _state};
     } finally {
       _operation = null;

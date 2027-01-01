@@ -39,6 +39,12 @@ sudo apt install libgtk-3-0 libayatana-appindicator3-1 libgstreamer1.0-0 \
   `sudo systemctl disable --now elarni-vpn.socket`, then
   `sudo rm /etc/systemd/system/elarni-vpn.socket /etc/systemd/system/elarni-vpn@.service`
   and `sudo systemctl daemon-reload`.
+- **Block internet until connected** installs `elarni-boot-block.service` in the same folder. It is
+  turned off in Settings, and removing the Debian package removes it. After deleting an AppImage or
+  portable archive with it on, remove it by hand:
+  `sudo systemctl disable --now elarni-boot-block.service`,
+  `sudo rm /etc/systemd/system/elarni-boot-block.service` and
+  `sudo nft delete table inet elarni_boot_block`.
 - Profiles are encrypted with a key kept in the Secret Service keyring
   (gnome-keyring on GNOME). Minimal desktops need `gnome-keyring` and
   `policykit-1-gnome`.

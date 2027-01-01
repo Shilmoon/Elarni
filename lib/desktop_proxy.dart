@@ -446,7 +446,10 @@ final class DesktopProxy {
   // _inFlightReaped: a helper that hung or refused its stop was ended, so its
   // kill switch may be left. Until the next tunnel, Disconnect or quitting
   // looks for it.
+  // _bootBlocked: Block internet until connected holds since the computer
+  // started, and no tunnel has lifted it yet.
   var _guardKept = false,
+      _bootBlocked = false,
       _guardHeld = false,
       _guardStale = false,
       _inFlightReaped = false;

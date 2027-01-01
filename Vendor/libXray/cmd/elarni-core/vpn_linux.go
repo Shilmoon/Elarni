@@ -651,19 +651,25 @@ func guardOwnerEnds() bool {
 
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
 // for consent only when a guard may remain (unless nonInteractive is requested,
-// as during app quit, which avoids popping a doomed polkit prompt under a quit deadline).
+// as during app quit, which avoids popping a doomed polkit prompt under a quit deadline). With
+// bootBlock it lifts Block internet until connected as well.
 func clearVPNGuard(payload json.RawMessage) (any, error) {
-	if !linuxGuardLeft() {
+	var options struct {
+		NonInteractive bool `json:"nonInteractive"`
+		BootBlock      bool `json:"bootBlock"`
+	}
+	_ = json.Unmarshal(payload, &options)
+	lift := options.BootBlock && bootBlocks()
+	if !lift && !linuxGuardLeft() {
 		return map[string]any{}, nil
 	}
 	if os.Geteuid() == 0 {
 		reapLinuxNetworks(linuxNetworkRecords, linuxNetwork.cleanup)
+		if lift && liftBootBlock() != nil {
+			return nil, errors.New("vpn_cleanup_failed")
+		}
 		return map[string]any{}, nil
 	}
-	var options struct {
-		NonInteractive bool `json:"nonInteractive"`
-	}
-	_ = json.Unmarshal(payload, &options)
 	if options.NonInteractive {
 		return nil, errors.New("elevation_denied")
 	}
@@ -675,7 +681,11 @@ func clearVPNGuard(payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), helper, "--clear-guard").Run()
+	arguments := []string{helper, "--clear-guard"}
+	if lift {
+		arguments = []string{helper, "--boot-block", "lift"}
+	}
+	err = exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), arguments...).Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
 		return nil, errors.New("elevation_denied")
@@ -773,6 +783,13 @@ func platformMain() (bool, int) {
 	// Through pkexec: lists or unlists the approving account in the VPN service.
 	if len(os.Args) == 3 && os.Args[1] == "--vpn-service" {
 		if os.Geteuid() != 0 || changeLinuxVPNService(os.Args[2]) != nil {
+			return true, 1
+		}
+		return true, 0
+	}
+	// Through pkexec: turns Block internet until connected on or off, or lifts it.
+	if len(os.Args) == 3 && os.Args[1] == "--boot-block" {
+		if os.Geteuid() != 0 || changeBootBlock(os.Args[2]) != nil {
 			return true, 1
 		}
 		return true, 0
@@ -1587,6 +1604,10 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	network.noZone = new(bool)
 	if err := network.install(command.Request.RoutePolicy, dns); err != nil {
+		return 1
+	}
+	// From here on what the block held back goes into the tunnel, or meets the kill switch.
+	if err := liftBootBlock(); err != nil {
 		return 1
 	}
 	if dns.throughResolved {

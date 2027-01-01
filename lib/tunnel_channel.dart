@@ -339,6 +339,10 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// of the last [state]: unused when it does, chosen when the user chose
   /// that, or null when some traffic goes to a server.
   String? get serverUse;
+
+  /// Whether Block internet until connected holds traffic back, as of the last
+  /// [state] (Windows and Linux).
+  bool get internetBlocked;
   Future<PingResult> pingNode(
     String nodeId, {
     required String protocol,
@@ -389,6 +393,11 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// asks once. Linux offers it only where systemInfo reports
   /// `vpnServiceSupported`. Returns `{'vpnService': bool}`.
   Future<Map<String, Object?>> setVPNService(bool enabled);
+
+  /// Windows and Linux: blocks the internet from the computer's start until the
+  /// VPN connects; changing it asks for approval once. Linux offers it only
+  /// where systemInfo reports `bootBlockSupported`. Returns `{'bootBlock': bool}`.
+  Future<Map<String, Object?>> setBootBlock(bool enabled);
   Future<Map<String, Object?>> exportEvidence({
     List<String> issueCodes = const [],
   });
@@ -752,6 +761,10 @@ final class NativeTunnelControl
   @override
   Future<Map<String, Object?>> setVPNService(bool enabled) =>
       _mapResult('setVPNService', <String, Object?>{'enabled': enabled});
+
+  @override
+  Future<Map<String, Object?>> setBootBlock(bool enabled) =>
+      _mapResult('setBootBlock', <String, Object?>{'enabled': enabled});
 
   /// The last list read and the key the app named it by: while the key
   /// stands, the app answers without the list, which with thousands of
@@ -1315,6 +1328,7 @@ final class NativeTunnelControl
     final value = await _mapResult('state');
     _liveness = value['liveness'] as String?;
     _serverUse = value['serverUse'] as String?;
+    _internetBlocked = value['internetBlocked'] == true;
     return value['state'] as String? ?? 'failed';
   }
 
@@ -1325,6 +1339,10 @@ final class NativeTunnelControl
   String? _serverUse;
   @override
   String? get serverUse => _serverUse;
+
+  bool _internetBlocked = false;
+  @override
+  bool get internetBlocked => _internetBlocked;
 
   @override
   Future<PingResult> pingNode(

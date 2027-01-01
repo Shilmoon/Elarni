@@ -63,6 +63,8 @@
   "issueSettingsBusyConnecting": "The connection is still starting, so its settings cannot change now.",
   "issueVpnGuardStaleRemedy": "Use Repair VPN setup and allow the administrator permission request.",
   "issueVpnGuardStale": "DNS is blocked by a crashed tunnel.",
+  "issueInternetBlocked": "This server's address can't be looked up while the internet is blocked.",
+  "issueInternetBlockedRemedy": "Lift the block, then connect again.",
   "issueVpnGuardBusyRemedy": "Disconnect the other user or the system service, then retry.",
   "issueVpnGuardBusy": "Another Elarni VPN is connected on this computer.",
   "issueVpnFirewallUnavailableRemedy": "Install nftables (the nft command), then retry.",
@@ -1185,6 +1187,8 @@
   "killSwitchMacHelp": "macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel. Direct rules and directly dialled DNS do not work: macOS blocks them.",
   "killSwitchDesktopHelp": "If the VPN stops unexpectedly, nothing leaves this device outside it until you reconnect or use Repair VPN setup. Disconnecting lifts the block. In System proxy mode the system proxy stays on Elarni instead: apps that follow it get no connection until you reconnect or disconnect, and apps that ignore it are not covered. Not available with Local proxy only; cannot be combined with Enforce tunnel routes.",
   "killSwitch": "Kill switch",
+  "blockInternetUntilConnected": "Block internet until connected",
+  "blockInternetUntilConnectedHelp": "From the computer's start, nothing reaches the internet until Elarni connects. Your local network stays open. Turning this on or off asks for approval once.",
   "killSwitchOff": "Off",
   "killSwitchStandard": "Standard",
   "killSwitchStrict": "Strict",
@@ -1585,6 +1589,7 @@
   "reconnect": "Reconnect",
   "connectionStoppedUnexpectedlyShort": "The connection stopped unexpectedly.",
   "trafficBlockedUntilReconnect": "Traffic blocked until you reconnect",
+  "internetBlockedUntilConnected": "Internet is blocked until you connect",
   "deleteProfileAndRulesQuestion": "Delete {name} and its rules?",
   "@deleteProfileAndRulesQuestion": {
     "placeholders": {
