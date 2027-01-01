@@ -871,6 +871,8 @@
         "Vendor/libXray/memory/memory_free.go",
         "Vendor/libXray/memory/memory_ios.go",
         "Vendor/libXray/memory/memory_other.go",
+        "Vendor/libXray/memory/opening.go",
+        "Vendor/libXray/memory/opening_test.go",
         "Vendor/libXray/memory/pressure.go",
         "Vendor/libXray/memory/pressure_test.go",
         "Vendor/libXray/nodep/measure.go",

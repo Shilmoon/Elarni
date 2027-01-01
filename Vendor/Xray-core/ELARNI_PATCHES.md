@@ -159,8 +159,11 @@ and a path that ends with `/` for the whole folder.
   connections of apps that had no traffic for the longest time, but no DNS, no health check and none
   whose traffic it does not know, for the iOS extension that runs out of memory (libXray's
   `memory/pressure.go`). The activity timer of the outbound tells when the last traffic was, and
-  `OnOpen` tells of each new connection; without it no activity is kept. They end after the lock of
-  the dispatcher is released. Test: `app/dispatcher/idlest_test.go`.
+  `OnOpen` tells of each new connection, which waits for its outbound until `OnOpen` returns;
+  without it no activity is kept. They end after the lock of the dispatcher is released. `EndAll`
+  ends all connections before the core stops, in parts as large as `EndPart` allows, and refuses new
+  ones from then on (`app/dispatcher/default.go`): together they took the iOS extension past its
+  limit. Test: `app/dispatcher/idlest_test.go`.
 - `app/dispatcher/{open_connections,flow_route}.go`, `app/router/dns_context.go`,
   `app/router/session/context.go`, `app/routing/flow_route.go`: `CloseMovedConnections`, for a live
   change of the ordinary rules, ends every open connection that the new rules send elsewhere or

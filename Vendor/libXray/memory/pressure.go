@@ -90,3 +90,21 @@ func (p *Pressure) collect(ended int) {
 		p.pause = min(2*p.pause+collectStep, collectGap)
 	}
 }
+
+const (
+	// endingBytes is what a connection may take more while it ends, before it gives back what it held.
+	endingBytes = 16 << 10
+	// fewEnd is how many may always end at once, so that a stop does not take long next to the limit.
+	fewEnd = 8
+)
+
+// EndPart is how many of the left connections of a stopping core may end at once: as many as half of what the process
+// may still take carries.
+func EndPart(available func() uint64, left int) int {
+	carried := func() int { return int(available() / 2 / endingBytes) }
+	if n := carried(); n >= left {
+		return left
+	}
+	debug.FreeOSMemory() // the last part left garbage
+	return min(left, max(fewEnd, carried()))
+}

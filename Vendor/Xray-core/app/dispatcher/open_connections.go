@@ -215,7 +215,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		finishInFlight()
 	}
 	if opened != nil {
-		(*opened)()
+		(*opened)(ctx)
 	}
 	handler.Dispatch(ctx, link)
 	// A slow app may still be reading the end of a reply that the outbound is done with (proxy/tun's TCPWriter).
@@ -312,13 +312,13 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int { return len(d.clo
 // from the app before. Call wait without the locks that an outbound may take as it ends.
 func (d *DefaultDispatcher) CloseMovedConnections() (ended int, wait func()) {
 	moved := d.closeMoved(true)
-	return len(moved), func() { waitGone(moved) }
+	return len(moved), func() { waitGone(moved, movedOutboundWait) }
 }
 
 // waitGone returns when the outbounds of ended connections are done with them. They are cut on the app's side
 // already, so an outbound that takes longer has nothing new to send.
-func waitGone(ended []*openConnection) {
-	timeout := time.NewTimer(movedOutboundWait)
+func waitGone(ended []*openConnection, atMost time.Duration) {
+	timeout := time.NewTimer(atMost)
 	defer timeout.Stop()
 	for _, connection := range ended {
 		select {
@@ -424,14 +424,16 @@ func (d *DefaultDispatcher) OpenConnectionsSnapshot() []routing.FlowOwnership {
 // context would keep the stopped core until then.
 func (d *DefaultDispatcher) endOpenConnections() {
 	d.rerouting.Lock()
-	defer d.rerouting.Unlock()
 	d.recordRevocationLocked(ownerRevocation{all: true})
+	var ending []*openConnection
 	for _, connection := range d.open.list() {
 		if !connection.ended {
 			connection.ended = true
-			connection.end()
+			ending = append(ending, connection)
 		}
 	}
+	d.rerouting.Unlock()
+	endInParts(ending) // without the lock: it may take long
 }
 
 func (d *DefaultDispatcher) resetRevocations() {

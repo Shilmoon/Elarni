@@ -78,6 +78,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone: choosing another server with hundreds of connections open no longer ends the VPN. Closing them all at once, or all apps
+  coming back at once, took more memory than iOS allows, and the VPN stood still until the next connect.
 - With server groups, an edit of the routing rules while connected closes the open connections that it sends elsewhere or blocks. They
   used to stay on their old route.
 - Automatic server switching finds a working server sooner when several backups are down too: it no longer waits out each dead backup
