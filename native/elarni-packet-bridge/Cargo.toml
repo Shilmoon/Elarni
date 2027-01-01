@@ -9,7 +9,7 @@ rust-version.workspace = true
 crate-type = ["lib", "staticlib"]
 
 [dependencies]
-tokio = { version = "=1.54.2", features = ["io-util", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.55.0", features = ["io-util", "rt-multi-thread", "sync", "time"] }
 tun2proxy = { path = "../../Vendor/tun2proxy", default-features = false }
 
 [dev-dependencies]

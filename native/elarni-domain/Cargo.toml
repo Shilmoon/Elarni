@@ -18,9 +18,9 @@ regex = { version = "=1.13.2", default-features = false, features = ["std", "per
 serde = { version = "=1.0.230", features = ["derive"] }
 # Times are Unix seconds with a fraction: read them exactly (the default reading can be one step off).
 serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
-thiserror = "=2.0.21"
+thiserror = "=2.0.24"
 url = "=2.5.9"
 
 [target.'cfg(unix)'.dev-dependencies]
 # The processor time of a test's own thread, for the tests with a time limit.
-libc = "=0.2.191"
+libc = "=0.2.192"
