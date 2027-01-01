@@ -830,6 +830,35 @@ extension _HomePages on _ElarniHomeState {
     );
   }
 
+  /// A details panel row with a switch at its end, where the other rows have
+  /// their value; the label takes the rest.
+  Widget _panelSwitch(
+    IconData icon,
+    String label, {
+    required String help,
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+    Key? key,
+  }) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 8),
+    child: Row(
+      children: [
+        Icon(
+          icon,
+          size: 16,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+        const SizedBox(width: 12),
+        Expanded(child: ElarniHelpLabel(label, help: help)),
+        const SizedBox(width: 12),
+        Semantics(
+          label: label,
+          child: ElarniSwitch(key: key, value: value, onChanged: onChanged),
+        ),
+      ],
+    ),
+  );
+
   /// The details panel over the Subscriptions page: the provider's figures,
   /// its notices, and the refresh interval and device ID the user can change.
   Widget _subscriptionDetailsOverlay(SubscriptionGroup group) {
@@ -1130,7 +1159,8 @@ extension _HomePages on _ElarniHomeState {
     );
   }
 
-  /// The refresh interval and the device ID, which the user can change.
+  /// The refresh interval, whether the provider learns which device this is,
+  /// and the device ID, which the user can change.
   List<Widget> _providerDetailRows(SubscriptionGroup group) {
     final info = group.metadata;
     final (hours, caption) = switch ((
@@ -1149,15 +1179,19 @@ extension _HomePages on _ElarniHomeState {
     _deviceIDs.removeWhere(
       (other, _) => other != key && other.startsWith('${group.id}|'),
     );
-    final deviceID = _deviceIDs[key] ??=
-        widget.tunnelControl.subscriptionDeviceID(group.id)
-          // A failed lookup is not kept: the next time the page is drawn asks again.
-          ..then<void>(
-            (_) {},
-            onError: (Object _) {
-              _deviceIDs.remove(key);
-            },
-          );
+    final sendsDevice = group.fetchOptions['deviceData'] != 'off';
+    Future<String>? deviceID;
+    if (sendsDevice) {
+      deviceID = _deviceIDs[key] ??=
+          widget.tunnelControl.subscriptionDeviceID(group.id)
+            // A failed lookup is not kept: the next time the page is drawn asks again.
+            ..then<void>(
+              (_) {},
+              onError: (Object _) {
+                _deviceIDs.remove(key);
+              },
+            );
+    }
     return [
       if (_fetchedAt(group) != null) const Divider(height: 1),
       _panelRow(
@@ -1175,7 +1209,16 @@ extension _HomePages on _ElarniHomeState {
         ],
       ),
       const Divider(height: 1),
-      FutureBuilder<String>(
+      _panelSwitch(
+        CupertinoIcons.device_laptop,
+        l10n.sendDeviceData,
+        key: ValueKey('send-device-data:${group.id}'),
+        help: l10n.sendDeviceDataHelp,
+        value: sendsDevice,
+        onChanged: _busy ? null : (send) => _setDeviceData(group, send),
+      ),
+      if (sendsDevice) const Divider(height: 1),
+      if (sendsDevice) FutureBuilder<String>(
         future: deviceID,
         builder: (context, snapshot) {
           final id = snapshot.data;

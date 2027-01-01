@@ -1998,6 +1998,29 @@ class AndroidUIE2E {
             ui.waitUntil(5000) { ui.onAllNodesWithText(short(reset)).fetchSemanticsNodes().isNotEmpty() }
             click("Refresh")
             ui.waitUntil(10_000) { feed.hwids["/feed"] == reset && !repo.state.value.busy }
+            // Without device data the ID leaves the page, the next refresh sends none, and the options editor keeps the choice.
+            fun options() = snapshot().source(id).mapObject("fetchOptions")
+            val before = feed.requests.get()
+            click("Send device ID and model")
+            ui.waitUntil(5000) { options().string("deviceData") == "off" }
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Device ID").fetchSemanticsNodes().isEmpty() }
+            ui.onAllNodesWithText("Copy").assertCountEquals(0)
+            assertEquals("the switch started a refresh", before, feed.requests.get())
+            feed.hwids.remove("/feed")
+            click("Refresh")
+            ui.waitUntil(10_000) { feed.requests.get() > before && !repo.state.value.busy }
+            assertFalse(feed.hwids.containsKey("/feed"))
+            click("Change")
+            click("My own")
+            ui.onNodeWithText("Hours (1–168)").performScrollTo().performTextInput("2")
+            click("Save")
+            ui.waitUntil(5000) { options().string("refreshHours") == "2" }
+            assertEquals("off", options().string("deviceData"))
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Send device ID and model").fetchSemanticsNodes().isNotEmpty() }
+            click("Send device ID and model")
+            ui.waitUntil(5000) { !options().has("deviceData") }
+            assertEquals("2", options().string("refreshHours"))
+            ui.waitUntil(5000) { ui.onAllNodesWithText(short(reset)).fetchSemanticsNodes().isNotEmpty() }
         }
     }
     @Test fun providerServerIsHiddenAndShownAgain() {

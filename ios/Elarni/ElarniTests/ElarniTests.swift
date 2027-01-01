@@ -6283,6 +6283,44 @@ final class ElarniTests: XCTestCase {
     for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
   }
 
+  // The switch in a subscription's details saves at once, keeps the other download options and asks for no refresh;
+  // the next refresh sends no device ID, and the download options page keeps the choice.
+  func testDeviceDataSwitchKeepsTheIDBackForOneSubscription() async throws {
+    let feed = try await serveFeed()
+    defer { feed.stop() }
+    let model = IOSAppModel()
+    await model.start()
+    defer { model.approval = nil }
+    let id = try await importFeed(model, port: feed.port, path: "/hwid-off").id
+    func current() throws -> ServerSubscription { try XCTUnwrap(model.subscriptions.first { $0.id == id }) }
+    func options() throws -> [String: String] { try XCTUnwrap(current().raw["fetchOptions"] as? [String: String]) }
+    let sent = try model.deviceID(subscriptionID: id)
+    XCTAssertEqual(feed.hwid("/hwid-off"), sent)
+    try model.updateFetch(id, options: ["fallbackHosts": ["mirror.example"], "refreshHours": "12", "userAgent": "Custom/1.0"])
+    model.reload()
+    let refreshed = try current().lastRefresh
+    try model.setDeviceData(current(), send: false)
+    model.reload()
+    XCTAssertEqual(try options(), ["refreshHours": "12", "userAgent": "Custom/1.0", "deviceData": "off"])
+    XCTAssertEqual(try current().raw["fallbackHosts"] as? [String], ["mirror.example"])
+    XCTAssertEqual(try current().lastRefresh, refreshed, "the switch refreshed the subscription")
+    XCTAssertEqual(feed.hwid("/hwid-off"), sent, "the switch asked the provider")
+    try await model.refresh(id)
+    XCTAssertNil(feed.hwid("/hwid-off"), "a refresh sent the device ID that the switch keeps back")
+    // Saving the download options page.
+    var draft = try SubscriptionFetchDraft(source: current())
+    draft.agent = "Custom/2.0"
+    try model.updateFetch(id, options: draft.options)
+    model.reload()
+    XCTAssertEqual(try options(), ["refreshHours": "12", "userAgent": "Custom/2.0", "deviceData": "off"])
+    try model.setDeviceData(current(), send: true)
+    model.reload()
+    XCTAssertEqual(try options(), ["refreshHours": "12", "userAgent": "Custom/2.0"])
+    try await model.refresh(id)
+    XCTAssertEqual(feed.hwid("/hwid-off"), sent)
+    try await model.delete(current())
+  }
+
   // The approval prompt's Continue sends only the challenge. The refresh it answers
   // must still use the download format that asked for approval.
   func testApprovalKeepsTheRequestedFormat() async throws {
@@ -6704,9 +6742,10 @@ final class ElarniTests: XCTestCase {
         guard let data else { return }
         let request = String(decoding: data, as: UTF8.self)
         let lines = request.components(separatedBy: "\r\n")
-        if let path = lines.first?.split(separator: " ").dropFirst().first,
-           let hwid = lines.first(where: { $0.lowercased().hasPrefix("x-hwid:") }) {
-          connections.hwids[String(path)] = hwid.dropFirst("x-hwid:".count).trimmingCharacters(in: .whitespaces)
+        if let path = lines.first?.split(separator: " ").dropFirst().first {
+          // The latest request's, nil when it sent none.
+          connections.hwids[String(path)] = lines.first(where: { $0.lowercased().hasPrefix("x-hwid:") })?
+            .dropFirst("x-hwid:".count).trimmingCharacters(in: .whitespaces)
         }
         var headers = "Connection: close\r\n", body = "socks://127.0.0.1:1080#Feed%20Fixture\n"
         if request.contains("/expiring") { headers += "Subscription-Userinfo: expire=4102444800\r\n" }

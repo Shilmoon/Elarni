@@ -1658,13 +1658,14 @@ const MAX_FALLBACK_HOST_LEN: usize = 253;
 
 /// Allowed option keys in a subscription fetch-options object.
 /// `"fallbackHosts"` is accepted inside `options` only when no separate `fallbackHosts` field is sent.
-const FETCH_OPTION_KEYS: [&str; 7] = [
+const FETCH_OPTION_KEYS: [&str; 8] = [
     "fallbackHosts",
     "userAgent",
     "connectAddress",
     "httpHost",
     "fragmentLength",
     "fragmentInterval",
+    "deviceData",
     "refreshHours",
 ];
 
@@ -1740,7 +1741,7 @@ pub fn valid_fallback_host(host: &str) -> bool {
     url::Url::parse(&format!("https://{host}")).is_ok()
 }
 
-/// Validates subscription fetch options field set, value types, `refreshHours`, and `fallbackHosts`.
+/// Validates subscription fetch options field set, value types, `refreshHours`, `deviceData`, and `fallbackHosts`.
 /// Transport-level option checks (`connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval`,
 /// `userAgent`, and HTTPS URL requirements) remain in Go (`validateSubscriptionFetchOptions`).
 pub fn subscription_fetch_options(
@@ -1771,6 +1772,13 @@ pub fn subscription_fetch_options(
         && !valid_refresh_hours(hours)
     {
         return Ok(FetchOptionsReply::invalid("invalidRefreshHours"));
+    }
+    // "off" sends the provider no device ID, system or model; absent, they are sent.
+    if fetch_options
+        .get("deviceData")
+        .is_some_and(|value| value != "off")
+    {
+        return Ok(FetchOptionsReply::invalid("invalidDeviceData"));
     }
     let raw_hosts = request
         .fallback_hosts

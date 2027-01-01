@@ -122,6 +122,7 @@ struct SubscriptionDetailView: View {
           if let error = source.refreshErrorText { Text(error).foregroundStyle(AppPalette.secondary) }
           if !source.local { QuotaView(source: source, fallbackUsage: accountInfo?["usage"] as? [String: Any]) }
         }
+        let sendsDevice = SubscriptionFetchDraft(source: source).deviceData != "off"
         // A file or pasted import has no provider, but its import can leave the same notices.
         if !source.local || hasNotices(source) { Section {
           ForEach([("announcement", String(localized: "Provider notice")), ("directiveNotice", String(localized: "Configuration notice")), ("dnsNotice", "DNS"), ("bannerText", String(localized: "Message"))], id: \.0) { key, title in
@@ -139,6 +140,17 @@ struct SubscriptionDetailView: View {
             if let value = accountInfo?[key] as? Bool { LabeledContent(title, value: value ? String(localized: "Yes") : String(localized: "No")) }
           }
           if !source.local {
+            Toggle(isOn: Binding(get: { sendsDevice }, set: { send in
+              model.launch { try model.setDeviceData(source, send: send) }
+            })) {
+              VStack(alignment: .leading, spacing: 2) {
+                Text("Send device ID and model")
+                Text("Some providers refuse a subscription without them. The app's name, version and system are still sent.")
+                  .font(.footnote).foregroundStyle(AppPalette.secondary)
+              }
+            }.disabled(model.busy).accessibilityIdentifier("subscription.sendDeviceData")
+          }
+          if !source.local, sendsDevice {
             LabeledContent("Device ID") {
               VStack(alignment: .trailing) {
                 Text(deviceID.map { "\($0.prefix(8))…\($0.suffix(4))" } ?? (deviceIDFailed ? String(localized: "Unavailable") : String(localized: "Loading"))).monospaced()
@@ -159,7 +171,7 @@ struct SubscriptionDetailView: View {
             }
           }
         } header: { Text(source.local ? "Import" : "Provider") } footer: {
-          if !source.local { Text("Each provider gets its own device ID, made from a random key on this device.") }
+          if !source.local, sendsDevice { Text("Each provider gets its own device ID, made from a random key on this device.") }
         } }
         Section {
           RoutingAssignment(sourceID: source.id, local: source.local)
@@ -519,6 +531,8 @@ struct ShareServersView: View {
 struct SubscriptionFetchDraft: Equatable {
   var ownRefresh = false
   var hosts = "", refresh = "", agent = "", address = "", httpHost = "", length = "", interval = ""
+  /// "off" when the subscription's details keep the device ID and model back; this page only keeps it.
+  var deviceData = ""
 
   var valid: Bool {
     !ownRefresh || refresh.range(of: "^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$", options: .regularExpression) != nil
@@ -529,7 +543,7 @@ struct SubscriptionFetchDraft: Equatable {
   var options: [String: Any] {
     var result: [String: Any] = ["fallbackHosts": lines(hosts)]
     if ownRefresh, !refresh.isEmpty { result["refreshHours"] = refresh }
-    for (key, value) in [("userAgent", agent), ("connectAddress", address), ("httpHost", httpHost), ("fragmentLength", length), ("fragmentInterval", interval)] where !value.isEmpty {
+    for (key, value) in [("userAgent", agent), ("connectAddress", address), ("httpHost", httpHost), ("fragmentLength", length), ("fragmentInterval", interval), ("deviceData", deviceData)] where !value.isEmpty {
       result[key] = value
     }
     return result
@@ -544,7 +558,8 @@ extension SubscriptionFetchDraft {
       ownRefresh: !refresh.isEmpty,
       hosts: (source.raw["fallbackHosts"] as? [String] ?? []).joined(separator: "\n"),
       refresh: refresh, agent: options["userAgent"] ?? "", address: options["connectAddress"] ?? "",
-      httpHost: options["httpHost"] ?? "", length: options["fragmentLength"] ?? "", interval: options["fragmentInterval"] ?? ""
+      httpHost: options["httpHost"] ?? "", length: options["fragmentLength"] ?? "", interval: options["fragmentInterval"] ?? "",
+      deviceData: options["deviceData"] ?? ""
     )
   }
 }

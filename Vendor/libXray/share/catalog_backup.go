@@ -106,6 +106,12 @@ func ValidateCatalogBackup(data json.RawMessage) (*CatalogBackup, error) {
 				options.FragmentLength = value
 			case "fragmentInterval":
 				options.FragmentInterval = value
+			case "deviceData":
+				// The switch stores only "off"; on is the absent key.
+				if value == "" {
+					return nil, invalid
+				}
+				options.DeviceData = value
 			case "refreshHours":
 				// The user's override of the provider's refresh interval; never sent to providers.
 				if !validRefreshHours.MatchString(value) {

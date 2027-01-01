@@ -226,6 +226,11 @@ func TestSubscriptionFetchOptionsFixtureParity(t *testing.T) {
 	if err := backupWith(map[string]string{}, nil); err != nil {
 		t.Fatalf("missing refreshHours override rejected: %v", err)
 	}
+	for value, valid := range map[string]bool{"off": true, "": false, "on": false} {
+		if err := backupWith(map[string]string{"deviceData": value}, nil); (err == nil) != valid {
+			t.Errorf("ValidateCatalogBackup deviceData=%q: err=%v, want valid=%v", value, err, valid)
+		}
+	}
 	for _, tc := range fixture.RefreshHoursCases {
 		if got := validRefreshHours.MatchString(tc.Value); got != tc.Valid {
 			t.Errorf("validRefreshHours(%q) = %v, want %v", tc.Value, got, tc.Valid)

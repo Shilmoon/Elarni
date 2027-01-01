@@ -1211,10 +1211,20 @@ private val sourceAdvancedKeys = listOf("userAgent", "connectAddress", "httpHost
 internal fun sourceAdvancedCount(values: Map<String, String>): Int =
     sourceAdvancedKeys.count { !values[it].isNullOrEmpty() }
 
-internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, String>): JSONObject = JSONObject().apply {
+/** The download options to save: what the editor holds, and of the [saved] ones what the subscription's page changes instead. */
+internal fun sourceOptionsPayload(saved: JSONObject, customRefresh: Boolean, values: Map<String, String>): JSONObject = JSONObject().apply {
     if (customRefresh) put("refreshHours", values["refreshHours"].orEmpty())
     sourceAdvancedKeys.forEach { key -> values[key]?.takeIf(String::isNotEmpty)?.let { put(key, it) } }
+    if (!sendsDeviceData(saved)) put("deviceData", "off")
 }
+
+/** Whether downloads with these [options] name this device to the provider. */
+internal fun sendsDeviceData(options: JSONObject): Boolean = options.string("deviceData") != "off"
+
+/** The arguments of "sourceOptions" that change only whether [source]'s downloads name this device. */
+internal fun deviceDataChange(source: JSONObject, send: Boolean): JSONObject = obj("id" to source.string("id"),
+    "options" to source.mapObject("fetchOptions").copy().apply { if (send) remove("deviceData") else put("deviceData", "off") },
+    "fallbackHosts" to (source.optJSONArray("fallbackHosts") ?: JSONArray()))
 
 @Composable fun SourceOptionsEditor(catalog: Catalog, id: String, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val source = catalog.sources.firstOrNull { it.string("id") == id }
@@ -1245,7 +1255,7 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
     )
     fun save(move: String? = null) {
         if (sourceAdvancedCount(values) > 0) advancedOpen = true
-        activity.saveReviewed("sourceOptions", obj("id" to id, "options" to sourceOptionsPayload(customRefresh, values), "fallbackHosts" to JSONArray(lines(fallback))), move)
+        activity.saveReviewed("sourceOptions", obj("id" to id, "options" to sourceOptionsPayload(options, customRefresh, values), "fallbackHosts" to JSONArray(lines(fallback))), move)
     }
     val opened = rememberDraft(activity, "source-options-$id-opened") { values.toSortedMap().toString() + fallback }.value
     val dirty = values.toSortedMap().toString() + fallback != opened

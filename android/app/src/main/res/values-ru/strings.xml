@@ -256,6 +256,8 @@
     <string name="will_see_this_device_as_new">Для «%1$s» это устройство станет новым. Если провайдер ограничивает число устройств, новому ID нужно свободное место, а старый может занимать место, пока провайдер «%1$s» его не удалит. Остальные подписки сохранят свои ID.</string>
     <string name="registered_set_by_your_provider">Зарегистрировано · задано провайдером</string>
     <string name="device_id">ID устройства</string>
+    <string name="send_device_data">Отправлять ID и модель устройства</string>
+    <string name="send_device_data_help">Некоторые провайдеры не выдают подписку без них. Название приложения, его версия и система по-прежнему отправляются.</string>
     <string name="notice">Уведомление</string>
     <string name="configuration_notice">Замечание о конфигурации</string>
     <string name="message">Сообщение</string>

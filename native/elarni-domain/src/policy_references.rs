@@ -2267,6 +2267,7 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
                 "fragmentLength" => frag_len = v.as_str(),
                 "fragmentInterval" => frag_int = v.as_str(),
                 "refreshHours" if valid_refresh_hours(v) => {}
+                "deviceData" if v == "off" => {}
                 _ => return Err(PolicyError::InvalidField("fetchOptions")),
             }
         }

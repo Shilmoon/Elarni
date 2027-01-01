@@ -196,7 +196,7 @@ your user. Nothing listens on the network.
 | `deleteNode` | `nodeId`, optional `expectedRevision`, `policyResolution` / `approvedImpact`; in-use deletions fail with a dependency `impact` preview. |
 | `renameSubscription` | `id`, `name` (null restores its automatic name) |
 | `deleteSubscription` | `id`, optional `expectedRevision`, `policyResolution` / `approvedImpact` |
-| `updateSubscriptionFetchOptions` | `id`, `options` containing `fallbackHosts`, and optional `connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval` |
+| `updateSubscriptionFetchOptions` | `id`, `options` containing `fallbackHosts`, and optional `connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval`, `deviceData` (only `off`: send no device ID, system or model headers) |
 | `updateTunnelSettings` | The fields of `tunnelSettings` to change; the others keep their saved values. The `settings` shortcut does the same. |
 | `updateInboundCredentials` | `username`, `password` |
 | `importRouting` | `content` (routing text) |

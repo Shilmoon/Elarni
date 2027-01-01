@@ -9490,6 +9490,16 @@
         }
       }
     },
+    "Send device ID and model" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отправлять ID и модель устройства"
+          }
+        }
+      }
+    },
     "Send specific sites or lists to a single server (no group needed) or a shared server group." : {
       "localizations" : {
         "ru" : {
@@ -10051,6 +10061,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сниффинг"
+          }
+        }
+      }
+    },
+    "Some providers refuse a subscription without them. The app's name, version and system are still sent." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Некоторые провайдеры не выдают подписку без них. Название приложения, его версия и система по-прежнему отправляются."
           }
         }
       }

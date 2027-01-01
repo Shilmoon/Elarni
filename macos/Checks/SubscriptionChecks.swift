@@ -2905,6 +2905,20 @@ struct SubscriptionChecks {
     store = try openStore()
     try expect(store.deviceID(subscriptionID: id) == resetID, "a changed refresh and a relaunch undid the device ID reset")
     print("PASS a device ID reset survives refreshes and a relaunch")
+    // The fixture refuses a request without X-HWID and X-Device-OS, as some panels do.
+    _ = try store.updateFetchOptions(id: id, options: ["fallbackHosts": [String](), "deviceData": "off"])
+    store = try openStore()
+    do {
+      _ = try await store.refresh(id: id)
+      throw Failure(message: "a refresh sent the device data that the subscription keeps back")
+    } catch SubscriptionError.hwidRequired {}
+    do {
+      _ = try store.updateFetchOptions(id: id, options: ["fallbackHosts": [String](), "deviceData": "on"])
+      throw Failure(message: "deviceData accepted a value other than off")
+    } catch SubscriptionError.invalidURL {}
+    _ = try store.updateFetchOptions(id: id, options: ["fallbackHosts": [String]()])
+    _ = try await store.refresh(id: id)
+    print("PASS a subscription's device data is kept back until it is allowed again")
     // D-4: a refresh makes one request; the account page is the details view's.
     let infoBefore = try await URLSession.shared.data(from: fixture.appendingPathComponent("info-requests")).0
     _ = try await store.refresh(id: id)

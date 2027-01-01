@@ -134,6 +134,9 @@ and a path that ends with `/` for the whole folder.
 - `share/subscription_fetch.go`, `cmd/elarni-core/fetch.go`: the User-Agent of a subscription
   request carries the app version. Test: `cmd/elarni-core/fetch_test.go` compares it with
   `pubspec.yaml`.
+- `share/{subscription_fetch,catalog_backup}.go`: with `deviceData` "off" no request made for a subscription
+  carries `X-HWID`, `X-Device-OS`, `X-Ver-OS` or `X-Device-Model`, and a backup keeps that choice. Test:
+  `share/{subscription_fetch,catalog_backup}_test.go`.
 - `share/subscription_fetch.go`: a host in other letters is looked up by its network form (xn--),
   which HTTP and TLS already used, so DNS is asked about the host that is contacted and that the
   question before an import names. Test: `share/import_question_cases_test.go` with
