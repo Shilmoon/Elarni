@@ -601,6 +601,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   // Whether the connected server passes traffic: ok, noTraffic, stalled (small
   // probes pass, longer transfers are cut off), exhausted or null.
   String? _liveness, _serverUse;
+  bool _internetBlocked = false;
   DateTime? _noTrafficAt;
   // The saved local proxy login, shown in Settings on request.
   Map<String, String> _inboundLogin = const {};

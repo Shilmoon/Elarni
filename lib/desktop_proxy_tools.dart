@@ -218,9 +218,9 @@ extension _ProxyTools on DesktopProxy {
 
   Future<CatalogMap> _repairTunnel() async {
     // Repair lifts the kill switch itself, elevated if it must, so its
-    // stop asks for nothing.
-    await _stop(release: false);
-    if (_operation != null || _state != 'disconnected')
+    // stop asks for nothing. Before the catalog is read nothing has run.
+    if (_initialized) await _stop(release: false);
+    if (_operation != null || _initialized && _state != 'disconnected')
       throw desktopError('busy');
     final done = _operation = Completer<void>();
     try {
@@ -231,10 +231,10 @@ extension _ProxyTools on DesktopProxy {
       if (Platform.isWindows || Platform.isLinux)
         await _native(
           'clearVPNGuard',
-          {},
+          {'bootBlock': true},
           timeout: const Duration(seconds: 90),
         );
-      _guardKept = _guardHeld = false;
+      _guardKept = _guardHeld = _bootBlocked = false;
       return {'state': _state};
     } finally {
       _operation = null;

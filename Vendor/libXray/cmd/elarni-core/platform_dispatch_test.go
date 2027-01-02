@@ -51,6 +51,12 @@ func makeMockDesktopPlatform(t *testing.T, withICMP bool) desktopPlatform {
 		staleVPNGuard: func() bool {
 			return true
 		},
+		bootBlocks: func() bool {
+			return true
+		},
+		setBootBlock: func(payload json.RawMessage) (any, error) {
+			return map[string]any{"raw": string(payload)}, nil
+		},
 		guardOwnerEnds: func() bool {
 			return true
 		},
@@ -95,11 +101,12 @@ func TestDispatchDesktopRequestAllSharedMethodsAndAvailability(t *testing.T) {
 		{"stopVPN", `{}`, map[string]any{"stopped": true}},
 		{"otherVPNNames", `{}`, map[string]any{"names": []string{"Tailscale", "WireGuard"}}},
 		{"otherVPNs", `{}`, map[string]any{"vpns": []otherVPN{{Name: "Tailscale", Full: true}, {Name: "Corp", Full: false}}}},
-		{"staleVPNGuard", `{}`, map[string]any{"stale": true}},
-		{"staleVPNGuard", `{"quit":true}`, map[string]any{"wait": true, "stale": true}},
+		{"staleVPNGuard", `{}`, map[string]any{"stale": true, "bootBlocks": true}},
+		{"staleVPNGuard", `{"quit":true}`, map[string]any{"wait": true, "stale": true, "bootBlocks": true}},
 		{"clearVPNGuard", `{"force":true}`, map[string]any{"cleared": true}},
 		{"vpnServiceStatus", `{}`, map[string]any{"installed": true, "running": false}},
 		{"setVPNService", `{"enabled":true}`, map[string]any{"enabled": true}},
+		{"setBootBlock", `{"enabled":true}`, map[string]any{"raw": `{"enabled":true}`}},
 		{
 			"pingEndpoint",
 			`{"address":"127.0.0.1","port":443,"timeout":5}`,

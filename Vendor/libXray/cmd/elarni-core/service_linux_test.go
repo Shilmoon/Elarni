@@ -748,7 +748,7 @@ func TestLinuxServiceSettingAsksOnce(t *testing.T) {
 		{"with the helper installed", true, helper},
 	} {
 		elevations, installed = nil, test.installed
-		if err := elevateLinuxVPNService(executable, "add", helperTrusted); err != nil {
+		if err := elevateLinuxChange(executable, "--vpn-service", "add", helperTrusted); err != nil {
 			t.Fatalf("%s: %v", test.name, err)
 		}
 		if want := [][]string{{test.program, "--vpn-service", "add"}}; fmt.Sprint(elevations) != fmt.Sprint(want) {

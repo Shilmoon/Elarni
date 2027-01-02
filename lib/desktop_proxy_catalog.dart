@@ -320,10 +320,11 @@ extension _ProxyCatalog on DesktopProxy {
               live: deadline,
             )).first.address;
       } on Object catch (error) {
-        // A declined clear of a crashed helper's kill switch is its own error.
+        // A declined clear of a crashed helper's kill switch is its own error,
+        // and so is a lookup that Block internet until connected holds back.
         if (!optional &&
             error is PlatformException &&
-            error.code == 'vpn_guard_stale')
+            const {'vpn_guard_stale', 'internet_blocked'}.contains(error.code))
           rethrow;
         if (manualProbe != null && !_manualTests.containsKey(manualProbe))
           rethrow;
@@ -1118,6 +1119,19 @@ extension _ProxyCatalog on DesktopProxy {
         }
         throw desktopError('assets_missing');
       }
+      // Block internet until connected needs System-wide VPN with the kill
+      // switch: without them nothing would hold once it is lifted. It stays
+      // with them when it cannot be turned off, which comes last, so that a
+      // change that fails for another reason leaves it on.
+      bool protects(DesktopCatalog catalog) =>
+          catalog.settings.xrayTunEnabled && catalog.settings.blockWithoutVPN;
+      final endsBootBlock =
+          (Platform.isWindows || Platform.isLinux) &&
+          protects(before) &&
+          !protects(candidate) &&
+          await _systemInfo.bootBlockOn();
+      _checkGeneration(generation);
+      _guardAwaitsUser = endsBootBlock;
       // Write a crash-safe refresh/mutation journal while keeping committed
       // intact before the running tunnel changes, so a failure from there to
       // the save below leaves the prior state recoverable. A change that leaves
@@ -1205,9 +1219,10 @@ extension _ProxyCatalog on DesktopProxy {
       if (restart) {
         await _interruptManualProbes();
         _checkGeneration(generation);
-        // Another tunnel follows: the core keeps the kill switch in
-        // place between the two.
+        // Another tunnel follows, or a question to the user: the core keeps
+        // the kill switch in place until then.
         final hold =
+            endsBootBlock ||
             candidate.selected != null && candidate.settings.xrayTunEnabled;
         Future<void> stop() async {
           // The configuration work and the journal save above yield: a check
@@ -1295,6 +1310,13 @@ extension _ProxyCatalog on DesktopProxy {
         _recordConnection(candidate);
         _runningPolicyRevision = candidate.revision;
         _runningSnapshotDiverged = false;
+      }
+      if (endsBootBlock) {
+        await _systemInfo.setBootBlock({'enabled': false});
+        _bootBlocked = false;
+        // Until the user agreed, the old tunnel's kill switch held.
+        await _liftHeldGuard();
+        _checkGeneration(generation);
       }
       await _save(
         {'version': 1, 'committed': candidate.data},
@@ -1449,6 +1471,7 @@ extension _ProxyCatalog on DesktopProxy {
       if (error is PlatformException) rethrow;
       throw desktopError('operation_failed');
     } finally {
+      _guardAwaitsUser = false;
       if (_sweepOwed ||
           jsonEncode(
                 candidate.routes

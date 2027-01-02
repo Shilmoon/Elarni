@@ -539,6 +539,9 @@ class PackageReleaseChecks(unittest.TestCase):
         self.assertIn('systemctl disable elarni.service || true', source)
         self.assertIn('systemctl disable --now elarni-vpn.socket || true', source)
         self.assertIn('rm -f /etc/systemd/system/elarni-vpn.socket /etc/systemd/system/elarni-vpn@.service', source)
+        self.assertIn('systemctl disable --now elarni-boot-block.service || true', source)
+        self.assertIn('/etc/systemd/system/elarni-boot-block.service', source)
+        self.assertIn('nft delete table inet elarni_boot_block', source)
 
 
 if __name__ == '__main__':

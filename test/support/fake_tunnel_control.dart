@@ -524,11 +524,12 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     bool hidden = false,
   }) async {
     launchAtLoginChanges.add((enabled: enabled, hidden: hidden));
-    return systemInfoValue = {
-      ...systemInfoValue,
+    final login = {
       'launchAtLoginStatus': enabled ? 'enabled' : 'notRegistered',
       'launchHidden': enabled && hidden,
     };
+    systemInfoValue = {...systemInfoValue, ...login};
+    return login;
   }
 
   final vpnServiceChanges = <bool>[];
@@ -539,6 +540,18 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     if (vpnServiceError case final error?) throw error;
     return {'vpnService': enabled};
   }
+
+  final bootBlockChanges = <bool>[];
+  Object? bootBlockError;
+  @override
+  Future<Map<String, Object?>> setBootBlock(bool enabled) async {
+    bootBlockChanges.add(enabled);
+    if (bootBlockError case final error?) throw error;
+    return {'bootBlock': enabled};
+  }
+
+  @override
+  bool internetBlocked = false;
 
   @override
   Future<TunnelSettings> tunnelSettings() async {

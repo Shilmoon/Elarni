@@ -47,6 +47,7 @@ extension _HomeSettings on _ElarniHomeState {
         onVpnMode: _saveVpnMode,
         onVpnService: (value) => _refreshSystemInfo(vpnService: value),
         onKillSwitch: _saveKillSwitch,
+        onBootBlock: (value) => _refreshSystemInfo(bootBlock: value),
         onKillSwitchLevel: _saveKillSwitchLevel,
         onNodeIPPreference: _setNodeIPPreference,
         onListenerPorts: _editListenerPorts,

@@ -475,11 +475,13 @@ void main() {
   String? pickedRecording;
   var linkAnswer = true;
   final linkPrompts = <String>[];
-  var staleGuard = false;
+  var staleGuard = false, bootBlocks = false, storageLocked = false;
 
   Future<CatalogMap> storage(String method, CatalogMap payload) async {
     // The storage lease also answers the unelevated DNS guard check.
-    if (method == 'staleVPNGuard') return {'stale': staleGuard};
+    if (method == 'staleVPNGuard')
+      return {'stale': staleGuard, 'bootBlocks': bootBlocks};
+    if (storageLocked) throw desktopError('storage_unavailable');
     if (method == 'loadCatalog')
       return {
         'revision': '$storageRevision',
@@ -758,7 +760,7 @@ void main() {
     savedBackup = null;
     linkAnswer = true;
     linkPrompts.clear();
-    staleGuard = false;
+    staleGuard = bootBlocks = storageLocked = false;
     backend = createBackend();
     final settings = initialSettings = await backend.control.tunnelSettings();
     final socks = await freePort();
@@ -4390,8 +4392,11 @@ for line in sys.stdin:
 
   // A VPN helper under Block traffic without VPN that logs each tunnel command
   // with its stop's flag, each guard clear and the end of its input. Its tunnel
-  // ends by itself each time the returned lose file appears, and it declines a
-  // guard clear while the decline file exists.
+  // ends by itself each time the returned lose file appears, and it declines
+  // what needs an approval while the decline file exists. Block internet until
+  // connected is on while bootBlockOption() exists.
+  File bootBlockOption() =>
+      File.fromUri(temporary.uri.resolve('vpn-block-option'));
   Future<({File events, File lose, File decline, List<String> messages})>
   useBlockingHelper() async {
     await prepare();
@@ -4410,7 +4415,7 @@ for line in sys.stdin:
     final lose = File.fromUri(temporary.uri.resolve('vpn-block-lose'));
     final decline = File.fromUri(temporary.uri.resolve('vpn-block-decline'));
     // The files outlive the test that wrote them.
-    for (final file in [events, lose, decline]) {
+    for (final file in [events, lose, decline, bootBlockOption()]) {
       if (await file.exists()) await file.delete();
     }
     await useStub('''
@@ -4439,17 +4444,32 @@ for line in sys.stdin:
     request = json.loads(line)
     method, payload = request['method'], request['payload']
     if method == 'clearVPNGuard':
-        note(method)
+        note(' '.join([method] + (['bootBlock'] if payload.get('bootBlock') else [])))
         if os.path.exists(${jsonEncode(decline.path)}):
             send({'success': False, 'error': 'elevation_denied'})
         else:
             send({'success': True, 'data': {}})
         sys.exit(0)
+    if method in ('vpnServiceStatus', 'setBootBlock'):
+        if method == 'setBootBlock':
+            note(f"{method} {payload['enabled']}")
+            if os.path.exists(${jsonEncode(decline.path)}):
+                send({'success': False, 'error': 'elevation_denied'})
+                sys.exit(0)
+            os.unlink(${jsonEncode(bootBlockOption().path)})
+        send({'success': True, 'data': {'bootBlock': os.path.exists(${jsonEncode(bootBlockOption().path)}), 'bootBlockSupported': True}})
+        sys.exit(0)
     # Other commands, such as the retiring of routing files at start, are not the tunnel's.
-    if method in ('runVPN', 'stopVPN'):
+    if method == 'validateConfig':
+        send({'success': True, 'data': {'valid': True}})
+        sys.exit(0)
+    if method == 'profileHostMappings':
+        send({'success': True, 'data': {host: {'addresses': ['127.0.0.1']} for host in payload['hosts']}})
+        sys.exit(0)
+    if method in ('runVPN', 'stopVPN', 'runXrayFromJson'):
         note(' '.join([method] + [flag for flag in ('hold', 'release') if payload.get(flag)]))
-    if method == 'runVPN':
-        tunnel = True
+    if method in ('runVPN', 'runXrayFromJson'):
+        tunnel = method == 'runVPN'
         for inbound in json.loads(payload['configJSON'])['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
                 listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
@@ -4574,6 +4594,296 @@ if tunnel: note('closed')
       await quit(keepBlock: false);
       expect(await backend.control.state(), 'prepared');
       expect(await events.readAsLines(), ['clearVPNGuard']);
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
+
+  // Block internet until connected answers no lookup either, and only a tunnel
+  // or the user lifts it.
+  test(
+    'a start under Block internet until connected reaches the last server and lifts nothing else',
+    () async {
+      final (:events, lose: _, decline: _, messages: _) =
+          await useBlockingHelper();
+      // The real core reads the links; the helper stub answers no import.
+      final helperStub = stub;
+      stub = null;
+      final named = await importNamed('localhost', 'Named');
+      final unknown = await importNamed('elarni-unknown.invalid', 'Unknown');
+      await backend.control.selectNode(named);
+      stub = helperStub;
+      Future<void> restartComputer({bool connects = false}) async {
+        expect(await backend.control.disconnect(), 'disconnected');
+        await backend.dispose();
+        await events.writeAsString('');
+        bootBlocks = true;
+        storedCatalog!['committed'] = {
+          ...catalogMap(storedCatalog!['committed']),
+          'connectionIntent': connects,
+        };
+        backend = createBackend(
+          automationProbeSeconds: 2,
+          automationRetrySeconds: 1,
+        );
+      }
+
+      expect(await backend.control.connect(), 'connected');
+      await restartComputer();
+      expect(await backend.control.state(), 'prepared');
+      expect(backend.control.internetBlocked, isTrue);
+      await backend.control.selectNode(unknown);
+      await expectLater(
+        backend.control.connect(),
+        throwsCode('internet_blocked'),
+      );
+      expect(await events.readAsLines(), isEmpty);
+      await backend.control.selectNode(named);
+      expect(await backend.control.connect(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isFalse);
+
+      // Lift block, which is Repair VPN setup.
+      await restartComputer();
+      await backend.control.state();
+      await backend.control.repairTunnel();
+      expect(await events.readAsLines(), ['clearVPNGuard bootBlock']);
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isFalse);
+
+      // Another account's tunnel lifts it for everyone.
+      await restartComputer();
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isTrue);
+      bootBlocks = false;
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isFalse);
+
+      // No helper of a local proxy gets past the block. Its connection can
+      // fail, also one nobody asked for, so none of them lifts it.
+      await restartComputer();
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          xrayTunEnabled: false,
+        ),
+      );
+      await expectLater(
+        backend.control.connect(),
+        throwsCode('internet_blocked'),
+      );
+      final source = (await backend.control.subscriptions()).subscriptions
+          .singleWhere((s) => s.nodes.any((node) => node.id == named));
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: source.id,
+          nodeIds: [named, unknown],
+          targets: [fixtureTarget()],
+        ),
+      );
+      await restartComputer(connects: true);
+      var attempts = 0;
+      for (var i = 0; attempts == 0 && i < 100; i++) {
+        attempts =
+            (await backend.control.automationStatus())['attempts']! as int;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(attempts, isPositive);
+      expect(await events.readAsLines(), isEmpty);
+      await backend.control.state();
+      expect(backend.control.internetBlocked, isTrue);
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
+
+  test(
+    'the kill switch and System-wide VPN stay while Block internet until connected cannot be turned off',
+    () async {
+      final (:events, lose: _, :decline, messages: _) =
+          await useBlockingHelper();
+      final option = bootBlockOption();
+      final before = await backend.control.tunnelSettings();
+      for (final change in <CatalogMap>[
+        {'blockWithoutVPN': false},
+        {'xrayTunEnabled': false},
+      ]) {
+        // As elarni-cli changes them.
+        Future<void> save([CatalogMap more = const {}]) =>
+            HeadlessControl(backend.request).request({
+              'command': 'settings',
+              'settings': {...change, ...more},
+            });
+        await option.create();
+        await decline.create();
+        await events.writeAsString('');
+        await expectLater(save(), throwsCode('elevation_denied'));
+        expect(
+          (await backend.control.tunnelSettings()).toMap(),
+          before.toMap(),
+        );
+        await decline.delete();
+        await save();
+        expect(await option.exists(), isFalse);
+        expect(await events.readAsLines(), [
+          'setBootBlock False',
+          'setBootBlock False',
+        ]);
+        expect(
+          (await backend.control.tunnelSettings()).toMap(),
+          containsPair(change.keys.single, false),
+        );
+        // Without the option it asks for nothing.
+        await backend.control.updateTunnelSettings(before);
+        await save();
+        expect(await events.readAsLines(), hasLength(2));
+        await backend.control.updateTunnelSettings(before);
+
+        // Connected, the change first starts what follows the tunnel. When
+        // that fails, the old tunnel goes on, and the option with it.
+        await option.create();
+        expect(await backend.control.connect(), 'connected');
+        Future<void> goesOn(Future<void> refused, List<String> steps) async {
+          await refused;
+          expect(await events.readAsLines(), steps);
+          await events.writeAsString('');
+          expect(await backend.control.state(), 'connected');
+          expect(
+            (await backend.control.tunnelSettings()).toMap(),
+            before.toMap(),
+          );
+          expect(await option.exists(), isTrue);
+        }
+
+        await events.writeAsString('');
+        final taken = await freePort();
+        final release = await holdPort(taken);
+        await goesOn(
+          expectLater(
+            save({'socksPort': taken}),
+            throwsCode('listener_unavailable'),
+          ),
+          ['stopVPN hold', 'runVPN'],
+        );
+        await release();
+
+        // Nothing lifts the old tunnel's kill switch (a stop without hold)
+        // before the user agreed.
+        final next = change.containsKey('xrayTunEnabled')
+            ? 'runXrayFromJson'
+            : 'runVPN';
+        await decline.create();
+        await goesOn(expectLater(save(), throwsCode('elevation_denied')), [
+          'stopVPN hold',
+          next,
+          'setBootBlock False',
+          if (next == 'runVPN') 'stopVPN hold',
+          'runVPN',
+        ]);
+        await decline.delete();
+        await save();
+        expect(await events.readAsLines(), [
+          'stopVPN hold',
+          next,
+          'setBootBlock False',
+          if (next == 'runXrayFromJson') 'stopVPN',
+        ]);
+        expect(await option.exists(), isFalse);
+        expect(await backend.control.state(), 'connected');
+        expect(await backend.control.disconnect(), 'disconnected');
+        await backend.control.updateTunnelSettings(before);
+      }
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
+
+  // A name nothing can look up under the kill switch lifts it for a start, but
+  // not while Block internet until connected waits for the user.
+  test(
+    'a change that loses the server address keeps the kill switch of Block internet until connected',
+    () async {
+      final (:events, lose: _, decline: _, messages: _) =
+          await useBlockingHelper();
+      final helperStub = stub;
+      stub = null;
+      const host = 'elarni-unknown.invalid';
+      await backend.control.selectNode(await importNamed(host, 'Named'));
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          profileDNSMode: 'custom',
+          customDNS: {
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '9.9.9.9',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '9.9.9.9',
+            'DnsHosts': {host: '127.0.0.1'},
+          },
+        ),
+      );
+      stub = helperStub;
+      final before = await backend.control.tunnelSettings();
+      await bootBlockOption().create();
+      expect(await backend.control.connect(), 'connected');
+      await events.writeAsString('');
+      await expectLater(
+        backend.control.updateTunnelSettings(
+          before.copyWith(xrayTunEnabled: false, profileDNSMode: 'inherit'),
+        ),
+        throwsA(isA<PlatformException>()),
+      );
+      expect(await events.readAsLines(), ['stopVPN hold', 'runVPN']);
+      expect(await backend.control.state(), 'connected');
+      expect((await backend.control.tunnelSettings()).toMap(), before.toMap());
+      expect(await bootBlockOption().exists(), isTrue);
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
+
+  test(
+    'Block internet until connected is lifted and turned off while the catalog is locked',
+    () async {
+      final (:events, lose: _, decline: _, messages: _) =
+          await useBlockingHelper();
+      final option = bootBlockOption();
+      await option.create();
+      await backend.dispose();
+      bootBlocks = storageLocked = true;
+      backend = createBackend();
+      await expectLater(
+        backend.control.tunnelSettings(),
+        throwsCode('storage_unavailable'),
+      );
+      expect((await backend.control.systemInfo())['bootBlock'], isTrue);
+      await backend.control.repairTunnel();
+      expect(await events.readAsLines(), ['clearVPNGuard bootBlock']);
+      await backend.control.setBootBlock(false);
+      expect(await option.exists(), isFalse);
+      expect((await backend.control.systemInfo())['bootBlock'], isFalse);
+      await expectLater(
+        backend.control.connect(),
+        throwsCode('storage_unavailable'),
+      );
+
+      // A new account whose empty catalog cannot be saved.
+      await backend.dispose();
+      await option.create();
+      await events.writeAsString('');
+      storageLocked = false;
+      storedCatalog = null;
+      storageRevision = 0;
+      rejectNextCommit = true;
+      backend = createBackend();
+      await expectLater(
+        backend.control.tunnelSettings(),
+        throwsCode('storage_unavailable'),
+      );
+      expect((await backend.control.systemInfo())['bootBlock'], isTrue);
+      await backend.control.repairTunnel();
+      await backend.control.setBootBlock(false);
+      expect(await events.readAsLines(), [
+        'clearVPNGuard bootBlock',
+        'setBootBlock False',
+      ]);
     },
     skip: !Platform.isWindows && !Platform.isLinux,
   );

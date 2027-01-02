@@ -494,6 +494,7 @@ final class ConnectionSettings {
     required this.onVpnMode,
     required this.onVpnService,
     required this.onKillSwitch,
+    required this.onBootBlock,
     required this.onKillSwitchLevel,
     required this.onNodeIPPreference,
     required this.onListenerPorts,
@@ -521,6 +522,7 @@ final class ConnectionSettings {
   final Future<void> Function(TunnelSettings) onVpnMode;
   final ValueChanged<bool> onVpnService;
   final ValueChanged<bool> onKillSwitch;
+  final ValueChanged<bool> onBootBlock;
   final ValueChanged<KillSwitchLevel> onKillSwitchLevel;
   final void Function(String nodeId, String? preference) onNodeIPPreference;
   final VoidCallback onListenerPorts;
@@ -536,6 +538,7 @@ final class ConnectionSettings {
     // Windows always has its VPN service; Linux only with systemd.
     final vpnServiceShown =
         windows || linux && systemInfo['vpnServiceSupported'] == true;
+    final bootBlock = systemInfo['bootBlock'] == true;
     return [
       tiles.section('VPN'),
       if (desktopCore)
@@ -596,7 +599,7 @@ final class ConnectionSettings {
         ),
         if (systemError != null) tiles.errorNotice(systemError!),
       ],
-      if (desktopCore)
+      if (desktopCore) ...[
         ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.killSwitch,
@@ -610,8 +613,25 @@ final class ConnectionSettings {
                       !settings.blockWithoutVPN
               ? null
               : onKillSwitch,
-        )
-      else ...[
+        ),
+        if (systemInfo['bootBlockSupported'] == true)
+          ElarniSwitchTile(
+            title: ElarniHelpLabel(
+              l10n.blockInternetUntilConnected,
+              help: l10n.blockInternetUntilConnectedHelp,
+            ),
+            value: bootBlock,
+            // Only System-wide VPN with the kill switch leaves nothing open
+            // once the block is lifted.
+            onChanged:
+                tiles.busy ||
+                    systemBusy ||
+                    !bootBlock &&
+                        !(settings.xrayTunEnabled && settings.blockWithoutVPN)
+                ? null
+                : onBootBlock,
+          ),
+      ] else ...[
         // macOS has no guard of its own: Strict is Include all networks.
         ElarniSelectTile(
           title: ElarniHelpLabel(
