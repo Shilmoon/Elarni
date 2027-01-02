@@ -187,6 +187,8 @@ func (r *cachedReader) Interrupt() {
 	common.Interrupt(r.reader)
 }
 
+var errStopping = errors.New("the core is stopping")
+
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
 	ohm    outbound.Manager
@@ -206,6 +208,9 @@ type DefaultDispatcher struct {
 	// routeGeneration at it.
 	rulesGeneration      uint64
 	rulesRouteGeneration atomic.Uint64
+
+	// Elarni: no new connections, as the core is about to stop (EndAll).
+	stopping atomic.Bool
 
 	reapSeq        atomic.Uint64
 	revocations    []ownerRevocation // under rerouting
@@ -228,6 +233,7 @@ func (d *DefaultDispatcher) Start() error {
 	d.recent.reset()
 	d.quic.reset()
 	d.resetRevocations()
+	d.stopping.Store(false)
 	return nil
 }
 
@@ -432,6 +438,10 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	// reap that runs during sniffing or before registration is always caught by dispatchTracked.
 	generation := d.generation.Load()
 	reapSeq, finishInFlight := d.beginInFlightDispatch()
+	if d.stopping.Load() {
+		finishInFlight()
+		return nil, errStopping
+	}
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -495,6 +505,12 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	// reap that runs during sniffing or before registration is always caught by dispatchTracked.
 	generation := d.generation.Load()
 	reapSeq, finishInFlight := d.beginInFlightDispatch()
+	if d.stopping.Load() {
+		finishInFlight()
+		common.Interrupt(outbound.Reader)
+		common.Interrupt(outbound.Writer)
+		return errStopping
+	}
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {

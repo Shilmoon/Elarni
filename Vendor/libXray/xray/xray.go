@@ -15,6 +15,7 @@ import (
 
 	"github.com/xtls/libxray/memory"
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/core"
@@ -401,6 +402,12 @@ func stopCore() error {
 	fallback.stop()
 	selector.stop()
 	scheduler.Stop()
+	if dispatcher.EndPart.Load() != nil {
+		// Elarni: the stop below ends all connections at once, and that could take an iPhone's extension past its limit.
+		if open, ok := server.Dispatcher.(*dispatcher.DefaultDispatcher); ok {
+			open.EndAll()
+		}
+	}
 	err := server.Close()
 	// What the core held is given back now: a change of server that is a restart builds the next
 	// core in this process, and on the iPhone the two together were the peak of the change. The

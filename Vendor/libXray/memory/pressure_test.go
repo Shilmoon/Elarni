@@ -162,3 +162,20 @@ func TestPressureLooksAgainBeforeItEndsUsedConnections(t *testing.T) {
 		}
 	})
 }
+
+func TestEndPart(t *testing.T) {
+	for _, c := range []struct {
+		room       uint64
+		left, want int
+	}{
+		{20 << 20, 400, 400},
+		{4 << 20, 400, 128},
+		{4 << 20, 100, 100},
+		{0, 400, 8},
+		{0, 3, 3},
+	} {
+		if n := EndPart(func() uint64 { return c.room }, c.left); n != c.want {
+			t.Errorf("with %d bytes left, %d of %d connections end at once, want %d", c.room, n, c.left, c.want)
+		}
+	}
+}

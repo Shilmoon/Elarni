@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -23,7 +24,7 @@ func TestCloseIdlestEndsWhatWaitedLongest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newOpenFixture(t, fromInbound("app", "elarni-socks", "elarni-direct"), fromInbound("check", "elarni-check", "elarni-direct"))
 		opens := 0
-		onOpen := func() { opens++ }
+		onOpen := func(context.Context) { opens++ }
 		OnOpen.Store(&onOpen)
 		defer OnOpen.Store(nil)
 		type held struct {
@@ -132,7 +133,7 @@ func openApp(t *testing.T, f *openFixture) (context.Context, *blockingEnd) {
 }
 
 func watchOpens(t *testing.T) {
-	onOpen := func() {}
+	onOpen := func(context.Context) {}
 	OnOpen.Store(&onOpen)
 	t.Cleanup(func() { OnOpen.Store(nil) })
 }
@@ -193,5 +194,72 @@ func TestActivityIsKeptOnlyWhenAskedFor(t *testing.T) {
 		if _, known := connection.activity.Last(); known {
 			t.Error("the activity of a connection is kept though nothing asks for it")
 		}
+	}
+}
+
+// A stopping core with hundreds of connections took an iPhone's extension past its limit when they ended together, and
+// the apps connect again meanwhile.
+func TestEndAllEndsInPartsAndRefusesNewConnections(t *testing.T) {
+	watchOpens(t)
+	f := newOpenFixture(t, fromInbound("app", "elarni-socks", "elarni-direct"))
+	var opened []context.Context
+	for range 5 {
+		ctx, end := openApp(t, f)
+		close(end.released)
+		opened = append(opened, ctx)
+	}
+	again := func() error {
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "elarni-socks", Source: net.TCPDestination(net.LocalHostIP, 1000)})
+		reader, app := pipe.New(pipe.WithoutSizeLimit())
+		replies, writer := pipe.New(pipe.WithoutSizeLimit())
+		defer common.Interrupt(app)
+		defer common.Interrupt(replies)
+		return f.d.DispatchLink(ctx, openTarget, &buf.Link{Reader: reader, Writer: writer})
+	}
+	var parts [][2]int // left, and still on the list
+	part := func(left int) int {
+		parts = append(parts, [2]int{left, f.tracked()})
+		if err := again(); err == nil {
+			t.Error("an app connected to the core that is stopping")
+		}
+		return 2
+	}
+	EndPart.Store(&part)
+	defer EndPart.Store(nil)
+	f.d.EndAll()
+	if want := [][2]int{{5, 5}, {3, 3}, {1, 1}}; !slices.Equal(parts, want) {
+		t.Errorf("connections left and still held before each part: %v, want %v", parts, want)
+	}
+	for _, ctx := range opened {
+		if ctx.Err() == nil {
+			t.Error("a connection was not ended")
+		}
+	}
+	if len(f.opened) != 0 {
+		t.Error("an outbound got a connection of the core that is stopping")
+	}
+}
+
+func TestEndAllDoesNotWaitLongForAStuckOutbound(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("app", "elarni-socks", "elarni-direct"))
+	release := make(chan struct{})
+	f.handlers.handlers["elarni-direct"] = &stuckHandler{tag: "elarni-direct", opened: f.opened, release: release}
+	var dispatches sync.WaitGroup
+	defer dispatches.Wait()
+	defer close(release)
+	for range 30 {
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "elarni-socks", Source: net.TCPDestination(net.LocalHostIP, 1000)})
+		reader, _ := pipe.New(pipe.WithoutSizeLimit())
+		_, writer := pipe.New(pipe.WithoutSizeLimit())
+		dispatches.Go(func() { _ = f.d.DispatchLink(ctx, openTarget, &buf.Link{Reader: reader, Writer: writer}) })
+		<-f.opened
+	}
+	one := func(int) int { return 1 }
+	EndPart.Store(&one)
+	defer EndPart.Store(nil)
+	start := time.Now()
+	f.d.EndAll()
+	if took := time.Since(start); took > 2500*time.Millisecond {
+		t.Errorf("the stop waited %v for an outbound that is stuck", took)
 	}
 }
