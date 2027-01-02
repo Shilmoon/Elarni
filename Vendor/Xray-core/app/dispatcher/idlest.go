@@ -94,9 +94,10 @@ func endInParts(connections []*openConnection) {
 	}
 }
 
-// OfApp reports whether a connection came in through one of inbounds and is not DNS.
+// OfApp reports whether a connection came in through one of inbounds and is not DNS. The core's own check of IPv6
+// (proxy/dns) has the tag of an inbound too, but no source.
 func OfApp(inbound *session.Inbound, ob *session.Outbound, inbounds []string) bool {
-	return inbound != nil && ob != nil && slices.Contains(inbounds, inbound.Tag) && !isDNS(ob.OriginalTarget) && !isDNS(ob.Target)
+	return inbound != nil && ob != nil && inbound.Source.IsValid() && slices.Contains(inbounds, inbound.Tag) && !isDNS(ob.OriginalTarget) && !isDNS(ob.Target)
 }
 
 func isDNS(target net.Destination) bool { return target.Port == 53 || target.Port == 853 }

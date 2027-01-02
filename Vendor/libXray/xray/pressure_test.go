@@ -17,6 +17,7 @@ import (
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"golang.org/x/net/proxy"
 )
@@ -198,13 +199,17 @@ func TestLittleMemorySpreadsNewConnections(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 	target, _ := xnet.ParseDestination("tcp:" + echo.Addr().String())
-	check, err := core.Dial(context.Background(), runningCore().(*core.Instance), target)
-	if err == nil {
-		defer check.Close()
-		err = say(check)
-	}
-	if took := time.Since(start); err != nil || took > 400*time.Millisecond {
-		t.Errorf("the core's own connection: %v after %v, which the apps take 500 ms for", err, took)
+	// The check of IPv6 (proxy/dns) has the tag of the inbound that it is for.
+	tagged := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "elarni-socks"})
+	for name, ctx := range map[string]context.Context{"own": context.Background(), "IPv6": tagged} {
+		check, err := core.Dial(ctx, runningCore().(*core.Instance), target)
+		if err == nil {
+			defer check.Close()
+			err = say(check)
+		}
+		if took := time.Since(start); err != nil || took > 400*time.Millisecond {
+			t.Errorf("the core's %s check: %v after %v, which the apps take 500 ms for", name, err, took)
+		}
 	}
 	for range 100 {
 		if err := <-errs; err != nil {
@@ -226,15 +231,18 @@ func TestLittleMemoryIsSeenAfterTheWait(t *testing.T) {
 	ended := make(chan struct{}, 150)
 	for range 150 {
 		go func() {
-			if c, err := dial(); err == nil {
-				defer c.Close()
-				_ = say(c)
-				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-				if _, err = c.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
-					return
-				}
+			c, err := dial()
+			if err != nil {
+				return
 			}
-			ended <- struct{}{}
+			defer c.Close()
+			if say(c) != nil {
+				return // it never worked, so its end tells nothing
+			}
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err = c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+				ended <- struct{}{}
+			}
 		}()
 	}
 	time.Sleep(200 * time.Millisecond) // all have come, and about 40 of them still wait
