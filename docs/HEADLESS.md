@@ -127,7 +127,7 @@ port with a random token readable only by your user. Nothing listens on the netw
 | `deleteNode` | `nodeId`, optional `expectedRevision`, `policyResolution` / `approvedImpact` |
 | `renameSubscription` | `id`, `name` (null restores its automatic name) |
 | `deleteSubscription` | `id`, optional `expectedRevision`, `policyResolution` / `approvedImpact` |
-| `updateSubscriptionFetchOptions` | `id`, `options` containing `fallbackHosts`, and optional `connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval` |
+| `updateSubscriptionFetchOptions` | `id`, `options` containing `fallbackHosts`, and optional `connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval`, `deviceData` (only `off`: send no device ID, system or model headers) |
 | `updateTunnelSettings` | The fields of `tunnelSettings` to change, as in the `settings` shortcut |
 | `updateInboundCredentials` | `username`, `password` |
 | `importRouting` | `content` (routing text) |

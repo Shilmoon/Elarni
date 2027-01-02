@@ -1773,6 +1773,8 @@ extension _HomeEditors on _ElarniHomeState {
                     'httpHost': httpHost.text.trim(),
                     'fragmentLength': fragment ? length.text.trim() : '',
                     'fragmentInterval': fragment ? interval.text.trim() : '',
+                    // Changed in the subscription's details, not here.
+                    'deviceData': ?group.fetchOptions['deviceData'],
                   };
                   await _commitEditor(
                     context,
@@ -2341,6 +2343,18 @@ extension _HomeEditors on _ElarniHomeState {
       Text(l10n.anyoneCanUseDetails),
     ], png: qr.png);
   }
+
+  /// Whether [group]'s downloads name this device. Saved at once, with the
+  /// other download options as they are; the next refresh follows it.
+  Future<void> _setDeviceData(SubscriptionGroup group, bool send) =>
+      _saveSubscription(
+        () => widget.tunnelControl.updateSubscriptionFetchOptions(group.id, {
+          'fallbackHosts': group.fallbackHosts,
+          ...{...group.fetchOptions}..remove('deviceData'),
+          if (!send) 'deviceData': 'off',
+        }),
+        l10n.downloadOptionsNotSaved,
+      );
 
   Future<void> _resetDeviceID(SubscriptionGroup group) async {
     final confirmed = await _confirm(

@@ -1632,6 +1632,8 @@
   "registeredByProvider": "Registered · set by your provider",
   "loading": "Loading",
   "deviceId": "Device ID",
+  "sendDeviceData": "Send device ID and model",
+  "sendDeviceDataHelp": "Some providers refuse a subscription without them. The app's name, version and system are still sent.",
   "everyHours": "{hours, plural, other{Every {hours} h}}",
   "@everyHours": {
     "placeholders": {

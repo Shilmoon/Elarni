@@ -9272,6 +9272,26 @@ mod backup_v2_tests {
         // Finding #4 parity: valid shareLink matching url + valid fetchOptions accepted; mismatched/bad rejected.
         let good_sub = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"https://eligible.invalid/feed","shareLink":"https://eligible.invalid/feed","fallbackHosts":["mirror.invalid"],"fetchOptions":{"httpHost":"front.invalid","connectAddress":"198.51.100.1","fragmentLength":"10-20","fragmentInterval":"5-10","userAgent":"Elarni/1.0","refreshHours":"24"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
         assert!(validate(good_sub, 0).is_ok());
+        for (value, valid) in [("off", true), ("on", false), ("", false)] {
+            let mut sub = json!({"id": "s1", "name": "S", "url": "https://eligible.invalid/feed", "fetchOptions": {"deviceData": value}, "nodes": []});
+            let catalog = |sub: &Value| {
+                serde_json::to_vec(&json!({"version": 2, "subscriptions": [sub], "routes": [], "assignments": {}, "policyGroups": []})).unwrap()
+            };
+            assert_eq!(
+                validate(&catalog(&sub), 0).is_ok(),
+                valid,
+                "deviceData {value:?}"
+            );
+            if valid {
+                sub["sharingStatus"] = json!("eligible");
+                sub["confirmed"] = json!(true);
+                let kept = sanitize(&catalog(&sub)).unwrap().catalog;
+                assert_eq!(
+                    kept.subscriptions[0].fetch_options,
+                    Some([("deviceData".into(), value.into())].into())
+                );
+            }
+        }
         let bad_http_frag = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"http://plain.invalid/feed","fetchOptions":{"httpHost":"front.invalid"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
         assert!(validate(bad_http_frag, 0).is_err());
 

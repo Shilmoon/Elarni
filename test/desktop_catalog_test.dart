@@ -2487,6 +2487,44 @@ void main() {
       );
     }
 
+  test('a subscription that keeps the device data back asks so in every request', () async {
+    final asked = <CatalogMap>[];
+    DesktopCatalog catalog(CatalogMap options) => DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'installationID': 'a' * 64,
+        'subscriptions': [
+          {
+            'id': 'feed',
+            'name': 'Feed',
+            'url': 'https://provider.example/sub',
+            'format': 'source',
+            'nodes': const <Object?>[],
+            'fetchOptions': options,
+          },
+        ],
+      },
+      (method, payload) async {
+        if (method == 'importClientProfiles') return {'profiles': <Object?>[]};
+        asked.add(payload);
+        return {
+          'body': 'raw',
+          'url': payload['url'],
+          'headers': <String, Object?>{},
+          'approvedChain': <Object?>[],
+        };
+      },
+      (operation, payload) => throw StateError(operation),
+    );
+    final off = catalog({'deviceData': 'off', 'refreshHours': '6'});
+    await off.fetchFeed('feed');
+    expect(asked.single, containsPair('deviceData', 'off'));
+    expect(off.accountInfoRequest('feed'), containsPair('deviceData', 'off'));
+    asked.clear();
+    await catalog({'refreshHours': '6'}).fetchFeed('feed');
+    expect(asked.single, isNot(contains('deviceData')));
+  });
+
   test('one update of many servers is an update of each', () {
     DesktopCatalog catalog() => DesktopCatalog(
       {

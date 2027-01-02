@@ -1192,6 +1192,12 @@ final class IOSAppModel {
     catch SubscriptionError.incompatibleProfile { throw NodeConfigRefusal.unsupportedProfile }
   }
   func updateFetch(_ id: String, options: [String: Any]) throws { _ = try catalog().updateFetchOptions(id: id, options: options) }
+  /// Whether downloads name this device to the provider; the other download options stay. The next refresh follows it.
+  func setDeviceData(_ source: ServerSubscription, send: Bool) throws {
+    var fetch = SubscriptionFetchDraft(source: source)
+    fetch.deviceData = send ? "" : "off"
+    try updateFetch(source.id, options: fetch.options)
+  }
   func share(id: String, subscription: Bool) throws -> String { try catalog().sharingText(id: id, subscription: subscription) }
   func shareLinks(_ group: ServerSubscription, nodeIDs: [String]) throws -> String { try catalog().shareLinks(subscriptionID: group.id, nodeIDs: nodeIDs) }
   func linkableNodeIDs(_ group: ServerSubscription) -> Set<String> { (try? catalog().linkableNodeIDs(subscriptionID: group.id)) ?? [] }

@@ -1576,9 +1576,11 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
         if (remote) {
+            val sendsDevice = sendsDeviceData(source.mapObject("fetchOptions"))
             val deviceID = remember(catalog, source) { runCatching { catalog.deviceID(id) }.getOrNull() }
-            SettingsGroup(footer = tr(R.string.elarni_sends_each_provider_a_different)) {
-                SettingsTile(tr(R.string.device_id), deviceID?.let { "${it.take(8)}…${it.takeLast(4)}" } ?: tr(R.string.unavailable),
+            SettingsGroup(footer = if (sendsDevice) tr(R.string.elarni_sends_each_provider_a_different) else "") {
+                SettingsSwitch(tr(R.string.send_device_data), sendsDevice, tr(R.string.send_device_data_help), enabled = !busy) { activity.run("sourceOptions", deviceDataChange(source, it)) }
+                if (sendsDevice) SettingsTile(tr(R.string.device_id), deviceID?.let { "${it.take(8)}…${it.takeLast(4)}" } ?: tr(R.string.unavailable),
                     below = if (metadata.optBoolean("deviceRegistered")) {{ Text(tr(R.string.registered_set_by_your_provider), style = MaterialTheme.typography.bodySmall, color = muted) }} else null,
                     trailing = { Row {
                         TextButton({ deviceID?.let { activity.copy(it, sensitive = true) } }, enabled = deviceID != null) { Text(tr(R.string.copy)) }

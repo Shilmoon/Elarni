@@ -6,6 +6,7 @@ import 'package:elarni/desktop_proxy.dart'
     show desktopFailureCode, domainFailureCode;
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/elarni_app.dart';
+import 'package:elarni/elarni_widgets.dart' show ElarniSwitch;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 
@@ -22,6 +23,7 @@ SubscriptionSnapshot _subscriptions({
   Map<String, String> options = const {},
   String format = 'source',
   double? fetched,
+  List<String> fallbackHosts = const [],
 }) => SubscriptionSnapshot(
   selectedNodeId: 'a',
   subscriptions: [
@@ -30,6 +32,7 @@ SubscriptionSnapshot _subscriptions({
       name: 'Acme VPN',
       status: 'ready',
       nodes: const [_node],
+      fallbackHosts: fallbackHosts,
       fetchOptions: options,
       format: format,
       lastSuccessfulFetch: fetched,
@@ -287,6 +290,69 @@ void main() {
       expect(find.text('Set by your provider'), findsOneWidget);
     },
   );
+
+  testWidgets('the device data switch saves at once and hides the device ID', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(900, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SubscriptionSnapshot saved(Map<String, String> options) =>
+        _subscriptions(options: options, fallbackHosts: ['mirror.example']);
+    const others = {'refreshHours': '3', 'userAgent': 'Custom/1.0'};
+    final control = FakeTunnelControl()..snapshot = saved(others);
+    await _openSubscription(tester, control);
+    await _openDetails(tester);
+    final toggle = find.byKey(const ValueKey('send-device-data:acme'));
+    bool on() => tester.widget<ElarniSwitch>(toggle).value;
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    expect(on(), isTrue);
+    expect(find.text('Device ID'), findsOneWidget);
+    expect(
+      find.byTooltip(
+        "Some providers refuse a subscription without them. The app's name, version and system are still sent.",
+      ),
+      findsOneWidget,
+    );
+
+    control.snapshot = saved({...others, 'deviceData': 'off'});
+    await tap(toggle);
+    expect(control.savedFetchOptions.single, {
+      'id': 'acme',
+      'fallbackHosts': ['mirror.example'],
+      ...others,
+      'deviceData': 'off',
+    });
+    expect(control.challenges, isEmpty);
+    expect(on(), isFalse);
+    expect(find.text('Device ID'), findsNothing);
+    expect(find.byKey(const ValueKey('copy-device-id:acme')), findsNothing);
+    expect(find.byKey(const ValueKey('reset-device-id:acme')), findsNothing);
+
+    // The download options keep the choice they do not show.
+    await tap(find.byKey(const ValueKey('change-refresh:acme')));
+    await tap(find.widgetWithText(FilledButton, 'Save'));
+    expect(
+      control.savedFetchOptions.last,
+      allOf(
+        containsPair('deviceData', 'off'),
+        containsPair('userAgent', 'Custom/1.0'),
+      ),
+    );
+
+    control.snapshot = saved(others);
+    await tap(toggle);
+    expect(control.savedFetchOptions.last, {
+      'id': 'acme',
+      'fallbackHosts': ['mirror.example'],
+      ...others,
+    });
+    expect(on(), isTrue);
+    expect(find.text('Device ID'), findsOneWidget);
+  });
 
   // The ID belongs to the origin the downloads go to. A refresh can move the
   // subscription there (a new URL from the provider), and so can another format.

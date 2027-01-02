@@ -4,7 +4,8 @@ Elarni fetches subscriptions with the User-Agent `Elarni/<version> (Xray; <OS>)`
 `Linux`, `Android` or `iOS`, for example `Elarni/1.2.3 (Xray; Android)`. Panel rules that pick a response by client,
 such as Remnawave response rules, can match the `Elarni/` prefix. A subscription's User agent setting replaces the
 header. It also sends `X-HWID`, a device ID of its own for each provider, `X-Device-OS`, `X-Ver-OS` and
-`X-Device-Model`.
+`X-Device-Model`. The user can turn these four off for a subscription (Send device ID and model in its details), so a
+request may come without them.
 
 Elarni applies Happ-style routing from the `Routing` header and from routing lines in the body. When a response carries
 `elarni://routing/` links, only those apply and `happ://` or `incy://` links are ignored, so one response can carry

@@ -1201,6 +1201,80 @@ func TestSubscriptionDeviceIDIsTheHeaderSentAndResetsPerSubscription(t *testing.
 	}
 }
 
+// A subscription that sends no device data keeps it back on every request made for it: at its own host, after a
+// redirect, at a fallback host, for the feed an account page names and for the account page itself.
+func TestDeviceDataOffIsKeptBackOnEveryRequest(t *testing.T) {
+	type visit struct {
+		path   string
+		header http.Header
+	}
+	var visits []visit
+	record := func(r *http.Request) { visits = append(visits, visit{r.URL.Path, r.Header.Clone()}) }
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		_, _ = w.Write([]byte("fixture"))
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		switch r.URL.Path {
+		case "/moved":
+			http.Redirect(w, r, target.URL+"/target", http.StatusFound)
+		case "/page":
+			_, _ = w.Write([]byte(`{"sId":"abc","enabled":true,"subJsonUrl":"http://` + r.Host + `/named"}`))
+		default:
+			_, _ = w.Write([]byte("fixture"))
+		}
+	}))
+	defer server.Close()
+	blocked := strings.Replace(server.URL, "127.0.0.1", "127.0.0.2", 1)
+	for _, deviceData := range []string{"", "off"} {
+		for name, test := range map[string]struct {
+			request SubscriptionFetchRequest
+			fetch   func(context.Context, SubscriptionFetchRequest) (any, error)
+			paths   []string
+		}{
+			"redirect": {SubscriptionFetchRequest{URL: server.URL + "/moved", ApprovedChain: loopbackApprovals(server.URL+"/moved", target.URL+"/target")},
+				FetchSubscription, []string{"/moved", "/target"}},
+			"fallback host": {SubscriptionFetchRequest{URL: blocked + "/feed", FallbackHosts: []string{"127.0.0.1"}, ApprovedChain: loopbackApprovals(blocked+"/feed", server.URL+"/feed")},
+				FetchSubscription, []string{"/feed"}},
+			"account page": {SubscriptionFetchRequest{URL: server.URL + "/page", FollowAccountPage: true, ApprovedChain: loopbackApprovals(server.URL+"/page", server.URL+"/named")},
+				FetchSubscription, []string{"/page", "/named"}},
+			"account info": {SubscriptionFetchRequest{URL: server.URL + "/page", ApprovedChain: loopbackApprovals(server.URL + "/page")},
+				SubscriptionAccountInfo, []string{"/page"}},
+		} {
+			visits = nil
+			request := test.request
+			request.InstallationID, request.DeviceOS, request.DeviceVersion, request.DeviceModel = "installation", "Fixture OS", "1.2", "Fixture model"
+			request.DeviceData = deviceData
+			result, err := test.fetch(context.Background(), request)
+			if reply, _ := result.(map[string]any); err != nil || reply["warning"] != nil {
+				t.Fatalf("%s, device data %q: %v, %v", name, deviceData, result, err)
+			}
+			paths := []string{}
+			for _, visit := range visits {
+				paths = append(paths, visit.path)
+				for _, header := range []string{"X-HWID", "X-Device-OS", "X-Ver-OS", "X-Device-Model"} {
+					if _, sent := visit.header[http.CanonicalHeaderKey(header)]; sent != (deviceData == "") {
+						t.Errorf("%s, device data %q: %s sent to %s: %v", name, deviceData, header, visit.path, sent)
+					}
+				}
+				if agent := visit.header.Get("User-Agent"); agent != "Elarni/"+appVersion+" (Xray; Fixture OS)" {
+					t.Errorf("%s, device data %q: User-Agent %q", name, deviceData, agent)
+				}
+			}
+			if !slices.Equal(paths, test.paths) {
+				t.Errorf("%s, device data %q: asked %v, want %v", name, deviceData, paths, test.paths)
+			}
+		}
+	}
+	for value, valid := range map[string]bool{"": true, "off": true, "on": false, "OFF": false, "false": false} {
+		if err := (SubscriptionFetchRequest{URL: server.URL, DeviceData: value}).ValidateOptions(); (err == nil) != valid {
+			t.Errorf("device data %q: %v", value, err)
+		}
+	}
+}
+
 // After the main URL and its mirrors fail, the provider's fallback-url gets its turn.
 func TestSubscriptionFallbackURLTakesOverAFailingMainURL(t *testing.T) {
 	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

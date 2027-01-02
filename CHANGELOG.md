@@ -9,6 +9,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - A provider can suggest per-app routing with Happ's `per-app-proxy` headers or `#` lines, on Windows, macOS, Linux and Android. Home
   says so; Review opens the per-app editor filled with the suggested apps, and nothing changes until you save. Hide keeps the
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
+- A subscription can be downloaded without your device ID, device model and system version: turn off "Send device ID and model" in its
+  details. It is on by default, because some providers refuse a subscription without them.
 - Windows and Linux: Settings > Connection > Block internet until connected. With it on, the computer starts with the internet
   blocked until the VPN is up; the local network stays open. Off by default; it needs System-wide VPN with the kill switch on. See
   `docs/KILL_SWITCH.md`.

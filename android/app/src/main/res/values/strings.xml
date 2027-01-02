@@ -256,6 +256,8 @@
     <string name="will_see_this_device_as_new">%1$s will see this device as new. If it limits devices, the new ID needs a free slot, and the old one may hold a slot until %1$s removes it. Your other subscriptions keep their IDs.</string>
     <string name="registered_set_by_your_provider">Registered · set by your provider</string>
     <string name="device_id">Device ID</string>
+    <string name="send_device_data">Send device ID and model</string>
+    <string name="send_device_data_help">Some providers refuse a subscription without them. The app\'s name, version and system are still sent.</string>
     <string name="notice">Notice</string>
     <string name="configuration_notice">Configuration notice</string>
     <string name="message">Message</string>

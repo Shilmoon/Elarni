@@ -47,6 +47,8 @@ type SubscriptionFetchRequest struct {
 	HTTPHost         string   `json:"httpHost,omitempty"`
 	FragmentLength   string   `json:"fragmentLength,omitempty"`
 	FragmentInterval string   `json:"fragmentInterval,omitempty"`
+	// DeviceData "off" sends neither the device ID nor the system and model (Elarni); empty sends them.
+	DeviceData string `json:"deviceData,omitempty"`
 	// The ETag and Last-Modified of the copy already stored; the server answers 304 when it is current.
 	ETag         string `json:"etag,omitempty"`
 	LastModified string `json:"lastModified,omitempty"`
@@ -723,7 +725,7 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				req.Host = request.HTTPHost
 			}
 		}
-		if request.InstallationID != "" {
+		if request.InstallationID != "" && request.DeviceData != "off" {
 			req.Header.Set("X-HWID", deviceID(request.InstallationID, request.DeviceSalt, &identityURL))
 			req.Header.Set("X-Device-OS", request.DeviceOS)
 			req.Header.Set("X-Ver-OS", request.DeviceVersion)
@@ -1053,6 +1055,9 @@ func (request SubscriptionFetchRequest) ValidateOptions() error {
 		}
 	}
 	if len(request.FallbackHosts) > 8 {
+		return invalid
+	}
+	if request.DeviceData != "" && request.DeviceData != "off" {
 		return invalid
 	}
 	for _, host := range request.FallbackHosts {
