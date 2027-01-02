@@ -28,7 +28,8 @@
     "policy_dns_conflict", "routing_export_not_representable"
   ],
   "desktopExtraIssueCodes": [
-    "vpn_firewall_unavailable", "vpn_guard_busy", "vpn_guard_stale", "assets_missing"
+    "vpn_firewall_unavailable", "vpn_guard_busy", "vpn_guard_stale", "assets_missing",
+    "internet_blocked"
   ],
   "policyReasonCodes": [
     "higher_priority_unavailable", "empty_group", "member_unavailable", "no_available_members",

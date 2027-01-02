@@ -220,6 +220,7 @@ extension _HomePages on _ElarniHomeState {
   String get _healthLabel {
     final label = _checkLabel;
     return _stateAvailable &&
+            _state == TunnelState.connected &&
             label.isNotEmpty &&
             _automation['enabled'] == true &&
             _automation['whitelistMode'] == true
@@ -232,7 +233,11 @@ extension _HomePages on _ElarniHomeState {
       return _lastKnownState == null
           ? l10n.refreshStatusToCheck
           : l10n.lastKnownState(_lastKnownState!.name);
-    if (_state != TunnelState.connected || _groupExhausted) return '';
+    if (_state != TunnelState.connected || _groupExhausted)
+      // A failed connection's notice says it with the kill switch.
+      return _internetBlocked && !_blockingWithoutVPN
+          ? l10n.internetBlockedUntilConnected
+          : '';
     if (_serverUnused) return l10n.sitesSeeYourRealAddress;
     final currentCheck =
         _healthNodeId == _runningNode?.id &&

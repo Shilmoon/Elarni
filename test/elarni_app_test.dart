@@ -4324,6 +4324,113 @@ void main() {
     expect(tester.widget<ElarniSwitchTile>(row).value, isTrue);
   });
 
+  const bootBlockTitle = 'Block internet until connected';
+  Future<void> openBootBlock(
+    WidgetTester tester,
+    FakeTunnelControl control,
+  ) async {
+    await pumpApp(tester, control, linux: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await reveal(tester, find.text('Kill switch'));
+  }
+
+  final bootBlockRow = find.widgetWithText(ElarniSwitchTile, bootBlockTitle);
+
+  testWidgets('Block internet until connected needs System-wide VPN with the kill switch', (
+    tester,
+  ) async {
+    for (final (settings, usable) in const [
+      (TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: true), true),
+      (TunnelSettings(xrayTunEnabled: true), false),
+      (TunnelSettings(blockWithoutVPN: true), false),
+    ]) {
+      final control = FakeTunnelControl()
+        ..settings = settings
+        ..systemInfoValue = {'bootBlock': false, 'bootBlockSupported': true};
+      await openBootBlock(tester, control);
+      await reveal(tester, bootBlockRow);
+      expect(
+        tester.widget<ElarniSwitchTile>(bootBlockRow).onChanged,
+        usable ? isNotNull : isNull,
+      );
+      if (usable) {
+        await tester.tap(bootBlockRow);
+        await tester.pumpAndSettle();
+        expect(control.bootBlockChanges, [true]);
+        expect(tester.widget<ElarniSwitchTile>(bootBlockRow).value, isTrue);
+      }
+      await tester.pumpWidget(const SizedBox());
+    }
+    final without = FakeTunnelControl()
+      ..systemInfoValue = {'bootBlock': false, 'bootBlockSupported': false};
+    await openBootBlock(tester, without);
+    expect(bootBlockRow, findsNothing);
+  });
+
+  // The backend turns the option off with what it needs.
+  testWidgets('Block internet until connected shows off once the kill switch is', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        blockWithoutVPN: true,
+      )
+      ..systemInfoValue = {
+        'bootBlock': true,
+        'bootBlockSupported': true,
+        'launchAtLoginStatus': 'notRegistered',
+      };
+    await pumpApp(tester, control, linux: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.general);
+    await tester.tap(
+      find.widgetWithText(ElarniSwitchTile, 'Launch app at login'),
+    );
+    await tester.pumpAndSettle();
+    await selectCategory(tester, SettingsCategory.connection);
+    await reveal(tester, bootBlockRow);
+    expect(tester.widget<ElarniSwitchTile>(bootBlockRow).value, isTrue);
+    control.onUpdate = (value) async {
+      control.systemInfoValue = {...control.systemInfoValue, 'bootBlock': false};
+      return control.settings = value;
+    };
+    await tester.tap(find.widgetWithText(ElarniSwitchTile, 'Kill switch'));
+    await tester.pumpAndSettle();
+    expect(control.settings.blockWithoutVPN, isFalse);
+    expect(tester.widget<ElarniSwitchTile>(bootBlockRow).value, isFalse);
+    expect(tester.widget<ElarniSwitchTile>(bootBlockRow).onChanged, isNull);
+  });
+
+  testWidgets('a connection behind the block offers to lift it', (tester) async {
+    final control = FakeTunnelControl()
+      ..internetBlocked = true
+      ..onConnect = () async =>
+          throw PlatformException(code: 'internet_blocked');
+    await pumpApp(tester, control, linux: true);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Lift block'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Repair'));
+    await tester.pumpAndSettle();
+    expect(control.repairCalls, 1);
+  });
+
+  testWidgets('Home says that the internet is blocked until you connect', (
+    tester,
+  ) async {
+    const text = 'Internet is blocked until you connect';
+    final control = FakeTunnelControl()..internetBlocked = true;
+    await pumpApp(tester, control, linux: true);
+    expect(find.text(text), findsOneWidget);
+    control.internetBlocked = false;
+    control.stateListener!();
+    await tester.pumpAndSettle();
+    expect(find.text(text), findsNothing);
+  });
+
   testWidgets('macOS has no administrator approval service row', (
     tester,
   ) async {

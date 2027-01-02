@@ -762,6 +762,15 @@ func platformMain() (bool, int) {
 	if len(os.Args) == 3 && os.Args[1] == "--service" {
 		return true, runVPNService(os.Args[2])
 	}
+	if len(os.Args) == 3 && os.Args[1] == "--boot-block" {
+		if os.Args[2] == "service" {
+			return true, runBootBlockService()
+		}
+		if !windows.GetCurrentProcessToken().IsElevated() || changeBootBlock(os.Args[2]) != nil {
+			return true, 1
+		}
+		return true, 0
+	}
 	if len(os.Args) == 4 && os.Args[1] == "--vpn-service" && (os.Args[2] == "add" || os.Args[2] == "remove") {
 		if !windows.GetCurrentProcessToken().IsElevated() || changeVPNService(os.Args[2] == "add", os.Args[3]) != nil {
 			return true, 1
@@ -1270,6 +1279,9 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if err != nil {
 		return fail("dns", err)
 	}
+	if err := renewBootBlock(); err != nil {
+		return fail("boot_block", err)
+	}
 	wintun, err := bundledWintun()
 	if err == nil {
 		err = loadTunnelWintun(wintun)
@@ -1459,6 +1471,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if err := xray.StartPolicyControllers(request.PolicyFallback, request.PolicyLatency, request.Failover); err != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": policyErrorCode(err)})
 		return 1, false, false
+	}
+	// Last, when the tunnel works: what the block held back goes into it, or meets the kill switch.
+	if err := liftBootBlock(); err != nil {
+		return fail("boot_block", err)
 	}
 	readyReply := vpnReply{
 		vpnReplyBase: vpnReplyBase{

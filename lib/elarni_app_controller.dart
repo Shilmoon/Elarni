@@ -66,6 +66,12 @@ extension _HomeController on _ElarniHomeState {
     }
     // Every storage failure shares one support code; the core says which.
     if (issue.code == 'storage_unavailable') _checkStorage();
+    if (issue.code == 'internet_blocked')
+      _messageAction = (
+        message: issue.description,
+        label: l10n.liftBlock,
+        onPressed: _repairTunnel,
+      );
   }
 
   /// Notes the local port failure [error] names, which the window's own
@@ -691,6 +697,7 @@ extension _HomeController on _ElarniHomeState {
     bool? launchAtLogin,
     bool launchHidden = false,
     bool? vpnService,
+    bool? bootBlock,
   }) async {
     if (_systemBusy) return;
     _set(() {
@@ -703,12 +710,20 @@ extension _HomeController on _ElarniHomeState {
               ..._systemInfo,
               ...await widget.tunnelControl.setVPNService(vpnService),
             }
+          : bootBlock != null
+          ? {
+              ..._systemInfo,
+              ...await widget.tunnelControl.setBootBlock(bootBlock),
+            }
           : launchAtLogin == null
           ? await widget.tunnelControl.systemInfo()
-          : await widget.tunnelControl.setLaunchAtLogin(
-              launchAtLogin,
-              hidden: launchHidden,
-            );
+          : {
+              ..._systemInfo,
+              ...await widget.tunnelControl.setLaunchAtLogin(
+                launchAtLogin,
+                hidden: launchHidden,
+              ),
+            };
       if (mounted) {
         _set(() => _systemInfo = value);
         final version = value['appVersion'];
@@ -722,7 +737,10 @@ extension _HomeController on _ElarniHomeState {
               error.message ??
               l10n.systemSettingsNotLoaded;
           if (error.details is Map) {
-            _systemInfo = Map<String, Object?>.from(error.details as Map);
+            _systemInfo = {
+              ..._systemInfo,
+              ...Map<String, Object?>.from(error.details as Map),
+            };
           }
         });
       if (mounted) _storageFailed(error);
@@ -1365,6 +1383,12 @@ extension _HomeController on _ElarniHomeState {
       return false;
     } finally {
       if (mounted && !held) _set(() => _busy = false);
+      // Such a change turns Block internet until connected off, also when its
+      // save then fails.
+      if (mounted &&
+          _systemInfo['bootBlock'] == true &&
+          !(value.xrayTunEnabled && value.blockWithoutVPN))
+        unawaited(_refreshSystemInfo());
     }
   }
 
@@ -2555,18 +2579,21 @@ extension _HomeController on _ElarniHomeState {
       final serverUse = state == TunnelState.connected
           ? widget.tunnelControl.serverUse
           : null;
+      final internetBlocked = widget.tunnelControl.internetBlocked;
       final available = supportStates.contains(value) && value != 'unavailable';
       // The poll runs every second; an unchanged unavailable state must not repaint.
       if (_state != state ||
           _stateAvailable != available ||
           _liveness != liveness ||
-          _serverUse != serverUse) {
+          _serverUse != serverUse ||
+          _internetBlocked != internetBlocked) {
         final previousState = _state;
         _set(() {
           if (liveness == 'noTraffic' && _liveness != 'noTraffic')
             _noTrafficAt = DateTime.now();
           _liveness = liveness;
           _serverUse = serverUse;
+          _internetBlocked = internetBlocked;
           if (state == TunnelState.connected) _connectFailed = false;
           if (const {
                 TunnelState.connecting,

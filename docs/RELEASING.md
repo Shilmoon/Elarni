@@ -245,7 +245,7 @@ sets it up too when no service exists and no installer offered it to that accoun
 before (installs upgraded from 0.3.6 or earlier); otherwise upgrades keep each
 account's setting (Settings › Connection › Connect without administrator approval).
 An install run as SYSTEM (Intune, SCCM) sets up no account. Uninstalling removes the
-service.
+service, and with it Block internet until connected.
 
 The portable ZIP asks for administrator approval to install the helper on the
 first connection. To remove it: run `elarni.exe --unregister`, then

@@ -51,6 +51,7 @@ type vpnServiceHooks struct {
 	own    func() (string, error) // this build's digest, once it is known
 	start  func(pipe string, broker uint32) (windows.Handle, error)
 	clear  func() error
+	lift   func() error // clear, and the lift of Block internet until connected
 	update func(directory string, caller uint32) (windows.Handle, error)
 }
 
@@ -494,6 +495,11 @@ func answerServiceRequest(handle windows.Handle, users []string, hooks vpnServic
 			return serviceReply{Error: "vpn_service_failed"}, 0, nil
 		}
 		return serviceReply{}, 0, nil
+	case "liftBootBlock":
+		if hooks.lift() != nil {
+			return serviceReply{Error: "vpn_service_failed"}, 0, nil
+		}
+		return serviceReply{}, 0, nil
 	case "start":
 		// The helper's arguments are only this pipe name and the broker's PID.
 		if !strings.HasPrefix(request.Pipe, vpnPipePrefix) || !assetRevision.MatchString(strings.TrimPrefix(request.Pipe, vpnPipePrefix)) {
@@ -593,7 +599,8 @@ func (service vpnService) Execute(_ []string, requests <-chan svc.ChangeRequest,
 			windows.SetEvent(stop)
 		}
 	}()
-	hooks := vpnServiceHooks{own: own, start: startVPNChild, clear: func() error { return clearStaleGuard(releaseGuard) }, update: startUpdateChild}
+	hooks := vpnServiceHooks{own: own, start: startVPNChild, clear: func() error { return clearStaleGuard(releaseGuard) },
+		lift: func() error { return changeBootBlock("lift") }, update: startUpdateChild}
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() { done <- serveVPNService(vpnServicePipe, service.users, hooks, stop, func() { close(ready) }) }()
@@ -747,7 +754,8 @@ func currentAccount() (string, error) {
 }
 
 func vpnServiceStatus() any {
-	return map[string]any{"enabled": vpnServiceEnabled()}
+	bootBlock, _ := bootBlockState()
+	return map[string]any{"enabled": vpnServiceEnabled(), "bootBlock": bootBlock, "bootBlockSupported": true}
 }
 
 func vpnServiceEnabled() bool {

@@ -11,6 +11,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   suggestion in the subscription's details. See `docs/PROVIDERS.md`.
 - A subscription can be downloaded without your device ID, device model and system version: turn off "Send device ID and model" in its
   details. It is on by default, because some providers refuse a subscription without them.
+- Windows and Linux: Settings > Connection > Block internet until connected. With it on, the computer starts with the internet
+  blocked until the VPN is up; the local network stays open. Off by default; it needs System-wide VPN with the kill switch on. See
+  `docs/KILL_SWITCH.md`.
 - macOS: Elarni says when another VPN is connected and the Strict kill switch blocks it. Standard and Off leave the other VPN working.
 
 ### Changed

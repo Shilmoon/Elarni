@@ -26,6 +26,7 @@ type serviceFixture struct {
 	starts  []string
 	updates []string
 	cleared int
+	lifted  int
 }
 
 func startServiceFixture(t *testing.T, users []string, own string) *serviceFixture {
@@ -74,6 +75,12 @@ func startServiceFixtureHashing(t *testing.T, users []string, own func() (string
 		clear: func() error {
 			fixture.mu.Lock()
 			fixture.cleared++
+			fixture.mu.Unlock()
+			return nil
+		},
+		lift: func() error {
+			fixture.mu.Lock()
+			fixture.lifted++
 			fixture.mu.Unlock()
 			return nil
 		},
@@ -156,6 +163,9 @@ func TestVPNServiceStartsTheHelperForAnAllowedAccount(t *testing.T) {
 	}
 	if _, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "clearGuard"}); err != nil || fixture.cleared != 1 {
 		t.Fatal("Repair's guard clear was not served:", err, fixture.cleared)
+	}
+	if _, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "liftBootBlock"}); err != nil || fixture.lifted != 1 || fixture.cleared != 1 {
+		t.Fatal("the lift of Block internet until connected was not served:", err, fixture.lifted, fixture.cleared)
 	}
 }
 

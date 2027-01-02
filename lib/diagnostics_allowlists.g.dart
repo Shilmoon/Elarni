@@ -30,6 +30,7 @@ abstract final class DiagnosticsAllowlists {
   };
   static const desktopExtraIssueCodes = <String>{
     'vpn_firewall_unavailable', 'vpn_guard_busy', 'vpn_guard_stale', 'assets_missing',
+    'internet_blocked',
   };
   static const desktopIssueCodes = <String>{...commonIssueCodes, ...desktopExtraIssueCodes};
   static const policyReasonCodes = <String>{

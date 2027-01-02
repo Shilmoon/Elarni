@@ -60,6 +60,8 @@ type desktopPlatform struct {
 	clearVPNGuard    func(json.RawMessage) (any, error)
 	vpnServiceStatus func() any
 	setVPNService    func(json.RawMessage) (any, error)
+	bootBlocks       func() bool
+	setBootBlock     func(json.RawMessage) (any, error)
 	pingEndpoint     func(json.RawMessage) (any, error)
 	pingICMP         func(json.RawMessage) (any, error)
 	onPingLoaded     func(ctx context.Context, payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool)
@@ -121,6 +123,7 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 			reply["wait"] = p.guardOwnerEnds()
 		}
 		reply["stale"] = p.staleVPNGuard()
+		reply["bootBlocks"] = p.bootBlocks()
 		return reply, nil, true
 	case "clearVPNGuard":
 		data, err := p.clearVPNGuard(payload)
@@ -129,6 +132,9 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		return p.vpnServiceStatus(), nil, true
 	case "setVPNService":
 		data, err := p.setVPNService(payload)
+		return data, err, true
+	case "setBootBlock":
+		data, err := p.setBootBlock(payload)
 		return data, err, true
 	case "pingICMP":
 		if p.pingICMP == nil {

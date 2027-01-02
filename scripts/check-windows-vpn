@@ -868,7 +868,7 @@ try:
             broker.stdin.close()
         elif mode == 'helper-death':
             # A live guard survives the app's unelevated check and an elevated clear.
-            assert native('staleVPNGuard', {}) == {'stale': False}, 'A live DNS guard was reported stale'
+            assert native('staleVPNGuard', {}) == {'stale': False, 'bootBlocks': False}, 'A live DNS guard was reported stale'
             assert subprocess.run([str(core), '--clear-guard'], stdin=subprocess.DEVNULL, timeout=30).returncode == 0, 'Clearing beside a live DNS guard failed'
             dns_probe(False)
             http_target('198.18.0.1', http_server.server_port)
@@ -903,11 +903,11 @@ try:
         if mode == 'helper-death':
             # Fail closed: the crashed helper's guard keeps blocking DNS...
             wait_clean(adapter, dns=False)
-            assert native('staleVPNGuard', {}) == {'stale': True}, 'The crashed DNS guard was not detected'
+            assert native('staleVPNGuard', {}) == {'stale': True, 'bootBlocks': False}, 'The crashed DNS guard was not detected'
             # ...until the next connect clears it, before it resolves any name.
             native('clearVPNGuard', {})
             dns_probe(True)
-            assert native('staleVPNGuard', {}) == {'stale': False}, 'The cleared DNS guard was still reported'
+            assert native('staleVPNGuard', {}) == {'stale': False, 'bootBlocks': False}, 'The cleared DNS guard was still reported'
             broker = start_process([str(core)])
             ready = request(broker, 'runVPN', {'configJSON': json.dumps(current), **options})
             assert ready['adapter'] == adapter, 'Unexpected owned adapter identity: ' + ready['adapter']
@@ -927,7 +927,7 @@ try:
                 pass
             # ...and so do its fallback routes, now that the adapter is gone...
             assert_fallback(adapter, False)
-            assert native('staleVPNGuard', {}) == {'stale': True}, 'The kept block was not reported'
+            assert native('staleVPNGuard', {}) == {'stale': True, 'bootBlocks': False}, 'The kept block was not reported'
             # ...until the next connect or Repair VPN setup clears it.
             native('clearVPNGuard', {})
             assert not loopback_fallback(), 'Clearing the kept block kept fallback routes: ' + str(sorted(loopback_fallback()))
@@ -944,7 +944,7 @@ try:
             assert_fallback(adapter, False)
             assert subprocess.run([str(core), '--clear-guard'], stdin=subprocess.DEVNULL, timeout=30).returncode == 0, 'Clearing the kept block failed'
             assert not loopback_fallback(), '--clear-guard kept fallback routes: ' + str(sorted(loopback_fallback()))
-            assert native('staleVPNGuard', {}) == {'stale': False}, 'The cleared block was still reported'
+            assert native('staleVPNGuard', {}) == {'stale': False, 'bootBlocks': False}, 'The cleared block was still reported'
             with physical_connection():
                 pass
         wait_clean(adapter)

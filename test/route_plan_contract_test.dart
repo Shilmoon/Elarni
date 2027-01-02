@@ -3,6 +3,7 @@ import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/live_domain.dart';
 
@@ -149,6 +150,8 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        // Without the kill switch it asks the core for Block internet until connected.
+        startProcess: (_) async => FakeSessionProcess((_) => {'success': true}),
         domainSync: (op, payload) {
           if (op == 'routePlan') seenPayloads.add(Map<String, Object?>.of(payload));
           return liveDomain(op, payload);

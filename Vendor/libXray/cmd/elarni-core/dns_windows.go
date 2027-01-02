@@ -304,20 +304,31 @@ func openWFPSession(flags uint32) (uintptr, error) {
 	return engine, nil
 }
 
-// clearGuard deletes a guard inside the caller's transaction. Its filters are
-// committed as one contiguous key range, so the first missing key ends it.
+// clearGuard deletes a guard inside the caller's transaction.
 func clearGuard(engine uintptr) error {
+	if err := clearFilters(engine, guardFilterKey); err != nil {
+		return err
+	}
+	return clearSublayer(engine, &guardSublayer)
+}
+
+// clearFilters deletes the filters with the keys inside the caller's transaction. They are
+// committed as one contiguous key range, so the first missing key ends it.
+func clearFilters(engine uintptr, key func(uint32) windows.GUID) error {
 	for index := uint32(0); ; index++ {
-		key := guardFilterKey(index)
+		key := key(index)
 		code, _, _ := wfpDeleteFilter.Call(engine, uintptr(unsafe.Pointer(&key)))
 		if uint32(code) == uint32(windows.FWP_E_FILTER_NOT_FOUND) {
-			break
+			return nil
 		}
 		if code != 0 {
 			return syscall.Errno(code)
 		}
 	}
-	code, _, _ := wfpDeleteSublayer.Call(engine, uintptr(unsafe.Pointer(&guardSublayer)))
+}
+
+func clearSublayer(engine uintptr, sublayer *windows.GUID) error {
+	code, _, _ := wfpDeleteSublayer.Call(engine, uintptr(unsafe.Pointer(sublayer)))
 	if code != 0 && uint32(code) != uint32(windows.FWP_E_SUBLAYER_NOT_FOUND) {
 		return syscall.Errno(code)
 	}
@@ -756,18 +767,23 @@ func guardOwnerEnds() bool {
 
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
 // for consent only when a guard may remain (unless nonInteractive is requested,
-// as during app quit, where only the non-interactive VPN service clears it).
+// as during app quit, where only the non-interactive VPN service clears it). With bootBlock it
+// lifts Block internet until connected as well.
 func clearVPNGuard(payload json.RawMessage) (any, error) {
-	if !staleGuard() {
-		return map[string]any{}, nil
-	}
-	if _, err := askVPNService(serviceRequest{Action: "clearGuard"}); err == nil {
-		return map[string]any{}, nil
-	}
 	var options struct {
 		NonInteractive bool `json:"nonInteractive"`
+		BootBlock      bool `json:"bootBlock"`
 	}
 	_ = json.Unmarshal(payload, &options)
+	action, arguments := "clearGuard", "--clear-guard"
+	if options.BootBlock && bootBlocks() {
+		action, arguments = "liftBootBlock", "--boot-block lift"
+	} else if !staleGuard() {
+		return map[string]any{}, nil
+	}
+	if _, err := askVPNService(serviceRequest{Action: action}); err == nil {
+		return map[string]any{}, nil
+	}
 	if options.NonInteractive {
 		return nil, errors.New("elevation_denied")
 	}
@@ -775,7 +791,7 @@ func clearVPNGuard(payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := runElevated(helper, "--clear-guard"); err != nil {
+	if err := runElevated(helper, arguments); err != nil {
 		return nil, err
 	}
 	return map[string]any{}, nil
@@ -804,22 +820,11 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if err != nil {
 		return failed
 	}
-	appID, err := tun.ProgramAppID(executable)
+	outside, free, err := outsidePrograms(executable)
 	if err != nil {
 		return err
 	}
-	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
-	// The ShadowQUIC client is a program of its own, started from this one's folder. Its
-	// QUIC socket leaves on the physical link, like the sockets of the core's other servers.
-	outside := []*wfpBlob{(*wfpBlob)(appID)}
-	if client := filepath.Join(filepath.Dir(executable), shadowquicProgram); helperInstalled(filepath.Dir(executable), shadowquicProgram) {
-		clientID, err := tun.ProgramAppID(client)
-		if err != nil {
-			return err
-		}
-		defer wfpFree.Call(uintptr(unsafe.Pointer(&clientID)))
-		outside = append(outside, (*wfpBlob)(clientID))
-	}
+	defer free()
 	sublayer := wfpSublayer{Key: guardSublayer, Display: display, Weight: 65535}
 	code, _, _ := wfpBegin.Call(engine, 0)
 	if code != 0 {
@@ -838,7 +843,7 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if code != 0 {
 		return syscall.Errno(code)
 	}
-	if err := addGuardFilters(engine, guardFilterKey, guardFilters(len(outside), len(others), protected), luid, others, outside); err != nil {
+	if err := addGuardFilters(engine, guardFilterKey, guardSublayer, 0, guardFilters(len(outside), len(others), protected), luid, others, outside); err != nil {
 		return err
 	}
 	// Written first, so a crash right after the commit still leaves it for Repair. It keeps
@@ -852,6 +857,31 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	}
 	complete = true
 	return nil
+}
+
+// outsidePrograms are the WFP identities of the helper's programs that reach the servers, the
+// helper first. free releases them.
+func outsidePrograms(executable string) (outside []*wfpBlob, free func(), err error) {
+	free = func() {
+		for i := range outside {
+			wfpFree.Call(uintptr(unsafe.Pointer(&outside[i])))
+		}
+	}
+	programs := []string{executable}
+	// The ShadowQUIC client is a program of its own, started from this one's folder. Its
+	// QUIC socket leaves on the physical link, like the sockets of the core's other servers.
+	if directory := filepath.Dir(executable); helperInstalled(directory, shadowquicProgram) {
+		programs = append(programs, filepath.Join(directory, shadowquicProgram))
+	}
+	for _, program := range programs {
+		appID, err := tun.ProgramAppID(program)
+		if err != nil {
+			free()
+			return nil, nil, err
+		}
+		outside = append(outside, (*wfpBlob)(appID))
+	}
+	return outside, free, nil
 }
 
 // adapterLUID is the LUID of the interface index, unless Windows gave the index to another adapter
@@ -883,7 +913,7 @@ func openDNSClient(luid uint64) (close func(), err error) {
 	code, _, _ := wfpBegin.Call(engine, 0)
 	if code == 0 {
 		// Without keys of their own: Windows makes them up.
-		if err = addGuardFilters(engine, func(uint32) windows.GUID { return windows.GUID{} }, askingFilters(), 0, []uint64{luid}, nil); err == nil {
+		if err = addGuardFilters(engine, func(uint32) windows.GUID { return windows.GUID{} }, guardSublayer, 0, askingFilters(), 0, []uint64{luid}, nil); err == nil {
 			code, _, _ = wfpCommit.Call(engine)
 		}
 	}
@@ -897,9 +927,9 @@ func openDNSClient(luid uint64) (close func(), err error) {
 	return close, nil
 }
 
-// addGuardFilters adds filters to the guard's sublayer, each under the key of its number, inside the
-// caller's transaction. outside are the programs the filters number.
-func addGuardFilters(engine uintptr, key func(uint32) windows.GUID, filters []guardFilter, luid uint64, others []uint64, outside []*wfpBlob) error {
+// addGuardFilters adds filters to the sublayer, each with the flags and under the key of its number,
+// inside the caller's transaction. outside are the programs the filters number.
+func addGuardFilters(engine uintptr, key func(uint32) windows.GUID, sublayer windows.GUID, flags uint32, filters []guardFilter, luid uint64, others []uint64, outside []*wfpBlob) error {
 	name, _ := windows.UTF16PtrFromString("Elarni DNS")
 	display := wfpDisplay{Name: name, Description: name}
 	userSD, userBlob, err := guardUserBlob(guardPermitUserSDDL)
@@ -923,8 +953,11 @@ func addGuardFilters(engine uintptr, key func(uint32) windows.GUID, filters []gu
 	defer pinned.Unpin()
 	var next uint32
 	add := func(layer windows.GUID, conditions []wfpCondition, action uint32, weight uintptr) error {
-		filter := wfpFilter{Key: key(next), Display: display, Layer: layer, Sublayer: guardSublayer, Weight: wfpValue{Type: 1, Value: weight},
-			Count: uint32(len(conditions)), Conditions: &conditions[0], Action: wfpAction{Type: action}}
+		filter := wfpFilter{Key: key(next), Display: display, Flags: flags, Layer: layer, Sublayer: sublayer, Weight: wfpValue{Type: 1, Value: weight},
+			Count: uint32(len(conditions)), Action: wfpAction{Type: action}}
+		if len(conditions) > 0 { // A filter without any matches everything.
+			filter.Conditions = &conditions[0]
+		}
 		code, _, _ := wfpAddFilter.Call(engine, uintptr(unsafe.Pointer(&filter)), 0, 0)
 		runtime.KeepAlive(conditions)
 		if code != 0 {

@@ -293,17 +293,19 @@ func installWindowsHelper() error {
 			stopVPNService(service)
 		}
 	}
+	resumeBootBlock := stopBootBlock()
 	files := windowsHelperFiles(executable, digest)
 	files[0].reader = image
 	if err := installHelper(root, digest, files); err != nil {
-		return err
+		return errors.Join(err, resumeBootBlock(""))
 	}
 	helper := filepath.Join(helperDirectory(root, digest), "elarni-core.exe")
 	warmHelper(helper)
+	err = resumeBootBlock(helper)
 	if service != nil {
-		return pointVPNService(manager, service, helper, serviceCommandUsers(line))
+		err = errors.Join(err, pointVPNService(manager, service, helper, serviceCommandUsers(line)))
 	}
-	return nil
+	return err
 }
 
 // uninstallWindowsHelper runs elevated from the MSI uninstall, or by hand for a
@@ -318,8 +320,8 @@ func uninstallWindowsHelper() error {
 	if executable, err := currentProcessImagePath(0); err == nil {
 		stopApp(filepath.Dir(xnet.ProgramPath(executable)))
 	}
-	// The service runs from root; deleted first, it no longer holds the folder.
-	return errors.Join(removeVPNService(), uninstallHelper(root, func() error { return clearStaleGuard(releaseGuard) }))
+	// The services run from root; deleted first, they no longer hold the folder.
+	return errors.Join(removeVPNService(), removeBootBlock(), uninstallHelper(root, func() error { return clearStaleGuard(releaseGuard) }))
 }
 
 // uninstallHelper first ends the copies still running from root, which own the

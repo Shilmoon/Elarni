@@ -166,18 +166,39 @@ extension _ProxyCommands on DesktopProxy {
     // waits for the catalog or the operation slot cancels it.
     final requestGeneration = _generation;
     final stopGeneration = _linkStopGeneration;
-    await _initialize();
+    // Block internet until connected holds for the whole computer, so it is
+    // seen and lifted also while this user's catalog cannot be read. Another
+    // running Elarni answers for itself.
+    final machine = const {
+      'systemInfo',
+      'setBootBlock',
+      'repairTunnel',
+    }.contains(method);
+    try {
+      await _initialize();
+    } on PlatformException catch (error) {
+      if (!machine || error.code == 'storage_busy') rethrow;
+    }
     if (_disposed || !readOnly && stopGeneration != _linkStopGeneration)
       throw desktopError('cancelled');
-    if (_storageLost) throw desktopError('storage_unavailable');
+    if (_storageLost && !machine) throw desktopError('storage_unavailable');
     final args = arguments ?? <String, Object?>{};
     switch (method) {
       case 'state':
+        // Another account, or a tunnel of its own, can have lifted it.
+        if (_bootBlocked && _operation == null) {
+          try {
+            await _readGuard({});
+          } on Object {
+            // The last answer stands.
+          }
+        }
         final repairCount = _catalog!.isV2
             ? _policyRepairCount(_catalog!.policyRepairSummary())
             : 0;
         return {
           'state': _state,
+          if (_bootBlocked) 'internetBlocked': true,
           if (_state == 'connected') ...{
             'liveness': _reportedLiveness,
             'serverUse': ?_coreReady?.serverUse,
@@ -265,6 +286,11 @@ extension _ProxyCommands on DesktopProxy {
         return _systemInfo.systemInfo(args);
       case 'setVPNService':
         return _systemInfo.setVPNService(args);
+      case 'setBootBlock':
+        final changed = await _systemInfo.setBootBlock(args);
+        // Turned on, it holds from the computer's next start.
+        _bootBlocked = false;
+        return changed;
       case 'setLaunchAtLogin':
         return _systemInfo.setLaunchAtLogin(args);
       case 'routeTable':

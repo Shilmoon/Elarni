@@ -141,6 +141,10 @@ final class ConnectionIssue {
         l10n.issueVpnGuardStale,
         l10n.issueVpnGuardStaleRemedy,
       ),
+      'internet_blocked' => (
+        l10n.issueInternetBlocked,
+        l10n.issueInternetBlockedRemedy,
+      ),
       'busy' => (l10n.issueBusy, l10n.issueBusyRemedy),
       // A start can go on failing, so waiting may not be enough (macOS).
       'settings_busy_connecting' => (

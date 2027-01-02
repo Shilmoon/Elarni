@@ -291,7 +291,7 @@ func reserveLinuxNetwork() (linuxNetwork, error) {
 		}
 		network := linuxNetwork{Name: "rv" + hex.EncodeToString(random[:6]), Table: 12000 + int(binary.LittleEndian.Uint16(random[6:]))%16000}
 		network.Priority = network.Table
-		network.Mark = 0x52560000 | uint32(network.Table)
+		network.Mark = linuxNetworkMarks | uint32(network.Table)
 		network.NoIPv6 = !linuxIPv6()
 		if _, err := net.InterfaceByName(network.Name); err == nil {
 			continue
@@ -727,6 +727,9 @@ func linuxGuardedRoutes(network linuxNetwork, policy *share.WindowsRoutePolicy) 
 	ipv6, err = share.ProtectedPrefixes(ipv6)
 	return append(guarded, ipv6...), err
 }
+
+// linuxNetworkMarks is the upper half of every network's Mark, whose lower half is its table.
+const linuxNetworkMarks = 0x52560000
 
 // The conntrack marks of answerInbound and KeepOlder, Elarni's own values; no network's Mark equals
 // them. They outlive the table, so a connection keeps its tag through a restart and under the next
